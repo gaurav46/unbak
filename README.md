@@ -1,8 +1,13 @@
 # unbak
 
-Data intelligence platform: turns database backups (and, later, live and replicated databases)
-into governed, documented, optionally de-identified datasets in ClickHouse and Iceberg.
+Open-source data intelligence platform: turns database backups (and, later, live and replicated
+databases) into governed, documented, optionally de-identified datasets in ClickHouse and Iceberg.
 
-- Plan: [docs/plan/README.md](docs/plan/README.md)
-- Decisions: [docs/adr/](docs/adr/)
-- Agent roles: [.claude/agents/](.claude/agents/) · conventions: [CLAUDE.md](CLAUDE.md)
+> **Status:** planning and bootstrap (phase P0). There is no usable release yet.
+
+- Plan: [docs/plan/README.md](docs/plan/README.md) · decisions: [docs/adr/](docs/adr/) · deck: [docs/deck/](docs/deck/)
+- Contributing: [CONTRIBUTING.md](CONTRIBUTING.md) · coding guidelines: [docs/CODING_GUIDELINES.md](docs/CODING_GUIDELINES.md) · CI: [docs/ci.md](docs/ci.md)
+- Security: [SECURITY.md](SECURITY.md) · conduct: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+- Agent roles: [.claude/agents/](.claude/agents/) · agent conventions: [CLAUDE.md](CLAUDE.md)
+
+Licensed under the [Apache License 2.0](LICENSE).

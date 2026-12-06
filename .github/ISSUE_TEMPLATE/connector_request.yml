@@ -1,0 +1,29 @@
+name: Connector request
+description: Ask for a new source or sink
+labels: [connector, triage]
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options: [Source, Sink]
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System and versions
+      description: For example "PostgreSQL 15–17 logical replication" or "Delta Lake on ADLS".
+    validations:
+      required: true
+  - type: textarea
+    id: needs
+    attributes:
+      label: What you need from it
+      description: Snapshot, incremental/CDC, file format, scale, auth method.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Contribution
+      options:
+        - label: I could help build or test this connector

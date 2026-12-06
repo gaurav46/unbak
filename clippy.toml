@@ -1,0 +1,7 @@
+# Workspace lint levels live in Cargo.toml [workspace.lints]; this file holds lint configuration.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+disallowed-methods = [
+  { path = "std::env::var", reason = "read configuration through unbak-core::config so secrets are never pulled from env ad hoc" },
+]
