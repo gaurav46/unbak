@@ -1,0 +1,105 @@
+//! Typed errors for `unbak-deid` (never embedding raw row values or key material).
+
+use arrow_schema::ArrowError;
+use thiserror::Error;
+
+/// Errors produced during de-identification transform construction or execution.
+///
+/// Messages carry only column names, logical/Arrow types, and static operation labels — never
+/// cell values, entity keys, or secret key bytes.
+#[derive(Debug, Error)]
+pub enum DeidError {
+    /// Required key reference was missing from the loaded key map.
+    #[error("required de-identification key `{key_ref}` is missing")]
+    MissingKey {
+        /// Logical key identifier.
+        key_ref: String,
+    },
+
+    /// Expected column from the compiled projection was absent from the input Arrow batch.
+    #[error("expected column `{column}` not found in input batch")]
+    MissingColumn {
+        /// Missing column name.
+        column: String,
+    },
+
+    /// Column Arrow data type is incompatible with the configured transform rule.
+    #[error("unsupported Arrow data type `{data_type}` for `{operation}` on column `{column}`")]
+    UnsupportedType {
+        /// Column name.
+        column: String,
+        /// Static operation name.
+        operation: &'static str,
+        /// Debug representation of the Arrow `DataType` (type metadata only).
+        data_type: String,
+    },
+
+    /// Date/timestamp arithmetic overflowed while applying a shift.
+    #[error("date shift overflow on column `{column}`")]
+    DateOverflow {
+        /// Column name.
+        column: String,
+    },
+
+    /// Entity key slice length did not match target Arrow array length.
+    #[error("entity key count ({actual}) does not match column `{column}` row count ({expected})")]
+    LengthMismatch {
+        /// Column name.
+        column: String,
+        /// Expected row count (`array.len()`).
+        expected: usize,
+        /// Actual entity-key slice length.
+        actual: usize,
+    },
+
+    /// Policy evaluation or schema error.
+    #[error(transparent)]
+    Policy(#[from] unbak_policy::PolicyError),
+
+    /// Core runtime or key-provider error.
+    #[error(transparent)]
+    Core(#[from] unbak_core::Error),
+
+    /// Canonical logical type error.
+    #[error(transparent)]
+    Type(#[from] unbak_types::TypeError),
+
+    /// Scrubbed Arrow error (raw cell values discarded).
+    #[error("arrow error in {context} ({kind})")]
+    Arrow {
+        /// Static operation context.
+        context: &'static str,
+        /// Static Arrow error variant classification.
+        kind: &'static str,
+    },
+}
+
+impl DeidError {
+    /// Construct a scrubbed [`DeidError::Arrow`] discarding any raw cell values.
+    #[must_use]
+    pub fn arrow(context: &'static str, err: &ArrowError) -> Self {
+        let core = unbak_core::Error::arrow(context, err);
+        match core {
+            unbak_core::Error::Arrow { context, kind } => Self::Arrow { context, kind },
+            _ => Self::Arrow {
+                context,
+                kind: "other",
+            },
+        }
+    }
+}
+
+impl From<DeidError> for unbak_core::Error {
+    fn from(err: DeidError) -> Self {
+        match err {
+            DeidError::Core(e) => e,
+            DeidError::MissingKey { key_ref } => Self::KeyNotFound { key_id: key_ref },
+            DeidError::Arrow { context, kind } => Self::Arrow { context, kind },
+            DeidError::Type(e) => Self::Type(e),
+            other => Self::data("unbak-deid", other.to_string()),
+        }
+    }
+}
+
+/// Convenience result alias for `unbak-deid`.
+pub type Result<T> = std::result::Result<T, DeidError>;

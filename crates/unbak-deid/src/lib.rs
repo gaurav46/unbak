@@ -1,0 +1,39 @@
+//! Arrow-native deterministic de-identification engine for unbak (plan §3.4).
+//!
+//! Implements [`unbak_core::Transform`] via [`DeidTransform`] with all four v1 techniques:
+//! - Deterministic HMAC-SHA256 tokenization and Feistel format-preserving encryption ([`tokenize`]).
+//! - Deterministic entity-consistent synthetic fakes ([`fake`]).
+//! - Per-entity date/timestamp shifting with Safe Harbor DOB > 89 bucketing and `patient ↔ member`
+//!   link inheritance ([`date_shift`]).
+//! - Null, partial redaction, Safe Harbor ZIP3 generalization, year-only dates, numeric bucketing,
+//!   and casting ([`redact`]).
+
+#![forbid(unsafe_code)]
+#![warn(clippy::pedantic)]
+
+pub mod date_shift;
+pub mod entity;
+pub mod error;
+pub mod fake;
+pub mod redact;
+pub mod tokenize;
+pub mod transform;
+
+pub use date_shift::{
+    DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days,
+    compute_entity_day_offset, compute_entity_day_offset_opt, date_shift_array, days_from_civil,
+    is_age_over_89, safe_harbor_over_89_bucket_day,
+};
+pub use entity::{
+    DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FPE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys, hmac_sha256_delimited,
+    hmac_sha256_framed,
+};
+pub use error::{DeidError, Result};
+pub use fake::{fake_array, generate_fake, generate_fake_opt};
+pub use redact::{
+    HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
+    redact_array, redact_str,
+};
+pub use tokenize::{tokenize_array, tokenize_str};
+pub use transform::DeidTransform;

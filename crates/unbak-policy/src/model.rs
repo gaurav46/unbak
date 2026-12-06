@@ -1,0 +1,596 @@
+//! Canonical governance policy model with JSON and YAML import/export.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use unbak_core::TableId;
+use unbak_types::LogicalType;
+
+use crate::error::{PolicyError, Result};
+use crate::predicate::RowPredicate;
+
+/// Approved sensitivity classification assigned to a column (plan §3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ClassificationLabel {
+    /// One of the 18 HIPAA Safe Harbor direct identifiers (`phi.direct`).
+    #[serde(rename = "phi.direct")]
+    PhiDirect,
+    /// Quasi-identifier such as ZIP code, dates, or age (`phi.quasi`).
+    #[serde(rename = "phi.quasi")]
+    PhiQuasi,
+    /// Personally identifiable information (`pii`).
+    #[serde(rename = "pii")]
+    Pii,
+    /// Credential, token, password, or secret key (`secret`).
+    #[serde(rename = "secret")]
+    Secret,
+    /// Internal confidential business data (`confidential`).
+    #[serde(rename = "confidential")]
+    Confidential,
+    /// Non-sensitive public/reference data (`public`).
+    #[serde(rename = "public")]
+    Public,
+}
+
+impl ClassificationLabel {
+    /// Canonical string label used in policies, reports, and UI badges.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PhiDirect => "phi.direct",
+            Self::PhiQuasi => "phi.quasi",
+            Self::Pii => "pii",
+            Self::Secret => "secret",
+            Self::Confidential => "confidential",
+            Self::Public => "public",
+        }
+    }
+
+    /// Returns `true` if `ColumnRule::Keep` is forbidden on this label in [`EnvironmentTag::LowerEnv`].
+    #[must_use]
+    pub const fn is_forbidden_to_keep_in_lower_env(self) -> bool {
+        matches!(self, Self::PhiDirect | Self::Secret)
+    }
+}
+
+impl fmt::Display for ClassificationLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ClassificationLabel {
+    type Err = PolicyError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "phi.direct" => Ok(Self::PhiDirect),
+            "phi.quasi" => Ok(Self::PhiQuasi),
+            "pii" => Ok(Self::Pii),
+            "secret" => Ok(Self::Secret),
+            "confidential" => Ok(Self::Confidential),
+            "public" => Ok(Self::Public),
+            _ => Err(PolicyError::Serialization {
+                format: "label",
+                reason: format!("unknown classification label `{s}`"),
+            }),
+        }
+    }
+}
+
+/// Target environment tag controlling lower-environment de-identification enforcement (ADR 0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EnvironmentTag {
+    /// Production analytics target (`prod-analytics`).
+    #[serde(rename = "prod-analytics")]
+    ProdAnalytics,
+    /// Non-production / lower environment (`lower-env`): forbids `keep` on `phi.direct` and `secret`.
+    #[serde(rename = "lower-env")]
+    LowerEnv,
+}
+
+impl fmt::Display for EnvironmentTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProdAnalytics => f.write_str("prod-analytics"),
+            Self::LowerEnv => f.write_str("lower-env"),
+        }
+    }
+}
+
+/// First-class entity type for domain-separated tokenization, consistent fakes, and date shifting.
+///
+/// Built-in types are [`EntityType::Patient`] and [`EntityType::Member`]; additional entity types
+/// can be declared via [`EntityType::Custom`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntityType {
+    /// Clinical patient entity (`"patient"`).
+    Patient,
+    /// Health-plan / payer member entity (`"member"`).
+    Member,
+    /// Extensible custom entity identifier.
+    Custom(String),
+}
+
+impl EntityType {
+    /// Construct and validate a custom [`EntityType`].
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidEntityType`] if `name` is empty or contains `|` or `\0`.
+    pub fn custom(name: impl Into<String>) -> Result<Self> {
+        let name = name.into();
+        let entity = match name.as_str() {
+            "patient" => Self::Patient,
+            "member" => Self::Member,
+            _ => Self::Custom(name),
+        };
+        entity.validate()?;
+        Ok(entity)
+    }
+
+    /// Validate that custom entity names are non-empty and free of domain-separation delimiters.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidEntityType`] on invalid names.
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Custom(name) = self {
+            if name.trim().is_empty() {
+                return Err(PolicyError::InvalidEntityType {
+                    reason: "custom entity type name must be non-empty",
+                });
+            }
+            if name.contains('|') || name.contains('\0') {
+                return Err(PolicyError::InvalidEntityType {
+                    reason: "custom entity type name must not contain `|` or NUL",
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Canonical domain-separation tag used in HMAC inputs (`"patient"`, `"member"`, or custom).
+    #[must_use]
+    pub fn domain_tag(&self) -> &str {
+        match self {
+            Self::Patient => "patient",
+            Self::Member => "member",
+            Self::Custom(name) => name.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for EntityType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.domain_tag())
+    }
+}
+
+impl Serialize for EntityType {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.domain_tag())
+    }
+}
+
+impl<'de> Deserialize<'de> for EntityType {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Self::custom(s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Lifecycle state of a policy version (plan §3.1, §3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyState {
+    /// Editable draft; cannot be executed directly.
+    Draft,
+    /// Submitted for four-eyes review.
+    InReview,
+    /// Immutable approved policy version allowed for pipeline execution.
+    Approved,
+    /// Superseded or retired version.
+    Retired,
+}
+
+impl fmt::Display for PolicyState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Draft => f.write_str("draft"),
+            Self::InReview => f.write_str("in_review"),
+            Self::Approved => f.write_str("approved"),
+            Self::Retired => f.write_str("retired"),
+        }
+    }
+}
+
+/// Synthetic data category produced by [`ColumnRule::Fake`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FakeKind {
+    /// Synthetic given name.
+    FirstName,
+    /// Synthetic family name.
+    LastName,
+    /// Synthetic full name (`"{first} {last}"`).
+    FullName,
+    /// Synthetic RFC 2606 `@synthetic.invalid` email address.
+    Email,
+    /// Synthetic NANP 555-01xx phone number.
+    Phone,
+    /// Synthetic street address.
+    Address,
+    /// Synthetic medical record number (`SYN-MRN-...`).
+    Mrn,
+    /// Synthetic city name.
+    City,
+    /// Synthetic organization/company name.
+    Company,
+}
+
+/// Generalization strategy for [`ColumnRule::Generalize`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralizeMode {
+    /// HIPAA Safe Harbor ZIP→3 digits with the 17 low-population ZIP3 prefixes mapped to `"000"`.
+    Zip3SafeHarbor,
+    /// Truncate date/timestamp values to January 1st of the same year (`YYYY-01-01`).
+    YearOnly,
+    /// Floor-bucket integer or floating-point values to multiples of the positive bucket width.
+    Bucket(i64),
+}
+
+/// Transformation rule applied to an allow-listed column (plan §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnRule {
+    /// Pass column values through unchanged (forbidden on `phi.direct` and `secret` in `lower-env`).
+    Keep,
+    /// Exclude the column from output (never emitted).
+    Drop,
+    /// Emit `NULL` for every row while preserving the column's schema type.
+    Null,
+    /// Partially mask string characters with `mask_char`, optionally keeping trailing characters.
+    Redact {
+        /// Masking character (for example `'*'`).
+        mask_char: char,
+        /// Number of trailing characters left unmasked when the string is strictly longer.
+        keep_last: usize,
+    },
+    /// Deterministic HMAC-SHA256 tokenization (optionally format-preserving).
+    Tokenize {
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
+        key_ref: String,
+        /// Preserve punctuation/length using digit/letter Feistel FPE when `true`.
+        #[serde(default)]
+        format_preserving: bool,
+    },
+    /// Deterministic, entity-consistent synthetic fake value generation.
+    Fake {
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
+        key_ref: String,
+        /// Synthetic generator kind.
+        kind: FakeKind,
+    },
+    /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
+    DateShift {
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
+        key_ref: String,
+        /// Maximum absolute shift in days (must be `>= 1`; typical default `180`).
+        max_days: u16,
+        /// Optional entity type override (defaults to the table's primary entity binding).
+        #[serde(default)]
+        entity_type: Option<EntityType>,
+        /// Apply HIPAA Safe Harbor age > 89 top-coding when `true`.
+        #[serde(default)]
+        generalize_over_89: bool,
+    },
+    /// Generalize values (Safe Harbor ZIP3, year-only date, or numeric bucket).
+    Generalize {
+        /// Generalization mode.
+        mode: GeneralizeMode,
+    },
+    /// Cast values to another canonical [`LogicalType`].
+    Cast(#[serde(with = "logical_type_serde")] LogicalType),
+}
+
+/// Row-level filtering or conditional column override rule (plan §3.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowRule {
+    /// Drop any row for which the predicate evaluates to `true`.
+    ExcludeWhen(RowPredicate),
+    /// Override `column` with `rule` on rows where `when` evaluates to `true`.
+    ConditionalColumn {
+        /// Row match predicate.
+        when: RowPredicate,
+        /// Target column name.
+        column: String,
+        /// Replacement rule for matching rows.
+        rule: ColumnRule,
+    },
+}
+
+/// Entity binding declaring which primary entity a table belongs to and its entity key column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntityBinding {
+    /// Table this binding applies to.
+    #[serde(with = "table_id_serde")]
+    pub table: TableId,
+    /// Primary entity type (`patient`, `member`, or custom).
+    pub primary_entity: EntityType,
+    /// Column holding the primary entity key (projected automatically if hidden).
+    pub key_column: String,
+    /// Optional linked entity type (for example `Some(EntityType::Patient)` for a `member` table
+    /// inheriting offsets through a `patient ↔ member` link map).
+    #[serde(default)]
+    pub link_entity: Option<EntityType>,
+}
+
+/// Policy entry for a single allow-listed column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnPolicy {
+    /// Source column name.
+    pub name: String,
+    /// Rule applied to this column.
+    pub rule: ColumnRule,
+    /// Optional entity type override when a table carries multiple entity keys (e.g. both
+    /// `patient_id` and `member_id`).
+    #[serde(default)]
+    pub entity_override: Option<EntityType>,
+}
+
+impl ColumnPolicy {
+    /// Construct a [`ColumnPolicy`] with the default table entity binding.
+    #[must_use]
+    pub fn new(name: impl Into<String>, rule: ColumnRule) -> Self {
+        Self {
+            name: name.into(),
+            rule,
+            entity_override: None,
+        }
+    }
+
+    /// Attach an explicit entity type override for this column.
+    #[must_use]
+    pub fn with_entity(mut self, entity: EntityType) -> Self {
+        self.entity_override = Some(entity);
+        self
+    }
+}
+
+/// Allow-listed table policy specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TablePolicy {
+    /// Schema-qualified table identifier.
+    #[serde(with = "table_id_serde")]
+    pub table: TableId,
+    /// Explicitly allow-listed columns and their rules (everything else is excluded).
+    pub columns: Vec<ColumnPolicy>,
+    /// Row exclusion and conditional column rules.
+    #[serde(default)]
+    pub row_rules: Vec<RowRule>,
+    /// Optional primary entity binding for entity-consistent transforms.
+    #[serde(default)]
+    pub entity_binding: Option<EntityBinding>,
+    /// Additional entity-type-to-key-column bindings when a table carries multiple entities
+    /// (for example a claim table with both `patient_id` and `member_id`).
+    #[serde(default)]
+    pub extra_entity_keys: BTreeMap<EntityType, String>,
+}
+
+/// Versioned governance policy specification supporting JSON and YAML export/import.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicySpec {
+    /// Stable policy identifier.
+    pub id: String,
+    /// Monotonically increasing policy version number.
+    pub version: u32,
+    /// Lifecycle approval state.
+    pub state: PolicyState,
+    /// Target environment tag (`prod-analytics` or `lower-env`).
+    pub environment: EnvironmentTag,
+    /// Allow-listed tables (unlisted tables are excluded by default).
+    pub tables: Vec<TablePolicy>,
+}
+
+impl PolicySpec {
+    /// Serialize this policy to canonical pretty-printed JSON.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::Serialization`] on JSON encoding failure.
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).map_err(|err| PolicyError::Serialization {
+            format: "json",
+            reason: err.to_string(),
+        })
+    }
+
+    /// Parse a [`PolicySpec`] from JSON.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::Serialization`] on invalid JSON or schema mismatch.
+    pub fn from_json(json: &str) -> Result<Self> {
+        serde_json::from_str(json).map_err(|err| PolicyError::Serialization {
+            format: "json",
+            reason: err.to_string(),
+        })
+    }
+
+    /// Serialize this policy to YAML.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::Serialization`] on YAML encoding failure.
+    pub fn to_yaml(&self) -> Result<String> {
+        yaml_serde::to_string(self).map_err(|err| PolicyError::Serialization {
+            format: "yaml",
+            reason: err.to_string(),
+        })
+    }
+
+    /// Parse a [`PolicySpec`] from YAML.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::Serialization`] on invalid YAML or schema mismatch.
+    pub fn from_yaml(yaml: &str) -> Result<Self> {
+        yaml_serde::from_str(yaml).map_err(|err| PolicyError::Serialization {
+            format: "yaml",
+            reason: err.to_string(),
+        })
+    }
+}
+
+/// Serde adapter for [`unbak_core::TableId`] (`"schema.table"` or `{ schema, name }`).
+pub mod table_id_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use unbak_core::TableId;
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum TableIdRepr {
+        Dotted(String),
+        Struct { schema: String, name: String },
+    }
+
+    /// Serialize `TableId` as `"schema.name"`.
+    ///
+    /// # Errors
+    /// Propagates serializer errors.
+    pub fn serialize<S: Serializer>(
+        table: &TableId,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        format!("{}.{}", table.schema, table.name).serialize(serializer)
+    }
+
+    /// Deserialize `TableId` from `"schema.name"` or `{ schema, name }`.
+    ///
+    /// # Errors
+    /// Returns a serde error if a dotted string does not contain `.` or either component is empty.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<TableId, D::Error> {
+        match TableIdRepr::deserialize(deserializer)? {
+            TableIdRepr::Dotted(s) => {
+                let (schema, name) = s.split_once('.').ok_or_else(|| {
+                    serde::de::Error::custom("table identifier must be formatted as `schema.table`")
+                })?;
+                if schema.is_empty() || name.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "table schema and name must both be non-empty",
+                    ));
+                }
+                Ok(TableId::new(schema, name))
+            }
+            TableIdRepr::Struct { schema, name } => {
+                if schema.is_empty() || name.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "table schema and name must both be non-empty",
+                    ));
+                }
+                Ok(TableId::new(schema, name))
+            }
+        }
+    }
+}
+
+/// Serde adapter for [`unbak_types::LogicalType`].
+pub mod logical_type_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use unbak_types::LogicalType;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LogicalTypeDto {
+        Boolean,
+        Int8,
+        Int16,
+        Int32,
+        Int64,
+        UInt8,
+        Float32,
+        Float64,
+        Decimal { precision: u8, scale: i8 },
+        Utf8,
+        LargeUtf8,
+        Binary,
+        LargeBinary,
+        FixedSizeBinary(i32),
+        Date32,
+        Time64Nanosecond,
+        TimestampMicrosecond,
+        TimestampNanosecond,
+        Uuid,
+    }
+
+    /// Serialize [`LogicalType`].
+    ///
+    /// # Errors
+    /// Propagates serializer errors.
+    pub fn serialize<S: Serializer>(
+        ty: &LogicalType,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let dto = match *ty {
+            LogicalType::Boolean => LogicalTypeDto::Boolean,
+            LogicalType::Int8 => LogicalTypeDto::Int8,
+            LogicalType::Int16 => LogicalTypeDto::Int16,
+            LogicalType::Int32 => LogicalTypeDto::Int32,
+            LogicalType::Int64 => LogicalTypeDto::Int64,
+            LogicalType::UInt8 => LogicalTypeDto::UInt8,
+            LogicalType::Float32 => LogicalTypeDto::Float32,
+            LogicalType::Float64 => LogicalTypeDto::Float64,
+            LogicalType::Decimal { precision, scale } => {
+                LogicalTypeDto::Decimal { precision, scale }
+            }
+            LogicalType::Utf8 => LogicalTypeDto::Utf8,
+            LogicalType::LargeUtf8 => LogicalTypeDto::LargeUtf8,
+            LogicalType::Binary => LogicalTypeDto::Binary,
+            LogicalType::LargeBinary => LogicalTypeDto::LargeBinary,
+            LogicalType::FixedSizeBinary(len) => LogicalTypeDto::FixedSizeBinary(len),
+            LogicalType::Date32 => LogicalTypeDto::Date32,
+            LogicalType::Time64Nanosecond => LogicalTypeDto::Time64Nanosecond,
+            LogicalType::TimestampMicrosecond => LogicalTypeDto::TimestampMicrosecond,
+            LogicalType::TimestampNanosecond => LogicalTypeDto::TimestampNanosecond,
+            LogicalType::Uuid => LogicalTypeDto::Uuid,
+        };
+        dto.serialize(serializer)
+    }
+
+    /// Deserialize and validate [`LogicalType`].
+    ///
+    /// # Errors
+    /// Returns a serde error if decimal or fixed-size binary parameters fail validation.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<LogicalType, D::Error> {
+        let dto = LogicalTypeDto::deserialize(deserializer)?;
+        let ty = match dto {
+            LogicalTypeDto::Boolean => LogicalType::Boolean,
+            LogicalTypeDto::Int8 => LogicalType::Int8,
+            LogicalTypeDto::Int16 => LogicalType::Int16,
+            LogicalTypeDto::Int32 => LogicalType::Int32,
+            LogicalTypeDto::Int64 => LogicalType::Int64,
+            LogicalTypeDto::UInt8 => LogicalType::UInt8,
+            LogicalTypeDto::Float32 => LogicalType::Float32,
+            LogicalTypeDto::Float64 => LogicalType::Float64,
+            LogicalTypeDto::Decimal { precision, scale } => {
+                LogicalType::decimal(precision, scale).map_err(serde::de::Error::custom)?
+            }
+            LogicalTypeDto::Utf8 => LogicalType::Utf8,
+            LogicalTypeDto::LargeUtf8 => LogicalType::LargeUtf8,
+            LogicalTypeDto::Binary => LogicalType::Binary,
+            LogicalTypeDto::LargeBinary => LogicalType::LargeBinary,
+            LogicalTypeDto::FixedSizeBinary(len) => {
+                LogicalType::fixed_size_binary(len).map_err(serde::de::Error::custom)?
+            }
+            LogicalTypeDto::Date32 => LogicalType::Date32,
+            LogicalTypeDto::Time64Nanosecond => LogicalType::Time64Nanosecond,
+            LogicalTypeDto::TimestampMicrosecond => LogicalType::TimestampMicrosecond,
+            LogicalTypeDto::TimestampNanosecond => LogicalType::TimestampNanosecond,
+            LogicalTypeDto::Uuid => LogicalType::Uuid,
+        };
+        Ok(ty)
+    }
+}

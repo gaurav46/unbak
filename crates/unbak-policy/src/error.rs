@@ -1,0 +1,186 @@
+//! Typed errors for `unbak-policy` (never embedding row data values).
+
+use arrow_schema::ArrowError;
+use thiserror::Error;
+
+use crate::model::{ClassificationLabel, PolicyState};
+
+/// Errors produced during policy parsing, validation, compilation, or row-predicate evaluation.
+///
+/// Messages identify only policy metadata (table, column, rule kind, expression syntax) and
+/// never include raw row or cell values.
+#[derive(Debug, Error)]
+pub enum PolicyError {
+    /// Policy is not in [`PolicyState::Approved`] when compiling for execution (ADR 0006).
+    #[error(
+        "policy `{policy_id}` is in state `{state}`; only approved policies may be compiled for execution"
+    )]
+    PolicyNotApproved {
+        /// Policy identifier.
+        policy_id: String,
+        /// Current lifecycle state.
+        state: PolicyState,
+    },
+
+    /// Policy contains duplicate table definitions.
+    #[error("duplicate table `{table}` in policy `{policy_id}`")]
+    DuplicateTable {
+        /// Policy identifier.
+        policy_id: String,
+        /// Duplicate table identifier.
+        table: String,
+    },
+
+    /// Requested catalog table is not allow-listed in the policy (deny-by-default).
+    #[error("table `{table}` is not allow-listed in policy `{policy_id}`")]
+    TableNotInPolicy {
+        /// Policy identifier.
+        policy_id: String,
+        /// Missing table identifier.
+        table: String,
+    },
+
+    /// Policy contains duplicate column entries for the same table.
+    #[error("duplicate column `{column}` in policy for table `{table}`")]
+    DuplicateColumn {
+        /// Target table identifier.
+        table: String,
+        /// Duplicate column name.
+        column: String,
+    },
+
+    /// Policy references a column that does not exist in the discovered catalog table.
+    #[error("column `{column}` does not exist in catalog table `{table}`")]
+    UnknownColumn {
+        /// Target table identifier.
+        table: String,
+        /// Missing column name.
+        column: String,
+    },
+
+    /// Included column lacks an approved classification label.
+    #[error("column `{column}` in table `{table}` has no approved classification label")]
+    UnclassifiedColumn {
+        /// Target table identifier.
+        table: String,
+        /// Unclassified column name.
+        column: String,
+    },
+
+    /// Lower-environment policy attempted an unredacted or unsafe rule (`keep`, `cast`, or
+    /// `redact` on `secret`) on a `phi.direct` or `secret` column (ADR 0006).
+    #[error(
+        "lower-env policy forbids raw/partial exposure rule on `{label}` column `{column}` in table `{table}`"
+    )]
+    LowerEnvKeepForbidden {
+        /// Target table identifier.
+        table: String,
+        /// Offending column name.
+        column: String,
+        /// Sensitive classification label.
+        label: ClassificationLabel,
+    },
+
+    /// Compiled table has zero output columns after applying `drop` rules (deny-by-default).
+    #[error("table `{table}` has zero output columns after compilation")]
+    EmptyOutput {
+        /// Target table identifier.
+        table: String,
+    },
+
+    /// Rule requires an entity binding that is missing from the table policy.
+    #[error("column `{column}` in table `{table}` requires an entity binding for `{entity}`")]
+    MissingEntityBinding {
+        /// Target table identifier.
+        table: String,
+        /// Target column name.
+        column: String,
+        /// Required entity type name.
+        entity: String,
+    },
+
+    /// Rule parameters or column type compatibility are invalid.
+    #[error("invalid rule for column `{column}` in table `{table}`: {reason}")]
+    InvalidRule {
+        /// Target table identifier.
+        table: String,
+        /// Target column name.
+        column: String,
+        /// Value-free validation detail.
+        reason: String,
+    },
+
+    /// Entity type identifier is empty or contains forbidden delimiter characters.
+    #[error("invalid entity type: {reason}")]
+    InvalidEntityType {
+        /// Value-free validation detail.
+        reason: &'static str,
+    },
+
+    /// Row predicate failed lexical or grammatical parsing.
+    #[error("invalid row predicate syntax: {reason}")]
+    InvalidPredicate {
+        /// Syntax error detail (derived strictly from policy expression, never row data).
+        reason: String,
+    },
+
+    /// Row predicate `RLIKE` regular expression is invalid or exceeds compiled size limits.
+    #[error("invalid or oversized RLIKE regex: {reason}")]
+    InvalidRegex {
+        /// Regex compilation error detail.
+        reason: String,
+    },
+
+    /// Row predicate evaluation encountered an incompatible column type or missing batch column.
+    #[error("predicate evaluation error on column `{column}`: {reason}")]
+    PredicateEvaluation {
+        /// Column name in the predicate.
+        column: String,
+        /// Value-free evaluation error detail.
+        reason: String,
+    },
+
+    /// JSON or YAML policy import/export failed.
+    #[error("policy {format} serialization error: {reason}")]
+    Serialization {
+        /// Format label (`"json"` or `"yaml"`).
+        format: &'static str,
+        /// Value-free serialization error detail.
+        reason: String,
+    },
+
+    /// Core planning or contract error.
+    #[error(transparent)]
+    Core(#[from] unbak_core::Error),
+
+    /// Canonical logical type error.
+    #[error(transparent)]
+    Type(#[from] unbak_types::TypeError),
+
+    /// Scrubbed Arrow error (never carrying raw cell values).
+    #[error("arrow error in {context} ({kind})")]
+    Arrow {
+        /// Static operation context.
+        context: &'static str,
+        /// Static Arrow error variant classification.
+        kind: &'static str,
+    },
+}
+
+impl PolicyError {
+    /// Construct a scrubbed [`PolicyError::Arrow`] discarding any raw value text.
+    #[must_use]
+    pub fn arrow(context: &'static str, err: &ArrowError) -> Self {
+        let core = unbak_core::Error::arrow(context, err);
+        match core {
+            unbak_core::Error::Arrow { context, kind } => Self::Arrow { context, kind },
+            _ => Self::Arrow {
+                context,
+                kind: "other",
+            },
+        }
+    }
+}
+
+/// Convenience result alias for `unbak-policy`.
+pub type Result<T> = std::result::Result<T, PolicyError>;
