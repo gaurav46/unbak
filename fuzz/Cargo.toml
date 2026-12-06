@@ -11,11 +11,33 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4.13"
+source-mssql-bak = { path = "../crates/source-mssql-bak" }
 unbak-types = { path = "../crates/unbak-types" }
 
 [[bin]]
 name = "mssql_type_mapping"
 path = "fuzz_targets/mssql_type_mapping.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mssql_xpress"
+path = "fuzz_targets/mssql_xpress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mssql_container"
+path = "fuzz_targets/mssql_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mssql_page_record"
+path = "fuzz_targets/mssql_page_record.rs"
 test = false
 doc = false
 bench = false

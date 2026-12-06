@@ -1,0 +1,866 @@
+//! Clean-room SQL Server `.bak` container framing (`TAPE` uncompressed MTF and `MSSQLBAK` v2
+//! XPRESS-compressed streams).
+//!
+//! Format details are documented in `docs/formats/mssql-bak-container.md`.
+
+use tokio_util::sync::CancellationToken;
+use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
+
+use crate::error::{BakError, BakResult};
+use crate::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
+
+/// 4-byte magic at offset 0 of an uncompressed MTF 1.0 backup.
+pub const TAPE_MAGIC: &[u8; 4] = b"TAPE";
+
+/// 8-byte magic at offset 0 of a compressed SQL Server `MSSQLBAK` container.
+pub const MSSQLBAK_MAGIC: &[u8; 8] = b"MSSQLBAK";
+
+/// 4-byte magic of an MTF Soft Filemark Block (`SFMB`), stored uncompressed on 4 KiB boundaries.
+pub const SFMB_MAGIC: &[u8; 4] = b"SFMB";
+
+/// Size of the `MSSQLBAK` v2 file header preceding the first compressed segment (`0x1e0` = 480 B).
+pub const MSSQLBAK_HEADER_SIZE: usize = 0x1e0;
+
+/// Size of each compressed/uncompressed chunk header inside `MSSQLBAK` v2 (28 bytes).
+pub const CHUNK_HEADER_SIZE: usize = 28;
+
+/// Sector granularity used to encode uncompressed chunk sizes (`uncomp_sectors * 512`).
+const SECTOR_SIZE: usize = 512;
+
+/// Tape block alignment size for `SFMB` blocks and segment padding (4 KiB).
+const TAPE_BLOCK_ALIGN: usize = 4096;
+
+/// Supported `MSSQLBAK` container version.
+const MSSQLBAK_VERSION_2: u32 = 2;
+
+/// Chunk flag: uncompressed payload (`uncomp_sectors * 512` raw bytes).
+const FLAG_UNCOMPRESSED_CHUNK: u8 = 0x20;
+
+/// Chunk flag: compressed payload (`comp_len` bytes decompressing to `uncomp_sectors * 512` bytes).
+const FLAG_COMPRESSED_CHUNK: u8 = 0x21;
+
+/// Segment trailer flag: end of compressed segment without a seek index.
+const FLAG_SEGMENT_END: u8 = 0x24;
+
+/// Segment trailer flag: end of compressed segment followed by a seek index table.
+const FLAG_SEGMENT_END_WITH_INDEX: u8 = 0x2c;
+
+/// Upper bound on chunk descriptors accepted from a single container (loop cap).
+const MAX_CHUNKS: usize = 1_000_000;
+
+/// Upper bound on seek-index entries accepted from a single `0x2c` trailer.
+const MAX_SEEK_INDEX_ENTRIES: usize = 1_000_000;
+
+/// Default decompression-bomb cap when materializing an entire `MSSQLBAK` v2 file into memory
+/// (512 MiB). Streaming partition reads operate chunk-by-chunk with far smaller memory bounds.
+pub const MAX_TOTAL_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+
+/// Detected top-level container format of a `.bak` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerFormat {
+    /// Uncompressed MTF 1.0 stream starting with `TAPE`.
+    MtfUncompressed,
+    /// Compressed `MSSQLBAK` v2 container starting with `MSSQLBAK`.
+    MssqlBakV2 {
+        /// Container format version (currently `2`).
+        version: u32,
+        /// Compression algorithm identifier.
+        algorithm: CompressionAlgorithm,
+    },
+}
+
+/// Compression algorithm declared in the `MSSQLBAK` v2 header (`offset 0x0c`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressionAlgorithm {
+    /// Algorithm 3: `[MS-XCA]` LZ77+Huffman (XPRESS).
+    Xpress,
+}
+
+/// Kind of physical frame indexed inside an `MSSQLBAK` v2 container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChunkKind {
+    /// MS-XCA XPRESS compressed chunk (`flags == 0x21`).
+    Compressed,
+    /// Raw uncompressed chunk (`flags == 0x20`).
+    Uncompressed,
+    /// Uncompressed 4 KiB `SFMB` soft-filemark block.
+    Sfmb,
+}
+
+/// Indexed descriptor of one independently decodable chunk inside an `MSSQLBAK` v2 container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressedChunkDesc {
+    /// Zero-based sequential chunk index.
+    pub index: usize,
+    /// Frame kind.
+    pub kind: ChunkKind,
+    /// Byte offset of the payload (or `SFMB` block) inside the `.bak` file.
+    pub payload_offset: usize,
+    /// Byte length of the stored payload in the `.bak` file.
+    pub payload_len: usize,
+    /// Logical byte offset in the reconstructed uncompressed MTF stream.
+    pub uncompressed_offset: u64,
+    /// Uncompressed byte length emitted by this chunk.
+    pub uncompressed_len: usize,
+}
+
+/// Seek-index entry parsed from an `0x2c` `MSSQLBAK` v2 segment trailer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeekIndexEntry {
+    /// Logical byte offset in the uncompressed MTF stream.
+    pub uncompressed_offset: u64,
+    /// Physical byte offset in the compressed `.bak` file.
+    pub compressed_offset: u64,
+}
+
+/// Parsed container index for a SQL Server `.bak` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BakContainer {
+    /// Detected container format.
+    pub format: ContainerFormat,
+    /// Indexed chunks (populated for `MSSQLBAK` v2; empty for uncompressed MTF).
+    pub chunks: Vec<CompressedChunkDesc>,
+    /// Optional seek-index entries extracted from `0x2c` segment trailers.
+    pub seek_index: Vec<SeekIndexEntry>,
+    /// Total uncompressed byte length of the MTF stream.
+    pub total_uncompressed_bytes: u64,
+}
+
+/// Detect the top-level container format from the first bytes of a `.bak` file.
+///
+/// # Errors
+/// Returns [`BakError::UnexpectedEof`] if fewer than 16 bytes are available,
+/// [`BakError::InvalidContainer`] if the magic is unrecognized, or
+/// [`BakError::UnsupportedFeature`] for unsupported `MSSQLBAK` versions or compression algorithms.
+pub fn detect_format(data: &[u8]) -> BakResult<ContainerFormat> {
+    if data.get(0..4) == Some(TAPE_MAGIC.as_slice()) {
+        return Ok(ContainerFormat::MtfUncompressed);
+    }
+
+    let hdr = data.get(0..16).ok_or(BakError::UnexpectedEof {
+        context: "container_magic",
+        offset: 0,
+        needed: 16,
+    })?;
+
+    if hdr.get(0..8) != Some(MSSQLBAK_MAGIC.as_slice()) {
+        return Err(BakError::InvalidContainer {
+            offset: 0,
+            detail: "unrecognized backup header magic (expected TAPE or MSSQLBAK)",
+        });
+    }
+
+    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    if version != MSSQLBAK_VERSION_2 {
+        return Err(BakError::UnsupportedFeature {
+            detail: "only MSSQLBAK version 2 is supported in P0",
+        });
+    }
+
+    let alg_id = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let algorithm = match alg_id {
+        3 => CompressionAlgorithm::Xpress,
+        _ => {
+            return Err(BakError::UnsupportedFeature {
+                detail: "only MSSQLBAK compression algorithm 3 (MS-XCA XPRESS) is supported in P0",
+            });
+        }
+    };
+
+    Ok(ContainerFormat::MssqlBakV2 { version, algorithm })
+}
+
+impl BakContainer {
+    /// Parse and index the top-level container structure of `data`.
+    ///
+    /// Does not decompress chunk payloads; validates all chunk boundaries, `SFMB` blocks, and
+    /// seek-index entries up front using checked arithmetic.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if the container header, chunk framing, or bomb caps are violated.
+    pub fn parse(data: &[u8]) -> BakResult<Self> {
+        let format = detect_format(data)?;
+        match format {
+            ContainerFormat::MtfUncompressed => Ok(Self {
+                format,
+                chunks: Vec::new(),
+                seek_index: Vec::new(),
+                total_uncompressed_bytes: u64::try_from(data.len()).map_err(|_| {
+                    BakError::Overflow {
+                        context: "mtf_total_len",
+                    }
+                })?,
+            }),
+            ContainerFormat::MssqlBakV2 { .. } => Self::parse_mssqlbak_v2(data, format),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn parse_mssqlbak_v2(data: &[u8], format: ContainerFormat) -> BakResult<Self> {
+        if data.len() < MSSQLBAK_HEADER_SIZE {
+            return Err(BakError::UnexpectedEof {
+                context: "mssqlbak_v2_header",
+                offset: 0,
+                needed: MSSQLBAK_HEADER_SIZE,
+            });
+        }
+
+        let mut chunks = Vec::new();
+        let mut seek_index = Vec::new();
+        let mut off = MSSQLBAK_HEADER_SIZE;
+        let mut uncomp_off = 0u64;
+
+        while off < data.len() {
+            if chunks.len() >= MAX_CHUNKS {
+                return Err(BakError::DecompressionBomb {
+                    context: "mssqlbak_chunk_count",
+                    actual: chunks.len(),
+                    limit: MAX_CHUNKS,
+                });
+            }
+
+            // Uncompressed 4 KiB Soft Filemark Block (`SFMB`) separating compressed segments.
+            let magic_end = off.checked_add(4).ok_or(BakError::Overflow {
+                context: "mssqlbak_magic_end",
+            })?;
+            if data.get(off..magic_end) == Some(SFMB_MAGIC.as_slice()) {
+                let end = off
+                    .checked_add(TAPE_BLOCK_ALIGN)
+                    .ok_or(BakError::Overflow {
+                        context: "sfmb_block_end",
+                    })?;
+                if end > data.len() {
+                    return Err(BakError::UnexpectedEof {
+                        context: "mssqlbak_sfmb",
+                        offset: off,
+                        needed: TAPE_BLOCK_ALIGN,
+                    });
+                }
+                chunks.push(CompressedChunkDesc {
+                    index: chunks.len(),
+                    kind: ChunkKind::Sfmb,
+                    payload_offset: off,
+                    payload_len: TAPE_BLOCK_ALIGN,
+                    uncompressed_offset: uncomp_off,
+                    uncompressed_len: TAPE_BLOCK_ALIGN,
+                });
+                let sfmb_u64 = u64::try_from(TAPE_BLOCK_ALIGN).map_err(|_| BakError::Overflow {
+                    context: "sfmb_align_u64",
+                })?;
+                uncomp_off = uncomp_off.checked_add(sfmb_u64).ok_or(BakError::Overflow {
+                    context: "sfmb_uncomp_off",
+                })?;
+                off = end;
+                continue;
+            }
+
+            // Read 4-byte chunk control word.
+            let w0_bytes = data.get(off..magic_end).ok_or(BakError::UnexpectedEof {
+                context: "mssqlbak_chunk_control",
+                offset: off,
+                needed: 4,
+            })?;
+            let w0 = u32::from_le_bytes([w0_bytes[0], w0_bytes[1], w0_bytes[2], w0_bytes[3]]);
+            let flags = u8::try_from(w0 & 0xff).map_err(|_| BakError::Overflow {
+                context: "chunk_flags",
+            })?;
+            let uncomp_sectors =
+                usize::try_from((w0 >> 8) & 0xff).map_err(|_| BakError::Overflow {
+                    context: "chunk_uncomp_sectors",
+                })?;
+            let comp_len =
+                usize::try_from((w0 >> 16) & 0xffff).map_err(|_| BakError::Overflow {
+                    context: "chunk_comp_len",
+                })?;
+
+            match flags {
+                FLAG_COMPRESSED_CHUNK => {
+                    let uncomp_len =
+                        uncomp_sectors
+                            .checked_mul(SECTOR_SIZE)
+                            .ok_or(BakError::Overflow {
+                                context: "chunk_uncomp_len",
+                            })?;
+                    if uncomp_len == 0 || uncomp_len > MAX_XPRESS_CHUNK_OUTPUT {
+                        return Err(BakError::DecompressionBomb {
+                            context: "mssqlbak_chunk_uncomp_len",
+                            actual: uncomp_len,
+                            limit: MAX_XPRESS_CHUNK_OUTPUT,
+                        });
+                    }
+                    let payload_offset =
+                        off.checked_add(CHUNK_HEADER_SIZE)
+                            .ok_or(BakError::Overflow {
+                                context: "chunk_payload_offset",
+                            })?;
+                    let next_off =
+                        payload_offset
+                            .checked_add(comp_len)
+                            .ok_or(BakError::Overflow {
+                                context: "chunk_payload_end",
+                            })?;
+                    if next_off > data.len() {
+                        return Err(BakError::UnexpectedEof {
+                            context: "mssqlbak_compressed_chunk",
+                            offset: payload_offset,
+                            needed: comp_len,
+                        });
+                    }
+                    chunks.push(CompressedChunkDesc {
+                        index: chunks.len(),
+                        kind: ChunkKind::Compressed,
+                        payload_offset,
+                        payload_len: comp_len,
+                        uncompressed_offset: uncomp_off,
+                        uncompressed_len: uncomp_len,
+                    });
+                    let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
+                        context: "chunk_uncomp_u64",
+                    })?;
+                    uncomp_off = uncomp_off
+                        .checked_add(uncomp_u64)
+                        .ok_or(BakError::Overflow {
+                            context: "chunk_uncomp_off",
+                        })?;
+                    off = next_off;
+                }
+                FLAG_UNCOMPRESSED_CHUNK => {
+                    let uncomp_len =
+                        uncomp_sectors
+                            .checked_mul(SECTOR_SIZE)
+                            .ok_or(BakError::Overflow {
+                                context: "raw_chunk_uncomp_len",
+                            })?;
+                    if uncomp_len == 0 || uncomp_len > MAX_XPRESS_CHUNK_OUTPUT {
+                        return Err(BakError::DecompressionBomb {
+                            context: "mssqlbak_raw_chunk_len",
+                            actual: uncomp_len,
+                            limit: MAX_XPRESS_CHUNK_OUTPUT,
+                        });
+                    }
+                    let payload_offset =
+                        off.checked_add(CHUNK_HEADER_SIZE)
+                            .ok_or(BakError::Overflow {
+                                context: "raw_chunk_payload_offset",
+                            })?;
+                    let next_off =
+                        payload_offset
+                            .checked_add(uncomp_len)
+                            .ok_or(BakError::Overflow {
+                                context: "raw_chunk_payload_end",
+                            })?;
+                    if next_off > data.len() {
+                        return Err(BakError::UnexpectedEof {
+                            context: "mssqlbak_uncompressed_chunk",
+                            offset: payload_offset,
+                            needed: uncomp_len,
+                        });
+                    }
+                    chunks.push(CompressedChunkDesc {
+                        index: chunks.len(),
+                        kind: ChunkKind::Uncompressed,
+                        payload_offset,
+                        payload_len: uncomp_len,
+                        uncompressed_offset: uncomp_off,
+                        uncompressed_len: uncomp_len,
+                    });
+                    let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
+                        context: "raw_chunk_uncomp_u64",
+                    })?;
+                    uncomp_off = uncomp_off
+                        .checked_add(uncomp_u64)
+                        .ok_or(BakError::Overflow {
+                            context: "raw_chunk_uncomp_off",
+                        })?;
+                    off = next_off;
+                }
+                FLAG_SEGMENT_END => {
+                    // Advance to next 4 KiB tape-block boundary (strictly advancing).
+                    off = align_up_strict(off, TAPE_BLOCK_ALIGN)?;
+                }
+                FLAG_SEGMENT_END_WITH_INDEX => {
+                    let entries_end = parse_seek_index_trailer(data, off, &mut seek_index)?;
+                    // Advance strictly past the entire seek-index payload to the next 4 KiB
+                    // boundary (`entries_end >= off + 40`, so `next_off >= entries_end > off`),
+                    // preventing overlapping 0x2c trailers from re-parsing the same bytes.
+                    let next_off =
+                        align_up_strict(entries_end.saturating_sub(1), TAPE_BLOCK_ALIGN)?;
+                    if next_off < entries_end || next_off <= off {
+                        return Err(BakError::InvalidContainer {
+                            offset: off,
+                            detail: "seek-index trailer failed to advance past its own payload",
+                        });
+                    }
+                    off = next_off;
+                }
+                0 => {
+                    // Trailing zero-padding to the next 4 KiB boundary or EOF.
+                    let next = align_up_strict(off, TAPE_BLOCK_ALIGN)?.min(data.len());
+                    if data
+                        .get(off..next)
+                        .is_some_and(|pad| pad.iter().all(|&b| b == 0))
+                    {
+                        off = next;
+                    } else {
+                        return Err(BakError::InvalidContainer {
+                            offset: off,
+                            detail: "unexpected zero chunk control byte followed by non-zero data",
+                        });
+                    }
+                }
+                _ => {
+                    return Err(BakError::InvalidContainer {
+                        offset: off,
+                        detail: "unrecognized MSSQLBAK v2 chunk control flag",
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            format,
+            chunks,
+            seek_index,
+            total_uncompressed_bytes: uncomp_off,
+        })
+    }
+
+    /// Decompress a contiguous slice of chunks `[start_chunk..end_chunk)` into `out`.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if the range is invalid, any chunk fails decompression, or
+    /// `max_output_bytes` is exceeded.
+    pub fn decompress_chunk_range(
+        &self,
+        data: &[u8],
+        start_chunk: usize,
+        end_chunk: usize,
+        max_output_bytes: usize,
+        decoder: &mut XpressHuffmanDecoder,
+        out: &mut Vec<u8>,
+    ) -> BakResult<()> {
+        let slice = self
+            .chunks
+            .get(start_chunk..end_chunk)
+            .ok_or(BakError::InvalidContainer {
+                offset: 0,
+                detail: "chunk range out of bounds",
+            })?;
+
+        let mut expected_total = 0usize;
+        for chunk in slice {
+            expected_total =
+                expected_total
+                    .checked_add(chunk.uncompressed_len)
+                    .ok_or(BakError::Overflow {
+                        context: "chunk_range_total",
+                    })?;
+            if expected_total > max_output_bytes {
+                return Err(BakError::DecompressionBomb {
+                    context: "mssqlbak_chunk_range",
+                    actual: expected_total,
+                    limit: max_output_bytes,
+                });
+            }
+        }
+
+        out.clear();
+        out.reserve(expected_total);
+
+        let max_chunk_uncomp = slice
+            .iter()
+            .filter(|c| c.kind == ChunkKind::Compressed)
+            .map(|c| c.uncompressed_len)
+            .max()
+            .unwrap_or(0);
+        let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
+
+        for chunk in slice {
+            let payload_end =
+                chunk
+                    .payload_offset
+                    .checked_add(chunk.payload_len)
+                    .ok_or(BakError::Overflow {
+                        context: "mssqlbak_chunk_payload_end",
+                    })?;
+            let payload =
+                data.get(chunk.payload_offset..payload_end)
+                    .ok_or(BakError::UnexpectedEof {
+                        context: "mssqlbak_chunk_payload",
+                        offset: chunk.payload_offset,
+                        needed: chunk.payload_len,
+                    })?;
+
+            match chunk.kind {
+                ChunkKind::Compressed => {
+                    decoder.decompress_into(payload, chunk.uncompressed_len, &mut chunk_scratch)?;
+                    out.extend_from_slice(&chunk_scratch);
+                }
+                ChunkKind::Uncompressed | ChunkKind::Sfmb => {
+                    out.extend_from_slice(payload);
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn parse_seek_index_trailer(
+    data: &[u8],
+    off: usize,
+    seek_index: &mut Vec<SeekIndexEntry>,
+) -> BakResult<usize> {
+    // 0x2c trailer layout observed in SQL Server 2022 MSSQLBAK v2:
+    //   +0..24  : trailer header (0x2c, zeros)
+    //   +24..28 : version / flags (0x0001_0001)
+    //   +28..32 : entry_count (u32 LE)
+    //   +32..36 : pad_bytes (u32 LE)
+    //   +36..40 : checksum (u32 LE)
+    //   +40..   : entry_count * (uncompressed_offset: u64 LE, compressed_offset: u64 LE)
+    let hdr_end = off.checked_add(40).ok_or(BakError::Overflow {
+        context: "seek_index_header_end",
+    })?;
+    let hdr = data.get(off..hdr_end).ok_or(BakError::UnexpectedEof {
+        context: "mssqlbak_seek_index_header",
+        offset: off,
+        needed: 40,
+    })?;
+
+    let count = usize::try_from(u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]])).map_err(
+        |_| BakError::Overflow {
+            context: "seek_index_count",
+        },
+    )?;
+    let cumulative = seek_index
+        .len()
+        .checked_add(count)
+        .ok_or(BakError::Overflow {
+            context: "seek_index_cumulative",
+        })?;
+    if cumulative > MAX_SEEK_INDEX_ENTRIES {
+        return Err(BakError::DecompressionBomb {
+            context: "mssqlbak_seek_index",
+            actual: cumulative,
+            limit: MAX_SEEK_INDEX_ENTRIES,
+        });
+    }
+
+    let entries_bytes = count.checked_mul(16).ok_or(BakError::Overflow {
+        context: "seek_index_bytes",
+    })?;
+    let entries_end = hdr_end
+        .checked_add(entries_bytes)
+        .ok_or(BakError::Overflow {
+            context: "seek_index_end",
+        })?;
+    let raw = data
+        .get(hdr_end..entries_end)
+        .ok_or(BakError::UnexpectedEof {
+            context: "mssqlbak_seek_index_entries",
+            offset: hdr_end,
+            needed: entries_bytes,
+        })?;
+
+    for pair in raw.as_chunks::<16>().0 {
+        let uncompressed_offset = u64::from_le_bytes([
+            pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
+        ]);
+        let compressed_offset = u64::from_le_bytes([
+            pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
+        ]);
+        seek_index.push(SeekIndexEntry {
+            uncompressed_offset,
+            compressed_offset,
+        });
+    }
+
+    Ok(entries_end)
+}
+
+fn align_up_strict(offset: usize, align: usize) -> BakResult<usize> {
+    let rem = offset % align;
+    let delta = if rem == 0 { align } else { align - rem };
+    offset.checked_add(delta).ok_or(BakError::Overflow {
+        context: "align_up_strict",
+    })
+}
+
+/// Decompress an entire `MSSQLBAK` v2 container into an uncompressed MTF byte buffer, enforcing
+/// `max_output_bytes` as a decompression-bomb cap.
+///
+/// # Errors
+/// Returns [`BakError`] if `data` is not a valid `MSSQLBAK` v2 XPRESS container or exceeds
+/// `max_output_bytes`.
+pub fn decompress_mssqlbak_v2(data: &[u8], max_output_bytes: usize) -> BakResult<Vec<u8>> {
+    let container = BakContainer::parse(data)?;
+    if !matches!(container.format, ContainerFormat::MssqlBakV2 { .. }) {
+        return Err(BakError::InvalidContainer {
+            offset: 0,
+            detail: "expected MSSQLBAK v2 container",
+        });
+    }
+    let total =
+        usize::try_from(container.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
+            context: "mssqlbak_total_usize",
+        })?;
+    if total > max_output_bytes {
+        return Err(BakError::DecompressionBomb {
+            context: "mssqlbak_total_output",
+            actual: total,
+            limit: max_output_bytes,
+        });
+    }
+
+    let mut decoder = XpressHuffmanDecoder::new();
+    let mut out = Vec::with_capacity(total);
+    container.decompress_chunk_range(
+        data,
+        0,
+        container.chunks.len(),
+        max_output_bytes,
+        &mut decoder,
+        &mut out,
+    )?;
+    Ok(out)
+}
+
+/// Decompress an entire `MSSQLBAK` v2 container into a `ByteBudget`-accounted buffer while
+/// cooperatively observing `cancel`.
+///
+/// # Errors
+/// Returns [`BakError::Core`] on budget or cancellation errors, or [`BakError`] on malformed data.
+pub async fn decompress_mssqlbak_v2_budgeted(
+    data: &[u8],
+    max_output_bytes: usize,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> BakResult<(Vec<u8>, BudgetPermit)> {
+    if cancel.is_cancelled() {
+        return Err(BakError::Core(CoreError::Cancelled));
+    }
+
+    let container = BakContainer::parse(data)?;
+    if !matches!(container.format, ContainerFormat::MssqlBakV2 { .. }) {
+        return Err(BakError::InvalidContainer {
+            offset: 0,
+            detail: "expected MSSQLBAK v2 container",
+        });
+    }
+    let total =
+        usize::try_from(container.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
+            context: "mssqlbak_budgeted_total",
+        })?;
+    if total > max_output_bytes {
+        return Err(BakError::DecompressionBomb {
+            context: "mssqlbak_budgeted_total",
+            actual: total,
+            limit: max_output_bytes,
+        });
+    }
+
+    let max_chunk_uncomp = container
+        .chunks
+        .iter()
+        .filter(|c| c.kind == ChunkKind::Compressed)
+        .map(|c| c.uncompressed_len)
+        .max()
+        .unwrap_or(0);
+    let total_with_scratch = total
+        .checked_add(max_chunk_uncomp)
+        .ok_or(BakError::Overflow {
+            context: "mssqlbak_budgeted_total_with_scratch",
+        })?;
+
+    let mut permit = budget
+        .acquire_cancellable(total_with_scratch, cancel)
+        .await?;
+    let mut decoder = XpressHuffmanDecoder::new();
+    let mut out = Vec::with_capacity(total);
+    let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
+
+    for chunk in &container.chunks {
+        if cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        let payload_end =
+            chunk
+                .payload_offset
+                .checked_add(chunk.payload_len)
+                .ok_or(BakError::Overflow {
+                    context: "mssqlbak_budgeted_chunk_end",
+                })?;
+        let payload =
+            data.get(chunk.payload_offset..payload_end)
+                .ok_or(BakError::UnexpectedEof {
+                    context: "mssqlbak_budgeted_chunk",
+                    offset: chunk.payload_offset,
+                    needed: chunk.payload_len,
+                })?;
+        match chunk.kind {
+            ChunkKind::Compressed => {
+                decoder.decompress_into(payload, chunk.uncompressed_len, &mut chunk_scratch)?;
+                out.extend_from_slice(&chunk_scratch);
+            }
+            ChunkKind::Uncompressed | ChunkKind::Sfmb => {
+                out.extend_from_slice(payload);
+            }
+        }
+    }
+
+    // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
+    drop(chunk_scratch);
+    if max_chunk_uncomp > 0 {
+        permit.release(max_chunk_uncomp)?;
+    }
+
+    Ok((out, permit))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_tape_and_mssqlbak_v2_and_rejects_bad_magic() {
+        let mut tape = vec![0u8; 64];
+        tape[0..4].copy_from_slice(b"TAPE");
+        assert_eq!(
+            detect_format(&tape).expect("tape"),
+            ContainerFormat::MtfUncompressed
+        );
+
+        let mut bak = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        bak[0..8].copy_from_slice(b"MSSQLBAK");
+        bak[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bak[12..16].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            detect_format(&bak).expect("mssqlbak v2"),
+            ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            }
+        );
+
+        assert!(matches!(
+            detect_format(b"NOPE012345678901"),
+            Err(BakError::InvalidContainer { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_version_and_algorithm() {
+        let mut bak = vec![0u8; 32];
+        bak[0..8].copy_from_slice(b"MSSQLBAK");
+        bak[8..12].copy_from_slice(&99u32.to_le_bytes());
+        bak[12..16].copy_from_slice(&3u32.to_le_bytes());
+        assert!(matches!(
+            detect_format(&bak),
+            Err(BakError::UnsupportedFeature { .. })
+        ));
+
+        bak[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bak[12..16].copy_from_slice(&4u32.to_le_bytes());
+        assert!(matches!(
+            detect_format(&bak),
+            Err(BakError::UnsupportedFeature { .. })
+        ));
+    }
+
+    #[test]
+    fn parses_synthetic_uncompressed_chunk_and_sfmb() {
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+
+        // One uncompressed 512-byte chunk (flags = 0x20, sectors = 1).
+        let w0: u32 = u32::from(FLAG_UNCOMPRESSED_CHUNK) | (1u32 << 8);
+        buf.extend_from_slice(&w0.to_le_bytes());
+        buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+        let payload = vec![0xABu8; 512];
+        buf.extend_from_slice(&payload);
+        // Segment end marker (0x24) padded to 4096.
+        buf.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
+        buf.resize(4096, 0);
+        // Followed by one 4096-byte SFMB.
+        let mut sfmb = vec![0u8; 4096];
+        sfmb[0..4].copy_from_slice(b"SFMB");
+        buf.extend_from_slice(&sfmb);
+
+        let c = BakContainer::parse(&buf).expect("parse synthetic container");
+        assert_eq!(c.chunks.len(), 2);
+        assert_eq!(c.total_uncompressed_bytes, 512 + 4096);
+
+        let out = decompress_mssqlbak_v2(&buf, 1024 * 1024).expect("decompress");
+        assert_eq!(out.len(), 512 + 4096);
+        assert_eq!(&out[0..512], payload.as_slice());
+        assert_eq!(&out[512..516], b"SFMB");
+    }
+
+    #[test]
+    fn overlapping_seek_index_trailers_cannot_reparse_or_amplify_memory() {
+        // Construct an MSSQLBAK v2 buffer where a 0x2c trailer at 0x1e0 declares 600 entries
+        // (40 + 600*16 = 9640 bytes, spanning past 0x1000 and 0x2000 into 0x2788 -> aligned to 0x3000),
+        // and plant a second forged 0x2c trailer at 0x1000 inside the first trailer's payload.
+        let mut buf = vec![0u8; 0x3000];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes());
+
+        // First trailer at 0x1e0 with 600 entries.
+        buf[0x1e0] = FLAG_SEGMENT_END_WITH_INDEX;
+        buf[0x1e0 + 28..0x1e0 + 32].copy_from_slice(&600u32.to_le_bytes());
+
+        // Plant a second overlapping 0x2c trailer at 0x1000 claiming 999_999 entries.
+        // Without advancing past `entries_end`, the parser would step to 0x1000 and re-parse this!
+        buf[0x1000] = FLAG_SEGMENT_END_WITH_INDEX;
+        buf[0x1000 + 28..0x1000 + 32].copy_from_slice(&999_999u32.to_le_bytes());
+
+        let parsed = BakContainer::parse(&buf).expect("advances cleanly past first trailer");
+        assert_eq!(parsed.seek_index.len(), 600);
+    }
+
+    #[test]
+    fn truncated_seek_index_trailer_fails_closed_and_cumulative_cap_enforced() {
+        // Truncated 0x2c header (< 40 bytes remaining) must fail with UnexpectedEof.
+        let mut trunc = vec![0u8; MSSQLBAK_HEADER_SIZE + 16];
+        trunc[0..8].copy_from_slice(b"MSSQLBAK");
+        trunc[8..12].copy_from_slice(&2u32.to_le_bytes());
+        trunc[12..16].copy_from_slice(&3u32.to_le_bytes());
+        trunc[MSSQLBAK_HEADER_SIZE] = FLAG_SEGMENT_END_WITH_INDEX;
+        assert!(matches!(
+            BakContainer::parse(&trunc),
+            Err(BakError::UnexpectedEof { .. })
+        ));
+
+        // Direct cumulative-cap check on `parse_seek_index_trailer`.
+        let mut hdr = vec![0u8; 40 + 16];
+        hdr[0] = FLAG_SEGMENT_END_WITH_INDEX;
+        hdr[28..32].copy_from_slice(&1u32.to_le_bytes());
+        let mut seek_index = vec![
+            SeekIndexEntry {
+                uncompressed_offset: 0,
+                compressed_offset: 0,
+            };
+            MAX_SEEK_INDEX_ENTRIES
+        ];
+        assert!(matches!(
+            parse_seek_index_trailer(&hdr, 0, &mut seek_index),
+            Err(BakError::DecompressionBomb { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn budgeted_v2_decompress_rejects_uncompressed_tape_input() {
+        let mut tape = vec![0u8; 64];
+        tape[0..4].copy_from_slice(b"TAPE");
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let cancel = CancellationToken::new();
+        assert!(matches!(
+            decompress_mssqlbak_v2_budgeted(&tape, 1024 * 1024, &budget, &cancel).await,
+            Err(BakError::InvalidContainer { .. })
+        ));
+        assert_eq!(budget.stats().in_use, 0);
+    }
+}

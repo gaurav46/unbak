@@ -1,0 +1,31 @@
+[package]
+name = "source-mssql-bak"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room SQL Server .bak (MTF / MSSQLBAK v2 / MS-XCA XPRESS) source connector for unbak"
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+unbak-core.workspace = true
+unbak-types.workspace = true
+
+[dev-dependencies]
+arrow-ipc.workspace = true
+proptest.workspace = true
+
+[[bench]]
+name = "decode_throughput"
+harness = false
