@@ -9,6 +9,7 @@ members = [
   "crates/unbak-deid",
   "crates/unbak-testkit",
   "crates/source-mssql-bak",
+  "crates/source-postgres",
   "crates/sink-clickhouse",
   "crates/unbak-server",
   "crates/unbak-worker",

@@ -1,0 +1,33 @@
+[package]
+name = "source-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Clean-room PostgreSQL COPY binary source connector for unbak with projection pushdown, predicate pushdown, and key-range partitioning"
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+unbak-core.workspace = true
+unbak-policy.workspace = true
+unbak-types.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+unbak-classify = { path = "../unbak-classify" }
+unbak-deid = { path = "../unbak-deid" }
+unbak-keys.workspace = true
+unbak-testkit.workspace = true

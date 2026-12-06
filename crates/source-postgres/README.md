@@ -1,0 +1,46 @@
+# `source-postgres`
+
+Clean-room PostgreSQL source connector for `unbak` implementing `unbak_core::Source` and
+`unbak_types::TypeMapper` with zero modifications to `unbak-core` or `unbak-types` (Goal G5).
+
+## Purpose
+
+Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SELECT ...) TO STDOUT
+(FORMAT binary)` directly into Apache Arrow `RecordBatch` streams:
+
+- **Native-to-logical type mapper** (`type_mapper`): `PostgresTypeMapper` implementing
+  `unbak_types::TypeMapper` (`kind() == "postgres"`), mapping PostgreSQL native types (`bool`,
+  `int2`, `int4`, `int8`, `float4`, `float8`, `numeric(p, s)`, `text`/`varchar`/`bpchar`/`char`,
+  `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`) into `unbak_types::LogicalType`.
+- **Clean-room `PGCOPY` binary wire codec** (`copy_binary`): parses and encodes PostgreSQL's
+  `PGCOPY\n\xff\r\n\0` binary wire format, including PostgreSQL's base-10000 `numeric` wire layout,
+  PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs, and `NULL`
+  handling.
+- **Injection-safe SQL query generator** (`query`): builds `COPY (SELECT <projected> FROM
+  "schema"."table" WHERE <key_range> AND <predicate>) TO STDOUT (FORMAT binary)` with strict
+  PostgreSQL identifier quoting (`"..."` doubling internal quotes) and AST-validated predicate
+  pushdown.
+- **Partition-aware `Source` connector** (`source`): `PostgresSource` implementing
+  `unbak_core::Source` (`kind() == "postgres"`) with deterministic key-range partitioning
+  (`PartitionSpec::Range`), pluggable `PostgresBackend` trait for live drivers, and a deterministic
+  in-memory `PGCOPY` backend (`InMemoryPostgresBackend`) for offline testing.
+
+## Safety and Security Invariants
+
+1. `#![forbid(unsafe_code)]` with `#![warn(clippy::pedantic)]` across the entire crate.
+2. Every length, offset, and digit count read from `PGCOPY` wire bytes is validated with checked
+   arithmetic (`checked_add`, `checked_mul`, `usize::try_from`) and `.get(a..b)` slicing — zero
+   panics on corrupt or hostile input.
+3. All per-field byte lengths, header extensions, `numeric` digit counts, and row counts are
+   strictly capped (bomb protection).
+4. Every data-scaled allocation acquires permits from `unbak_core::ByteBudget` and cooperates with
+   `tokio_util::sync::CancellationToken`.
+5. Mandatory projection pushdown and predicate pushdown (ADR 0006): unselected columns are never
+   requested in the generated `COPY (SELECT ...)` query or materialized by the decoder.
+6. Row predicates are parsed strictly into an AST validated against the discovered table schema
+   before rendering PostgreSQL SQL — raw SQL injection payloads are rejected at plan/query time.
+7. Row values are never formatted into errors, logs, or tracing fields.
+
+## Owner
+
+Agent role: `architect` (`.claude/agents/architect.md`).

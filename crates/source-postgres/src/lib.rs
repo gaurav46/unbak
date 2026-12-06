@@ -1,0 +1,40 @@
+//! Clean-room PostgreSQL source connector for unbak (`COPY ... TO STDOUT (FORMAT binary)`).
+//!
+//! Proves Goal G5 (modular sources with zero changes to `unbak-core` or `unbak-types`):
+//! - [`PostgresTypeMapper`]: implements [`unbak_types::TypeMapper`] (`kind() == "postgres"`).
+//! - [`copy_binary`]: clean-room `PGCOPY\n\xff\r\n\0` wire parser and encoder with `ByteBudget`
+//!   reservation, bomb-protection caps, checked arithmetic, and PostgreSQL base-10000 `numeric`
+//!   support.
+//! - [`query`]: injection-safe `COPY (SELECT ...) TO STDOUT (FORMAT binary)` SQL generator
+//!   enforcing projection pushdown and AST-validated predicate pushdown.
+//! - [`PostgresSource`]: implements [`unbak_core::Source`] (`kind() == "postgres"`) with
+//!   deterministic key-range partitioning (`PartitionSpec::Range`) over a pluggable
+//!   [`PostgresBackend`] trait (plus [`InMemoryPostgresBackend`] for deterministic offline tests).
+
+#![forbid(unsafe_code)]
+#![warn(clippy::pedantic)]
+
+pub mod copy_binary;
+pub mod error;
+pub mod query;
+pub mod source;
+pub mod type_mapper;
+
+pub use copy_binary::{
+    CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, MAX_HEADER_EXTENSION_BYTES,
+    MAX_NUMERIC_DIGITS, MAX_PG_TIME_MICROS, MAX_ROWS_PER_STREAM, PG_EPOCH_UNIX_DAYS,
+    PG_EPOCH_UNIX_MICROS, PGCOPY_HEADER_LEN, PGCOPY_SIGNATURE, decode_copy_binary,
+    decode_copy_binary_budgeted, decode_pg_numeric, encode_copy_binary, encode_copy_binary_batch,
+    encode_pg_numeric,
+};
+pub use error::{PgResult, PgSourceError};
+pub use query::{
+    CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query, quote_ident, quote_literal,
+};
+pub use source::{
+    CopyRequest, DEFAULT_TARGET_PARTITIONS, InMemoryPostgresBackend, KeyBounds, PostgresBackend,
+    PostgresConfig, PostgresSource,
+};
+pub use type_mapper::{
+    DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, MAX_PG_TEMPORAL_SCALE, PostgresTypeMapper,
+};

@@ -2040,6 +2040,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "source-postgres"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "arrow-select",
+ "async-trait",
+ "futures",
+ "proptest",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unbak-classify",
+ "unbak-core",
+ "unbak-deid",
+ "unbak-keys",
+ "unbak-policy",
+ "unbak-testkit",
+ "unbak-types",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
