@@ -45,6 +45,7 @@ fuzz_target!(|data: &[u8]| {
                             }
                             v.bytes
                         }
+                        CdColumnValue::PageSymbol(b) => b,
                     };
                     let _ = decode_cd_tinyint(payload, "c");
                     let _ = decode_cd_smallint(payload, "c");

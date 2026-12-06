@@ -78,13 +78,14 @@ impl CdDescriptor {
 
     /// Number of bytes consumed in the Short Data Region by this descriptor.
     #[inline]
-    fn short_byte_len(self, is_bit: bool) -> BakResult<usize> {
+    fn short_byte_len(self, is_bit: bool, allow_page_symbols: bool) -> BakResult<usize> {
         match self {
             Self::Null | Self::ShortZero | Self::Long => Ok(0),
             Self::ShortLen(_) if is_bit => Ok(0),
             Self::ShortLen(len) => Ok(usize::from(len)),
+            Self::PageSymbol if allow_page_symbols => Ok(0),
             Self::PageSymbol => Err(BakError::UnsupportedFeature {
-                detail: "PAGE compression dictionary symbols (CD 0xB) are deferred to P3",
+                detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
             }),
         }
     }
@@ -103,6 +104,8 @@ pub enum CdColumnValue<'a> {
     Short(&'a [u8]),
     /// Long payload (`> 8` bytes or complex row-overflow/LOB pointer) from the Long Data Region.
     Long(VarColumnSlice<'a>),
+    /// `PAGE`-compression symbol token (`0xB`) referencing the page's CI Anchor / Dictionary.
+    PageSymbol(&'a [u8]),
 }
 
 /// Returns `true` if `record_bytes` begins with the SQL Server `ROW`-compression (`CD`) format
@@ -139,6 +142,7 @@ pub struct ParsedCdRecord<'a> {
     long_col_count: u16,
     long_offsets_bytes: &'a [u8],
     long_data_start: usize,
+    allow_page_symbols: bool,
 }
 
 /// Parse a SQL Server `ROW`-compressed (`CD`) record from `record_bytes`.
@@ -150,14 +154,42 @@ pub struct ParsedCdRecord<'a> {
 /// # Errors
 /// Returns [`BakError::InvalidRecord`] if the CD header, column count, CD nibble array, short
 /// data region, or long offset array are truncated or malformed, or
-/// [`BakError::UnsupportedFeature`] if a `PAGE`-compression dictionary symbol (`0xB`) is present.
-#[allow(clippy::too_many_lines)]
+/// [`BakError::UnsupportedFeature`] if a `PAGE`-compression dictionary symbol (`0xB`) is present
+/// without using [`parse_cd_record_page`].
 pub fn parse_cd_record<'a>(
     record_bytes: &'a [u8],
     bit_columns: &'a [bool],
     file_id: i16,
     page_id: i32,
     slot: u16,
+) -> BakResult<ParsedCdRecord<'a>> {
+    parse_cd_record_inner(record_bytes, bit_columns, file_id, page_id, slot, false)
+}
+
+/// Parse a SQL Server `PAGE`-compressed `CD` record that may contain `0xB` (`PageSymbol`)
+/// references resolved against a [`crate::page_compression::PageCompressionInfo`] structure.
+///
+/// # Errors
+/// Returns [`BakError::InvalidRecord`] if the CD header, column count, CD nibble array, short
+/// data region, or long/symbol offset array are truncated or malformed.
+pub fn parse_cd_record_page<'a>(
+    record_bytes: &'a [u8],
+    bit_columns: &'a [bool],
+    file_id: i16,
+    page_id: i32,
+    slot: u16,
+) -> BakResult<ParsedCdRecord<'a>> {
+    parse_cd_record_inner(record_bytes, bit_columns, file_id, page_id, slot, true)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_cd_record_inner<'a>(
+    record_bytes: &'a [u8],
+    bit_columns: &'a [bool],
+    file_id: i16,
+    page_id: i32,
+    slot: u16,
+    allow_page_symbols: bool,
 ) -> BakResult<ParsedCdRecord<'a>> {
     let header = *record_bytes.first().ok_or(BakError::InvalidRecord {
         file_id,
@@ -222,7 +254,7 @@ pub fn parse_cd_record<'a>(
             detail: "CD nibble array truncated",
         })?;
 
-    // Compute exact Short Data Region length and count of Long (`0xA`) columns.
+    // Compute exact Short Data Region length and count of Long (`0xA`) / PageSymbol (`0xB`) columns.
     let mut short_total = 0usize;
     let mut expected_long_cols = 0usize;
 
@@ -230,10 +262,10 @@ pub fn parse_cd_record<'a>(
         let nibble = read_cd_nibble(cd_array, col_idx);
         let desc = CdDescriptor::from_nibble(nibble, file_id, page_id, slot)?;
         let is_bit = bit_columns.get(col_idx).copied().unwrap_or(false);
-        if desc == CdDescriptor::Long {
+        if desc == CdDescriptor::Long || (allow_page_symbols && desc == CdDescriptor::PageSymbol) {
             expected_long_cols += 1;
         } else {
-            let step = desc.short_byte_len(is_bit)?;
+            let step = desc.short_byte_len(is_bit, allow_page_symbols)?;
             short_total = short_total.checked_add(step).ok_or(BakError::Overflow {
                 context: "cd_short_region_len",
             })?;
@@ -328,6 +360,7 @@ pub fn parse_cd_record<'a>(
         long_col_count,
         long_offsets_bytes,
         long_data_start,
+        allow_page_symbols,
     })
 }
 
@@ -387,6 +420,7 @@ impl<'a> ParsedCdRecord<'a> {
     ///
     /// # Errors
     /// Returns [`BakError::InvalidRecord`] if short/long offsets are malformed or out of bounds.
+    #[allow(clippy::too_many_lines)]
     pub fn column_value(&self, col_idx: usize) -> BakResult<CdColumnValue<'a>> {
         if col_idx >= usize::from(self.num_columns) {
             return Ok(CdColumnValue::Null);
@@ -415,12 +449,12 @@ impl<'a> ParsedCdRecord<'a> {
                     detail: "invalid CD descriptor nibble for bit column",
                 });
             }
-            CdDescriptor::PageSymbol => {
+            CdDescriptor::PageSymbol if !self.allow_page_symbols => {
                 return Err(BakError::UnsupportedFeature {
-                    detail: "PAGE compression dictionary symbols (CD 0xB) are deferred to P3",
+                    detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
                 });
             }
-            CdDescriptor::ShortLen(_) | CdDescriptor::Long => {}
+            CdDescriptor::ShortLen(_) | CdDescriptor::Long | CdDescriptor::PageSymbol => {}
         }
 
         // Compute the offset in either the Short or Long Data Region by walking only the 4-bit CD
@@ -435,11 +469,13 @@ impl<'a> ParsedCdRecord<'a> {
                 self.page_id,
                 self.slot,
             )?;
-            if prev_desc == CdDescriptor::Long {
+            if prev_desc == CdDescriptor::Long
+                || (self.allow_page_symbols && prev_desc == CdDescriptor::PageSymbol)
+            {
                 long_idx += 1;
             } else {
                 let prev_is_bit = self.bit_columns.get(prev).copied().unwrap_or(false);
-                let step = prev_desc.short_byte_len(prev_is_bit)?;
+                let step = prev_desc.short_byte_len(prev_is_bit, self.allow_page_symbols)?;
                 short_offset = short_offset.checked_add(step).ok_or(BakError::Overflow {
                     context: "cd_short_offset",
                 })?;
@@ -476,14 +512,24 @@ impl<'a> ParsedCdRecord<'a> {
                 let var = self.long_slice(long_idx)?;
                 Ok(CdColumnValue::Long(var))
             }
-            CdDescriptor::Null | CdDescriptor::ShortZero | CdDescriptor::PageSymbol => {
-                Err(BakError::InvalidRecord {
-                    file_id: self.file_id,
-                    page_id: self.page_id,
-                    slot: self.slot,
-                    detail: "unexpected CD descriptor state",
-                })
+            CdDescriptor::PageSymbol => {
+                let var = self.long_slice(long_idx)?;
+                if var.is_complex {
+                    return Err(BakError::InvalidRecord {
+                        file_id: self.file_id,
+                        page_id: self.page_id,
+                        slot: self.slot,
+                        detail: "CD 0xB page symbol cannot carry complex LOB flag",
+                    });
+                }
+                Ok(CdColumnValue::PageSymbol(var.bytes))
             }
+            CdDescriptor::Null | CdDescriptor::ShortZero => Err(BakError::InvalidRecord {
+                file_id: self.file_id,
+                page_id: self.page_id,
+                slot: self.slot,
+                detail: "unexpected CD descriptor state",
+            }),
         }
     }
 

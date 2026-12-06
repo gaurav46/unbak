@@ -15,6 +15,7 @@ libfuzzer-sys = "0.4.13"
 source-mssql-bak = { path = "../crates/source-mssql-bak" }
 source-postgres = { path = "../crates/source-postgres" }
 tokio-util = { version = "0.7.20", default-features = false }
+unbak-core = { path = "../crates/unbak-core" }
 unbak-types = { path = "../crates/unbak-types" }
 
 [[bin]]
@@ -48,6 +49,13 @@ bench = false
 [[bin]]
 name = "mssql_cd_record"
 path = "fuzz_targets/mssql_cd_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mssql_page_compression"
+path = "fuzz_targets/mssql_page_compression.rs"
 test = false
 doc = false
 bench = false
