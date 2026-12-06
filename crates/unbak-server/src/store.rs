@@ -1,0 +1,744 @@
+//! Control-plane metadata store contract ([`MetadataStore`]), governance validation helpers,
+//! DuckDB SQL view rendering, and configuration credential-leak guards.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use async_trait::async_trait;
+use jiff::Timestamp;
+use sha2::{Digest, Sha256};
+use unbak_core::{Sensitive, Zeroizing};
+use uuid::Uuid;
+
+use crate::audit::AuditEvent;
+use crate::auth::{AuthUser, ZeroizingSecret};
+use crate::error::{Result, ServerError};
+use crate::models::{
+    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationSuggestion,
+    ColumnAction, CommitRunRequest, CompletePartitionRequest, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest, DocEntry, DryRunResponse,
+    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Pipeline, Policy,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
+    ReviewClassificationRequest, Role, RotateSecretRequest, Run, RunPartition, SecretRef,
+    SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpsertDocRequest, UserProfile,
+};
+
+/// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
+const MAX_SQL_IDENT_LEN: usize = 128;
+
+/// Allowed object-store URI schemes for Iceberg warehouse URLs in generated DuckDB views.
+const ALLOWED_WAREHOUSE_SCHEMES: &[&str] = &[
+    "s3://", "s3a://", "az://", "abfs://", "abfss://", "gs://", "gcs://", "file://", "https://",
+    "http://",
+];
+
+/// Credential-like JSON key substrings forbidden in `Connection.config` and `SinkRecord.config`
+/// (ADR 0008 requires referencing credentials via `secret_id` instead).
+const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "private_key",
+    "sas_token",
+    "access_key",
+    "api_key",
+    "connection_string",
+];
+
+/// Parameters for creating a local user account in [`MetadataStore`].
+#[derive(Debug, Clone)]
+pub struct NewUser {
+    /// Unique login username.
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// PHC-format Argon2id password hash.
+    pub password_hash: String,
+    /// Assigned RBAC roles.
+    pub roles: Vec<Role>,
+}
+
+/// Parameters for registering a classification suggestion with masked and redacted sample previews.
+pub struct NewClassificationSuggestion {
+    /// Snapshot ID.
+    pub snapshot_id: Uuid,
+    /// Column ID.
+    pub column_id: Uuid,
+    /// Schema-qualified table name (`dbo.patients`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Suggested sensitivity label.
+    pub suggested_label: ClassificationLabel,
+    /// Detector or value profiler identifier.
+    pub detector: String,
+    /// Confidence score in `[0.0, 1.0]`.
+    pub score: f64,
+    /// Optional sample match rate in `[0.0, 1.0]`.
+    pub match_rate: Option<f64>,
+    /// Masked sample previews safe for DataSteward display.
+    pub masked_samples: Vec<String>,
+    /// Unmasked sample values wrapped in [`Sensitive`]<[`Zeroizing`]>, accessible only via
+    /// Approver-audited unmask.
+    pub unmasked_samples: Sensitive<Zeroizing<Vec<String>>>,
+}
+
+/// Persistence contract for the unbak control plane (ADR 0003, ADR 0008, ADR 0010).
+///
+/// Implemented by [`crate::store_memory::InMemoryStore`] for fast offline tests and local dev,
+/// with matching PostgreSQL queries defined in [`crate::sql`] and schema in
+/// `migrations/0001_initial_schema.up.sql`.
+#[async_trait]
+pub trait MetadataStore: Send + Sync {
+    /// Create a local user with Argon2id password hash and RBAC roles.
+    async fn create_user(&self, user: NewUser) -> Result<UserProfile>;
+
+    /// Verify username + password via Argon2id and return the authenticated user's profile.
+    async fn authenticate_password(
+        &self,
+        username: &str,
+        password: ZeroizingSecret,
+    ) -> Result<UserProfile>;
+
+    /// Persist a SHA-256 hashed bearer token for `user_id` and return its expiration timestamp.
+    async fn store_token(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        token_hash: [u8; 32],
+        expires_at: Timestamp,
+    ) -> Result<()>;
+
+    /// Look up the user associated with a SHA-256 hashed bearer token.
+    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile>;
+
+    /// List all registered source connections.
+    async fn list_connections(&self) -> Result<Vec<Connection>>;
+
+    /// Create a new source connection and append an audit entry.
+    async fn create_connection(
+        &self,
+        actor: &AuthUser,
+        req: CreateConnectionRequest,
+    ) -> Result<Connection>;
+
+    /// List all registered sinks.
+    async fn list_sinks(&self) -> Result<Vec<SinkRecord>>;
+
+    /// Create a new sink and append an audit entry.
+    async fn create_sink(&self, actor: &AuthUser, req: CreateSinkRequest) -> Result<SinkRecord>;
+
+    /// List envelope-encrypted secret references (never returns plaintext).
+    async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
+
+    /// Register or generate an envelope-encrypted secret (ADR 0008) and append an audit entry.
+    async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef>;
+
+    /// Rotate an envelope-encrypted secret's KEK/version and append an audit entry.
+    async fn rotate_secret(
+        &self,
+        actor: &AuthUser,
+        secret_id: Uuid,
+        req: RotateSecretRequest,
+    ) -> Result<SecretRef>;
+
+    /// Register a discovered snapshot and its catalog tables.
+    async fn register_snapshot(
+        &self,
+        connection_id: Uuid,
+        snapshot_key: String,
+        database_name: Option<String>,
+        backup_lsn: Option<String>,
+        tables: Vec<CatalogTableDto>,
+    ) -> Result<SourceSnapshot>;
+
+    /// List snapshots discovered for a connection.
+    async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
+
+    /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
+    async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
+
+    /// Upsert a data-dictionary entry and append an audit entry.
+    async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry>;
+
+    /// Register a classification suggestion (populated by worker sampling).
+    async fn register_classification_suggestion(
+        &self,
+        suggestion: NewClassificationSuggestion,
+    ) -> Result<ClassificationSuggestion>;
+
+    /// List classification suggestions for a snapshot.
+    ///
+    /// When `include_masked_samples` is `false` (for example for `Viewer` callers),
+    /// `masked_samples` is always returned empty.
+    async fn list_classifications(
+        &self,
+        snapshot_id: Uuid,
+        include_masked_samples: bool,
+    ) -> Result<Vec<ClassificationSuggestion>>;
+
+    /// Review (accept, reject, or override) a classification suggestion and append an audit entry.
+    async fn review_classification(
+        &self,
+        actor: &AuthUser,
+        suggestion_id: Uuid,
+        req: ReviewClassificationRequest,
+    ) -> Result<ClassificationRecord>;
+
+    /// Unmask sample values for an `Approver`, recording both `sample_access` and `audit_log`.
+    async fn unmask_sample(
+        &self,
+        actor: &AuthUser,
+        suggestion_id: Uuid,
+        req: UnmaskSampleRequest,
+    ) -> Result<UnmaskSampleResponse>;
+
+    /// List all policies.
+    async fn list_policies(&self) -> Result<Vec<Policy>>;
+
+    /// Create a policy header and append an audit entry.
+    async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
+
+    /// Create a new draft policy version and append an audit entry.
+    async fn create_policy_version(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: CreatePolicyVersionRequest,
+    ) -> Result<PolicyVersion>;
+
+    /// Submit a draft policy version for four-eyes review and append an audit entry.
+    async fn submit_policy_version(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        version: u32,
+    ) -> Result<PolicyVersion>;
+
+    /// Approve a submitted policy version, enforcing four-eyes (`author_id != approver_id`) and
+    /// lower-env governance rules, and append an audit entry.
+    async fn approve_policy_version(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        version: u32,
+        req: ApprovalDecisionRequest,
+    ) -> Result<PolicyDecisionResponse>;
+
+    /// Reject a submitted policy version and append an audit entry.
+    async fn reject_policy_version(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        version: u32,
+        req: ApprovalDecisionRequest,
+    ) -> Result<PolicyDecisionResponse>;
+
+    /// Export a policy and its latest approved (or requested) version.
+    async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport>;
+
+    /// List all pipelines.
+    async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
+
+    /// Create a pipeline referencing an approved policy version and append an audit entry.
+    async fn create_pipeline(
+        &self,
+        actor: &AuthUser,
+        req: CreatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Compute a deterministic dry-run plan for a pipeline without mutating state.
+    async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse>;
+
+    /// Start a run, emit deterministic `run_partitions`, and append an audit entry.
+    async fn start_run(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: StartRunRequest,
+    ) -> Result<Run>;
+
+    /// Fetch a run with its current partition states.
+    async fn get_run(&self, run_id: Uuid) -> Result<Run>;
+
+    /// Commit a run once all partitions are completed, generating an immutable compliance report
+    /// and appending an audit entry.
+    async fn commit_run(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        req: CommitRunRequest,
+    ) -> Result<Run>;
+
+    /// Abort a run before commit and append an audit entry.
+    async fn abort_run(&self, actor: &AuthUser, run_id: Uuid, req: AbortRunRequest) -> Result<Run>;
+
+    /// Fetch the immutable compliance report for a committed run.
+    async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;
+
+    /// Fetch lineage edges recorded for a run.
+    async fn get_lineage(&self, run_id: Uuid) -> Result<Vec<LineageEdge>>;
+
+    /// Atomically lease the next pending or expired-lease partition for a worker (ADR 0010).
+    async fn lease_next_partition(
+        &self,
+        req: LeasePartitionRequest,
+        now: Timestamp,
+    ) -> Result<Option<RunPartition>>;
+
+    /// Renew a worker's active partition lease and optionally store a value-free checkpoint.
+    async fn heartbeat_partition(
+        &self,
+        partition_row_id: Uuid,
+        req: HeartbeatRequest,
+        now: Timestamp,
+    ) -> Result<RunPartition>;
+
+    /// Idempotently mark a leased partition completed and store its write manifest & lineage.
+    async fn complete_partition(
+        &self,
+        partition_row_id: Uuid,
+        req: CompletePartitionRequest,
+    ) -> Result<RunPartition>;
+
+    /// Report a partition failure (returning to `pending` if retryable with attempts remaining).
+    async fn fail_partition(
+        &self,
+        partition_row_id: Uuid,
+        req: FailPartitionRequest,
+    ) -> Result<RunPartition>;
+
+    /// Append a custom audit event directly into the hash-chained audit log.
+    async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;
+
+    /// Return all audit entries in sequence order along with chain verification status.
+    async fn list_audit(&self) -> Result<AuditListResponse>;
+
+    /// Render a DuckDB SQL view script for a lake sink (`docs/plan/02-architecture.md` §2.7).
+    async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String>;
+}
+
+/// Returns `true` when `label` may never be emitted via [`ColumnAction::Keep`] in `lower-env`.
+const fn is_lower_env_keep_forbidden(label: ClassificationLabel) -> bool {
+    matches!(
+        label,
+        ClassificationLabel::PhiDirect
+            | ClassificationLabel::Secret
+            | ClassificationLabel::FreeTextPossiblePhi
+    )
+}
+
+/// Validate a declarative [`PolicyDefinition`] against deny-by-default (ADR 0006) and lower-env
+/// governance rules (`docs/plan/03-governance-deid.md` §3.2–3.3).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if:
+/// - No tables or no columns are selected (deny-by-default).
+/// - Duplicate tables or duplicate column names appear.
+/// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
+///   or any column classified as `phi.direct`, `secret`, or `free_text_possible_phi` uses
+///   [`ColumnAction::Keep`] (either directly or via a conditional row-rule override).
+pub fn validate_policy_definition(
+    environment: PolicyEnvironment,
+    definition: &PolicyDefinition,
+) -> Result<()> {
+    if definition.tables.is_empty() {
+        return Err(ServerError::Validation(
+            "policy definition must explicitly select at least one table".to_owned(),
+        ));
+    }
+
+    let mut seen_tables = BTreeSet::new();
+    for table in &definition.tables {
+        if table.schema_name.trim().is_empty() || table.table_name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "policy table schema_name and table_name must be non-empty".to_owned(),
+            ));
+        }
+        let table_key = format!("{}.{}", table.schema_name, table.table_name);
+        if !seen_tables.insert(table_key.clone()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate table `{table_key}` in policy definition"
+            )));
+        }
+        if table.columns.is_empty() {
+            return Err(ServerError::Validation(format!(
+                "table `{table_key}` must explicitly allow-list at least one column"
+            )));
+        }
+
+        let mut seen_cols = BTreeSet::new();
+        let mut col_labels: BTreeMap<&str, Option<ClassificationLabel>> = BTreeMap::new();
+        for col in &table.columns {
+            if col.column.trim().is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "empty column name in table `{table_key}`"
+                )));
+            }
+            if !seen_cols.insert(col.column.as_str()) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate column `{}` in table `{table_key}`",
+                    col.column
+                )));
+            }
+            col_labels.insert(col.column.as_str(), col.classification);
+
+            if environment == PolicyEnvironment::LowerEnv {
+                let Some(label) = col.classification else {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy requires every selected column to be classified (`{table_key}.{}` is unclassified)",
+                        col.column
+                    )));
+                };
+                if is_lower_env_keep_forbidden(label) && col.action == ColumnAction::Keep {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy forbids `keep` on {} column `{table_key}.{}`",
+                        label.as_str(),
+                        col.column
+                    )));
+                }
+            }
+        }
+
+        if environment == PolicyEnvironment::LowerEnv {
+            for row_rule in &table.rows {
+                for (col_name, override_action) in &row_rule.column_overrides {
+                    if *override_action == ColumnAction::Keep
+                        && let Some(Some(label)) = col_labels.get(col_name.as_str())
+                        && is_lower_env_keep_forbidden(*label)
+                    {
+                        return Err(ServerError::Validation(format!(
+                            "lower-env row rule forbids `keep` override on {} column `{table_key}.{col_name}`",
+                            label.as_str()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate an ASCII SQL identifier (`^[A-Za-z_][A-Za-z0-9_]*$`, max 128 chars).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `ident` is empty, too long, or contains any character
+/// outside `[A-Za-z0-9_]` or starts with a digit.
+pub fn validate_sql_ident(kind: &str, ident: &str) -> Result<()> {
+    if ident.is_empty() || ident.len() > MAX_SQL_IDENT_LEN {
+        return Err(ServerError::Validation(format!(
+            "invalid {kind} identifier length (must be 1..={MAX_SQL_IDENT_LEN})"
+        )));
+    }
+    let bytes = ident.as_bytes();
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return Err(ServerError::Validation(format!(
+            "invalid {kind} identifier: must start with ASCII letter or `_`"
+        )));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(ServerError::Validation(format!(
+            "invalid {kind} identifier: only ASCII alphanumerics and `_` are allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate an object-store warehouse base URL before embedding it in generated DuckDB SQL.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `base_url` does not start with an allowed scheme,
+/// contains ASCII control characters/newlines, or contains SQL statement/comment delimiters.
+pub fn validate_object_store_url(base_url: &str) -> Result<()> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "object_store_url must be non-empty".to_owned(),
+        ));
+    }
+    if !ALLOWED_WAREHOUSE_SCHEMES
+        .iter()
+        .any(|scheme| trimmed.starts_with(scheme))
+    {
+        return Err(ServerError::Validation(
+            "object_store_url must use an allowed scheme (s3/s3a/az/abfs/abfss/gs/gcs/file/http/https)"
+                .to_owned(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ServerError::Validation(
+            "object_store_url must not contain control characters or newlines".to_owned(),
+        ));
+    }
+    if trimmed.contains(';') || trimmed.contains("--") || trimmed.contains("/*") {
+        return Err(ServerError::Validation(
+            "object_store_url must not contain SQL delimiters (`;`, `--`, `/*`)".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Render a safe DuckDB SQL view script for Iceberg tables (`docs/plan/02-architecture.md` §2.7).
+///
+/// Validates all schema/table identifiers (`^[A-Za-z_][A-Za-z0-9_]*$`), double-quotes generated
+/// view identifiers, validates `base_url` against allowed schemes and control/SQL delimiters,
+/// and escapes any single quote (`'` -> `''`) inside the SQL string literal.
+pub fn render_duckdb_views_sql(
+    sink_label: &str,
+    base_url: &str,
+    tables: &[(String, String)],
+) -> Result<String> {
+    validate_object_store_url(base_url)?;
+    let normalized_base = base_url.trim().trim_end_matches('/');
+    let escaped_base = normalized_base.replace('\'', "''");
+    let safe_sink_comment: String = sink_label
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .collect();
+
+    let mut validated_views = Vec::with_capacity(tables.len());
+    for (schema, table) in tables {
+        validate_sql_ident("schema", schema)?;
+        validate_sql_ident("table", table)?;
+        let view_name = format!("{schema}_{table}");
+        validated_views.push(view_name);
+    }
+    validated_views.sort();
+    validated_views.dedup();
+
+    let mut sql = String::new();
+    sql.push_str("-- Generated by unbak (DuckDB Iceberg views)\n");
+    sql.push_str("INSTALL iceberg;\nLOAD iceberg;\n");
+    sql.push_str(
+        "-- Configure your storage credentials via DuckDB CREATE SECRET before querying:\n",
+    );
+    sql.push_str("-- CREATE SECRET unbak_storage (TYPE S3, PROVIDER CREDENTIAL_CHAIN);\n\n");
+    if validated_views.is_empty() {
+        sql.push_str(&format!(
+            "-- No published Iceberg tables registered yet for sink `{safe_sink_comment}`.\n"
+        ));
+    } else {
+        for view_name in validated_views {
+            sql.push_str(&format!(
+                "CREATE OR REPLACE VIEW \"{view_name}\" AS\nSELECT * FROM iceberg_scan('{escaped_base}/{view_name}/metadata/v1.metadata.json');\n\n"
+            ));
+        }
+    }
+    Ok(sql)
+}
+
+/// Recursively reject credential-like field names inside non-secret JSON configuration objects
+/// (`Connection.config` and `SinkRecord.config`), enforcing ADR 0008 `secret_id` indirection.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] naming only the disallowed key path (never its value).
+pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()> {
+    fn walk(val: &serde_json::Value, path: &str) -> Result<()> {
+        match val {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let normalized = key.to_ascii_lowercase().replace('-', "_");
+                    if FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
+                        .iter()
+                        .any(|tok| normalized.contains(tok))
+                    {
+                        let key_path = if path.is_empty() {
+                            key.clone()
+                        } else {
+                            format!("{path}.{key}")
+                        };
+                        return Err(ServerError::Validation(format!(
+                            "config key `{key_path}` appears to hold credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                        )));
+                    }
+                    let next_path = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(child, &next_path)?;
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let next_path = format!("{path}[{idx}]");
+                    walk(item, &next_path)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk(config, "")
+}
+
+/// Compute a deterministic SHA-256 hex digest of a [`PolicyDefinition`].
+pub fn hash_policy_definition(definition: &PolicyDefinition) -> Result<String> {
+    let bytes = serde_json::to_vec(definition).map_err(|e| {
+        ServerError::Internal(format!("failed to serialize policy definition: {e}"))
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"unbak:policy:v1\0");
+    hasher.update(&bytes);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{PolicyColumnRule, PolicyRowRule, PolicyTableRule};
+    use serde_json::json;
+
+    fn single_col_policy(
+        classification: Option<ClassificationLabel>,
+        action: ColumnAction,
+    ) -> PolicyDefinition {
+        PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "col_a".to_owned(),
+                    classification,
+                    action,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: vec![],
+            }],
+        }
+    }
+
+    #[test]
+    fn lower_env_requires_classification_and_forbids_keep_on_sensitive_labels() {
+        // Unclassified column rejected in lower-env.
+        let unclassified = single_col_policy(None, ColumnAction::Tokenize);
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &unclassified),
+            Err(ServerError::Validation(_))
+        ));
+
+        // PhiDirect, Secret, and FreeTextPossiblePhi cannot be kept in lower-env.
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::Secret,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            let keep_def = single_col_policy(Some(label), ColumnAction::Keep);
+            assert!(
+                matches!(
+                    validate_policy_definition(PolicyEnvironment::LowerEnv, &keep_def),
+                    Err(ServerError::Validation(_))
+                ),
+                "expected lower-env to reject keep on {}",
+                label.as_str()
+            );
+
+            // Row rule override attempting to restore Keep is also rejected.
+            let mut row_override_def = single_col_policy(Some(label), ColumnAction::Redact);
+            let mut overrides = BTreeMap::new();
+            overrides.insert("col_a".to_owned(), ColumnAction::Keep);
+            row_override_def.tables[0].rows.push(PolicyRowRule {
+                exclude_when: None,
+                when: Some("flag = 1".to_owned()),
+                column_overrides: overrides,
+            });
+            assert!(matches!(
+                validate_policy_definition(PolicyEnvironment::LowerEnv, &row_override_def),
+                Err(ServerError::Validation(_))
+            ));
+
+            // Non-keep action (e.g., drop/redact/tokenize) is permitted.
+            let safe_def = single_col_policy(Some(label), ColumnAction::Drop);
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &safe_def)
+                .expect("drop allowed in lower-env");
+        }
+
+        // Public column may be kept in lower-env.
+        let public_keep = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &public_keep)
+            .expect("public keep allowed");
+    }
+
+    #[test]
+    fn duckdb_views_reject_sql_injection_and_quote_identifiers() {
+        let valid = render_duckdb_views_sql(
+            "lake-1",
+            "s3://synthetic-lake/warehouse",
+            &[("dbo".to_owned(), "patients".to_owned())],
+        )
+        .expect("valid duckdb views");
+        assert!(valid.contains("CREATE OR REPLACE VIEW \"dbo_patients\" AS"));
+        assert!(valid.contains(
+            "iceberg_scan('s3://synthetic-lake/warehouse/dbo_patients/metadata/v1.metadata.json')"
+        ));
+
+        // Escapes single quotes inside allowed URL safely.
+        let quoted = render_duckdb_views_sql(
+            "lake-1",
+            "s3://bucket/o'hara",
+            &[("dbo".to_owned(), "patients".to_owned())],
+        )
+        .expect("escaped quote");
+        assert!(quoted.contains("s3://bucket/o''hara/dbo_patients"));
+
+        // Rejects SQL injection in table name, schema name, and base URL.
+        assert!(
+            render_duckdb_views_sql(
+                "lake-1",
+                "s3://bucket/wh",
+                &[("dbo".to_owned(), "patients; DROP TABLE x".to_owned())]
+            )
+            .is_err()
+        );
+        assert!(
+            render_duckdb_views_sql(
+                "lake-1",
+                "s3://bucket/wh\nDROP TABLE x",
+                &[("dbo".to_owned(), "patients".to_owned())]
+            )
+            .is_err()
+        );
+        assert!(
+            render_duckdb_views_sql(
+                "lake-1",
+                "javascript://evil",
+                &[("dbo".to_owned(), "patients".to_owned())]
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn config_rejects_inline_credential_keys_at_any_depth() {
+        reject_credential_keys_in_config(&json!({
+            "bucket": "synthetic-baks",
+            "region": "us-east-1",
+            "nested": { "prefix": "backups/" }
+        }))
+        .expect("safe config allowed");
+
+        for bad in [
+            json!({"password": "x"}),
+            json!({"auth": {"sas_token": "x"}}),
+            json!({"tls": {"private-key": "x"}}),
+            json!({"items": [{"api_key": "x"}]}),
+            json!({"clientSecret": "x"}),
+        ] {
+            let err = reject_credential_keys_in_config(&bad)
+                .expect_err("credential key must be rejected");
+            // Ensure error message never contains the value.
+            assert!(!err.to_string().contains(": \"x\""));
+        }
+    }
+}

@@ -1,0 +1,1226 @@
+//! Complete OpenAPI 3.1.0 specification generator for `unbak-server`.
+//!
+//! Served live at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so `ui/`
+//! generates TypeScript types directly from the server contract.
+
+use serde_json::{Value, json};
+
+/// Build the complete OpenAPI 3.1.0 specification document as a [`serde_json::Value`].
+pub fn build_openapi_spec() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "unbak Control Plane API",
+            "version": env!("CARGO_PKG_VERSION"),
+            "license": {
+                "name": "Apache-2.0",
+                "identifier": "Apache-2.0"
+            },
+            "description": "Control-plane REST API for unbak: catalog discovery, classification review, four-eyes policy governance, distributed partition leasing (ADR 0010), envelope-encrypted key refs (ADR 0008), and hash-chained audit logs."
+        },
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "OpaqueToken"
+                }
+            },
+            "schemas": build_schemas()
+        },
+        "paths": build_paths()
+    })
+}
+
+/// Render the OpenAPI 3.1.0 specification as deterministically formatted pretty JSON.
+///
+/// # Errors
+/// Returns a [`serde_json::Error`] only if JSON serialization fails.
+pub fn openapi_json_pretty() -> serde_json::Result<String> {
+    let mut out = serde_json::to_string_pretty(&build_openapi_spec())?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn ref_schema(name: &str) -> Value {
+    json!({ "$ref": format!("#/components/schemas/{name}") })
+}
+
+fn json_content(schema: Value) -> Value {
+    json!({
+        "content": {
+            "application/json": {
+                "schema": schema
+            }
+        }
+    })
+}
+
+fn error_responses() -> Value {
+    json!({
+        "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+        "403": { "description": "Forbidden / RBAC or four-eyes violation", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+        "404": { "description": "Resource not found", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+        "409": { "description": "State or uniqueness conflict", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+        "422": { "description": "Validation error", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn op(
+    operation_id: &str,
+    tag: &str,
+    summary: &str,
+    secured: bool,
+    params: Value,
+    request_body: Option<Value>,
+    ok_status: &str,
+    ok_schema: Value,
+) -> Value {
+    let mut responses = error_responses();
+    if let Value::Object(ref mut map) = responses {
+        map.insert(
+            ok_status.to_owned(),
+            json!({
+                "description": "Success",
+                "content": {
+                    "application/json": {
+                        "schema": ok_schema
+                    }
+                }
+            }),
+        );
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert("operationId".to_owned(), json!(operation_id));
+    obj.insert("tags".to_owned(), json!([tag]));
+    obj.insert("summary".to_owned(), json!(summary));
+    if secured {
+        obj.insert("security".to_owned(), json!([{ "bearerAuth": [] }]));
+    }
+    if let Value::Array(ref arr) = params
+        && !arr.is_empty()
+    {
+        obj.insert("parameters".to_owned(), params);
+    }
+    if let Some(body) = request_body {
+        obj.insert("requestBody".to_owned(), body);
+    }
+    obj.insert("responses".to_owned(), responses);
+    Value::Object(obj)
+}
+
+fn path_param(name: &str, schema_type: &str, desc: &str) -> Value {
+    json!({
+        "name": name,
+        "in": "path",
+        "required": true,
+        "description": desc,
+        "schema": { "type": schema_type }
+    })
+}
+
+fn req_body(schema_name: &str) -> Value {
+    let mut body = json_content(ref_schema(schema_name));
+    if let Value::Object(ref mut map) = body {
+        map.insert("required".to_owned(), json!(true));
+    }
+    body
+}
+
+fn build_paths() -> Value {
+    let id_param = path_param("id", "string", "Resource UUID");
+    let ver_param = path_param("v", "integer", "Policy version number");
+    let mut paths = serde_json::Map::new();
+    let mut add = |path: &str, item: Value| {
+        paths.insert(path.to_owned(), item);
+    };
+
+    add(
+        "/healthz",
+        json!({ "get": op("healthz", "system", "Service health check", false, json!([]), None, "200", ref_schema("HealthResponse")) }),
+    );
+    add(
+        "/api/openapi.json",
+        json!({ "get": op("getOpenApi", "system", "Serve OpenAPI 3.1.0 specification", false, json!([]), None, "200", json!({ "type": "object" })) }),
+    );
+    add(
+        "/api/auth/login",
+        json!({ "post": op("login", "auth", "Authenticate with local username/password (Argon2id)", false, json!([]), Some(req_body("LoginRequest")), "200", ref_schema("LoginResponse")) }),
+    );
+    add(
+        "/api/auth/me",
+        json!({ "get": op("getMe", "auth", "Return current authenticated user profile and roles", true, json!([]), None, "200", ref_schema("UserProfile")) }),
+    );
+    add(
+        "/api/connections",
+        json!({
+            "get": op("listConnections", "connections", "List configured source connections", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Connection") })),
+            "post": op("createConnection", "connections", "Create a source connection (Operator/Admin)", true, json!([]), Some(req_body("CreateConnectionRequest")), "201", ref_schema("Connection"))
+        }),
+    );
+    add(
+        "/api/sinks",
+        json!({
+            "get": op("listSinks", "sinks", "List configured target sinks", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("SinkRecord") })),
+            "post": op("createSink", "sinks", "Create a target sink (Operator/Admin)", true, json!([]), Some(req_body("CreateSinkRequest")), "201", ref_schema("SinkRecord"))
+        }),
+    );
+    add(
+        "/api/connections/{id}/snapshots",
+        json!({ "get": op("listSnapshots", "catalog", "List snapshots discovered for a connection", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("SourceSnapshot") })) }),
+    );
+    add(
+        "/api/snapshots/{id}/catalog",
+        json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),
+    );
+    add(
+        "/api/catalog/docs",
+        json!({ "put": op("upsertCatalogDoc", "catalog", "Create or update data dictionary documentation (DataSteward/Admin)", true, json!([]), Some(req_body("UpsertDocRequest")), "200", ref_schema("DocEntry")) }),
+    );
+    add(
+        "/api/snapshots/{id}/classifications",
+        json!({ "get": op("listClassifications", "classification", "List classification suggestions (masked samples omitted for Viewer)", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("ClassificationSuggestion") })) }),
+    );
+    add(
+        "/api/classifications/{id}/review",
+        json!({ "post": op("reviewClassification", "classification", "Accept, reject, or override a classification suggestion (DataSteward/Approver/Admin)", true, json!([id_param.clone()]), Some(req_body("ReviewClassificationRequest")), "200", ref_schema("ClassificationRecord")) }),
+    );
+    add(
+        "/api/samples/{id}/unmask",
+        json!({ "post": op("unmaskSample", "classification", "Unmask sample values (Approver-only, mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
+    );
+    add(
+        "/api/policies",
+        json!({
+            "get": op("listPolicies", "policies", "List governance policies", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Policy") })),
+            "post": op("createPolicy", "policies", "Create a governance policy (DataSteward/Admin)", true, json!([]), Some(req_body("CreatePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/versions",
+        json!({ "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (DataSteward/Admin)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion")) }),
+    );
+    add(
+        "/api/policies/{id}/versions/{v}/submit",
+        json!({ "post": op("submitPolicyVersion", "policies", "Submit a draft policy version for four-eyes review (DataSteward/Admin)", true, json!([id_param.clone(), ver_param.clone()]), None, "200", ref_schema("PolicyVersion")) }),
+    );
+    add(
+        "/api/policies/{id}/versions/{v}/approve",
+        json!({ "post": op("approvePolicyVersion", "policies", "Approve a submitted policy version (Approver-only, enforces four-eyes)", true, json!([id_param.clone(), ver_param.clone()]), Some(req_body("ApprovalDecisionRequest")), "200", ref_schema("PolicyDecisionResponse")) }),
+    );
+    add(
+        "/api/policies/{id}/versions/{v}/reject",
+        json!({ "post": op("rejectPolicyVersion", "policies", "Reject a submitted policy version (Approver-only)", true, json!([id_param.clone(), ver_param]), Some(req_body("ApprovalDecisionRequest")), "200", ref_schema("PolicyDecisionResponse")) }),
+    );
+    add(
+        "/api/policies/{id}/export",
+        json!({
+            "get": op(
+                "exportPolicy",
+                "policies",
+                "Export policy and version metadata for backup or environment promotion",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "version",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional explicit version number",
+                        "schema": { "type": "integer", "minimum": 1 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("PolicyExport")
+            )
+        }),
+    );
+    add(
+        "/api/pipelines",
+        json!({
+            "get": op("listPipelines", "pipelines", "List configured pipelines", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Pipeline") })),
+            "post": op("createPipeline", "pipelines", "Create a pipeline referencing an approved policy version (Operator/Admin)", true, json!([]), Some(req_body("CreatePipelineRequest")), "201", ref_schema("Pipeline"))
+        }),
+    );
+    add(
+        "/api/pipelines/{id}/dry-run",
+        json!({ "post": op("dryRunPipeline", "pipelines", "Compute deterministic read plan and cost estimates (DataSteward/Operator/Admin)", true, json!([id_param.clone()]), None, "200", ref_schema("DryRunResponse")) }),
+    );
+    add(
+        "/api/pipelines/{id}/runs",
+        json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs/{id}",
+        json!({ "get": op("getRun", "runs", "Get run status and partition progress", true, json!([id_param.clone()]), None, "200", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs/{id}/commit",
+        json!({ "post": op("commitRun", "runs", "Commit a completed run and generate immutable compliance report (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("CommitRunRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs/{id}/abort",
+        json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs/{id}/compliance-report",
+        json!({ "get": op("getComplianceReport", "runs", "Get the immutable compliance report for a committed run", true, json!([id_param.clone()]), None, "200", ref_schema("ComplianceReport")) }),
+    );
+    add(
+        "/api/runs/{id}/lineage",
+        json!({ "get": op("getRunLineage", "runs", "Get column lineage edges recorded for a run", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("LineageEdge") })) }),
+    );
+    add(
+        "/api/worker/lease",
+        json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (Operator/Admin)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
+    );
+    add(
+        "/api/worker/partitions/{id}/heartbeat",
+        json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/worker/partitions/{id}/complete",
+        json!({ "post": op("completePartition", "worker", "Idempotently complete a leased partition with write manifest and lineage (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("CompletePartitionRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/worker/partitions/{id}/fail",
+        json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/keys",
+        json!({
+            "get": op("listKeys", "keys", "List envelope-encrypted secret references (Admin/Approver; never plaintext)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("SecretRef") })),
+            "post": op("createKey", "keys", "Create or register an envelope-encrypted secret (Admin)", true, json!([]), Some(req_body("CreateSecretRequest")), "201", ref_schema("SecretRef"))
+        }),
+    );
+    add(
+        "/api/keys/{id}/rotate",
+        json!({ "post": op("rotateKey", "keys", "Rotate an envelope-encrypted secret version/KEK (Admin)", true, json!([id_param]), Some(req_body("RotateSecretRequest")), "200", ref_schema("SecretRef")) }),
+    );
+    add(
+        "/api/lake/{sink}/duckdb.sql",
+        json!({
+            "get": {
+                "operationId": "getLakeDuckDbViews",
+                "tags": ["lake"],
+                "summary": "Generate DuckDB SQL view definitions over Iceberg metadata files",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [path_param("sink", "string", "Sink name or UUID")],
+                "responses": {
+                    "200": {
+                        "description": "DuckDB SQL script",
+                        "content": { "text/plain": { "schema": { "type": "string" } } }
+                    },
+                    "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "404": { "description": "Sink not found", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                }
+            }
+        }),
+    );
+    add(
+        "/api/audit",
+        json!({ "get": op("listAudit", "audit", "List hash-chained audit entries and chain verification status (Admin/Approver)", true, json!([]), None, "200", ref_schema("AuditListResponse")) }),
+    );
+
+    Value::Object(paths)
+}
+
+fn build_schemas() -> Value {
+    let mut schemas = serde_json::Map::new();
+    let mut add = |name: &str, schema: Value| {
+        schemas.insert(name.to_owned(), schema);
+    };
+
+    add(
+        "ErrorEnvelope",
+        json!({ "type": "object", "required": ["error"], "properties": { "error": ref_schema("ErrorBody") } }),
+    );
+    add(
+        "ErrorBody",
+        json!({ "type": "object", "required": ["code", "message"], "properties": { "code": { "type": "string" }, "message": { "type": "string" } } }),
+    );
+    add(
+        "HealthResponse",
+        json!({ "type": "object", "required": ["status", "version"], "properties": { "status": { "type": "string" }, "version": { "type": "string" } } }),
+    );
+    add(
+        "Role",
+        json!({ "type": "string", "enum": ["viewer", "data_steward", "approver", "operator", "admin"] }),
+    );
+    add(
+        "UserProfile",
+        json!({
+            "type": "object",
+            "required": ["id", "username", "display_name", "roles", "active", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": ref_schema("Role") },
+                "active": { "type": "boolean" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "LoginRequest",
+        json!({
+            "type": "object",
+            "required": ["username", "password"],
+            "properties": {
+                "username": { "type": "string" },
+                "password": { "type": "string", "format": "password" }
+            }
+        }),
+    );
+    add(
+        "LoginResponse",
+        json!({
+            "type": "object",
+            "required": ["access_token", "token_type", "expires_at", "user"],
+            "properties": {
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "user": ref_schema("UserProfile")
+            }
+        }),
+    );
+    add(
+        "SecretRef",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "purpose": { "type": "string" },
+                "kek_id": { "type": "string" },
+                "algorithm": { "type": "string" },
+                "version": { "type": "integer", "minimum": 1 },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "rotated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateSecretRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "purpose", "kek_id"],
+            "properties": {
+                "name": { "type": "string" },
+                "purpose": { "type": "string" },
+                "kek_id": { "type": "string" },
+                "ciphertext_hex": { "type": ["string", "null"] },
+                "wrapped_dek_hex": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "RotateSecretRequest",
+        json!({
+            "type": "object",
+            "required": ["kek_id", "reason"],
+            "properties": {
+                "kek_id": { "type": "string" },
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "Connection",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "kind", "config", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateConnectionRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "kind"],
+            "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "SinkRecord",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "kind", "config", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "object_store_url": { "type": ["string", "null"] },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateSinkRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "kind"],
+            "properties": {
+                "name": { "type": "string" },
+                "kind": { "type": "string" },
+                "object_store_url": { "type": ["string", "null"] },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "SourceSnapshot",
+        json!({
+            "type": "object",
+            "required": ["id", "connection_id", "snapshot_key", "discovered_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "snapshot_key": { "type": "string" },
+                "database_name": { "type": ["string", "null"] },
+                "backup_lsn": { "type": ["string", "null"] },
+                "content_hash": { "type": ["string", "null"] },
+                "discovered_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CatalogColumnDto",
+        json!({
+            "type": "object",
+            "required": ["id", "ordinal", "name", "native_type", "logical_type", "nullable", "is_primary_key"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "ordinal": { "type": "integer", "minimum": 0 },
+                "name": { "type": "string" },
+                "native_type": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "nullable": { "type": "boolean" },
+                "is_primary_key": { "type": "boolean" },
+                "unsupported_reason": { "type": ["string", "null"] },
+                "classification_label": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "CatalogFkDto",
+        json!({
+            "type": "object",
+            "required": ["constraint_name", "columns", "referenced_schema", "referenced_table", "referenced_columns"],
+            "properties": {
+                "constraint_name": { "type": "string" },
+                "columns": { "type": "array", "items": { "type": "string" } },
+                "referenced_schema": { "type": "string" },
+                "referenced_table": { "type": "string" },
+                "referenced_columns": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "CatalogTableDto",
+        json!({
+            "type": "object",
+            "required": ["id", "schema_name", "table_name", "primary_key", "columns", "foreign_keys"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "primary_key": { "type": "array", "items": { "type": "string" } },
+                "estimated_rows": { "type": ["integer", "null"] },
+                "estimated_bytes": { "type": ["integer", "null"] },
+                "description": { "type": ["string", "null"] },
+                "columns": { "type": "array", "items": ref_schema("CatalogColumnDto") },
+                "foreign_keys": { "type": "array", "items": ref_schema("CatalogFkDto") }
+            }
+        }),
+    );
+    add(
+        "CatalogResponse",
+        json!({
+            "type": "object",
+            "required": ["snapshot", "tables"],
+            "properties": {
+                "snapshot": ref_schema("SourceSnapshot"),
+                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") }
+            }
+        }),
+    );
+    add(
+        "DocObjectKind",
+        json!({ "type": "string", "enum": ["table", "column", "glossary"] }),
+    );
+    add(
+        "DocEntry",
+        json!({
+            "type": "object",
+            "required": ["id", "object_kind", "object_ref", "description", "tags", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "object_kind": ref_schema("DocObjectKind"),
+                "object_ref": { "type": "string" },
+                "description": { "type": "string" },
+                "owner": { "type": ["string", "null"] },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UpsertDocRequest",
+        json!({
+            "type": "object",
+            "required": ["object_kind", "object_ref", "description"],
+            "properties": {
+                "object_kind": ref_schema("DocObjectKind"),
+                "object_ref": { "type": "string" },
+                "description": { "type": "string" },
+                "owner": { "type": ["string", "null"] },
+                "tags": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "ClassificationLabel",
+        json!({ "type": "string", "enum": ["phi.direct", "phi.quasi", "pii", "secret", "confidential", "public", "free_text_possible_phi"] }),
+    );
+    add(
+        "SuggestionStatus",
+        json!({ "type": "string", "enum": ["pending", "accepted", "rejected", "overridden"] }),
+    );
+    add(
+        "ClassificationRecord",
+        json!({
+            "type": "object",
+            "required": ["id", "column_id", "label", "version", "reviewed_by", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "column_id": { "type": "string", "format": "uuid" },
+                "suggestion_id": { "type": ["string", "null"], "format": "uuid" },
+                "label": ref_schema("ClassificationLabel"),
+                "version": { "type": "integer", "minimum": 1 },
+                "reviewed_by": { "type": "string", "format": "uuid" },
+                "rationale": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "ClassificationSuggestion",
+        json!({
+            "type": "object",
+            "required": ["id", "snapshot_id", "column_id", "table_ref", "column_name", "suggested_label", "detector", "score", "evidence_hash", "masked_samples", "status"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": "string", "format": "uuid" },
+                "column_id": { "type": "string", "format": "uuid" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "suggested_label": ref_schema("ClassificationLabel"),
+                "detector": { "type": "string" },
+                "score": { "type": "number" },
+                "match_rate": { "type": ["number", "null"] },
+                "evidence_hash": { "type": "string" },
+                "masked_samples": { "type": "array", "items": { "type": "string" } },
+                "status": ref_schema("SuggestionStatus"),
+                "approved_classification": { "anyOf": [ref_schema("ClassificationRecord"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ReviewDecision",
+        json!({ "type": "string", "enum": ["accept", "reject", "override"] }),
+    );
+    add(
+        "ReviewClassificationRequest",
+        json!({
+            "type": "object",
+            "required": ["decision"],
+            "properties": {
+                "decision": ref_schema("ReviewDecision"),
+                "label": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "rationale": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "UnmaskSampleRequest",
+        json!({
+            "type": "object",
+            "required": ["reason"],
+            "properties": { "reason": { "type": "string" } }
+        }),
+    );
+    add(
+        "UnmaskSampleResponse",
+        json!({
+            "type": "object",
+            "required": ["sample_id", "audit_entry_id", "unmasked_samples", "accessed_at"],
+            "properties": {
+                "sample_id": { "type": "string", "format": "uuid" },
+                "audit_entry_id": { "type": "string", "format": "uuid" },
+                "unmasked_samples": { "type": "array", "items": { "type": "string" } },
+                "accessed_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PolicyEnvironment",
+        json!({ "type": "string", "enum": ["prod-analytics", "lower-env"] }),
+    );
+    add(
+        "TargetMode",
+        json!({ "type": "string", "enum": ["raw", "lake"] }),
+    );
+    add(
+        "ColumnAction",
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"] }),
+    );
+    add(
+        "PolicyColumnRule",
+        json!({
+            "type": "object",
+            "required": ["column", "action"],
+            "properties": {
+                "column": { "type": "string" },
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "action": ref_schema("ColumnAction"),
+                "entity_type": { "type": ["string", "null"] },
+                "key_name": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PolicyRowRule",
+        json!({
+            "type": "object",
+            "properties": {
+                "exclude_when": { "type": ["string", "null"] },
+                "when": { "type": ["string", "null"] },
+                "column_overrides": {
+                    "type": "object",
+                    "additionalProperties": ref_schema("ColumnAction")
+                }
+            }
+        }),
+    );
+    add(
+        "PolicyTableRule",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "columns"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "entity_type": { "type": ["string", "null"] },
+                "entity_key_column": { "type": ["string", "null"] },
+                "columns": { "type": "array", "items": ref_schema("PolicyColumnRule") },
+                "rows": { "type": "array", "items": ref_schema("PolicyRowRule") }
+            }
+        }),
+    );
+    add(
+        "PolicyDefinition",
+        json!({
+            "type": "object",
+            "required": ["tables"],
+            "properties": { "tables": { "type": "array", "items": ref_schema("PolicyTableRule") } }
+        }),
+    );
+    add(
+        "PolicyVersionState",
+        json!({ "type": "string", "enum": ["draft", "in_review", "approved", "retired", "rejected"] }),
+    );
+    add(
+        "Policy",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "description", "connection_id", "sink_id", "environment", "target_mode", "created_by", "created_at", "latest_version"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "environment": ref_schema("PolicyEnvironment"),
+                "target_mode": ref_schema("TargetMode"),
+                "created_by": { "type": "string", "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "latest_version": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "CreatePolicyRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "connection_id", "sink_id", "environment", "target_mode"],
+            "properties": {
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "environment": ref_schema("PolicyEnvironment"),
+                "target_mode": ref_schema("TargetMode")
+            }
+        }),
+    );
+    add(
+        "PolicyVersion",
+        json!({
+            "type": "object",
+            "required": ["id", "policy_id", "version", "state", "author_id", "definition", "definition_hash", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "version": { "type": "integer", "minimum": 1 },
+                "state": ref_schema("PolicyVersionState"),
+                "author_id": { "type": "string", "format": "uuid" },
+                "definition": ref_schema("PolicyDefinition"),
+                "definition_hash": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "submitted_at": { "type": ["string", "null"], "format": "date-time" },
+                "finalized_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreatePolicyVersionRequest",
+        json!({
+            "type": "object",
+            "required": ["definition"],
+            "properties": { "definition": ref_schema("PolicyDefinition") }
+        }),
+    );
+    add(
+        "ApprovalDecision",
+        json!({ "type": "string", "enum": ["approved", "rejected"] }),
+    );
+    add(
+        "ApprovalDecisionRequest",
+        json!({ "type": "object", "properties": { "comment": { "type": "string" } } }),
+    );
+    add(
+        "ApprovalRecord",
+        json!({
+            "type": "object",
+            "required": ["id", "policy_version_id", "approver_id", "decision", "comment", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "policy_version_id": { "type": "string", "format": "uuid" },
+                "approver_id": { "type": "string", "format": "uuid" },
+                "decision": ref_schema("ApprovalDecision"),
+                "comment": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PolicyDecisionResponse",
+        json!({
+            "type": "object",
+            "required": ["policy_version", "approval"],
+            "properties": {
+                "policy_version": ref_schema("PolicyVersion"),
+                "approval": ref_schema("ApprovalRecord")
+            }
+        }),
+    );
+    add(
+        "PolicyExport",
+        json!({
+            "type": "object",
+            "required": ["export_version", "policy", "version", "approvals"],
+            "properties": {
+                "export_version": { "type": "string" },
+                "policy": ref_schema("Policy"),
+                "version": ref_schema("PolicyVersion"),
+                "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") }
+            }
+        }),
+    );
+    add(
+        "Pipeline",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "created_by", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "target_mode": ref_schema("TargetMode"),
+                "schedule_cron": { "type": ["string", "null"] },
+                "created_by": { "type": "string", "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreatePipelineRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode"],
+            "properties": {
+                "name": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "target_mode": ref_schema("TargetMode"),
+                "schedule_cron": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PlannedReadMode",
+        json!({ "type": "string", "enum": ["streaming", "selective", "columnstore"] }),
+    );
+    add(
+        "DryRunResponse",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "read_mode", "partition_count", "estimated_bytes", "estimated_rows", "partition_ids", "warnings"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "read_mode": ref_schema("PlannedReadMode"),
+                "partition_count": { "type": "integer", "minimum": 0 },
+                "estimated_bytes": { "type": "integer", "minimum": 0 },
+                "estimated_rows": { "type": "integer", "minimum": 0 },
+                "partition_ids": { "type": "array", "items": { "type": "string" } },
+                "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "RunStatus",
+        json!({ "type": "string", "enum": ["planned", "running", "committing", "committed", "failed", "aborted"] }),
+    );
+    add(
+        "PartitionStatus",
+        json!({ "type": "string", "enum": ["pending", "leased", "completed", "failed"] }),
+    );
+    add(
+        "PartitionWriteManifest",
+        json!({
+            "type": "object",
+            "required": ["partition_id", "rows_in", "rows_out", "bytes_written", "artifact_ids"],
+            "properties": {
+                "partition_id": { "type": "string" },
+                "rows_in": { "type": "integer", "minimum": 0 },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "bytes_written": { "type": "integer", "minimum": 0 },
+                "artifact_ids": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "RunPartition",
+        json!({
+            "type": "object",
+            "required": ["id", "run_id", "partition_id", "table_schema", "table_name", "spec", "status", "attempts", "max_attempts"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "run_id": { "type": "string", "format": "uuid" },
+                "partition_id": { "type": "string" },
+                "table_schema": { "type": "string" },
+                "table_name": { "type": "string" },
+                "spec": {},
+                "status": ref_schema("PartitionStatus"),
+                "lease_owner": { "type": ["string", "null"] },
+                "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "attempts": { "type": "integer", "minimum": 0 },
+                "max_attempts": { "type": "integer", "minimum": 1 },
+                "checkpoint": {},
+                "write_manifest": { "anyOf": [ref_schema("PartitionWriteManifest"), { "type": "null" }] },
+                "error_kind": { "type": ["string", "null"] },
+                "error_detail": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "Run",
+        json!({
+            "type": "object",
+            "required": ["id", "pipeline_id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "policy_version_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("RunStatus"),
+                "read_mode": ref_schema("PlannedReadMode"),
+                "stage_id": { "type": ["string", "null"] },
+                "commit_id": { "type": ["string", "null"] },
+                "key_versions": { "type": "object", "additionalProperties": { "type": "integer" } },
+                "rows_in": { "type": "integer", "minimum": 0 },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "bytes_written": { "type": "integer", "minimum": 0 },
+                "triggered_by": { "type": "string", "format": "uuid" },
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "partitions": { "type": "array", "items": ref_schema("RunPartition") }
+            }
+        }),
+    );
+    add(
+        "StartRunRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 }
+            }
+        }),
+    );
+    add(
+        "CommitRunRequest",
+        json!({
+            "type": "object",
+            "required": ["commit_id"],
+            "properties": {
+                "commit_id": { "type": "string" },
+                "leak_scan_passed": { "type": "boolean" },
+                "fuzzy_pages_measured": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "AbortRunRequest",
+        json!({
+            "type": "object",
+            "required": ["reason"],
+            "properties": { "reason": { "type": "string" } }
+        }),
+    );
+    add(
+        "LeasePartitionRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "run_id": { "type": ["string", "null"], "format": "uuid" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+            }
+        }),
+    );
+    add(
+        "LeasePartitionResponse",
+        json!({
+            "type": "object",
+            "required": ["partition"],
+            "properties": { "partition": { "anyOf": [ref_schema("RunPartition"), { "type": "null" }] } }
+        }),
+    );
+    add(
+        "HeartbeatRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
+                "checkpoint": {}
+            }
+        }),
+    );
+    add(
+        "ReportedLineageEdge",
+        json!({
+            "type": "object",
+            "required": ["source_table", "source_column", "rule", "dest_table", "dest_column"],
+            "properties": {
+                "source_table": { "type": "string" },
+                "source_column": { "type": "string" },
+                "rule": { "type": "string" },
+                "dest_table": { "type": "string" },
+                "dest_column": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "CompletePartitionRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "write_manifest"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "write_manifest": ref_schema("PartitionWriteManifest"),
+                "lineage_edges": { "type": "array", "items": ref_schema("ReportedLineageEdge") }
+            }
+        }),
+    );
+    add(
+        "FailPartitionRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "error_kind", "error_detail", "retryable"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "error_kind": { "type": "string" },
+                "error_detail": { "type": "string" },
+                "retryable": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "ComplianceColumnSummary",
+        json!({
+            "type": "object",
+            "required": ["table", "column", "classification", "rule"],
+            "properties": {
+                "table": { "type": "string" },
+                "column": { "type": "string" },
+                "classification": { "type": "string" },
+                "rule": ref_schema("ColumnAction")
+            }
+        }),
+    );
+    add(
+        "ComplianceReport",
+        json!({
+            "type": "object",
+            "required": ["id", "run_id", "snapshot_hash", "policy_version_id", "approver_ids", "key_versions", "column_summary", "row_rule_hits", "leak_scan_passed", "fuzzy_pages_measured", "rows_in", "rows_out", "report_hash", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "run_id": { "type": "string", "format": "uuid" },
+                "snapshot_hash": { "type": "string" },
+                "policy_version_id": { "type": "string", "format": "uuid" },
+                "approver_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "key_versions": { "type": "object", "additionalProperties": { "type": "integer" } },
+                "column_summary": { "type": "array", "items": ref_schema("ComplianceColumnSummary") },
+                "row_rule_hits": { "type": "object", "additionalProperties": { "type": "integer" } },
+                "leak_scan_passed": { "type": "boolean" },
+                "fuzzy_pages_measured": { "type": "integer", "minimum": 0 },
+                "rows_in": { "type": "integer", "minimum": 0 },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "report_hash": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "LineageEdge",
+        json!({
+            "type": "object",
+            "required": ["id", "run_id", "policy_version_id", "source_table", "source_column", "rule", "dest_table", "dest_column", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "run_id": { "type": "string", "format": "uuid" },
+                "policy_version_id": { "type": "string", "format": "uuid" },
+                "source_table": { "type": "string" },
+                "source_column": { "type": "string" },
+                "rule": { "type": "string" },
+                "dest_table": { "type": "string" },
+                "dest_column": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "AuditEntry",
+        json!({
+            "type": "object",
+            "required": ["seq", "id", "occurred_at", "actor_role", "action", "resource_kind", "resource_id", "metadata", "prev_hash", "entry_hash"],
+            "properties": {
+                "seq": { "type": "integer", "minimum": 1 },
+                "id": { "type": "string", "format": "uuid" },
+                "occurred_at": { "type": "string", "format": "date-time" },
+                "actor_id": { "type": ["string", "null"], "format": "uuid" },
+                "actor_role": { "type": "string" },
+                "action": { "type": "string" },
+                "resource_kind": { "type": "string" },
+                "resource_id": { "type": "string" },
+                "metadata": {},
+                "prev_hash": { "type": "string" },
+                "entry_hash": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "AuditListResponse",
+        json!({
+            "type": "object",
+            "required": ["chain_valid", "entries"],
+            "properties": {
+                "chain_valid": { "type": "boolean" },
+                "entries": { "type": "array", "items": ref_schema("AuditEntry") }
+            }
+        }),
+    );
+
+    Value::Object(schemas)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openapi_spec_is_valid_3_1_and_all_refs_resolve() {
+        let spec = build_openapi_spec();
+        assert_eq!(spec["openapi"], "3.1.0");
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("schemas object");
+        let paths = spec["paths"].as_object().expect("paths object");
+        assert!(paths.contains_key("/healthz"));
+        assert!(paths.contains_key("/api/openapi.json"));
+        assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
+        assert!(paths.contains_key("/api/samples/{id}/unmask"));
+        assert!(paths.contains_key("/api/worker/lease"));
+        assert!(paths.contains_key("/api/audit"));
+
+        // Recursively verify every $ref resolves to a defined component schema.
+        fn check_refs(val: &Value, schemas: &serde_json::Map<String, Value>) {
+            match val {
+                Value::Object(map) => {
+                    if let Some(Value::String(r)) = map.get("$ref") {
+                        let name = r
+                            .strip_prefix("#/components/schemas/")
+                            .expect("schema ref prefix");
+                        assert!(schemas.contains_key(name), "unresolved $ref: {r}");
+                    }
+                    for v in map.values() {
+                        check_refs(v, schemas);
+                    }
+                }
+                Value::Array(arr) => {
+                    for v in arr {
+                        check_refs(v, schemas);
+                    }
+                }
+                _ => {}
+            }
+        }
+        check_refs(&spec, schemas);
+    }
+}

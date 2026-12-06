@@ -1,0 +1,248 @@
+//! Append-only, SHA-256 hash-chained audit log primitives and integrity verification.
+//!
+//! Every control-plane mutation appends an [`AuditEntry`] whose `entry_hash` commits to all
+//! canonical fields plus `prev_hash`. Any modification, deletion, or reordering breaks
+//! [`verify_chain`].
+
+use jiff::Timestamp;
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+use crate::error::{Result, ServerError};
+use crate::models::AuditEntry;
+
+/// Domain-separation prefix for canonical audit log hashing (`v1`).
+const AUDIT_DOMAIN: &[u8] = b"unbak:audit:v1\0";
+
+/// Previous hash used by the first entry (`seq == 1`) in an audit chain.
+pub const GENESIS_PREV_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// Parameters required to append a new entry to the hash-chained audit log.
+#[derive(Debug, Clone)]
+pub struct AuditEvent {
+    /// Authenticated actor user ID, if any.
+    pub actor_id: Option<Uuid>,
+    /// Primary actor role string (or `"anonymous"`).
+    pub actor_role: String,
+    /// Action name (for example `"policy.approve"`, `"sample.unmask"`).
+    pub action: String,
+    /// Target resource kind.
+    pub resource_kind: String,
+    /// Target resource identifier.
+    pub resource_id: String,
+    /// Value-free structured metadata JSON (must never include row values or secrets).
+    pub metadata: serde_json::Value,
+}
+
+/// Compute the deterministic canonical SHA-256 hex digest for an audit entry.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_entry_hash(
+    seq: u64,
+    id: Uuid,
+    occurred_at: Timestamp,
+    actor_id: Option<Uuid>,
+    actor_role: &str,
+    action: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    metadata: &serde_json::Value,
+    prev_hash: &str,
+) -> Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(AUDIT_DOMAIN);
+    hasher.update(seq.to_be_bytes());
+    hasher.update(id.as_bytes());
+    hasher.update(occurred_at.as_nanosecond().to_be_bytes());
+
+    match actor_id {
+        Some(uid) => {
+            hasher.update([1u8]);
+            hasher.update(uid.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+
+    hash_str(&mut hasher, actor_role);
+    hash_str(&mut hasher, action);
+    hash_str(&mut hasher, resource_kind);
+    hash_str(&mut hasher, resource_id);
+
+    let canonical_meta = canonical_json(metadata);
+    let meta_bytes = serde_json::to_vec(&canonical_meta)
+        .map_err(|e| ServerError::Internal(format!("failed to serialize audit metadata: {e}")))?;
+    let meta_len = u32::try_from(meta_bytes.len()).unwrap_or(u32::MAX);
+    hasher.update(meta_len.to_be_bytes());
+    hasher.update(&meta_bytes);
+
+    hash_str(&mut hasher, prev_hash);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Construct a fully hashed [`AuditEntry`] chained onto `prev_hash`.
+pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<AuditEntry> {
+    let id = Uuid::new_v4();
+    let occurred_at = Timestamp::now();
+    let entry_hash = compute_entry_hash(
+        seq,
+        id,
+        occurred_at,
+        event.actor_id,
+        &event.actor_role,
+        &event.action,
+        &event.resource_kind,
+        &event.resource_id,
+        &event.metadata,
+        prev_hash,
+    )?;
+
+    Ok(AuditEntry {
+        seq,
+        id,
+        occurred_at,
+        actor_id: event.actor_id,
+        actor_role: event.actor_role,
+        action: event.action,
+        resource_kind: event.resource_kind,
+        resource_id: event.resource_id,
+        metadata: event.metadata,
+        prev_hash: prev_hash.to_owned(),
+        entry_hash,
+    })
+}
+
+/// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain.
+///
+/// # Errors
+/// Returns [`ServerError::AuditIntegrity`] if sequence numbers are non-contiguous, `prev_hash`
+/// links break, or any entry's recomputed digest does not match `entry_hash`.
+pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
+    let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+    for (idx, entry) in entries.iter().enumerate() {
+        let expected_seq = u64::try_from(idx)
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| ServerError::AuditIntegrity {
+                seq: entry.seq,
+                detail: "audit sequence overflow".to_owned(),
+            })?;
+
+        if entry.seq != expected_seq {
+            return Err(ServerError::AuditIntegrity {
+                seq: entry.seq,
+                detail: format!("expected sequence {expected_seq}, got {}", entry.seq),
+            });
+        }
+
+        if entry.prev_hash != expected_prev {
+            return Err(ServerError::AuditIntegrity {
+                seq: entry.seq,
+                detail: "prev_hash does not match predecessor entry_hash".to_owned(),
+            });
+        }
+
+        let recomputed = compute_entry_hash(
+            entry.seq,
+            entry.id,
+            entry.occurred_at,
+            entry.actor_id,
+            &entry.actor_role,
+            &entry.action,
+            &entry.resource_kind,
+            &entry.resource_id,
+            &entry.metadata,
+            &entry.prev_hash,
+        )?;
+
+        if recomputed != entry.entry_hash {
+            return Err(ServerError::AuditIntegrity {
+                seq: entry.seq,
+                detail: "entry_hash does not match recomputed SHA-256 digest".to_owned(),
+            });
+        }
+
+        expected_prev = entry.entry_hash.clone();
+    }
+    Ok(())
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    let bytes = value.as_bytes();
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+}
+
+/// Recursively sort JSON object keys so hash digests are independent of map insertion order.
+fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k.clone(), canonical_json(v));
+            }
+            serde_json::Value::Object(sorted)
+        }
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(canonical_json).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn valid_chain_passes_and_tampering_is_detected() {
+        let e1 = build_entry(
+            1,
+            GENESIS_PREV_HASH,
+            AuditEvent {
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "operator".to_owned(),
+                action: "connection.create".to_owned(),
+                resource_kind: "connection".to_owned(),
+                resource_id: "conn-1".to_owned(),
+                metadata: json!({"kind": "mssql-bak"}),
+            },
+        )
+        .expect("entry 1");
+
+        let e2 = build_entry(
+            2,
+            &e1.entry_hash,
+            AuditEvent {
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "approver".to_owned(),
+                action: "policy.approve".to_owned(),
+                resource_kind: "policy_version".to_owned(),
+                resource_id: "pv-1".to_owned(),
+                metadata: json!({"version": 1}),
+            },
+        )
+        .expect("entry 2");
+
+        verify_chain(&[e1.clone(), e2.clone()]).expect("valid chain");
+
+        // Tamper with metadata on entry 1.
+        let mut tampered = e1.clone();
+        tampered.metadata = json!({"kind": "tampered"});
+        assert!(matches!(
+            verify_chain(&[tampered, e2.clone()]),
+            Err(ServerError::AuditIntegrity { seq: 1, .. })
+        ));
+
+        // Tamper with prev_hash link on entry 2.
+        let mut broken_link = e2;
+        broken_link.prev_hash = GENESIS_PREV_HASH.to_owned();
+        assert!(matches!(
+            verify_chain(&[e1, broken_link]),
+            Err(ServerError::AuditIntegrity { seq: 2, .. })
+        ));
+    }
+}

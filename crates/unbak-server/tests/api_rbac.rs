@@ -1,0 +1,914 @@
+//! Per-endpoint RBAC matrix, four-eyes approval, audited sample unmasking, hash-chained audit
+//! verification, worker lease API, and OpenAPI 3.1 contract integration tests.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use unbak_core::{Sensitive, Zeroizing};
+use unbak_server::models::{
+    AuditListResponse, CatalogColumnDto, CatalogTableDto, ClassificationLabel,
+    ClassificationSuggestion, LoginResponse, Role,
+};
+use unbak_server::{
+    AppState, InMemoryStore, MetadataStore, NewClassificationSuggestion, NewUser, build_router,
+    hash_password_async, openapi_json_pretty, secret_string, verify_chain,
+};
+use uuid::Uuid;
+
+struct TestHarness {
+    app: Router,
+    store: Arc<InMemoryStore>,
+    viewer_tok: String,
+    steward_tok: String,
+    approver_tok: String,
+    dual_tok: String,
+    operator_tok: String,
+    admin_tok: String,
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = match body {
+        Some(val) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json_val)
+}
+
+async fn create_and_login(
+    app: &Router,
+    store: &InMemoryStore,
+    username: &str,
+    password: &str,
+    roles: Vec<Role>,
+) -> String {
+    let pw = secret_string(password);
+    let hash = hash_password_async(pw).await.expect("hash password");
+    store
+        .create_user(NewUser {
+            username: username.to_owned(),
+            display_name: format!("Synthetic {username}"),
+            password_hash: hash,
+            roles,
+        })
+        .await
+        .expect("create user");
+
+    let (status, body) = send_json(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "login failed for {username}: {body}"
+    );
+    let parsed: LoginResponse = serde_json::from_value(body).expect("parse login response");
+    assert_eq!(parsed.token_type, "Bearer");
+    parsed.access_token
+}
+
+async fn setup_harness() -> TestHarness {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let viewer_tok =
+        create_and_login(&app, &store, "viewer", "pw-viewer-1", vec![Role::Viewer]).await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward",
+        "pw-steward-2",
+        vec![Role::DataSteward],
+    )
+    .await;
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver",
+        "pw-approver-3",
+        vec![Role::Approver],
+    )
+    .await;
+    let dual_tok = create_and_login(
+        &app,
+        &store,
+        "steward_approver",
+        "pw-dual-4",
+        vec![Role::DataSteward, Role::Approver],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator",
+        "pw-operator-5",
+        vec![Role::Operator],
+    )
+    .await;
+    let admin_tok = create_and_login(&app, &store, "admin", "pw-admin-6", vec![Role::Admin]).await;
+
+    TestHarness {
+        app,
+        store,
+        viewer_tok,
+        steward_tok,
+        approver_tok,
+        dual_tok,
+        operator_tok,
+        admin_tok,
+    }
+}
+
+#[tokio::test]
+async fn healthz_and_openapi_are_public_and_match_exported_spec() {
+    let h = setup_harness().await;
+
+    let (status, body) = send_json(&h.app, Method::GET, "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+
+    let (status, spec) = send_json(&h.app, Method::GET, "/api/openapi.json", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert!(spec["paths"]["/api/policies/{id}/versions/{v}/approve"].is_object());
+    assert!(spec["paths"]["/api/samples/{id}/unmask"].is_object());
+    assert!(spec["paths"]["/api/worker/lease"].is_object());
+
+    // Verify docs/api/openapi.json stays synchronized with build_openapi_spec().
+    let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root");
+    let exported_path = workspace_root.join("docs/api/openapi.json");
+    let exported = std::fs::read_to_string(&exported_path)
+        .expect("docs/api/openapi.json must exist for ui/ TypeScript generation");
+    assert_eq!(
+        exported,
+        openapi_json_pretty().expect("pretty openapi"),
+        "docs/api/openapi.json is out of sync; regenerate via `unbak openapi --output docs/api/openapi.json`"
+    );
+
+    // Unauthenticated call to protected route is rejected with 401.
+    let (status, _) = send_json(&h.app, Method::GET, "/api/auth/me", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
+    let h = setup_harness().await;
+
+    // 1. /api/auth/me works for any authenticated user.
+    let (st, me) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(me["username"], "viewer");
+
+    // 2. Connections & Sinks: Viewer/Steward/Approver -> 403, Operator -> 201.
+    for denied in [&h.viewer_tok, &h.steward_tok, &h.approver_tok] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections",
+            Some(denied),
+            Some(json!({ "name": "denied-conn", "kind": "mssql-bak" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "clinic-bak", "kind": "mssql-bak", "config": { "bucket": "synthetic-baks" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.viewer_tok),
+        Some(json!({ "name": "denied-sink", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "lake-iceberg",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-lake/warehouse"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    // 3. Register synthetic snapshot + catalog + classification suggestion with SSA-invalid synthetic SSN.
+    let col_ssn_id = Uuid::new_v4();
+    let col_status_id = Uuid::new_v4();
+    let snapshot = h
+        .store
+        .register_snapshot(
+            conn_id,
+            "bak-2026-12-06-full".to_owned(),
+            Some("SyntheticClinic".to_owned()),
+            Some("00000042:00000010:0001".to_owned()),
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec!["patient_id".to_owned()],
+                estimated_rows: Some(1000),
+                estimated_bytes: Some(256_000),
+                description: None,
+                columns: vec![
+                    CatalogColumnDto {
+                        id: col_ssn_id,
+                        ordinal: 0,
+                        name: "ssn".to_owned(),
+                        native_type: "char(11)".to_owned(),
+                        logical_type: "string".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: col_status_id,
+                        ordinal: 1,
+                        name: "status".to_owned(),
+                        native_type: "varchar(32)".to_owned(),
+                        logical_type: "string".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                ],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    let synthetic_canary_ssn = "900-42-1234";
+    let suggestion = h
+        .store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snapshot.id,
+            column_id: col_ssn_id,
+            table_ref: "dbo.patients".to_owned(),
+            column_name: "ssn".to_owned(),
+            suggested_label: ClassificationLabel::PhiDirect,
+            detector: "hipaa18.ssn_regex".to_owned(),
+            score: 0.99,
+            match_rate: Some(0.98),
+            masked_samples: vec!["***-**-1234".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec![synthetic_canary_ssn.to_owned()])),
+        })
+        .await
+        .expect("register suggestion");
+
+    // Viewer can browse snapshots & catalog, but CANNOT update docs or see sample values!
+    let (st, snaps) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/connections/{conn_id}/snapshots"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(snaps.as_array().expect("snaps").len(), 1);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/snapshots/{}/catalog", snapshot.id),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&h.viewer_tok),
+        Some(json!({ "object_kind": "table", "object_ref": "dbo.patients", "description": "no" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&h.steward_tok),
+        Some(json!({
+            "object_kind": "table",
+            "object_ref": "dbo.patients",
+            "description": "Synthetic patient registry",
+            "owner": "governance-team",
+            "tags": ["hipaa", "synthetic"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Viewer gets empty masked_samples on /classifications; DataSteward gets masked_samples.
+    let (st, viewer_cls) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications", snapshot.id),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_items: Vec<ClassificationSuggestion> =
+        serde_json::from_value(viewer_cls).expect("parse viewer classifications");
+    assert!(viewer_items[0].masked_samples.is_empty());
+
+    let (st, steward_cls) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications", snapshot.id),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let steward_items: Vec<ClassificationSuggestion> =
+        serde_json::from_value(steward_cls).expect("parse steward classifications");
+    assert_eq!(steward_items[0].masked_samples, vec!["***-**-1234"]);
+
+    // Classification review: Viewer -> 403; DataSteward -> 200.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", suggestion.id),
+        Some(&h.viewer_tok),
+        Some(json!({ "decision": "accept" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", suggestion.id),
+        Some(&h.steward_tok),
+        Some(json!({ "decision": "accept", "rationale": "Verified SSN format" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 4. Sample unmask: ONLY Approver succeeds; Viewer/Steward/Operator/Admin -> 403!
+    for denied in [&h.viewer_tok, &h.steward_tok, &h.operator_tok, &h.admin_tok] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/samples/{}/unmask", suggestion.id),
+            Some(denied),
+            Some(json!({ "reason": "trying to peek" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+    // Empty reason rejected with 422.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/samples/{}/unmask", suggestion.id),
+        Some(&h.approver_tok),
+        Some(json!({ "reason": "   " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Approver with valid reason succeeds and is audited.
+    let (st, unmasked) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/samples/{}/unmask", suggestion.id),
+        Some(&h.approver_tok),
+        Some(json!({ "reason": "Privacy review ticket #42" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unmasked["unmasked_samples"], json!([synthetic_canary_ssn]));
+
+    // 5. Policies & Four-Eyes Enforcement:
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.dual_tok),
+        Some(json!({
+            "name": "patients-lower-env",
+            "description": "De-identified lower-env extract",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    // Lower-env policy with `keep` on `phi.direct` MUST be rejected (422)!
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.dual_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "ssn",
+                        "classification": "phi.direct",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422, got {err}"
+    );
+
+    // Valid lower-env policy version drafted by `steward_approver` (holds BOTH DataSteward + Approver!).
+    let (st, pv) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.dual_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "entity_type": "patient",
+                    "entity_key_column": "ssn",
+                    "columns": [
+                        {
+                            "column": "ssn",
+                            "classification": "phi.direct",
+                            "action": "tokenize",
+                            "entity_type": "patient",
+                            "key_name": "lowerenv-tok-2026"
+                        },
+                        {
+                            "column": "status",
+                            "classification": "public",
+                            "action": "keep"
+                        }
+                    ]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(pv["version"], 1);
+
+    // Submit v1 for review.
+    let (st, submitted) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.dual_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(submitted["state"], "in_review");
+
+    // Steward without Approver cannot approve (403).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.steward_tok),
+        Some(json!({ "comment": "steward attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // FOUR-EYES: Author `steward_approver` CANNOT approve their own policy even with Approver role!
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.dual_tok),
+        Some(json!({ "comment": "self-approve attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(err["error"]["code"], "four_eyes_violation");
+
+    // Distinct Approver CAN approve v1!
+    let (st, approved) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Verified Safe Harbor tokenization" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(approved["policy_version"]["state"], "approved");
+
+    // Export policy works for Viewer.
+    let (st, exported) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/export"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exported["version"]["version"], 1);
+
+    // Also test reject flow on v2.
+    let (st, pv2) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{ "column": "status", "classification": "public", "action": "keep" }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(pv2["version"], 2);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/2/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, rej) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/2/reject"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Missing patient key column" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rej["policy_version"]["state"], "rejected");
+
+    // 6. Keys (ADR 0008): Admin creates and rotates (Approver/Viewer/Operator denied), no plaintext!
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "lowerenv-tok-2026", "purpose": "tokenization", "kek_id": "kek-v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, key_ref) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({ "name": "lowerenv-tok-2026", "purpose": "tokenization", "kek_id": "kek-v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert!(key_ref.get("ciphertext").is_none());
+    assert!(key_ref.get("plaintext").is_none());
+    let key_id: Uuid = serde_json::from_value(key_ref["id"].clone()).expect("key id");
+
+    // Separation of duties: Approver CANNOT rotate keys (Admin-only).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/keys/{key_id}/rotate"),
+        Some(&h.approver_tok),
+        Some(json!({ "kek_id": "kek-v2", "reason": "unauthorized approver rotation" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, rotated) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/keys/{key_id}/rotate"),
+        Some(&h.admin_tok),
+        Some(json!({ "kek_id": "kek-v2", "reason": "scheduled quarterly KEK rotation" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(rotated["version"], 2);
+    assert_eq!(rotated["kek_id"], "kek-v2");
+
+    // Inline credential keys in connection/sink config are rejected (enforcing ADR 0008 secret_id).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "bad-cred-conn",
+            "kind": "mssql-bak",
+            "config": { "password": "never-put-plaintext-here" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Missing user login returns uniform "invalid credentials" error.
+    let (st, missing_err) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "nonexistent-user", "password": "wrong" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing_err["error"]["message"],
+        "authentication failed: invalid credentials"
+    );
+
+    // 7. Pipelines, Dry-Run, Runs, Worker Lease API, Commit, Compliance Report, Lineage:
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "patients-to-lake",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipe id");
+
+    let (st, dry) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/dry-run"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dry["partition_count"], 4);
+
+    // Viewer & Steward cannot trigger runs; Operator can!
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.steward_tok),
+        Some(json!({ "snapshot_id": snapshot.id, "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, run) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "snapshot_id": snapshot.id, "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_id: Uuid = serde_json::from_value(run["id"].clone()).expect("run id");
+    assert_eq!(run["partitions"].as_array().expect("parts").len(), 2);
+
+    // Worker lease API: Viewer -> 403; Operator -> leases, heartbeats, completes both partitions!
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.viewer_tok),
+        Some(json!({ "worker_id": "w-rogue", "run_id": run_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    for idx in 0..2 {
+        let (st, lease_resp) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&h.operator_tok),
+            Some(json!({ "worker_id": format!("worker-{idx}"), "run_id": run_id, "lease_ttl_secs": 30 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let part_row_id: Uuid =
+            serde_json::from_value(lease_resp["partition"]["id"].clone()).expect("part row id");
+        let part_hex = lease_resp["partition"]["partition_id"]
+            .as_str()
+            .expect("part hex")
+            .to_owned();
+
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/worker/partitions/{part_row_id}/heartbeat"),
+            Some(&h.operator_tok),
+            Some(json!({ "worker_id": format!("worker-{idx}"), "checkpoint": { "batch": 1 } })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/worker/partitions/{part_row_id}/complete"),
+            Some(&h.operator_tok),
+            Some(json!({
+                "worker_id": format!("worker-{idx}"),
+                "write_manifest": {
+                    "partition_id": part_hex,
+                    "rows_in": 500,
+                    "rows_out": 500,
+                    "bytes_written": 16384,
+                    "artifact_ids": [format!("part-{idx}.parquet")]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Commit run -> produces compliance report + lineage.
+    let (st, committed) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-0001", "leak_scan_passed": true, "fuzzy_pages_measured": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(committed["status"], "committed");
+    assert_eq!(committed["rows_out"], 1000);
+
+    let (st, report) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/compliance-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(report["leak_scan_passed"], true);
+    assert_eq!(report["rows_out"], 1000);
+    assert_eq!(report["key_versions"]["lowerenv-tok-2026"], 2);
+
+    let (st, lineage) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/lineage"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(lineage.as_array().expect("lineage").len(), 2);
+
+    // DuckDB lake views endpoint works for Viewer.
+    let (st, views_sql) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/lake/lake-iceberg/duckdb.sql",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(views_sql.as_str().expect("sql").contains("iceberg_scan"));
+
+    // 8. Audit log: Viewer/Steward/Operator -> 403; Admin & Approver -> 200 with valid hash chain!
+    for denied in [&h.viewer_tok, &h.steward_tok, &h.operator_tok] {
+        let (st, _) = send_json(&h.app, Method::GET, "/api/audit", Some(denied), None).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    let (st, audit_val) =
+        send_json(&h.app, Method::GET, "/api/audit", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let audit: AuditListResponse = serde_json::from_value(audit_val.clone()).expect("audit list");
+    assert!(audit.chain_valid, "audit hash chain must be valid");
+    verify_chain(&audit.entries).expect("verify_chain must succeed");
+
+    // Verify all critical actions are present in the audit log.
+    let actions: Vec<&str> = audit.entries.iter().map(|e| e.action.as_str()).collect();
+    for expected in [
+        "auth.login",
+        "connection.create",
+        "sink.create",
+        "catalog.doc.upsert",
+        "classification.review",
+        "sample.unmask",
+        "policy.create",
+        "policy.version.draft",
+        "policy.version.submit",
+        "policy.version.approve",
+        "policy.version.reject",
+        "key.create",
+        "key.rotate",
+        "pipeline.create",
+        "run.start",
+        "run.commit",
+    ] {
+        assert!(
+            actions.contains(&expected),
+            "expected audited action `{expected}` in {actions:?}"
+        );
+    }
+
+    // Canary leak check: audit log must NEVER contain passwords, bearer tokens, or unmasked samples!
+    let audit_serialized = audit_val.to_string();
+    assert!(!audit_serialized.contains(synthetic_canary_ssn));
+    assert!(!audit_serialized.contains("pw-admin-6"));
+    assert!(!audit_serialized.contains(&h.approver_tok));
+}

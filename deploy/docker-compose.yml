@@ -1,0 +1,167 @@
+# Local development stack for unbak (NEVER use these defaults in production!).
+#
+# Services:
+#   - postgres    : Postgres 16 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
+#   - clickhouse  : ClickHouse 24.8-alpine analytics sink
+#   - minio       : S3-compatible object store for synthetic backups and Iceberg lake files
+#   - unbak-server: Control-plane Axum REST API (profile: app)
+#   - unbak-worker: Sandboxed stateless partition worker (profile: app, read-only rootfs, no inbound ports)
+#   - ui          : React + Vite dev server (profile: ui)
+#
+# Usage:
+#   docker compose -f deploy/docker-compose.yml up -d                  # infrastructure only
+#   docker compose -f deploy/docker-compose.yml --profile app up -d    # infra + server + worker
+#   docker compose -f deploy/docker-compose.yml --profile ui up -d     # infra + ui dev server
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      # DEV-ONLY defaults — override via .env; never use in production.
+      POSTGRES_DB: ${UNBAK_PG_DB:-unbak}
+      POSTGRES_USER: ${UNBAK_PG_USER:-unbak_dev}
+      POSTGRES_PASSWORD: ${UNBAK_PG_PASSWORD:-dev_only_change_me}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ../migrations/0001_initial_schema.up.sql:/docker-entrypoint-initdb.d/0001_initial_schema.up.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    restart: unless-stopped
+    environment:
+      # DEV-ONLY defaults — override via .env; never use in production.
+      CLICKHOUSE_DB: ${UNBAK_CH_DB:-unbak}
+      CLICKHOUSE_USER: ${UNBAK_CH_USER:-unbak_dev}
+      CLICKHOUSE_PASSWORD: ${UNBAK_CH_PASSWORD:-dev_only_change_me}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://127.0.0.1:8123/ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  minio:
+    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      # DEV-ONLY defaults — override via .env; never use in production.
+      MINIO_ROOT_USER: ${UNBAK_MINIO_USER:-unbak_dev_minio}
+      MINIO_ROOT_PASSWORD: ${UNBAK_MINIO_PASSWORD:-dev_only_minio_change_me}
+    ports:
+      - "127.0.0.1:9002:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  unbak-server:
+    profiles: ["app"]
+    image: rust:1.100-bookworm
+    working_dir: /workspace
+    command:
+      - cargo
+      - run
+      - --locked
+      - -p
+      - unbak-server
+      - --
+      - --bind
+      - 0.0.0.0:8080
+    environment:
+      RUST_LOG: ${RUST_LOG:-unbak_server=info,tower_http=info}
+      UNBAK_KEK_FILE: ${UNBAK_KEK_FILE:-/run/secrets/unbak_kek}
+      DATABASE_URL: postgres://${UNBAK_PG_USER:-unbak_dev}:${UNBAK_PG_PASSWORD:-dev_only_change_me}@postgres:5432/${UNBAK_PG_DB:-unbak}
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ..:/workspace
+      - cargo_cache:/usr/local/cargo/registry
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+
+  unbak-worker:
+    profiles: ["app"]
+    image: rust:1.100-bookworm
+    working_dir: /workspace
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=512M
+    command:
+      - cargo
+      - run
+      - --locked
+      - -p
+      - unbak-worker
+      - --
+      - --server-url
+      - http://unbak-server:8080
+      - --worker-id
+      - worker-dev-1
+      - --token-file
+      - /run/secrets/worker_token
+      - --memory-limit-bytes
+      - "67108864"
+    environment:
+      RUST_LOG: ${RUST_LOG:-unbak_worker=info}
+      UNBAK_KEK_FILE: ${UNBAK_KEK_FILE:-/run/secrets/unbak_kek}
+      CARGO_TARGET_DIR: /tmp/target
+    mem_limit: 512m
+    volumes:
+      - ..:/workspace:ro
+      - cargo_cache:/usr/local/cargo/registry
+    depends_on:
+      unbak-server:
+        condition: service_healthy
+
+  ui:
+    profiles: ["ui"]
+    image: node:22-alpine
+    working_dir: /workspace/ui
+    command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
+    environment:
+      VITE_API_BASE_URL: http://unbak-server:8080
+    ports:
+      - "127.0.0.1:5173:5173"
+    volumes:
+      - ..:/workspace
+    depends_on:
+      unbak-server:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  clickhouse_data:
+  minio_data:
+  cargo_cache:

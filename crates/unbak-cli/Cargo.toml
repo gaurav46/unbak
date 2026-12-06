@@ -1,0 +1,34 @@
+[package]
+name = "unbak-cli"
+description = "Embeddable CLI (unbak) with stable --json output for catalog, plan, run, verify, openapi, and lake views."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "unbak"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util.workspace = true
+unbak-core.workspace = true
+unbak-server.workspace = true
+unbak-types.workspace = true
+unbak-worker.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
