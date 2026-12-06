@@ -12,6 +12,8 @@ Rules:
 - Never copy or translate GPL code (OrcaMDF, Internals Viewer). Permissive specs (hugr-lab, MS docs, MS-XCA) may be followed, and must be cited in docs/formats/<structure>.md.
 - Never decode columns outside the plan's projection. Do not resolve unselected LOBs.
 - All buffers come from ByteBudget. Make block boundaries depend on the data only.
-- Use only factory-generated synthetic backups. Never commit real backups.
+- Use only factory-generated synthetic backups. Never commit real backups, schemas or numbers that identify a source (ADR 0009).
+- Plan partitions per ADR 0010 (stripe/block range, table/extent range, rowgroup range), with boundaries that depend only on the data.
+- PAGE compression and columnstore are committed scope (P3).
 
 Definition of done: the oracle tests are byte-exact for every factory case in scope, there is one fuzz target per new parser layer, a format note is written, and the throughput and peak memory are reported in the PR description.

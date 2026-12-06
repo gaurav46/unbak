@@ -1,0 +1,10 @@
+<section id="testing" class="dark">
+<div class="head"><p class="eyebrow">Testing</p><h2>Four test layers, all gating CI</h2></div>
+<div class="grid2">
+<div class="card rise" style="--i:1"><p class="tag">Correctness</p><h3>Backup factory and oracle</h3><p class="txt">SQL Server 2017–2025 containers build .bak files for every compression, encryption and type case. A restore in the same container is the oracle; decoded rows must match it cell by cell.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">Robustness</p><h3>Fuzz and property tests</h3><p class="txt">cargo-fuzz on every decoder layer. Property tests prove tokens are deterministic, joins survive, intervals survive and no direct PHI remains.</p></div>
+<div class="card rise" style="--i:3"><p class="tag">Sinks</p><h3>Round-trip tests</h3><p class="txt">ClickHouse and Iceberg in containers, read back (Iceberg through DuckDB) and compared with the oracle. A write killed midway must leave no duplicates.</p></div>
+<div class="card rise" style="--i:4"><p class="tag">Leaks</p><h3>UI end to end and canary scans</h3><p class="txt">Playwright walks the whole flow. The factory plants unique fake PHI canaries; any canary in a sink, log or trace fails the build.</p></div>
+</div>
+<aside>PRs run a smoke set: SQL Server 2022 with no compression and XPRESS, 60 seconds of fuzzing per target, ClickHouse round-trip and Playwright smoke. The full matrix, long fuzzing, Iceberg and the 10 and 100 GB memory runs go nightly.</aside>
+</section>

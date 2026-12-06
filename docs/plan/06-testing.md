@@ -51,8 +51,13 @@ All four layers you selected are in scope.
 ## 6.5 Performance and memory
 
 - Benchmarks with criterion for the decoders and encoders. Nightly end-to-end runs on 10/100 GB
-  synthetic backups (1 TB monthly), tracking throughput, bytes read in selective mode, and peak RSS
-  against `--memory-limit`.
+  synthetic backups, tracking throughput, bytes read in selective mode, and peak RSS against
+  `--memory-limit`.
+- **Scale tests** for the 10 TB / 2 h target (G4): a nightly 1 TB run on N workers checks linear
+  scaling, and a monthly 10 TB run on a sized cluster (cloud, torn down afterwards) checks the window.
+  Chaos cases kill workers mid-partition and must finish with no duplicates and no lost rows.
+- **Public CI:** the repo is open source, so PR CI runs on GitHub-hosted runners with factory data
+  only. Scale tests run on a separate, credentialed runner.
 
 ## 6.6 CI layout (GitHub Actions)
 

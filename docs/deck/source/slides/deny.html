@@ -1,0 +1,10 @@
+<section id="deny" class="accent" style="justify-content:space-between">
+<p class="eyebrow">The data safety rule</p>
+<p class="statement rise" style="--i:1">Nothing leaves unless a person approved it.</p>
+<div class="grid3">
+<p class="pt rise" style="--i:2">Unselected columns are never decoded, so they cannot leak.</p>
+<p class="pt rise" style="--i:3">New or changed columns in a backup default to excluded and get flagged.</p>
+<p class="pt rise" style="--i:4">Lower-env policies cannot keep direct PHI, and authors cannot approve their own.</p>
+</div>
+<aside>Deny by default is enforced at the I/O layer, not just in the UI. Projection pushdown is mandatory for every source. This is also the biggest performance lever, because unselected LOBs are never resolved. ADR 0006.</aside>
+</section>

@@ -1,0 +1,31 @@
+# ADR 0008 · Keys and secrets stored encrypted in the metadata DB (envelope encryption)
+
+- Status: accepted (2026-12-06)
+
+## Context
+unbak needs tokenization, date-shift and fake-seed keys, backup certificates (.pvk/.pfx/PEM) with
+their passwords, TDE certificates, and connection credentials. For now, no external key manager is
+required.
+
+## Decision
+- Every secret is stored in the `secret` table as **AES-256-GCM ciphertext** under its own random
+  **DEK**, with the secret's id and purpose as associated data.
+- Each DEK is stored **wrapped** by a **KEK**. The KEK is **never stored in the database**. It is
+  supplied to the server and workers as a mounted secret file (`UNBAK_KEK_FILE`), and multiple KEKs
+  are identified by `kek_id` so they can be rotated (re-wrapping DEKs is a background job, and the
+  data does not need re-encrypting).
+- Unbak generates tokenization keys (256-bit, from the OS CSPRNG). Users upload certificates through
+  the UI or CLI, and they are encrypted on arrival. Plaintext is never logged, returned by the API
+  after upload, or written to disk.
+- Workers receive only the wrapped secrets their leased partition needs, unwrap them in `mlock`ed,
+  zeroizing buffers, and drop them when the partition ends.
+- The `KeyProvider` / `KekProvider` traits keep Vault, Azure Key Vault, AWS KMS and GCP KMS as later
+  drop-in providers (P4).
+
+## Consequences
+- Stealing a DB dump yields nothing without the KEK, so the deployment must keep the KEK in a
+  separate secret store with narrow access (risk R7).
+- Losing the KEK makes every secret unrecoverable, and with it the continuity of every token. The
+  docs require a KEK backup procedure.
+- Approvers and admins can rotate keys from the UI. Rotating a tokenization key breaks join
+  continuity with earlier loads, and the UI warns about that.

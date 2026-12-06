@@ -3,7 +3,7 @@
 - Status: accepted (2026-12-06)
 
 ## Context
-The decoders parse untrusted, payer-supplied files and must run in flat memory. Sources and sinks have to be pluggable.
+The decoders parse untrusted, third-party files and must run in flat memory. Sources and sinks have to be pluggable.
 
 ## Decision
 The engine is in Rust. Sources emit `arrow::RecordBatch` streams. Transforms (selection, row filters,

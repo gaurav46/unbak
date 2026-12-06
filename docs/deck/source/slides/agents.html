@@ -1,0 +1,15 @@
+<section id="agents">
+<div class="head"><p class="eyebrow">Subagents</p><h2>Eight agents, each owning a slice of the tree</h2></div>
+<div class="grid4">
+<div class="card rise" style="--i:1"><p class="name">architect</p><p class="txt">Core traits, types, byte budget, ADRs; reviews contract changes</p></div>
+<div class="card rise" style="--i:2"><p class="name">mssql-format</p><p class="txt">The .bak decoder, its fuzz targets and the format notes</p></div>
+<div class="card rise" style="--i:3"><p class="name">sink-engineer</p><p class="txt">ClickHouse and Iceberg writers; Delta later</p></div>
+<div class="card rise" style="--i:4"><p class="name">governance</p><p class="txt">Policy compiler, de-identification and the classifier</p></div>
+<div class="card rise" style="--i:5"><p class="name">control-plane</p><p class="txt">Axum server, worker, CLI, migrations and auth</p></div>
+<div class="card rise" style="--i:6"><p class="name">frontend</p><p class="txt">The React UI and its Playwright smoke tests</p></div>
+<div class="card rise" style="--i:7"><p class="name">test-factory</p><p class="txt">Backup factory, oracle, fixtures, leak scan and CI</p></div>
+<div class="card rise" style="--i:8"><p class="name">security-reviewer</p><p class="txt">Review only: decoders, keys, PHI handling, dependencies</p></div>
+</div>
+<p class="note">Defined in .claude/agents/ in the repo. Each lists the paths it owns, the contracts it must not change alone, and its definition of done.</p>
+<aside>A blocking finding from security-reviewer stops a merge. Decoder, key, de-identification and auth PRs also need a human reviewer.</aside>
+</section>

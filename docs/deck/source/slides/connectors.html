@@ -1,0 +1,18 @@
+<section id="connectors">
+<div class="head"><p class="eyebrow">The modularity seam</p><h2>One crate per connector, stable traits</h2></div>
+<div class="grid2" style="grid-template-columns:1fr 1.15fr">
+<p class="code rise" style="--i:1">trait Source {<br>&#160;&#160;discover() -&gt; Catalog<br>&#160;&#160;sample(req) -&gt; BatchStream<br>&#160;&#160;plan(selection) -&gt; ReadPlan<br>&#160;&#160;read(plan) -&gt; [PartitionStream]<br>}<br>trait Sink {<br>&#160;&#160;prepare(schema) -&gt; Stage<br>&#160;&#160;write(stage, batches)<br>&#160;&#160;commit(stage) | abort(stage)<br>}<br>trait Transform { apply(batch) }</p>
+<table class="rise" style="--i:2">
+<tr class="hd"><th style="width:58%">Connector</th><th style="width:18%">Kind</th><th>Phase</th></tr>
+<tr><td>SQL Server .bak</td><td>Source</td><td>P0–P3</td></tr>
+<tr><td>Postgres (live snapshot)</td><td>Source</td><td>P4</td></tr>
+<tr><td>MySQL (live snapshot)</td><td>Source</td><td>P4</td></tr>
+<tr><td>CDC: SQL Server, Postgres, MySQL</td><td>Source</td><td>P4</td></tr>
+<tr><td>ClickHouse (Native format)</td><td>Sink</td><td>P0–P1</td></tr>
+<tr><td>Iceberg, queried by DuckDB</td><td>Sink</td><td>P2</td></tr>
+<tr><td>Delta Lake</td><td>Sink</td><td>Later</td></tr>
+</table>
+</div>
+<p class="note">One logical type system: source type → logical type → Arrow → sink DDL. Adding a source never touches a sink. The traits freeze at the end of P0, and changing them needs an ADR.</p>
+<aside>Connectors are in-process crates behind Cargo features. Out-of-process plugins over Arrow Flight are an optional P5 item, not needed for the roadmap. CDC sources add a change envelope; sinks that support merge use ReplacingMergeTree or Iceberg deletes.</aside>
+</section>

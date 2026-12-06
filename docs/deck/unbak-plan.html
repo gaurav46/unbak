@@ -1,0 +1,355 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>unbak: modular backup-to-lake platform plan</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300..700&amp;display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&amp;display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&amp;display=swap">
+<style>:root{--dark:#13202E;--dark2:#1E3144;--light:#F6F5F0;--panel:#EAE8E0;--ink:#13202E;--body:#3F4B59;--teal:#1C7468;--teal-l:#72D1C2;--amber:#F2A541;--soft:#C3CEDA;--mint:#D6ECE7;}
+body{font-family:'Inter',Arial,sans-serif;color:var(--body);}
+section{box-sizing:border-box;padding:128px;background:var(--light);display:flex;flex-direction:column;gap:40px;}
+section.dark{background:var(--dark);color:var(--soft);}
+section.accent{background:var(--amber);color:var(--dark);}
+section.cover{justify-content:flex-end;gap:32px;}
+h1,h2,h3{font-family:'Space Grotesk',Arial,sans-serif;color:var(--ink);margin:0;}
+h1{font-size:120px;font-weight:700;line-height:1.05;letter-spacing:-2px;}
+h2{font-size:64px;font-weight:600;line-height:1.1;letter-spacing:-1px;}
+h3{font-size:36px;font-weight:600;line-height:1.15;}
+section.dark h1,section.dark h2,section.dark h3{color:var(--light);}
+p{font-size:30px;line-height:1.4;margin:0;}
+.eyebrow{font-family:'Space Grotesk',Arial,sans-serif;font-size:24px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:var(--teal);}
+section.dark .eyebrow{color:var(--teal-l);}
+section.accent .eyebrow{color:var(--dark);}
+.head{display:flex;flex-direction:column;gap:12px;}
+.lede{font-size:36px;line-height:1.35;max-width:1400px;}
+section.dark .lede{color:var(--soft);}
+.bar{width:160px;height:8px;background:var(--teal-l);}
+.s{font-size:24px;line-height:1.45;}
+.note{font-size:24px;line-height:1.45;color:var(--body);}
+section.dark .note{color:var(--soft);}
+.code{font-family:'JetBrains Mono','Courier New',monospace;font-size:24px;line-height:1.5;background:var(--dark);color:#E4EBF2;padding:32px 40px;border-radius:12px;}
+section.dark .code{background:var(--dark2);}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:32px;}
+.grid3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:32px;}
+.grid4{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:24px;}
+.card{background:var(--panel);border-top:6px solid var(--teal);border-radius:8px;padding:32px;display:flex;flex-direction:column;gap:14px;}
+section.dark .card{background:var(--dark2);border-top-color:var(--teal-l);}
+.card .txt{font-size:24px;line-height:1.45;}
+.card .tag{font-size:24px;font-weight:600;color:var(--teal);}
+section.dark .card .tag{color:var(--teal-l);}
+.card .name{font-family:'JetBrains Mono','Courier New',monospace;font-size:24px;font-weight:600;color:var(--ink);}
+.card ol,.card ul{font-size:24px;line-height:1.45;margin:0;padding-left:36px;}
+.card li{margin-bottom:10px;}
+table{font-size:24px;color:var(--body);width:100%;}
+th{color:var(--ink);font-weight:600;}
+tr.hd{background:var(--panel);}
+section.dark table{color:var(--soft);}
+section.dark th{color:var(--light);}
+section.dark tr.hd{background:var(--dark2);}
+.statement{font-family:'Space Grotesk',Arial,sans-serif;font-size:120px;font-weight:700;line-height:1.05;letter-spacing:-2px;color:var(--dark);max-width:1500px;}
+.pt{border-top:4px solid var(--dark);padding-top:20px;font-size:30px;line-height:1.35;color:var(--dark);}
+.cp{background:var(--dark);border-radius:12px;padding:24px 32px;display:flex;justify-content:space-between;align-items:center;gap:32px;}
+.cp h3{color:var(--light);}
+.cp .s{color:var(--soft);}
+.cp .ui{font-size:24px;font-weight:600;color:var(--teal-l);}
+.link{font-size:24px;color:var(--teal);text-align:center;}
+.arch{display:flex;align-items:center;gap:20px;}
+.col{display:flex;flex-direction:column;gap:12px;width:360px;flex:none;}
+.lbl{font-family:'Space Grotesk',Arial,sans-serif;font-size:24px;font-weight:600;letter-spacing:2px;text-transform:uppercase;color:var(--teal);}
+.node{background:var(--panel);border-radius:8px;padding:14px 20px;font-size:24px;line-height:1.35;}
+.node.on{background:var(--mint);border-left:6px solid var(--teal);color:var(--ink);font-weight:600;}
+.node.later{background:var(--light);border:2px dashed #8E99A5;color:#4F5B68;}
+.worker{flex:1;background:#FCFBF8;border:3px solid var(--teal);border-radius:12px;padding:28px;display:flex;flex-direction:column;gap:12px;}
+.step{background:var(--dark);color:var(--light);border-radius:8px;padding:14px 20px;font-size:24px;line-height:1.35;}
+.arr{width:56px;height:28px;background:var(--teal);flex:none;}
+.rise{animation:rise 520ms cubic-bezier(.2,.7,.2,1) both;animation-delay:calc(var(--i,0) * 110ms);}
+@keyframes rise{from{opacity:0;transform:translateY(24px);}to{opacity:1;transform:translateY(0px);}}
+section.dark .pt{color:var(--light);border-top-color:var(--teal-l);}
+
+
+html,body{margin:0;height:100%;background:#0B131C;overflow:hidden}
+#stage{position:absolute;left:50%;top:50%;width:1920px;height:1080px;transform-origin:50% 50%}
+#stage>section{position:absolute;inset:0;width:1920px;height:1080px;overflow:hidden;display:none}
+#stage>section.on{display:flex}
+x-shape{display:block}
+x-shape[kind="arrow-right"]{clip-path:polygon(0 30%,60% 30%,60% 0,100% 50%,60% 100%,60% 70%,0 70%)}
+#notes{position:fixed;left:0;right:0;bottom:0;max-height:30vh;overflow:auto;background:#F6F5F0;color:#13202E;
+  font:16px/1.5 Inter,Arial,sans-serif;padding:12px 20px;display:none;box-shadow:0 -4px 16px rgba(0,0,0,.3)}
+#notes.on{display:block}
+#count{position:fixed;right:16px;bottom:12px;color:#8D99A6;font:14px Inter,Arial,sans-serif}
+@media print{
+  @page{size:1920px 1080px;margin:0}
+  html,body{overflow:visible;background:none}
+  #stage{position:static;transform:none!important;width:auto;height:auto}
+  #stage>section{display:flex!important;position:relative;break-after:page}
+  #notes,#count{display:none!important}
+}
+</style>
+</head><body>
+<!-- Generated by docs/deck/build.py from docs/deck/source/. Do not edit by hand. -->
+<div id="stage">
+<section data-notes="unbak takes the November design, a Rust agent that reads SQL Server .bak files directly with no restore, and turns it into a platform: pluggable sources and sinks, a governance UI, and de-identification for lower environments. This deck covers the decisions taken, the architecture, governance, phases, how AI agents split the work, testing, risks and the ask." id="cover" class="dark cover">
+<div class="bar rise"></div>
+<p class="eyebrow rise" style="--i:1">Plan · December 2026 · Open source</p>
+<h1 class="rise" style="--i:2">unbak</h1>
+<p class="lede rise" style="--i:3">Read the backup. Govern what leaves. A modular platform that turns database backups into documented, de-identified datasets in ClickHouse and Iceberg.</p>
+<p class="note rise" style="--i:4">Builds on the SQL Server backup → ClickHouse export design from November 2026</p>
+
+</section>
+<section data-notes="Three extensions. The engine research from the November plan carries over unchanged; what is new is the connector seam, the governance layer and de-identification." id="what-changes">
+<div class="head"><p class="eyebrow">What changes</p><h2>One export pipeline becomes a platform</h2></div>
+<div class="grid3">
+<div class="card rise" style="--i:1"><p class="tag">1 · Modular connectors</p><h3>Any source, any sink</h3><p class="txt">SQL Server .bak first. Postgres, MySQL and CDC replication plug into the same traits later. Sinks: ClickHouse first, then Iceberg tables that DuckDB queries.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">2 · Governance UI</p><h3>Choose what may leave</h3><p class="txt">Pick tables, columns and rows. Classify PHI, PII and secrets. Document every column. A second person approves each policy before data moves.</p></div>
+<div class="card rise" style="--i:3"><p class="tag">3 · De-identification</p><h3>Safe data for dev and QA</h3><p class="txt">Tokenize, fake, date-shift and redact so lower environments get data that joins and validates like production, without real identities.</p></div>
+</div>
+<p class="note">Kept as designed: the Rust decoder with no restore and no SQL Server, flat memory, selective and streaming read modes, stage-and-swap loads, key handling and the backup test factory.</p>
+
+</section>
+<section data-notes="Each row has an ADR in docs/adr or a section in docs/plan. These were settled in the planning Q&amp;A on 6 December 2026." id="decisions">
+<div class="head"><p class="eyebrow">Decisions taken</p><h2>What is already settled</h2></div>
+<table>
+<tr class="hd"><th style="width:22%">Topic</th><th>Decision</th></tr>
+<tr><td>Positioning</td><td>Open source (Apache-2.0), standalone, with an embeddable Rust core</td></tr>
+<tr><td>Engine</td><td>Rust, with Arrow record batches between sources, transforms and sinks</td></tr>
+<tr><td>Control plane</td><td>Rust (Axum) and Postgres; policies live in the database, versioned and audited</td></tr>
+<tr><td>Keys</td><td>Encrypted in the metadata database; the master key is supplied outside it</td></tr>
+<tr><td>Scale</td><td>10 TB+ backups in ≤ 2 hours, split into partitions across many workers</td></tr>
+<tr><td>Lake sink</td><td>Iceberg with a SQL catalog in unbak’s Postgres; S3, Azure, GCS or local disk</td></tr>
+<tr><td>.bak scope</td><td>PAGE compression and columnstore are committed, not optional</td></tr>
+<tr><td>UI</td><td>React, TypeScript and Vite, with API types generated from OpenAPI</td></tr>
+<tr><td>Governance</td><td>Rules and sampling suggest labels; a person approves; patient and member entities</td></tr>
+<tr><td>Lower environments</td><td>Analytic sinks only; no write-back into OLTP databases</td></tr>
+<tr><td>Deploy and auth</td><td>Compose for dev, k8s for prod; local users first, then OIDC and roles</td></tr>
+<tr><td>Agent workflow</td><td>Committed agent roles, plus one cloud session per workstream</td></tr>
+</table>
+
+</section>
+<section data-notes="The worker is the only component that sees decrypted pages or unmasked values. The server holds metadata, policies and the audit trail. Host systems can link the core crates, drive the CLI with JSON, or implement the lease API; host-specific adapters live in their own repositories." id="architecture" style="gap:28px">
+<div class="head"><p class="eyebrow">Architecture</p><h2>Control plane decides, workers move data</h2></div>
+<div class="cp rise" style="--i:1"><div><h3>Control plane</h3><p class="s">Axum API · Postgres: metadata, encrypted keys, Iceberg catalog, partition queue · audit</p></div><p class="ui">React UI · CLI</p></div>
+<p class="link">Workers lease jobs from the control plane and report stats and lineage back. Only workers touch row data.</p>
+<div class="arch">
+<div class="col rise" style="--i:2"><p class="lbl">Sources</p><p class="node on">SQL Server .bak</p><p class="node later">Postgres (later)</p><p class="node later">MySQL (later)</p><p class="node later">CDC / replication (later)</p></div>
+<x-shape kind="arrow-right" class="arr"></x-shape>
+<div class="worker rise" style="--i:3"><p class="lbl">Workers · many per run, sandboxed</p><p class="step">1 · Decode only the selected columns</p><p class="step">2 · Filter tables, columns and rows by policy</p><p class="step">3 · De-identify</p><p class="step">4 · Encode and write: stage, then commit</p><p class="note">Arrow batches · one byte budget · bounded queues</p></div>
+<x-shape kind="arrow-right" class="arr"></x-shape>
+<div class="col rise" style="--i:4"><p class="lbl">Sinks</p><p class="node on">ClickHouse (Native)</p><p class="node on">Iceberg on S3, Azure, GCS or disk</p><p class="node later">Delta Lake (later)</p></div>
+</div>
+
+</section>
+<section data-notes="10 TB in 7,200 seconds is about 1.4 GB/s of compressed input. At a 2.8x compression ratio that is roughly 4 GB/s of pages. XPRESS decompression ran at about 0.3 GB/s per core in the reference decoder, and ClickHouse ingests roughly 0.2 to 0.5 GB/s per node. Partition boundaries depend only on the data, so a retried partition rewrites identical blocks and files. ADR 0010." id="scale" class="dark">
+<div class="head"><p class="eyebrow">Scale target</p><h2>10 TB backups, imported in two hours</h2></div>
+<div class="grid4">
+<div class="card rise" style="--i:1"><h3>1.4 GB/s</h3><p class="txt">of compressed backup read, sustained for two hours</p></div>
+<div class="card rise" style="--i:2"><h3>~4 GB/s</h3><p class="txt">of page data to decompress, decode, de-identify and write</p></div>
+<div class="card rise" style="--i:3"><h3>50–100 cores</h3><p class="txt">across workers, at the original design’s per-core rates</p></div>
+<div class="card rise" style="--i:4"><h3>8–20 nodes</h3><p class="txt">of ClickHouse ingest, or parallel Iceberg file writers</p></div>
+</div>
+<div class="grid3">
+<p class="pt rise" style="--i:5"><b>Plan once.</b> One worker reads the header, index and catalog and splits the run into partitions.</p>
+<p class="pt rise" style="--i:6"><b>Execute in parallel.</b> Many workers lease partitions: stripe ranges, extents or rowgroups.</p>
+<p class="pt rise" style="--i:7"><b>Commit once.</b> One ClickHouse swap or one Iceberg snapshot, and retries are idempotent.</p>
+</div>
+<p class="note">Estimates from the original planning figures; P0 measures the real per-core rate on production backups and sets the reference cluster.</p>
+
+</section>
+<section data-notes="Connectors are in-process crates behind Cargo features. Out-of-process plugins over Arrow Flight are an optional P5 item, not needed for the roadmap. CDC sources add a change envelope; sinks that support merge use ReplacingMergeTree or Iceberg deletes." id="connectors">
+<div class="head"><p class="eyebrow">The modularity seam</p><h2>One crate per connector, stable traits</h2></div>
+<div class="grid2" style="grid-template-columns:1fr 1.15fr">
+<p class="code rise" style="--i:1">trait Source {<br>&#160;&#160;discover() -&gt; Catalog<br>&#160;&#160;sample(req) -&gt; BatchStream<br>&#160;&#160;plan(selection) -&gt; ReadPlan<br>&#160;&#160;read(plan) -&gt; [PartitionStream]<br>}<br>trait Sink {<br>&#160;&#160;prepare(schema) -&gt; Stage<br>&#160;&#160;write(stage, batches)<br>&#160;&#160;commit(stage) | abort(stage)<br>}<br>trait Transform { apply(batch) }</p>
+<table class="rise" style="--i:2">
+<tr class="hd"><th style="width:58%">Connector</th><th style="width:18%">Kind</th><th>Phase</th></tr>
+<tr><td>SQL Server .bak</td><td>Source</td><td>P0–P3</td></tr>
+<tr><td>Postgres (live snapshot)</td><td>Source</td><td>P4</td></tr>
+<tr><td>MySQL (live snapshot)</td><td>Source</td><td>P4</td></tr>
+<tr><td>CDC: SQL Server, Postgres, MySQL</td><td>Source</td><td>P4</td></tr>
+<tr><td>ClickHouse (Native format)</td><td>Sink</td><td>P0–P1</td></tr>
+<tr><td>Iceberg, queried by DuckDB</td><td>Sink</td><td>P2</td></tr>
+<tr><td>Delta Lake</td><td>Sink</td><td>Later</td></tr>
+</table>
+</div>
+<p class="note">One logical type system: source type → logical type → Arrow → sink DDL. Adding a source never touches a sink. The traits freeze at the end of P0, and changing them needs an ADR.</p>
+
+</section>
+<section data-notes="Deny by default is enforced at the I/O layer, not just in the UI. Projection pushdown is mandatory for every source. This is also the biggest performance lever, because unselected LOBs are never resolved. ADR 0006." id="deny" class="accent" style="justify-content:space-between">
+<p class="eyebrow">The data safety rule</p>
+<p class="statement rise" style="--i:1">Nothing leaves unless a person approved it.</p>
+<div class="grid3">
+<p class="pt rise" style="--i:2">Unselected columns are never decoded, so they cannot leak.</p>
+<p class="pt rise" style="--i:3">New or changed columns in a backup default to excluded and get flagged.</p>
+<p class="pt rise" style="--i:4">Lower-env policies cannot keep direct PHI, and authors cannot approve their own.</p>
+</div>
+
+</section>
+<section data-notes="The steps map to the UI screens. Classification is suggestion-only: nothing is labelled without a person. Every unmask of a sample value is audited." id="workflow">
+<div class="head"><p class="eyebrow">Governance</p><h2>From backup to approved run in eight steps</h2></div>
+<div class="grid4">
+<div class="card rise" style="--i:1"><p class="tag">1</p><h3>Discover</h3><p class="txt">Read the catalog from the backup: tables, columns, keys, sizes.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">2</p><h3>Classify</h3><p class="txt">Name rules and sampled values suggest PHI, PII and secrets.</p></div>
+<div class="card rise" style="--i:3"><p class="tag">3</p><h3>Review</h3><p class="txt">A steward accepts or rejects each suggestion, with values masked.</p></div>
+<div class="card rise" style="--i:4"><p class="tag">4</p><h3>Document</h3><p class="txt">Descriptions, owners, tags and glossary terms per column.</p></div>
+<div class="card rise" style="--i:5"><p class="tag">5</p><h3>Draft policy</h3><p class="txt">Tables, columns, row rules and a de-identification rule per column.</p></div>
+<div class="card rise" style="--i:6"><p class="tag">6</p><h3>Approve</h3><p class="txt">A second person approves the policy version. Four eyes, always.</p></div>
+<div class="card rise" style="--i:7"><p class="tag">7</p><h3>Run</h3><p class="txt">Dry run with a masked preview, then the run, with live progress.</p></div>
+<div class="card rise" style="--i:8"><p class="tag">8</p><h3>Report</h3><p class="txt">Lineage and compliance evidence are recorded for every run.</p></div>
+</div>
+
+</section>
+<section data-notes="Open design point for a P1 spike: tables that reach the entity key only through a join. The default is to require the column; an opt-in entity map is the fallback. Free text is dropped by default because redacting inside it is out of scope for v1." id="deid" class="dark">
+<div class="head"><p class="eyebrow">De-identification</p><h2>Four techniques, all in the first release</h2></div>
+<table class="rise" style="--i:1">
+<tr class="hd"><th style="width:22%">Technique</th><th style="width:48%">How</th><th>What it keeps</th></tr>
+<tr><td>Deterministic tokenize</td><td>HMAC-SHA256, or FF3-1 format-preserving encryption, with a managed key</td><td>Joins and foreign keys across tables and runs</td></tr>
+<tr><td>Realistic fakes</td><td>Seeded per entity and column; names, addresses and phones pass validators</td><td>The same patient gets the same fake everywhere</td></tr>
+<tr><td>Date shift</td><td>Offset per entity, default ±180 days; DOB to year; ages over 89 bucketed</td><td>Intervals within each entity</td></tr>
+<tr><td>Null, redact, generalize</td><td>Null, partial mask, ZIP to 3 digits, numeric buckets, coarser timestamps</td><td>Schema shape and value ranges</td></tr>
+</table>
+<p class="note">Patient and member are separate entity types, each consistent across tables. Keys are generated by unbak and stored encrypted in the metadata database; the master key stays outside it.</p>
+
+</section>
+<section data-notes="The example shows both patterns: excluding rows outright, and conditional masking. Predicates are DataFusion expressions evaluated on Arrow batches." id="row-rules">
+<div class="head"><p class="eyebrow">Rows and secrets</p><h2>Row rules handle the sensitive rows</h2></div>
+<div class="grid2" style="grid-template-columns:1.05fr 1fr;align-items:start">
+<p class="code rise" style="--i:1">table: dbo.FeatureKeys<br>rows:<br>&#160;&#160;- exclude_when: key_name RLIKE<br>&#160;&#160;&#160;&#160;&#160;&#160;'(?i)secret|password|token|api_key'<br>&#160;&#160;- when: category = 'integration'<br>&#160;&#160;&#160;&#160;columns: { key_value: redact }<br>columns:<br>&#160;&#160;key_name:&#160;&#160;keep<br>&#160;&#160;key_value: tokenize</p>
+<div class="card rise" style="--i:2">
+<h3>What a row rule can do</h3>
+<ul>
+<li>Drop rows that match a predicate, such as secret-looking feature keys</li>
+<li>Keep a row but mask one column when a condition holds</li>
+<li>Run as Arrow expressions in the worker, or push down to live SQL sources</li>
+<li>Count every hit in the run’s compliance report</li>
+</ul>
+</div>
+</div>
+<p class="note">Policies are stored as immutable, versioned rows in Postgres. YAML like this is only the export and import format, used to promote a policy between environments.</p>
+
+</section>
+<section data-notes="Unmasked values are shown only to approvers who explicitly unmask, and every unmask is audited. Business rules live on the server; the UI only reflects them." id="screens">
+<div class="head"><p class="eyebrow">The UI</p><h2>Eight screens, six of them in the MVP</h2></div>
+<table class="rise" style="--i:1">
+<tr class="hd"><th style="width:28%">Screen</th><th style="width:60%">What it does</th><th>When</th></tr>
+<tr><td>Connections and snapshots</td><td>Backup locations, sinks, full and differential chains</td><td>MVP</td></tr>
+<tr><td>Catalog explorer</td><td>Schemas and tables; a fast grid of columns with types and flags</td><td>MVP</td></tr>
+<tr><td>Classification review</td><td>Suggestions with evidence, bulk accept, masked sample peek</td><td>MVP</td></tr>
+<tr><td>Policy editor</td><td>Columns, row rules, entity keys, masked preview of the output</td><td>MVP</td></tr>
+<tr><td>Approvals</td><td>Diff between policy versions; four-eyes decision</td><td>MVP</td></tr>
+<tr><td>Pipelines and runs</td><td>Dry-run plan, live progress, compliance report</td><td>MVP</td></tr>
+<tr><td>Docs and lineage</td><td>Data dictionary, lineage graph, Markdown and HTML export</td><td>P2</td></tr>
+<tr><td>Admin</td><td>Users, roles, key references, retention</td><td>P2</td></tr>
+</table>
+<p class="note">React, TypeScript and Vite. API types are generated from the server’s OpenAPI, so the UI can be built against mocks in parallel.</p>
+
+</section>
+<section data-notes="pw = person-weeks. P3 is now committed scope because production sources use PAGE compression and columnstore; its research starts in the second half of P1 against the backup factory. P1 exit also requires zero leaks in the canary scan and identical output from one worker and four." id="phases" class="dark">
+<div class="head"><p class="eyebrow">Phases</p><h2>Five phases behind a P0 go/no-go</h2></div>
+<table class="rise" style="--i:1">
+<tr class="hd"><th style="width:33%">Phase</th><th style="width:14%">Effort</th><th>Exit criterion</th></tr>
+<tr><td>P0 · Foundations and spike</td><td>9–12 pw</td><td>One table byte-exact; per-core rate measured against 10 TB / 2 h</td></tr>
+<tr><td>P1 · MVP vertical slice</td><td>30–40 pw</td><td>Backup → select → de-identify → ClickHouse, from the UI</td></tr>
+<tr><td>P2 · Scale-out and Iceberg</td><td>35–45 pw</td><td>10 TB in ≤ 2 hours; DuckDB reads unbak’s Iceberg tables</td></tr>
+<tr><td>P3 · PAGE and columnstore</td><td>35–50 pw</td><td>Every production table decodes, across SQL Server 2017–2025</td></tr>
+<tr><td>P4 · More sources</td><td>10–20 pw each</td><td>Postgres, MySQL and CDC pass the same governance suite</td></tr>
+<tr><td>P5 · Embedding (optional)</td><td>To size</td><td>Stable embedding API; ADBC or Arrow Flight façade</td></tr>
+</table>
+<p class="note">Rough calendar with 4–5 engineers: P0 6–8 weeks, P1 10–12, P2 12–14, with P3 overlapping. Every estimate is re-baselined at the P0 gate. PAGE and columnstore reverse-engineering is the critical path; agents speed up the parallel breadth, not that.</p>
+
+</section>
+<section data-notes="A blocking finding from security-reviewer stops a merge. Decoder, key, de-identification and auth PRs also need a human reviewer." id="agents">
+<div class="head"><p class="eyebrow">Subagents</p><h2>Eight agents, each owning a slice of the tree</h2></div>
+<div class="grid4">
+<div class="card rise" style="--i:1"><p class="name">architect</p><p class="txt">Core traits, types, byte budget, ADRs; reviews contract changes</p></div>
+<div class="card rise" style="--i:2"><p class="name">mssql-format</p><p class="txt">The .bak decoder, its fuzz targets and the format notes</p></div>
+<div class="card rise" style="--i:3"><p class="name">sink-engineer</p><p class="txt">ClickHouse and Iceberg writers; Delta later</p></div>
+<div class="card rise" style="--i:4"><p class="name">governance</p><p class="txt">Policy compiler, de-identification and the classifier</p></div>
+<div class="card rise" style="--i:5"><p class="name">control-plane</p><p class="txt">Axum server, worker, CLI, migrations and auth</p></div>
+<div class="card rise" style="--i:6"><p class="name">frontend</p><p class="txt">The React UI and its Playwright smoke tests</p></div>
+<div class="card rise" style="--i:7"><p class="name">test-factory</p><p class="txt">Backup factory, oracle, fixtures, leak scan and CI</p></div>
+<div class="card rise" style="--i:8"><p class="name">security-reviewer</p><p class="txt">Review only: decoders, keys, PHI handling, dependencies</p></div>
+</div>
+<p class="note">Defined in .claude/agents/ in the repo. Each lists the paths it owns, the contracts it must not change alone, and its definition of done.</p>
+
+</section>
+<section data-notes="Rule for every session: no real PHI anywhere, synthetic factory data only. The repo is open source: real production backups are measured only privately in P0, and only aggregate numbers are published." id="parallel">
+<div class="head"><p class="eyebrow">Running the work</p><h2>Workstreams run in parallel as cloud sessions</h2></div>
+<div class="grid2">
+<div class="card rise" style="--i:1"><h3>The orchestrator loop</h3>
+<ol>
+<li>Open one cloud session per workstream, each on its own branch</li>
+<li>Each session plans, builds inside its owned paths, runs the checks and opens a PR</li>
+<li>security-reviewer and architect review every PR</li>
+<li>Merge in dependency order and run the phase demo on main</li>
+<li>Check the gate’s exit criteria and re-estimate the next phase</li>
+</ol></div>
+<div class="card rise" style="--i:2"><h3>Contracts that keep streams apart</h3>
+<ul>
+<li>Traits freeze at the end of P0; a change needs an ADR and its own PR</li>
+<li>OpenAPI is the seam between server and UI, with mocks until endpoints land</li>
+<li>Arrow fixtures from the test factory let sinks and governance start before the decoder</li>
+<li>The metadata schema is owned by control-plane alone</li>
+</ul></div>
+</div>
+<p class="note">P1 runs eight workstreams at once: .bak source, policy and de-id, classifier, control plane, ClickHouse sink, UI, tests and security review.</p>
+
+</section>
+<section data-notes="PRs run a smoke set: SQL Server 2022 with no compression and XPRESS, 60 seconds of fuzzing per target, ClickHouse round-trip and Playwright smoke. The full matrix, long fuzzing, Iceberg and the 10 and 100 GB memory runs go nightly." id="testing" class="dark">
+<div class="head"><p class="eyebrow">Testing</p><h2>Four test layers, all gating CI</h2></div>
+<div class="grid2">
+<div class="card rise" style="--i:1"><p class="tag">Correctness</p><h3>Backup factory and oracle</h3><p class="txt">SQL Server 2017–2025 containers build .bak files for every compression, encryption and type case. A restore in the same container is the oracle; decoded rows must match it cell by cell.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">Robustness</p><h3>Fuzz and property tests</h3><p class="txt">cargo-fuzz on every decoder layer. Property tests prove tokens are deterministic, joins survive, intervals survive and no direct PHI remains.</p></div>
+<div class="card rise" style="--i:3"><p class="tag">Sinks</p><h3>Round-trip tests</h3><p class="txt">ClickHouse and Iceberg in containers, read back (Iceberg through DuckDB) and compared with the oracle. A write killed midway must leave no duplicates.</p></div>
+<div class="card rise" style="--i:4"><p class="tag">Leaks</p><h3>UI end to end and canary scans</h3><p class="txt">Playwright walks the whole flow. The factory plants unique fake PHI canaries; any canary in a sink, log or trace fails the build.</p></div>
+</div>
+
+</section>
+<section data-notes="The full register of ten risks, the resolved questions and the open ones is in docs/plan/08-risks-open-questions.md." id="risks">
+<div class="head"><p class="eyebrow">Risks and open questions</p><h2>What could change the plan</h2></div>
+<div class="grid2">
+<div class="card rise" style="--i:1"><h3>Top risks</h3>
+<ul>
+<li>PAGE compression and columnstore cost more than estimated. Research starts early, against exact oracle tests</li>
+<li>10 TB in two hours needs too large a cluster. Measure per-core rates in P0 and profile the hot loops</li>
+<li>Storage can’t serve 1.5 GB/s of range reads. Parallel reads across stripes; storage guidance</li>
+<li>The master key ends up next to the database. Separate secret with narrow access; Vault or KMS later</li>
+<li>Internal names or data leak into the public repo. CI checks; fresh history before going public</li>
+</ul></div>
+<div class="card rise" style="--i:2"><h3>Questions still open</h3>
+<ol>
+<li>Which hardware and cloud define the reference cluster for the 10 TB claim?</li>
+<li>When does the repo go public, and from a fresh history or a squashed main?</li>
+<li>Who are the maintainers; DCO or CLA?</li>
+<li>Is a mounted secret acceptable for the master key until Vault or KMS lands?</li>
+<li>Is there an authoritative patient ↔ member mapping?</li>
+<li>Team size, and who reviews agent PRs in each area?</li>
+</ol></div>
+</div>
+
+</section>
+<section data-notes="Everything after P0 depends on what P0 proves. The plan, ADRs, agent definitions and this deck are in the unbak repository under docs/." id="ask" class="dark">
+<div class="head"><p class="eyebrow">The ask</p><h2>Fund P0: a go/no-go on decoding and speed</h2></div>
+<div class="grid3">
+<div class="card rise" style="--i:1"><p class="tag">Prove</p><h3>One table, byte-exact</h3><p class="txt">Decode a table from factory-made XPRESS backups and match a SQL Server restore exactly.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">Fix the seams</p><h3>Traits, CI, community</h3><p class="txt">Freeze the partition-aware traits, stand up public CI with fuzzing, and add the open-source scaffolding.</p></div>
+<div class="card rise" style="--i:3"><p class="tag">Measure</p><h3>Real backups, privately</h3><p class="txt">Per-core throughput, compression ratio, and the PAGE and columnstore share, against 10 TB in two hours.</p></div>
+</div>
+<p class="lede rise" style="--i:4">About 9–12 person-weeks. If the spike fails, we stop at a known cost and keep the platform with restore-based ingest for .bak.</p>
+
+</section>
+</div>
+<div id="notes"></div><div id="count"></div>
+<script>
+const S=[...document.querySelectorAll('#stage>section')],N=document.getElementById('notes'),
+C=document.getElementById('count'),st=document.getElementById('stage');let i=0;
+function fit(){const k=Math.min(innerWidth/1920,innerHeight/1080);
+ st.style.transform=`translate(-50%,-50%) scale(${k})`;}
+function show(n){i=Math.max(0,Math.min(S.length-1,n));S.forEach((s,j)=>s.classList.toggle('on',j===i));
+ N.textContent=S[i].dataset.notes||'(no notes)';C.textContent=(i+1)+' / '+S.length;
+ history.replaceState(null,'','#'+(i+1));}
+addEventListener('keydown',e=>{if(['ArrowRight','PageDown',' '].includes(e.key))show(i+1);
+ else if(['ArrowLeft','PageUp'].includes(e.key))show(i-1);else if(e.key==='Home')show(0);
+ else if(e.key==='End')show(S.length-1);else if(e.key==='n'||e.key==='N')N.classList.toggle('on');
+ else if(e.key==='p'||e.key==='P')print();});
+addEventListener('click',e=>{if(!N.contains(e.target))show(e.clientX>innerWidth/2?i+1:i-1)});
+addEventListener('resize',fit);fit();show((parseInt(location.hash.slice(1))||1)-1);
+</script>
+</body></html>

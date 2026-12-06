@@ -1,0 +1,22 @@
+<section id="parallel">
+<div class="head"><p class="eyebrow">Running the work</p><h2>Workstreams run in parallel as cloud sessions</h2></div>
+<div class="grid2">
+<div class="card rise" style="--i:1"><h3>The orchestrator loop</h3>
+<ol>
+<li>Open one cloud session per workstream, each on its own branch</li>
+<li>Each session plans, builds inside its owned paths, runs the checks and opens a PR</li>
+<li>security-reviewer and architect review every PR</li>
+<li>Merge in dependency order and run the phase demo on main</li>
+<li>Check the gate’s exit criteria and re-estimate the next phase</li>
+</ol></div>
+<div class="card rise" style="--i:2"><h3>Contracts that keep streams apart</h3>
+<ul>
+<li>Traits freeze at the end of P0; a change needs an ADR and its own PR</li>
+<li>OpenAPI is the seam between server and UI, with mocks until endpoints land</li>
+<li>Arrow fixtures from the test factory let sinks and governance start before the decoder</li>
+<li>The metadata schema is owned by control-plane alone</li>
+</ul></div>
+</div>
+<p class="note">P1 runs eight workstreams at once: .bak source, policy and de-id, classifier, control plane, ClickHouse sink, UI, tests and security review.</p>
+<aside>Rule for every session: no real PHI anywhere, synthetic factory data only. The repo is open source: real production backups are measured only privately in P0, and only aggregate numbers are published.</aside>
+</section>
