@@ -1,0 +1,123 @@
+//! Typed control-plane errors mapped to structured HTTP JSON responses.
+//!
+//! Error messages identify *what* failed and *where* (resource IDs, roles, state transitions) and
+//! must never embed passwords, bearer tokens, raw row values, or secret plaintext.
+
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Structured JSON error envelope returned by all HTTP endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorEnvelope {
+    /// Error payload object.
+    pub error: ErrorBody,
+}
+
+/// Machine-readable error code and safe human-readable explanation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ErrorBody {
+    /// Stable snake_case error code.
+    pub code: String,
+    /// Value-free explanation suitable for API clients and UI banners.
+    pub message: String,
+}
+
+/// Control-plane error type shared across auth, store, audit, and HTTP handlers.
+#[derive(Debug, Error)]
+pub enum ServerError {
+    /// Missing, malformed, expired, or invalid authentication credentials.
+    #[error("authentication failed: {0}")]
+    Unauthorized(String),
+
+    /// Authenticated caller lacks the required role for this endpoint.
+    #[error("access denied: {0}")]
+    Forbidden(String),
+
+    /// Four-eyes approval rule violated (`author_id == approver_id`).
+    #[error("four-eyes approval required: policy author cannot approve their own policy version")]
+    FourEyesViolation,
+
+    /// Requested entity was not found.
+    #[error("{resource} `{id}` not found")]
+    NotFound {
+        /// Resource kind (for example `"policy"`, `"run"`, `"snapshot"`).
+        resource: &'static str,
+        /// Resource identifier.
+        id: String,
+    },
+
+    /// Unique constraint or state transition conflict.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
+    /// Client-supplied payload or governance policy failed validation.
+    #[error("validation error: {0}")]
+    Validation(String),
+
+    /// Audit log hash chain integrity failure.
+    #[error("audit chain integrity error at sequence {seq}: {detail}")]
+    AuditIntegrity {
+        /// Sequence number where chain verification failed.
+        seq: u64,
+        /// Safe description of the mismatch.
+        detail: String,
+    },
+
+    /// Password hashing or token generation failure.
+    #[error("cryptographic operation failed: {0}")]
+    Crypto(String),
+
+    /// Unexpected internal error.
+    #[error("internal server error: {0}")]
+    Internal(String),
+}
+
+impl ServerError {
+    /// HTTP status code corresponding to this error variant.
+    pub fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            Self::Forbidden(_) | Self::FourEyesViolation => StatusCode::FORBIDDEN,
+            Self::NotFound { .. } => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::AuditIntegrity { .. } | Self::Crypto(_) | Self::Internal(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        }
+    }
+
+    /// Stable machine-readable error code string.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Unauthorized(_) => "unauthorized",
+            Self::Forbidden(_) => "forbidden",
+            Self::FourEyesViolation => "four_eyes_violation",
+            Self::NotFound { .. } => "not_found",
+            Self::Conflict(_) => "conflict",
+            Self::Validation(_) => "validation_error",
+            Self::AuditIntegrity { .. } => "audit_integrity_error",
+            Self::Crypto(_) => "crypto_error",
+            Self::Internal(_) => "internal_error",
+        }
+    }
+}
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        let status = self.status_code();
+        let body = ErrorEnvelope {
+            error: ErrorBody {
+                code: self.code().to_owned(),
+                message: self.to_string(),
+            },
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+/// Convenience result alias for `unbak-server`.
+pub type Result<T> = std::result::Result<T, ServerError>;

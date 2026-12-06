@@ -1,0 +1,37 @@
+//! unbak control-plane REST API, RBAC, four-eyes approval governance, hash-chained audit log,
+//! partition lease queue, and OpenAPI 3.1 publisher.
+//!
+//! Design references:
+//! - `docs/plan/02-architecture.md` (§2.4–2.8)
+//! - `docs/plan/03-governance-deid.md` (§3.1–3.6)
+//! - `docs/adr/0003-control-plane-axum-postgres.md`
+//! - `docs/adr/0008-keys-in-metadata-db.md`
+//! - `docs/adr/0010-distributed-runs.md`
+
+#![forbid(unsafe_code)]
+
+pub mod api;
+pub mod audit;
+pub mod auth;
+pub mod error;
+pub mod models;
+pub mod openapi;
+pub mod sql;
+pub mod store;
+pub mod store_memory;
+
+pub use api::{AppState, build_router};
+pub use audit::{AuditEvent, GENESIS_PREV_HASH, build_entry, compute_entry_hash, verify_chain};
+pub use auth::{
+    AuthUser, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash, enforce_four_eyes,
+    generate_bearer_token, hash_bearer_token, hash_password, hash_password_async, secret_string,
+    verify_password, verify_password_async,
+};
+pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
+pub use openapi::{build_openapi_spec, openapi_json_pretty};
+pub use store::{
+    MetadataStore, NewClassificationSuggestion, NewUser, hash_policy_definition,
+    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
+    validate_policy_definition, validate_sql_ident,
+};
+pub use store_memory::InMemoryStore;

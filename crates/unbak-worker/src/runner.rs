@@ -1,0 +1,425 @@
+//! Partition-aware worker execution engine (`WorkerRunner`) and multi-worker pool coordinator.
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use arrow_array::RecordBatch;
+use futures::{Stream, StreamExt};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use unbak_core::{
+    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, SendableBatchStream, Sink, Source,
+    StageHandle, Transform,
+};
+use unbak_server::models::{PartitionWriteManifest, ReportedLineageEdge};
+
+use crate::client::PartitionLeaseClient;
+use crate::error::{Result, WorkerError};
+use crate::lineage::{PartitionExecutionReport, PartitionStats};
+
+/// Default bounded channel capacity between `Source -> Transform` and `Sink::write`.
+pub const DEFAULT_CHANNEL_CAPACITY: usize = 8;
+
+/// Default worker memory budget (64 MiB).
+pub const DEFAULT_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// Configuration for a [`WorkerRunner`].
+#[derive(Debug, Clone)]
+pub struct WorkerConfig {
+    /// Unique worker identifier reported on control-plane leases.
+    pub worker_id: String,
+    /// Per-worker [`ByteBudget`] limit in bytes.
+    pub byte_budget_bytes: usize,
+    /// Bounded in-flight Arrow batch queue depth between transform and sink stages.
+    pub channel_capacity: usize,
+    /// Partition lease TTL in seconds when polling `unbak-server`.
+    pub lease_ttl_secs: i64,
+    /// Delay between polls when no leaseable partition is available.
+    pub poll_interval: Duration,
+}
+
+impl WorkerConfig {
+    /// Construct a [`WorkerConfig`] with sensible defaults for `worker_id`.
+    pub fn new(worker_id: impl Into<String>) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            byte_budget_bytes: DEFAULT_BYTE_BUDGET,
+            channel_capacity: DEFAULT_CHANNEL_CAPACITY,
+            lease_ttl_secs: 60,
+            poll_interval: Duration::from_millis(250),
+        }
+    }
+}
+
+struct BudgetedBatch {
+    batch: RecordBatch,
+    _permit: BudgetPermit,
+}
+
+struct BudgetedBatchStream {
+    rx: mpsc::Receiver<unbak_core::Result<BudgetedBatch>>,
+}
+
+impl Stream for BudgetedBatchStream {
+    type Item = unbak_core::Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(item))) => {
+                // Permit drops immediately as the batch is handed to Sink::write, freeing
+                // queue-reservation capacity as backpressure drains.
+                let BudgetedBatch { batch, _permit } = item;
+                Poll::Ready(Some(Ok(batch)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+/// Partition execution engine implementing `Source -> Transform* -> Sink` with bounded
+/// [`ByteBudget`] accounting, bounded backpressure channels, and [`tokio_util::sync::CancellationToken`]
+/// observation.
+#[derive(Debug, Clone)]
+pub struct WorkerRunner {
+    config: WorkerConfig,
+}
+
+impl WorkerRunner {
+    /// Create a new [`WorkerRunner`] from `config`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InvalidConfig`] if `worker_id` is empty, `byte_budget_bytes == 0`,
+    /// or `channel_capacity == 0`.
+    pub fn new(config: WorkerConfig) -> Result<Self> {
+        if config.worker_id.trim().is_empty() {
+            return Err(WorkerError::InvalidConfig(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        if config.byte_budget_bytes == 0 {
+            return Err(WorkerError::InvalidConfig(
+                "byte_budget_bytes must be positive".to_owned(),
+            ));
+        }
+        if config.channel_capacity == 0 {
+            return Err(WorkerError::InvalidConfig(
+                "channel_capacity must be positive".to_owned(),
+            ));
+        }
+        Ok(Self { config })
+    }
+
+    /// Borrow the active [`WorkerConfig`].
+    pub fn config(&self) -> &WorkerConfig {
+        &self.config
+    }
+
+    /// Execute a single leased [`Partition`] from `source` through `transforms` into `sink`.
+    ///
+    /// Honors `ctx.cancel()`, reserves batch memory from `ctx.budget()`, and returns the sink's
+    /// [`unbak_core::PartitionWrite`] along with value-free [`PartitionStats`] and column lineage.
+    pub async fn execute_partition(
+        &self,
+        ctx: &Ctx,
+        source: &dyn Source,
+        transforms: &[Arc<dyn Transform>],
+        sink: &dyn Sink,
+        stage: &StageHandle,
+        partition: &Partition,
+    ) -> Result<PartitionExecutionReport> {
+        if ctx.is_cancelled() {
+            return Err(WorkerError::Core(Error::Cancelled));
+        }
+
+        let mut source_stream = source.read(ctx, partition).await?;
+        let (tx, rx) =
+            mpsc::channel::<unbak_core::Result<BudgetedBatch>>(self.config.channel_capacity);
+
+        let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+        let sink_fut = sink.write(ctx, stage, partition, sink_stream);
+
+        let budget = Arc::clone(ctx.budget());
+        let cancel = ctx.cancel().clone();
+
+        let producer_fut = async move {
+            let mut stats = PartitionStats::default();
+            while let Some(item) = source_stream.next().await {
+                if cancel.is_cancelled() {
+                    let _ = tx.send(Err(Error::Cancelled)).await;
+                    return Err(WorkerError::Core(Error::Cancelled));
+                }
+
+                let mut batch = match item {
+                    Ok(b) => b,
+                    Err(err) => {
+                        let _ = tx
+                            .send(Err(Error::transient("worker_read", err.to_string())))
+                            .await;
+                        return Err(WorkerError::Core(err));
+                    }
+                };
+
+                stats.batches_processed = stats.batches_processed.saturating_add(1);
+                stats.rows_in = stats
+                    .rows_in
+                    .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
+
+                for transform in transforms {
+                    if cancel.is_cancelled() {
+                        let _ = tx.send(Err(Error::Cancelled)).await;
+                        return Err(WorkerError::Core(Error::Cancelled));
+                    }
+                    batch = match transform.apply(batch) {
+                        Ok(transformed) => transformed,
+                        Err(err) => {
+                            let _ = tx
+                                .send(Err(Error::data("worker_transform", err.to_string())))
+                                .await;
+                            return Err(WorkerError::Core(err));
+                        }
+                    };
+                }
+
+                let batch_bytes = batch.get_array_memory_size().max(1);
+                stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
+                let permit = match budget.acquire_cancellable(batch_bytes, &cancel).await {
+                    Ok(p) => p,
+                    Err(err) => {
+                        let _ = tx.send(Err(Error::Cancelled)).await;
+                        return Err(WorkerError::Core(err));
+                    }
+                };
+
+                stats.rows_out = stats
+                    .rows_out
+                    .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
+
+                if tx
+                    .send(Ok(BudgetedBatch {
+                        batch,
+                        _permit: permit,
+                    }))
+                    .await
+                    .is_err()
+                {
+                    return Err(WorkerError::Core(Error::transient(
+                        "worker_pipeline",
+                        "sink channel closed early",
+                    )));
+                }
+            }
+            drop(tx);
+            Ok(stats)
+        };
+
+        let (producer_res, sink_res) = tokio::join!(producer_fut, sink_fut);
+        let mut stats = producer_res?;
+        let write = sink_res?;
+        stats.bytes_written = write.bytes_written;
+
+        let rule_chain = if transforms.is_empty() {
+            "keep".to_owned()
+        } else {
+            transforms
+                .iter()
+                .map(|t| t.name())
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        };
+
+        let src_table = partition.selection.table.to_string();
+        let dst_table = stage.target_table.to_string();
+        let lineage = partition
+            .selection
+            .projection
+            .columns()
+            .iter()
+            .map(|col| ReportedLineageEdge {
+                source_table: src_table.clone(),
+                source_column: col.clone(),
+                rule: rule_chain.clone(),
+                dest_table: dst_table.clone(),
+                dest_column: col.clone(),
+            })
+            .collect();
+
+        Ok(PartitionExecutionReport {
+            write,
+            stats,
+            lineage,
+        })
+    }
+
+    /// Execute a full list of planned [`Partition`]s across `worker_count` concurrent worker tasks,
+    /// then commit once on `sink` with writes deterministically ordered by [`unbak_core::PartitionId`].
+    ///
+    /// Guarantees that 1 worker and N concurrent workers pass the exact same ordered
+    /// `Vec<PartitionWrite>` to `sink.commit` (ADR 0010).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_coordinated_pool(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        transforms: Arc<Vec<Arc<dyn Transform>>>,
+        sink: Arc<dyn Sink>,
+        stage: StageHandle,
+        partitions: Vec<Partition>,
+    ) -> Result<(CommitInfo, Vec<PartitionExecutionReport>)> {
+        if worker_count == 0 {
+            return Err(WorkerError::InvalidConfig(
+                "worker_count must be >= 1".to_owned(),
+            ));
+        }
+
+        let queue = Arc::new(Mutex::new(VecDeque::from(partitions)));
+        let mut join_set: JoinSet<Result<Vec<PartitionExecutionReport>>> = JoinSet::new();
+
+        for idx in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            let source = Arc::clone(&source);
+            let transforms = Arc::clone(&transforms);
+            let sink = Arc::clone(&sink);
+            let stage_clone = stage.clone();
+            let worker_budget =
+                Arc::new(ByteBudget::new(per_worker_budget_bytes).map_err(WorkerError::Core)?);
+            let worker_ctx = Ctx::new(
+                ctx.run_id().clone(),
+                worker_budget,
+                ctx.cancel().child_token(),
+            );
+            let mut cfg = WorkerConfig::new(format!("worker-{idx}"));
+            cfg.byte_budget_bytes = per_worker_budget_bytes;
+            let runner = WorkerRunner::new(cfg)?;
+
+            join_set.spawn(async move {
+                let mut reports = Vec::new();
+                loop {
+                    if worker_ctx.is_cancelled() {
+                        return Err(WorkerError::Core(Error::Cancelled));
+                    }
+                    let next_part = {
+                        let mut guard = queue.lock().map_err(|_| {
+                            WorkerError::TaskJoin("partition queue lock poisoned".to_owned())
+                        })?;
+                        guard.pop_front()
+                    };
+                    let Some(partition) = next_part else {
+                        break;
+                    };
+                    let report = runner
+                        .execute_partition(
+                            &worker_ctx,
+                            source.as_ref(),
+                            transforms.as_slice(),
+                            sink.as_ref(),
+                            &stage_clone,
+                            &partition,
+                        )
+                        .await?;
+                    reports.push(report);
+                }
+                Ok(reports)
+            });
+        }
+
+        let mut all_reports = Vec::new();
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok(Ok(mut worker_reports)) => all_reports.append(&mut worker_reports),
+                Ok(Err(err)) => {
+                    ctx.cancel().cancel();
+                    let _ = sink.abort(ctx, stage).await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    ctx.cancel().cancel();
+                    let _ = sink.abort(ctx, stage).await;
+                    return Err(WorkerError::TaskJoin(join_err.to_string()));
+                }
+            }
+        }
+
+        // Canonical deterministic order by PartitionId so commit is independent of worker scheduling.
+        all_reports.sort_by_key(|r| r.write.partition_id);
+        let writes = all_reports.iter().map(|r| r.write.clone()).collect();
+        let commit_info = sink.commit(ctx, stage, writes).await?;
+        Ok((commit_info, all_reports))
+    }
+
+    /// Poll a control-plane [`PartitionLeaseClient`] in a loop, executing leased partitions via
+    /// `executor` until `cancel` is triggered (or `max_idle_polls` is reached when set).
+    pub async fn run_lease_loop<C, F, Fut>(
+        &self,
+        client: &C,
+        run_id: Option<uuid::Uuid>,
+        cancel: &tokio_util::sync::CancellationToken,
+        max_idle_polls: Option<usize>,
+        mut executor: F,
+    ) -> Result<usize>
+    where
+        C: PartitionLeaseClient,
+        F: FnMut(unbak_server::models::RunPartition) -> Fut,
+        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
+    {
+        let mut completed = 0usize;
+        let mut idle_polls = 0usize;
+
+        while !cancel.is_cancelled() {
+            let leased = client
+                .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+                .await?;
+            let Some(part) = leased else {
+                idle_polls = idle_polls.saturating_add(1);
+                if let Some(limit) = max_idle_polls
+                    && idle_polls >= limit
+                {
+                    break;
+                }
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(self.config.poll_interval) => {}
+                }
+                continue;
+            };
+
+            idle_polls = 0;
+            let row_id = part.id;
+            let _ = client
+                .heartbeat(
+                    row_id,
+                    &self.config.worker_id,
+                    self.config.lease_ttl_secs,
+                    None,
+                )
+                .await;
+
+            match executor(part).await {
+                Ok((manifest, lineage)) => {
+                    client
+                        .complete(row_id, &self.config.worker_id, manifest, lineage)
+                        .await?;
+                    completed = completed.saturating_add(1);
+                }
+                Err(err) => {
+                    let _ = client
+                        .fail(
+                            row_id,
+                            &self.config.worker_id,
+                            err.kind_label(),
+                            &err.to_string(),
+                            err.is_retryable(),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        Ok(completed)
+    }
+}
