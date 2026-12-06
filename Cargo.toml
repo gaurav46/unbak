@@ -2,16 +2,36 @@
 resolver = "3"
 # Every crate under crates/ is a member, so parallel workstreams add crates without editing this list.
 members = ["crates/*"]
+# fuzz/ is its own cargo-fuzz workspace (nightly only).
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.100"
+# Keep in step with rust-toolchain.toml.
+rust-version = "1.100.1"
 license = "Apache-2.0"
 repository = "https://github.com/gaurav46/unbak"
 publish = false
 
+# Shared dependency versions. Crates opt in with `name.workspace = true` and add features locally.
+# Default features are off where practical; enable only what a crate needs.
 [workspace.dependencies]
+unbak-types = { path = "crates/unbak-types" }
+
+# Arrow is the interchange format (ADR 0002). One version for the whole workspace.
+arrow = { version = "60.2.0", default-features = false }
+async-trait = "0.1.92"
+futures = { version = "0.3.34", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.3", default-features = false }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false }
+tokio-util = { version = "0.7.20", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+
+# Test-only
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

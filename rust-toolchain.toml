@@ -1,6 +1,6 @@
-# Pin to a specific stable release (for example "1.97.0") when the first crate lands,
-# and declare the same MSRV as `rust-version` in the workspace Cargo.toml.
+# Pinned stable release. Keep `rust-version` in the root Cargo.toml and the toolchain in
+# .github/workflows/*.yml in step with this file.
 [toolchain]
-channel = "stable"
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
