@@ -1,0 +1,93 @@
+# Contributing to unbak
+
+Thanks for helping. unbak is Apache-2.0 open source. This page covers how to propose a change.
+Read [docs/CODING_GUIDELINES.md](docs/CODING_GUIDELINES.md) for how to write it.
+
+## Ground rules (read these first)
+
+1. **No real data, ever.** Do not put real backups, real schemas, real patient or member data, or
+   real credentials in code, tests, fixtures, issues, PRs, logs or screenshots. Use the synthetic
+   backup factory (`unbak-testkit`) or hand-made minimal inputs.
+2. **Nothing internal.** Do not add company, customer or internal system names, hostnames or URLs.
+   Host-specific integrations belong in their own repositories and use the public embedding API.
+3. **Security problems go to [SECURITY.md](SECURITY.md)**, not to public issues.
+4. **Clean room.** Never copy or translate code from GPL projects (for example OrcaMDF or Internals
+   Viewer) or from closed-source tools. Permissive specifications may be followed, with attribution
+   in `docs/formats/`.
+5. Be kind. We follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Before you start
+
+- For anything beyond a small fix, **open an issue first** so we can agree on the approach.
+- Changes to the core trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`),
+  the metadata schema, the policy model or the security model need an **ADR** in `docs/adr/`
+  (copy the shape of an existing one) and go in their own PR.
+- New connectors: follow the connector guide (coming in `docs/connectors.md`). A connector is one crate
+  that implements the traits, plus oracle tests. It must not change any other crate.
+
+## Development setup
+
+You need:
+
+- Rust (stable; `rust-toolchain.toml` pins the components), with `cargo-deny` (`cargo install cargo-deny`)
+- Node.js 22 or newer, for `ui/`
+- Docker, for the test containers (SQL Server, ClickHouse, Postgres, MinIO)
+- Python 3.10 or newer, only to rebuild the deck in `docs/deck/`
+
+The workspace is being bootstrapped (phase P0 in [docs/plan/04-phases.md](docs/plan/04-phases.md)).
+Once it lands:
+
+```bash
+make dev        # start Postgres, ClickHouse and MinIO with docker compose
+make check      # fmt + clippy + tests + cargo-deny + UI lint/tests
+```
+
+## Making a change
+
+1. Fork the repository and create a branch from `main` (`feat/…`, `fix/…`, `docs/…`).
+2. Keep each PR focused on one change. Small PRs get reviewed faster.
+3. Write tests. Bug fixes need a regression test, and decoder fixes need a fuzz corpus entry or an oracle case.
+4. Run the checks locally before pushing:
+
+   ```bash
+   cargo fmt --all --check
+   cargo clippy --workspace --all-targets --all-features -- -D warnings
+   cargo test --workspace --all-features
+   cargo deny check
+   (cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
+   python3 docs/deck/build.py                                   # if docs/deck/source/ changed
+   ```
+
+5. **Sign off every commit** (Developer Certificate of Origin, below): `git commit -s`.
+6. Use [Conventional Commits](https://www.conventionalcommits.org/) for the PR title, for example
+   `feat(sink-iceberg): coordinator snapshot commit`. PRs are squash-merged, and the title becomes the commit.
+7. Fill in the PR template, including the data-safety checklist.
+
+## Review
+
+- Every PR needs one maintainer approval and green CI.
+- PRs that touch **security-critical paths** need a second maintainer approval, and CODEOWNERS
+  enforces it. The paths are decoders (`crates/source-*`), keys (`crates/unbak-keys`), de-identification
+  and policy (`crates/unbak-deid`, `crates/unbak-policy`), auth (`crates/unbak-server/src/auth`) and
+  CI/release workflows.
+- Reviewers check for correctness, tests, deny-by-default, no sensitive values in logs or errors,
+  and the coding guidelines.
+
+## AI-assisted contributions
+
+AI coding tools are welcome; this project's own plan uses agents. The same rules apply as for any
+contribution: you are responsible for every line, you must understand and be able to explain it, and
+it gets the same review. Say in the PR description if a substantial part was generated. Never paste
+real data, secrets or private code into an AI tool while working on unbak.
+
+## Developer Certificate of Origin
+
+By signing off a commit (`Signed-off-by: Your Name <you@example.com>`, which `git commit -s` adds)
+you certify the [Developer Certificate of Origin 1.1](https://developercertificate.org/): you wrote
+the change or have the right to submit it under the project's licence. A CI check verifies the
+sign-off. If you forget it, `git rebase --signoff main` fixes the branch.
+
+## Licence
+
+By contributing you agree that your contributions are licensed under the
+[Apache License 2.0](LICENSE), the licence of this project.

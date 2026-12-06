@@ -1,0 +1,29 @@
+name: Dependency review
+
+# Blocks PRs that add vulnerable or copyleft-licensed dependencies (Cargo and npm).
+# Needs the dependency graph (free on public repositories); switch on with ENABLE_CODE_SCANNING=true.
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    if: vars.ENABLE_CODE_SCANNING == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: moderate
+          comment-summary-in-pr: on-failure
+          allow-licenses: >-
+            Apache-2.0, Apache-2.0 WITH LLVM-exception, MIT, MIT-0, BSD-2-Clause, BSD-3-Clause,
+            0BSD, ISC, Zlib, Unicode-3.0, CC0-1.0, BSL-1.0, CDLA-Permissive-2.0, MPL-2.0,
+            BlueOak-1.0.0, Python-2.0, CC-BY-4.0

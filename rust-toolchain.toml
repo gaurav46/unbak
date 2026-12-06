@@ -1,0 +1,6 @@
+# Pin to a specific stable release (for example "1.97.0") when the first crate lands,
+# and declare the same MSRV as `rust-version` in the workspace Cargo.toml.
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

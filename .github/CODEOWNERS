@@ -1,0 +1,15 @@
+# Default owner for everything. Add maintainers or teams here as the project grows.
+*                                   @gaurav46
+
+# Security-critical paths: require a code-owner review (enable "Require review from Code Owners"
+# in the branch ruleset), and add a second maintainer here once there is one.
+/crates/source-*/                   @gaurav46
+/crates/unbak-keys/                 @gaurav46
+/crates/unbak-deid/                 @gaurav46
+/crates/unbak-policy/               @gaurav46
+/crates/unbak-server/src/auth/      @gaurav46
+/fuzz/                              @gaurav46
+/.github/                           @gaurav46
+/deny.toml                          @gaurav46
+/SECURITY.md                        @gaurav46
+/docs/adr/                          @gaurav46

@@ -3,6 +3,7 @@
 unbak (open source, Apache-2.0): backups and databases → governed, documented, optionally de-identified
 datasets in ClickHouse and Iceberg.
 The plan is in `docs/plan/` (start at `docs/plan/README.md`). Decisions are in `docs/adr/`.
+How to contribute: `CONTRIBUTING.md`. How to write code: `docs/CODING_GUIDELINES.md` (follow it). CI: `docs/ci.md`.
 
 ## Layout (target)
 
@@ -29,6 +30,8 @@ The plan is in `docs/plan/` (start at `docs/plan/README.md`). Decisions are in `
 - Stay inside your workstream's owned paths (see `.claude/agents/`).
 
 ## Checks before every PR
+
+PR titles use Conventional Commits (CI checks this).
 
 ```
 cargo fmt --all --check
