@@ -1,0 +1,607 @@
+//! Unit and property tests for `unbak-policy` compilation, deny-by-default, lower-env guards,
+//! JSON/YAML round-tripping, and row-predicate parsing & Arrow evaluation.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::{BooleanArray, Int32Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use proptest::prelude::*;
+use unbak_core::{ColumnMeta, TableId, TableMeta};
+use unbak_policy::{
+    ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
+    FakeKind, GeneralizeMode, PolicyCompiler, PolicyError, PolicySpec, PolicyState, RowPredicate,
+    RowRule, TablePolicy,
+};
+use unbak_types::{LogicalType, NativeType};
+
+fn col(ordinal: u32, name: &str, logical_type: LogicalType, nullable: bool) -> ColumnMeta {
+    ColumnMeta {
+        name: name.to_owned(),
+        ordinal,
+        native_type: NativeType::new(logical_type.to_string()),
+        logical_type,
+        nullable,
+        is_primary_key: ordinal == 0,
+    }
+}
+
+fn patients_table_meta() -> TableMeta {
+    TableMeta {
+        id: TableId::new("dbo", "patients"),
+        columns: vec![
+            col(0, "patient_id", LogicalType::Int32, false),
+            col(1, "member_id", LogicalType::Int32, false),
+            col(2, "first_name", LogicalType::Utf8, false),
+            col(3, "ssn", LogicalType::Utf8, true),
+            col(4, "dob", LogicalType::Date32, false),
+            col(5, "zip_code", LogicalType::Utf8, true),
+            col(6, "notes", LogicalType::Utf8, true),
+            col(7, "api_secret", LogicalType::Utf8, true),
+            col(8, "category", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(1000),
+        estimated_bytes: None,
+    }
+}
+
+fn default_classifications() -> BTreeMap<String, ClassificationLabel> {
+    BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Pii),
+        ("member_id".to_owned(), ClassificationLabel::Pii),
+        ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+        ("ssn".to_owned(), ClassificationLabel::PhiDirect),
+        ("dob".to_owned(), ClassificationLabel::PhiQuasi),
+        ("zip_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ("notes".to_owned(), ClassificationLabel::Confidential),
+        ("api_secret".to_owned(), ClassificationLabel::Secret),
+        ("category".to_owned(), ClassificationLabel::Public),
+    ])
+}
+
+proptest! {
+    #[test]
+    fn lower_env_rejects_keep_on_every_phi_direct_or_secret_column(
+        col_name in "[a-z][a-z0-9_]{1,20}",
+        is_secret in any::<bool>(),
+    ) {
+        let table = TableMeta {
+            id: TableId::new("dbo", "records"),
+            columns: vec![
+                col(0, "id", LogicalType::Int32, false),
+                col(1, &col_name, LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let label = if is_secret {
+            ClassificationLabel::Secret
+        } else {
+            ClassificationLabel::PhiDirect
+        };
+        let classifications = BTreeMap::from([
+            ("id".to_owned(), ClassificationLabel::Public),
+            (col_name.clone(), label),
+        ]);
+        let policy = PolicySpec {
+            id: "pol-lower".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table.id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new(col_name.clone(), ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let res = PolicyCompiler::compile(&policy, &table, &classifications);
+        let is_forbidden = matches!(
+            res,
+            Err(PolicyError::LowerEnvKeepForbidden { column, label: got, .. })
+                if column == col_name && got == label
+        );
+        prop_assert!(is_forbidden);
+    }
+}
+
+#[test]
+fn deny_by_default_excludes_unlisted_tables_and_columns_and_tracks_hidden_helpers() {
+    let table = patients_table_meta();
+    let classifications = default_classifications();
+
+    // Notice `patient_id` and `category` are NOT in `columns`, yet `dob` needs `patient_id`
+    // (entity key) and `ExcludeWhen` needs `category`! Both must be projected as hidden helpers
+    // and omitted from `output_columns`.
+    let policy = PolicySpec {
+        id: "pol-1".to_owned(),
+        version: 2,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![
+                ColumnPolicy::new(
+                    "dob",
+                    ColumnRule::DateShift {
+                        key_ref: "shift-key".to_owned(),
+                        max_days: 180,
+                        entity_type: None,
+                        generalize_over_89: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "zip_code",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Zip3SafeHarbor,
+                    },
+                ),
+                ColumnPolicy::new("notes", ColumnRule::Drop),
+            ],
+            row_rules: vec![RowRule::ExcludeWhen(
+                RowPredicate::parse("category = 'internal'").expect("pred"),
+            )],
+            entity_binding: Some(EntityBinding {
+                table: table.id.clone(),
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let plan = PolicyCompiler::compile(&policy, &table, &classifications).expect("compile");
+
+    let out_names: Vec<&str> = plan
+        .output_columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(out_names, vec!["dob", "zip_code"]);
+    assert!(!out_names.contains(&"notes"));
+    assert!(!out_names.contains(&"ssn"));
+    assert!(!out_names.contains(&"patient_id"));
+    assert!(!out_names.contains(&"category"));
+
+    // Selection MUST include hidden helper columns, and NOT `ssn` or `notes` or `api_secret`.
+    let proj = plan.selection.projection.columns();
+    assert_eq!(proj, &["dob", "zip_code", "category", "patient_id"]);
+    assert_eq!(plan.hidden_columns, vec!["category", "patient_id"]);
+    assert!(plan.required_key_refs.contains("shift-key"));
+    assert_eq!(plan.output_schema().expect("schema").fields().len(), 2);
+
+    // Unlisted table is denied.
+    let mut other_table = table;
+    other_table.id = TableId::new("dbo", "unlisted");
+    assert!(matches!(
+        PolicyCompiler::compile(&policy, &other_table, &classifications),
+        Err(PolicyError::TableNotInPolicy { .. })
+    ));
+}
+
+#[test]
+fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lower_env() {
+    let table = patients_table_meta();
+    let mut classifications = default_classifications();
+
+    let mut policy = PolicySpec {
+        id: "pol-check".to_owned(),
+        version: 1,
+        state: PolicyState::Draft,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new(
+                "ssn",
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                },
+            )],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    // Draft rejected by compile, allowed by compile_preview.
+    assert!(matches!(
+        PolicyCompiler::compile(&policy, &table, &classifications),
+        Err(PolicyError::PolicyNotApproved {
+            state: PolicyState::Draft,
+            ..
+        })
+    ));
+    assert!(PolicyCompiler::compile_preview(&policy, &table, &classifications).is_ok());
+
+    // Missing classification rejected.
+    policy.state = PolicyState::Approved;
+    classifications.remove("ssn");
+    assert!(matches!(
+        PolicyCompiler::compile(&policy, &table, &classifications),
+        Err(PolicyError::UnclassifiedColumn { column, .. }) if column == "ssn"
+    ));
+
+    // ConditionalColumn attempting `Keep` on `phi.direct` in lower-env MUST be rejected!
+    classifications.insert("ssn".to_owned(), ClassificationLabel::PhiDirect);
+    policy.tables[0].row_rules.push(RowRule::ConditionalColumn {
+        when: RowPredicate::parse("category = 'bypass'").expect("pred"),
+        column: "ssn".to_owned(),
+        rule: ColumnRule::Keep,
+    });
+    assert!(matches!(
+        PolicyCompiler::compile(&policy, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden { column, .. }) if column == "ssn"
+    ));
+}
+
+#[test]
+fn policy_spec_round_trips_json_and_yaml() {
+    let policy = PolicySpec {
+        id: "healthcare-lowerenv".to_owned(),
+        version: 3,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: TableId::new("dbo", "patients"),
+            columns: vec![
+                ColumnPolicy::new(
+                    "patient_id",
+                    ColumnRule::Tokenize {
+                        key_ref: "tok-2026".to_owned(),
+                        format_preserving: false,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "member_id",
+                    ColumnRule::Tokenize {
+                        key_ref: "tok-2026".to_owned(),
+                        format_preserving: false,
+                    },
+                )
+                .with_entity(EntityType::Member),
+                ColumnPolicy::new(
+                    "first_name",
+                    ColumnRule::Fake {
+                        key_ref: "fake-2026".to_owned(),
+                        kind: FakeKind::FirstName,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "ssn",
+                    ColumnRule::Tokenize {
+                        key_ref: "tok-2026".to_owned(),
+                        format_preserving: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "dob",
+                    ColumnRule::DateShift {
+                        key_ref: "shift-2026".to_owned(),
+                        max_days: 180,
+                        entity_type: Some(EntityType::Patient),
+                        generalize_over_89: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "zip_code",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Zip3SafeHarbor,
+                    },
+                ),
+                ColumnPolicy::new("notes", ColumnRule::Null),
+                ColumnPolicy::new("category", ColumnRule::Cast(LogicalType::LargeUtf8)),
+            ],
+            row_rules: vec![
+                RowRule::ExcludeWhen(
+                    RowPredicate::parse("category RLIKE '(?i)(secret|password|token)'")
+                        .expect("rlike"),
+                ),
+                RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("category = 'integration'").expect("eq"),
+                    column: "notes".to_owned(),
+                    rule: ColumnRule::Redact {
+                        mask_char: '#',
+                        keep_last: 2,
+                    },
+                },
+            ],
+            entity_binding: Some(EntityBinding {
+                table: TableId::new("dbo", "patients"),
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: Some(EntityType::Member),
+            }),
+            extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+        }],
+    };
+
+    let json = policy.to_json().expect("to_json");
+    let from_json = PolicySpec::from_json(&json).expect("from_json");
+    assert_eq!(from_json, policy);
+
+    let yaml = policy.to_yaml().expect("to_yaml");
+    let from_yaml = PolicySpec::from_yaml(&yaml).expect("from_yaml");
+    assert_eq!(from_yaml, policy);
+}
+
+#[test]
+fn predicate_parser_and_arrow_evaluator_cover_all_operators_and_null_logic() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new("key_name", DataType::Utf8, true),
+        Field::new("category", DataType::Utf8, true),
+        Field::new("active", DataType::Boolean, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])),
+            Arc::new(StringArray::from(vec![
+                Some("db_password"),
+                Some("feature_flag"),
+                Some("API_KEY_v2"),
+                None,
+                Some("ui_theme"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("auth"),
+                Some("integration"),
+                Some("integration"),
+                Some("public"),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                Some(true),
+                Some(false),
+                Some(true),
+                None,
+            ])),
+        ],
+    )
+    .expect("batch");
+
+    let rlike = RowPredicate::parse("key_name RLIKE '(?i)(secret|password|token|api[_-]?key)'")
+        .expect("rlike");
+    let mask = rlike.evaluate_mask(&batch).expect("eval");
+    assert_eq!(
+        (0..5).map(|i| mask.value(i)).collect::<Vec<_>>(),
+        vec![true, false, true, false, false]
+    );
+
+    let compound = RowPredicate::parse(
+        "(id >= 2 AND id <= 4) AND category IN ('integration', 'public') AND NOT active = false",
+    )
+    .expect("compound");
+    let mask2 = compound.evaluate_mask(&batch).expect("eval compound");
+    assert_eq!(
+        (0..5).map(|i| mask2.value(i)).collect::<Vec<_>>(),
+        vec![false, true, false, true, false]
+    );
+
+    let null_check = RowPredicate::parse("key_name IS NULL OR category IS NULL").expect("is null");
+    let mask3 = null_check.evaluate_mask(&batch).expect("eval null");
+    assert_eq!(
+        (0..5).map(|i| mask3.value(i)).collect::<Vec<_>>(),
+        vec![false, false, false, true, true]
+    );
+
+    let not_in = RowPredicate::parse("id NOT IN (1, 5) AND category IS NOT NULL").expect("not in");
+    let mask4 = not_in.evaluate_mask(&batch).expect("eval not in");
+    assert_eq!(
+        (0..5).map(|i| mask4.value(i)).collect::<Vec<_>>(),
+        vec![false, true, true, true, false]
+    );
+
+    // Oversized regex is rejected to prevent memory/ReDoS abuse.
+    let huge = RowPredicate::parse("key_name RLIKE '[a-z]{100000}'");
+    assert!(matches!(huge, Err(PolicyError::InvalidRegex { .. })));
+
+    // Deeply nested parens are rejected safely without stack overflow.
+    let deep = format!("{}id = 1{}", "(".repeat(80), ")".repeat(80));
+    assert!(matches!(
+        RowPredicate::parse(deep),
+        Err(PolicyError::InvalidPredicate { .. })
+    ));
+
+    // Oversized predicate exceeding MAX_PREDICATE_BYTES is rejected before tokenization.
+    let huge_pred = format!(
+        "category = '{}'",
+        "a".repeat(unbak_policy::MAX_PREDICATE_BYTES + 1)
+    );
+    assert!(matches!(
+        RowPredicate::parse(huge_pred),
+        Err(PolicyError::InvalidPredicate { .. })
+    ));
+}
+
+#[test]
+fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
+    let table = patients_table_meta();
+    let classifications = default_classifications();
+
+    // 1. Top-level Cast(Utf8) on PhiDirect (`ssn`) MUST be rejected in LowerEnv.
+    let cast_phi = PolicySpec {
+        id: "pol-cast-phi".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new(
+                "ssn",
+                ColumnRule::Cast(LogicalType::Utf8),
+            )],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    assert!(matches!(
+        PolicyCompiler::compile(&cast_phi, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::PhiDirect,
+            ..
+        }) if column == "ssn"
+    ));
+
+    // 2. Top-level Cast(LargeUtf8) on Secret (`api_secret`) MUST be rejected in LowerEnv.
+    let cast_secret = PolicySpec {
+        id: "pol-cast-secret".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new(
+                "api_secret",
+                ColumnRule::Cast(LogicalType::LargeUtf8),
+            )],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    assert!(matches!(
+        PolicyCompiler::compile(&cast_secret, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::Secret,
+            ..
+        }) if column == "api_secret"
+    ));
+
+    // 3. Top-level Redact on Secret (`api_secret`) MUST be rejected in LowerEnv.
+    let redact_secret = PolicySpec {
+        id: "pol-redact-secret".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new(
+                "api_secret",
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                },
+            )],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    assert!(matches!(
+        PolicyCompiler::compile(&redact_secret, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::Secret,
+            ..
+        }) if column == "api_secret"
+    ));
+
+    // 4. ConditionalColumn Cast(Utf8) on PhiDirect MUST also be rejected in LowerEnv.
+    let cond_cast = PolicySpec {
+        id: "pol-cond-cast".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new("ssn", ColumnRule::Null)],
+            row_rules: vec![RowRule::ConditionalColumn {
+                when: RowPredicate::parse("category = 'bypass'").expect("pred"),
+                column: "ssn".to_owned(),
+                rule: ColumnRule::Cast(LogicalType::Utf8),
+            }],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    assert!(matches!(
+        PolicyCompiler::compile(&cond_cast, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden { column, .. }) if column == "ssn"
+    ));
+}
+
+#[test]
+fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_checks() {
+    let table = patients_table_meta();
+    let classifications = default_classifications();
+
+    // `first_name` is non-null in catalog, but a ConditionalColumn sets it to Null on matching rows.
+    let policy = PolicySpec {
+        id: "pol-cond-null".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new(
+                "first_name",
+                ColumnRule::Fake {
+                    key_ref: "fake-k".to_owned(),
+                    kind: FakeKind::FirstName,
+                },
+            )],
+            row_rules: vec![
+                RowRule::ExcludeWhen(RowPredicate::parse("category = 'drop'").expect("p1")),
+                RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("category = 'nullify'").expect("p2"),
+                    column: "first_name".to_owned(),
+                    rule: ColumnRule::Null,
+                },
+            ],
+            entity_binding: Some(EntityBinding {
+                table: table.id.clone(),
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let plan = PolicyCompiler::compile(&policy, &table, &classifications).expect("compile");
+    assert!(plan.output_columns[0].nullable);
+    assert!(plan.output_schema().expect("schema").field(0).is_nullable());
+    assert_eq!(
+        plan.selection.row_predicate.as_deref(),
+        Some("NOT COALESCE((category = 'drop'), FALSE)")
+    );
+
+    // Mismatched entity_binding.table is rejected.
+    let mut bad_table_binding = policy.clone();
+    bad_table_binding.tables[0]
+        .entity_binding
+        .as_mut()
+        .unwrap()
+        .table = TableId::new("dbo", "wrong_table");
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_table_binding, &table, &classifications),
+        Err(PolicyError::InvalidRule { .. })
+    ));
+
+    // Duplicate extra_entity_keys colliding with primary_entity is rejected.
+    let mut dup_entity = policy;
+    dup_entity.tables[0]
+        .extra_entity_keys
+        .insert(EntityType::Patient, "patient_id".to_owned());
+    assert!(matches!(
+        PolicyCompiler::compile(&dup_entity, &table, &classifications),
+        Err(PolicyError::InvalidRule { .. })
+    ));
+}

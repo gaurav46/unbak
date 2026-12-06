@@ -1,0 +1,399 @@
+//! AES-256-GCM envelope encryption, decryption, and KEK rotation (ADR 0008).
+
+use std::fmt;
+use std::sync::Arc;
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::STANDARD;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use unbak_core::SecretBytes;
+use zeroize::Zeroizing;
+
+use crate::error::{KeyError, Result};
+use crate::kek::{KEK_LEN, KekProvider};
+
+/// Algorithm tag stored on every [`WrappedSecret`].
+pub const ENVELOPE_ALGORITHM_AES_256_GCM: &str = "AES-256-GCM";
+
+/// Envelope schema version for v1 AES-256-GCM wrapped secrets.
+pub const ENVELOPE_VERSION_V1: u32 = 1;
+
+/// Byte length of each per-secret random data-encryption key (DEK).
+pub const DEK_LEN: usize = 32;
+
+/// Byte length of AES-256-GCM nonces (96 bits).
+pub const NONCE_LEN: usize = 12;
+
+const DATA_AAD_DOMAIN: &[u8] = b"unbak:secret:v1\0";
+const DEK_WRAP_AAD_DOMAIN: &[u8] = b"unbak:dek-wrap:v1\0";
+const DEK_WRAP_TAG: &[u8] = b"dek-wrap";
+
+/// Envelope-encrypted secret stored in the metadata database (ADR 0008).
+///
+/// Contains only AES-256-GCM ciphertexts, nonces, and non-sensitive metadata — never plaintext
+/// secret bytes or KEK material.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappedSecret {
+    /// Logical secret identifier (for example `"tok-lowerenv-2026"`).
+    pub secret_id: String,
+    /// Purpose tag bound into the data AAD (for example `"tokenize"`, `"date-shift"`, `"fake"`).
+    pub purpose: String,
+    /// Identifier of the KEK that currently wraps `wrapped_dek`.
+    pub kek_id: String,
+    /// AEAD algorithm identifier (always [`ENVELOPE_ALGORITHM_AES_256_GCM`] in v1).
+    pub algorithm: String,
+    /// Envelope schema version (always [`ENVELOPE_VERSION_V1`] in v1).
+    pub version: u32,
+    /// AES-256-GCM ciphertext of the 32-byte DEK wrapped under `kek_id`.
+    #[serde(with = "b64_vec")]
+    pub wrapped_dek: Vec<u8>,
+    /// 96-bit nonce used to wrap the DEK.
+    #[serde(with = "b64_nonce")]
+    pub dek_nonce: [u8; NONCE_LEN],
+    /// AES-256-GCM ciphertext of the secret plaintext encrypted under the DEK.
+    #[serde(with = "b64_vec")]
+    pub ciphertext: Vec<u8>,
+    /// 96-bit nonce used to encrypt the secret plaintext.
+    #[serde(with = "b64_nonce")]
+    pub data_nonce: [u8; NONCE_LEN],
+}
+
+impl fmt::Debug for WrappedSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WrappedSecret")
+            .field("secret_id", &self.secret_id)
+            .field("purpose", &self.purpose)
+            .field("kek_id", &self.kek_id)
+            .field("algorithm", &self.algorithm)
+            .field("version", &self.version)
+            .field("wrapped_dek_len", &self.wrapped_dek.len())
+            .field("ciphertext_len", &self.ciphertext.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// AES-256-GCM envelope cipher backed by a [`KekProvider`].
+pub struct EnvelopeCipher {
+    kek_provider: Arc<dyn KekProvider>,
+}
+
+impl fmt::Debug for EnvelopeCipher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnvelopeCipher").finish_non_exhaustive()
+    }
+}
+
+impl EnvelopeCipher {
+    /// Create a new [`EnvelopeCipher`] using `kek_provider`.
+    #[must_use]
+    pub fn new(kek_provider: Arc<dyn KekProvider>) -> Self {
+        Self { kek_provider }
+    }
+
+    /// Generate a fresh 256-bit secret key from the OS CSPRNG and immediately envelope-encrypt it.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if RNG, KEK lookup, or encryption fails.
+    pub async fn generate_and_wrap_key(
+        &self,
+        secret_id: impl Into<String>,
+        purpose: impl Into<String>,
+    ) -> Result<WrappedSecret> {
+        let mut raw_key = Zeroizing::new([0_u8; DEK_LEN]);
+        fill_random(&mut raw_key[..])?;
+        self.wrap_secret(secret_id, purpose, &raw_key[..]).await
+    }
+
+    /// Envelope-encrypt `plaintext` under a fresh random 256-bit DEK and wrap that DEK under the
+    /// active KEK.
+    ///
+    /// - Data AAD binds `(secret_id, purpose)`.
+    /// - DEK-wrap AAD binds `(secret_id, kek_id, "dek-wrap")`.
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if metadata is invalid, RNG fails, active KEK lookup fails, or
+    /// encryption fails.
+    pub async fn wrap_secret(
+        &self,
+        secret_id: impl Into<String>,
+        purpose: impl Into<String>,
+        plaintext: &[u8],
+    ) -> Result<WrappedSecret> {
+        let secret_id = secret_id.into();
+        let purpose = purpose.into();
+        validate_metadata(&secret_id, &purpose)?;
+
+        let mut dek = Zeroizing::new([0_u8; DEK_LEN]);
+        let mut data_nonce = [0_u8; NONCE_LEN];
+        let mut dek_nonce = [0_u8; NONCE_LEN];
+        fill_random(&mut dek[..])?;
+        fill_random(&mut data_nonce[..])?;
+        fill_random(&mut dek_nonce[..])?;
+
+        let data_aad = build_data_aad(&secret_id, &purpose);
+        let data_cipher = cipher_from_32_bytes(&dek[..])?;
+        let ciphertext = data_cipher
+            .encrypt(
+                &Nonce::from(data_nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &data_aad,
+                },
+            )
+            .map_err(|_| KeyError::EncryptionFailed {
+                secret_id: secret_id.clone(),
+                stage: "secret-encrypt",
+            })?;
+
+        let kek_id = self.kek_provider.active_kek_id().await?;
+        let kek = self.kek_provider.get_kek(&kek_id).await?;
+        let dek_aad = build_dek_wrap_aad(&secret_id, &kek_id);
+        let kek_cipher = cipher_from_32_bytes(kek.expose_secret())?;
+        let wrapped_dek = kek_cipher
+            .encrypt(
+                &Nonce::from(dek_nonce),
+                Payload {
+                    msg: &dek[..],
+                    aad: &dek_aad,
+                },
+            )
+            .map_err(|_| KeyError::EncryptionFailed {
+                secret_id: secret_id.clone(),
+                stage: "dek-wrap",
+            })?;
+
+        Ok(WrappedSecret {
+            secret_id,
+            purpose,
+            kek_id,
+            algorithm: ENVELOPE_ALGORITHM_AES_256_GCM.to_owned(),
+            version: ENVELOPE_VERSION_V1,
+            wrapped_dek,
+            dek_nonce,
+            ciphertext,
+            data_nonce,
+        })
+    }
+
+    /// Unwrap `wrapped` into a redacted, non-reallocating, automatically zeroized [`SecretBytes`]
+    /// buffer, verifying both AES-256-GCM authentication tags and AAD bindings.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::UnsupportedFormat`], [`KeyError::KekNotFound`], or
+    /// [`KeyError::DecryptionFailed`] on any tampering or wrong KEK.
+    pub async fn unwrap_secret(&self, wrapped: &WrappedSecret) -> Result<SecretBytes> {
+        validate_wrapped_header(wrapped)?;
+
+        let dek = self.unwrap_dek(wrapped).await?;
+        let data_aad = build_data_aad(&wrapped.secret_id, &wrapped.purpose);
+        let data_cipher = cipher_from_32_bytes(&dek[..])?;
+        let mut plaintext = Zeroizing::new(
+            data_cipher
+                .decrypt(
+                    &Nonce::from(wrapped.data_nonce),
+                    Payload {
+                        msg: &wrapped.ciphertext,
+                        aad: &data_aad,
+                    },
+                )
+                .map_err(|_| KeyError::DecryptionFailed {
+                    secret_id: wrapped.secret_id.clone(),
+                    stage: "secret-decrypt",
+                })?,
+        );
+
+        Ok(SecretBytes::new(std::mem::take(&mut *plaintext)))
+    }
+
+    /// Re-wrap the DEK of `wrapped` under `new_kek_id` (or the active KEK when `None`) without
+    /// decrypting or modifying `wrapped.ciphertext` or `wrapped.data_nonce` (ADR 0008).
+    ///
+    /// # Errors
+    /// Returns [`KeyError`] if the old DEK cannot be authenticated/unwrapped or if the target KEK
+    /// is missing.
+    pub async fn rewrap_dek(
+        &self,
+        wrapped: &WrappedSecret,
+        new_kek_id: Option<&str>,
+    ) -> Result<WrappedSecret> {
+        validate_wrapped_header(wrapped)?;
+
+        let dek = self.unwrap_dek(wrapped).await?;
+        let target_kek_id = match new_kek_id {
+            Some(id) => id.to_owned(),
+            None => self.kek_provider.active_kek_id().await?,
+        };
+        let target_kek = self.kek_provider.get_kek(&target_kek_id).await?;
+
+        let mut new_dek_nonce = [0_u8; NONCE_LEN];
+        fill_random(&mut new_dek_nonce[..])?;
+
+        let new_dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &target_kek_id);
+        let target_cipher = cipher_from_32_bytes(target_kek.expose_secret())?;
+        let new_wrapped_dek = target_cipher
+            .encrypt(
+                &Nonce::from(new_dek_nonce),
+                Payload {
+                    msg: &dek[..],
+                    aad: &new_dek_aad,
+                },
+            )
+            .map_err(|_| KeyError::EncryptionFailed {
+                secret_id: wrapped.secret_id.clone(),
+                stage: "dek-wrap",
+            })?;
+
+        Ok(WrappedSecret {
+            secret_id: wrapped.secret_id.clone(),
+            purpose: wrapped.purpose.clone(),
+            kek_id: target_kek_id,
+            algorithm: wrapped.algorithm.clone(),
+            version: wrapped.version,
+            wrapped_dek: new_wrapped_dek,
+            dek_nonce: new_dek_nonce,
+            ciphertext: wrapped.ciphertext.clone(),
+            data_nonce: wrapped.data_nonce,
+        })
+    }
+
+    async fn unwrap_dek(&self, wrapped: &WrappedSecret) -> Result<Zeroizing<[u8; DEK_LEN]>> {
+        let kek = self.kek_provider.get_kek(&wrapped.kek_id).await?;
+        let dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &wrapped.kek_id);
+        let kek_cipher = cipher_from_32_bytes(kek.expose_secret())?;
+        let raw_dek = Zeroizing::new(
+            kek_cipher
+                .decrypt(
+                    &Nonce::from(wrapped.dek_nonce),
+                    Payload {
+                        msg: &wrapped.wrapped_dek,
+                        aad: &dek_aad,
+                    },
+                )
+                .map_err(|_| KeyError::DecryptionFailed {
+                    secret_id: wrapped.secret_id.clone(),
+                    stage: "dek-unwrap",
+                })?,
+        );
+        if raw_dek.len() != DEK_LEN {
+            return Err(KeyError::DecryptionFailed {
+                secret_id: wrapped.secret_id.clone(),
+                stage: "dek-unwrap",
+            });
+        }
+        let mut dek = Zeroizing::new([0_u8; DEK_LEN]);
+        dek.copy_from_slice(&raw_dek);
+        Ok(dek)
+    }
+}
+
+fn validate_metadata(secret_id: &str, purpose: &str) -> Result<()> {
+    if secret_id.is_empty() {
+        return Err(KeyError::InvalidMetadata {
+            reason: "secret_id must be non-empty",
+        });
+    }
+    if purpose.is_empty() {
+        return Err(KeyError::InvalidMetadata {
+            reason: "purpose must be non-empty",
+        });
+    }
+    Ok(())
+}
+
+fn validate_wrapped_header(wrapped: &WrappedSecret) -> Result<()> {
+    validate_metadata(&wrapped.secret_id, &wrapped.purpose)?;
+    if wrapped.algorithm != ENVELOPE_ALGORITHM_AES_256_GCM || wrapped.version != ENVELOPE_VERSION_V1
+    {
+        return Err(KeyError::UnsupportedFormat {
+            algorithm: wrapped.algorithm.clone(),
+            version: wrapped.version,
+        });
+    }
+    Ok(())
+}
+
+fn cipher_from_32_bytes(key_bytes: &[u8]) -> Result<Aes256Gcm> {
+    if key_bytes.len() != KEK_LEN {
+        return Err(KeyError::InvalidKekLength {
+            kek_id: "<internal>".to_owned(),
+            actual: key_bytes.len(),
+        });
+    }
+    Aes256Gcm::new_from_slice(key_bytes).map_err(|_| KeyError::InvalidKekLength {
+        kek_id: "<internal>".to_owned(),
+        actual: key_bytes.len(),
+    })
+}
+
+fn fill_random(dest: &mut [u8]) -> Result<()> {
+    getrandom::fill(dest).map_err(|_| KeyError::RngFailed)
+}
+
+fn push_len_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+fn build_data_aad(secret_id: &str, purpose: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(DATA_AAD_DOMAIN.len() + 8 + secret_id.len() + purpose.len());
+    aad.extend_from_slice(DATA_AAD_DOMAIN);
+    push_len_prefixed(&mut aad, secret_id.as_bytes());
+    push_len_prefixed(&mut aad, purpose.as_bytes());
+    aad
+}
+
+fn build_dek_wrap_aad(secret_id: &str, kek_id: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(
+        DEK_WRAP_AAD_DOMAIN.len() + 12 + secret_id.len() + kek_id.len() + DEK_WRAP_TAG.len(),
+    );
+    aad.extend_from_slice(DEK_WRAP_AAD_DOMAIN);
+    push_len_prefixed(&mut aad, secret_id.as_bytes());
+    push_len_prefixed(&mut aad, kek_id.as_bytes());
+    push_len_prefixed(&mut aad, DEK_WRAP_TAG);
+    aad
+}
+
+mod b64_vec {
+    use base64::Engine as _;
+    use serde::Deserialize;
+
+    use super::{Deserializer, STANDARD, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+    }
+}
+
+mod b64_nonce {
+    use base64::Engine as _;
+    use serde::Deserialize;
+
+    use super::{Deserializer, NONCE_LEN, STANDARD, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        bytes: &[u8; NONCE_LEN],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<[u8; NONCE_LEN], D::Error> {
+        let encoded = String::deserialize(deserializer)?;
+        let decoded = STANDARD.decode(encoded).map_err(serde::de::Error::custom)?;
+        decoded.try_into().map_err(|v: Vec<u8>| {
+            serde::de::Error::custom(format!(
+                "expected {NONCE_LEN}-byte nonce, got {} bytes",
+                v.len()
+            ))
+        })
+    }
+}

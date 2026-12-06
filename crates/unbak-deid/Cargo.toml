@@ -1,0 +1,30 @@
+[package]
+name = "unbak-deid"
+description = "Arrow-native deterministic de-identification engine (tokenize/FPE, consistent fakes, per-entity date shift, redact/generalize) for unbak."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/gaurav46/unbak"
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+unbak-core.workspace = true
+unbak-policy.workspace = true
+unbak-types.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+unbak-keys.workspace = true
+unbak-testkit.workspace = true

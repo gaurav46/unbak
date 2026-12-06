@@ -4,6 +4,9 @@ members = [
   "crates/unbak-types",
   "crates/unbak-core",
   "crates/unbak-classify",
+  "crates/unbak-keys",
+  "crates/unbak-policy",
+  "crates/unbak-deid",
   "crates/unbak-testkit",
   "crates/source-mssql-bak",
   "crates/sink-clickhouse",
@@ -28,21 +31,32 @@ expect_used = "warn"
 panic = "warn"
 
 [workspace.dependencies]
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] }
 arrow-array = { version = "60.2.0", default-features = false }
+arrow-cast = { version = "60.2.0", default-features = false }
 arrow-ipc = { version = "60.2.0", default-features = false }
 arrow-schema = { version = "60.2.0", default-features = false }
+arrow-select = { version = "60.2.0", default-features = false }
 async-trait = "0.1.92"
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 futures = { version = "0.3.34", default-features = false, features = ["std"] }
+getrandom = { version = "0.4.3", default-features = false }
+hmac = { version = "0.13.0", default-features = false, features = ["zeroize"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
-regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.156", default-features = false, features = ["std"] }
 sha2 = { version = "0.11.3", default-features = false }
+subtle = { version = "2.6.1", default-features = false }
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["sync", "macros", "rt"] }
 tokio-util = { version = "0.7.20", default-features = false }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+yaml_serde = { version = "0.10.7", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc", "zeroize_derive"] }
 unbak-core = { path = "crates/unbak-core", version = "0.1.0" }
+unbak-keys = { path = "crates/unbak-keys", version = "0.1.0" }
+unbak-policy = { path = "crates/unbak-policy", version = "0.1.0" }
+unbak-testkit = { path = "crates/unbak-testkit", version = "0.1.0" }
 unbak-types = { path = "crates/unbak-types", version = "0.1.0" }

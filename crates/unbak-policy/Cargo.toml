@@ -1,0 +1,25 @@
+[package]
+name = "unbak-policy"
+description = "Deny-by-default governance policy model, row-predicate parser/evaluator, and policy compiler for unbak."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository = "https://github.com/gaurav46/unbak"
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unbak-core.workspace = true
+unbak-types.workspace = true
+yaml_serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

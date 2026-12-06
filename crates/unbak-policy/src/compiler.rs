@@ -1,0 +1,767 @@
+//! Deny-by-default [`PolicyCompiler`] producing minimal [`unbak_core::Selection`] and
+//! [`CompiledTablePlan`] outputs (ADR 0006).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use arrow_schema::{Field, Schema, SchemaRef};
+use unbak_core::{ColumnMeta, Projection, Selection, TableId, TableMeta};
+use unbak_types::LogicalType;
+
+use crate::error::{PolicyError, Result};
+use crate::model::{
+    ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
+    PolicySpec, PolicyState, RowRule, TablePolicy,
+};
+use crate::predicate::RowPredicate;
+
+/// Compiled transformation specification for a single emitted output column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledColumnPlan {
+    /// Column name (preserved from source).
+    pub name: String,
+    /// Source canonical logical type.
+    pub source_type: LogicalType,
+    /// Output canonical logical type (changes on [`ColumnRule::Cast`]).
+    pub output_type: LogicalType,
+    /// Whether the output column allows `NULL` (always `true` for [`ColumnRule::Null`]).
+    pub nullable: bool,
+    /// Approved sensitivity classification label.
+    pub classification: ClassificationLabel,
+    /// Transformation rule applied to this column.
+    pub rule: ColumnRule,
+    /// Effective entity type used by entity-scoped transforms (`Tokenize`, `Fake`, `DateShift`).
+    pub entity_type: Option<EntityType>,
+    /// Source column holding the entity key for `Fake` / `DateShift`.
+    pub entity_key_column: Option<String>,
+}
+
+/// Compiled conditional column override evaluated per row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledConditionalRule {
+    /// Row predicate determining which rows receive the override.
+    pub when: RowPredicate,
+    /// Target output column name.
+    pub column: String,
+    /// Override rule applied to matching rows.
+    pub rule: ColumnRule,
+    /// Effective entity type for this override rule (when applicable).
+    pub entity_type: Option<EntityType>,
+    /// Source entity key column for this override rule (when applicable).
+    pub entity_key_column: Option<String>,
+}
+
+/// Compiled, validated execution plan for one allow-listed table.
+///
+/// Enforces ADR 0006 deny-by-default:
+/// - `selection.projection` requests only the minimal source columns needed for output columns,
+///   entity key bindings, and row predicates.
+/// - `hidden_columns` lists helper columns projected solely for entity-key lookups or row
+///   predicates that the transform MUST drop before emitting output batches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledTablePlan {
+    /// Source policy identifier.
+    pub policy_id: String,
+    /// Source policy version.
+    pub policy_version: u32,
+    /// Target environment tag.
+    pub environment: EnvironmentTag,
+    /// Target table identifier.
+    pub table: TableId,
+    /// Minimal [`Selection`] handed to `Source::plan` / `Source::read`.
+    pub selection: Selection,
+    /// Ordered output columns emitted after transformation (never contains `Drop` or hidden columns).
+    pub output_columns: Vec<CompiledColumnPlan>,
+    /// Columns projected from the source solely as transform/predicate inputs and dropped from output.
+    pub hidden_columns: Vec<String>,
+    /// Row exclusion predicates (`ExcludeWhen`); rows matching any predicate are dropped.
+    pub exclude_predicates: Vec<RowPredicate>,
+    /// Per-row conditional column override rules.
+    pub conditional_rules: Vec<CompiledConditionalRule>,
+    /// Optional primary entity binding for this table.
+    pub entity_binding: Option<EntityBinding>,
+    /// All distinct key references required by `Tokenize`, `Fake`, and `DateShift` rules.
+    pub required_key_refs: BTreeSet<String>,
+}
+
+impl CompiledTablePlan {
+    /// Construct the exact output Arrow [`SchemaRef`] emitted after transformation.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::Type`] if any logical type fails Arrow field conversion.
+    pub fn output_schema(&self) -> Result<SchemaRef> {
+        let mut fields: Vec<Field> = Vec::with_capacity(self.output_columns.len());
+        for col in &self.output_columns {
+            fields.push(col.output_type.to_arrow_field(&col.name, col.nullable)?);
+        }
+        Ok(Arc::new(Schema::new(fields)))
+    }
+}
+
+/// Stateless policy validator and compiler enforcing ADR 0006 deny-by-default rules.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PolicyCompiler;
+
+impl PolicyCompiler {
+    /// Compile an **approved** [`PolicySpec`] for `catalog_table` using approved `classifications`.
+    ///
+    /// Enforces:
+    /// 1. `policy.state == PolicyState::Approved`.
+    /// 2. Deny-by-default: `catalog_table` must be explicitly listed in `policy.tables`, and only
+    ///    explicitly listed non-`Drop` columns are emitted.
+    /// 3. Every included column must have an entry in `classifications`.
+    /// 4. Lower-env guard: when `policy.environment == EnvironmentTag::LowerEnv`, any
+    ///    [`ColumnRule::Keep`] on [`ClassificationLabel::PhiDirect`] or
+    ///    [`ClassificationLabel::Secret`] (directly or in [`RowRule::ConditionalColumn`]) is
+    ///    rejected with [`PolicyError::LowerEnvKeepForbidden`].
+    /// 5. Minimal [`Selection`] including any required entity-key or row-predicate helper columns.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError`] on any governance, schema, rule, or predicate validation failure.
+    pub fn compile(
+        policy: &PolicySpec,
+        catalog_table: &TableMeta,
+        classifications: &BTreeMap<String, ClassificationLabel>,
+    ) -> Result<CompiledTablePlan> {
+        if policy.state != PolicyState::Approved {
+            return Err(PolicyError::PolicyNotApproved {
+                policy_id: policy.id.clone(),
+                state: policy.state,
+            });
+        }
+        Self::compile_inner(policy, catalog_table, classifications)
+    }
+
+    /// Compile a policy regardless of [`PolicyState`] for dry-run / masked preview workflows.
+    ///
+    /// All deny-by-default, classification, and lower-env `keep` validation rules are still
+    /// strictly enforced.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError`] on any governance, schema, rule, or predicate validation failure.
+    pub fn compile_preview(
+        policy: &PolicySpec,
+        catalog_table: &TableMeta,
+        classifications: &BTreeMap<String, ClassificationLabel>,
+    ) -> Result<CompiledTablePlan> {
+        Self::compile_inner(policy, catalog_table, classifications)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn compile_inner(
+        policy: &PolicySpec,
+        catalog_table: &TableMeta,
+        classifications: &BTreeMap<String, ClassificationLabel>,
+    ) -> Result<CompiledTablePlan> {
+        // Reject duplicate table definitions across the policy.
+        let mut seen_tables = BTreeSet::new();
+        for tbl in &policy.tables {
+            if !seen_tables.insert(&tbl.table) {
+                return Err(PolicyError::DuplicateTable {
+                    policy_id: policy.id.clone(),
+                    table: tbl.table.to_string(),
+                });
+            }
+        }
+
+        let table_policy = policy
+            .tables
+            .iter()
+            .find(|t| t.table == catalog_table.id)
+            .ok_or_else(|| PolicyError::TableNotInPolicy {
+                policy_id: policy.id.clone(),
+                table: catalog_table.id.to_string(),
+            })?;
+
+        let table_name = catalog_table.id.to_string();
+        let catalog_cols: BTreeMap<&str, &ColumnMeta> = catalog_table
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+
+        // Validate entity bindings and build entity_type -> key_column map.
+        let entity_keys = build_entity_key_map(table_policy, &catalog_cols, &table_name)?;
+
+        let mut seen_cols = BTreeSet::new();
+        let mut output_columns = Vec::new();
+        let mut required_key_refs = BTreeSet::new();
+        let mut helper_cols = BTreeSet::new();
+
+        for col_pol in &table_policy.columns {
+            if !seen_cols.insert(col_pol.name.as_str()) {
+                return Err(PolicyError::DuplicateColumn {
+                    table: table_name,
+                    column: col_pol.name.clone(),
+                });
+            }
+
+            let col_meta = catalog_cols
+                .get(col_pol.name.as_str())
+                .copied()
+                .ok_or_else(|| PolicyError::UnknownColumn {
+                    table: table_name.clone(),
+                    column: col_pol.name.clone(),
+                })?;
+
+            // Explicitly dropped columns are omitted completely from projection & output.
+            if matches!(col_pol.rule, ColumnRule::Drop) {
+                continue;
+            }
+
+            let classification = *classifications.get(&col_pol.name).ok_or_else(|| {
+                PolicyError::UnclassifiedColumn {
+                    table: table_name.clone(),
+                    column: col_pol.name.clone(),
+                }
+            })?;
+
+            enforce_lower_env_rule(
+                policy.environment,
+                &table_name,
+                &col_pol.name,
+                classification,
+                &col_pol.rule,
+            )?;
+
+            let (output_type, nullable, entity_type, entity_key_column) = validate_column_rule(
+                &table_name,
+                col_meta,
+                &col_pol.rule,
+                col_pol.entity_override.as_ref(),
+                table_policy.entity_binding.as_ref(),
+                &entity_keys,
+                &mut required_key_refs,
+            )?;
+
+            if let Some(ref key_col) = entity_key_column {
+                helper_cols.insert(key_col.clone());
+            }
+
+            output_columns.push(CompiledColumnPlan {
+                name: col_pol.name.clone(),
+                source_type: col_meta.logical_type.clone(),
+                output_type,
+                nullable,
+                classification,
+                rule: col_pol.rule.clone(),
+                entity_type,
+                entity_key_column,
+            });
+        }
+
+        if output_columns.is_empty() {
+            return Err(PolicyError::EmptyOutput { table: table_name });
+        }
+
+        // Validate row rules (ExcludeWhen + ConditionalColumn).
+        let output_col_idx: BTreeMap<String, usize> = output_columns
+            .iter()
+            .enumerate()
+            .map(|(idx, c)| (c.name.clone(), idx))
+            .collect();
+        let mut exclude_predicates = Vec::new();
+        let mut conditional_rules = Vec::new();
+
+        for row_rule in &table_policy.row_rules {
+            match row_rule {
+                RowRule::ExcludeWhen(pred) => {
+                    for col in pred.referenced_columns() {
+                        if !catalog_cols.contains_key(col.as_str()) {
+                            return Err(PolicyError::UnknownColumn {
+                                table: table_name.clone(),
+                                column: col,
+                            });
+                        }
+                        helper_cols.insert(col);
+                    }
+                    exclude_predicates.push(pred.clone());
+                }
+                RowRule::ConditionalColumn { when, column, rule } => {
+                    for col in when.referenced_columns() {
+                        if !catalog_cols.contains_key(col.as_str()) {
+                            return Err(PolicyError::UnknownColumn {
+                                table: table_name.clone(),
+                                column: col,
+                            });
+                        }
+                        helper_cols.insert(col);
+                    }
+
+                    let &target_idx = output_col_idx.get(column).ok_or_else(|| {
+                        PolicyError::InvalidRule {
+                            table: table_name.clone(),
+                            column: column.clone(),
+                            reason: "conditional column rule targets a column not in the output projection".to_owned(),
+                        }
+                    })?;
+
+                    if matches!(rule, ColumnRule::Drop) {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.clone(),
+                            column: column.clone(),
+                            reason: "conditional column rule cannot use `drop`; use `null` instead"
+                                .to_owned(),
+                        });
+                    }
+
+                    let target_classification = output_columns[target_idx].classification;
+                    let target_output_type = output_columns[target_idx].output_type.clone();
+                    let target_entity_type = output_columns[target_idx].entity_type.clone();
+
+                    enforce_lower_env_rule(
+                        policy.environment,
+                        &table_name,
+                        column,
+                        target_classification,
+                        rule,
+                    )?;
+
+                    let col_meta = catalog_cols.get(column.as_str()).copied().ok_or_else(|| {
+                        PolicyError::UnknownColumn {
+                            table: table_name.clone(),
+                            column: column.clone(),
+                        }
+                    })?;
+
+                    let (cond_out_type, cond_nullable, entity_type, entity_key_column) =
+                        validate_column_rule(
+                            &table_name,
+                            col_meta,
+                            rule,
+                            target_entity_type.as_ref(),
+                            table_policy.entity_binding.as_ref(),
+                            &entity_keys,
+                            &mut required_key_refs,
+                        )?;
+
+                    if cond_out_type != target_output_type {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.clone(),
+                            column: column.clone(),
+                            reason: format!(
+                                "conditional rule output type `{cond_out_type}` does not match column output type `{target_output_type}`"
+                            ),
+                        });
+                    }
+
+                    output_columns[target_idx].nullable |= cond_nullable;
+
+                    if let Some(ref key_col) = entity_key_column {
+                        helper_cols.insert(key_col.clone());
+                    }
+
+                    conditional_rules.push(CompiledConditionalRule {
+                        when: when.clone(),
+                        column: column.clone(),
+                        rule: rule.clone(),
+                        entity_type,
+                        entity_key_column,
+                    });
+                }
+            }
+        }
+
+        // Build minimal projection: output columns in policy order, followed by any hidden helper
+        // columns needed by transforms or row predicates.
+        let mut projected_cols: Vec<String> =
+            output_columns.iter().map(|c| c.name.clone()).collect();
+        let output_name_set: BTreeSet<String> = projected_cols.iter().cloned().collect();
+        let mut hidden_columns = Vec::new();
+        for helper in helper_cols {
+            if !output_name_set.contains(&helper) {
+                projected_cols.push(helper.clone());
+                hidden_columns.push(helper);
+            }
+        }
+
+        let projection =
+            Projection::for_table(&catalog_table.id, projected_cols)?.resolve(catalog_table)?;
+        let mut selection = Selection::new(catalog_table.id.clone(), projection);
+        if !exclude_predicates.is_empty() {
+            let combined = exclude_predicates
+                .iter()
+                .map(|p| format!("NOT COALESCE(({}), FALSE)", p.as_str()))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            selection = selection.with_row_predicate(combined);
+        }
+
+        Ok(CompiledTablePlan {
+            policy_id: policy.id.clone(),
+            policy_version: policy.version,
+            environment: policy.environment,
+            table: catalog_table.id.clone(),
+            selection,
+            output_columns,
+            hidden_columns,
+            exclude_predicates,
+            conditional_rules,
+            entity_binding: table_policy.entity_binding.clone(),
+            required_key_refs,
+        })
+    }
+}
+
+fn build_entity_key_map(
+    table_policy: &TablePolicy,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    table_name: &str,
+) -> Result<BTreeMap<EntityType, String>> {
+    let mut map = BTreeMap::new();
+    if let Some(ref binding) = table_policy.entity_binding {
+        if binding.table != table_policy.table {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: binding.key_column.clone(),
+                reason: format!(
+                    "entity binding targets table `{}` instead of `{table_name}`",
+                    binding.table
+                ),
+            });
+        }
+        binding.primary_entity.validate()?;
+        if let Some(ref link) = binding.link_entity {
+            link.validate()?;
+        }
+        if !catalog_cols.contains_key(binding.key_column.as_str()) {
+            return Err(PolicyError::UnknownColumn {
+                table: table_name.to_owned(),
+                column: binding.key_column.clone(),
+            });
+        }
+        map.insert(binding.primary_entity.clone(), binding.key_column.clone());
+    }
+    for (entity, key_col) in &table_policy.extra_entity_keys {
+        entity.validate()?;
+        if !catalog_cols.contains_key(key_col.as_str()) {
+            return Err(PolicyError::UnknownColumn {
+                table: table_name.to_owned(),
+                column: key_col.clone(),
+            });
+        }
+        if map.contains_key(entity) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: key_col.clone(),
+                reason: format!(
+                    "duplicate entity key binding for `{entity}` (already bound as primary entity)"
+                ),
+            });
+        }
+        map.insert(entity.clone(), key_col.clone());
+    }
+    Ok(map)
+}
+
+fn enforce_lower_env_rule(
+    environment: EnvironmentTag,
+    table_name: &str,
+    col_name: &str,
+    label: ClassificationLabel,
+    rule: &ColumnRule,
+) -> Result<()> {
+    if environment != EnvironmentTag::LowerEnv {
+        return Ok(());
+    }
+    let forbidden = match label {
+        ClassificationLabel::PhiDirect => {
+            matches!(rule, ColumnRule::Keep | ColumnRule::Cast(_))
+        }
+        ClassificationLabel::Secret => matches!(
+            rule,
+            ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Redact { .. }
+        ),
+        _ => false,
+    };
+    if forbidden {
+        return Err(PolicyError::LowerEnvKeepForbidden {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            label,
+        });
+    }
+    Ok(())
+}
+
+fn resolve_entity_key(
+    table_name: &str,
+    col_name: &str,
+    preferred: Option<EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+) -> Result<(EntityType, String)> {
+    let effective = preferred.ok_or_else(|| PolicyError::MissingEntityBinding {
+        table: table_name.to_owned(),
+        column: col_name.to_owned(),
+        entity: "primary".to_owned(),
+    })?;
+    let key_col =
+        entity_keys
+            .get(&effective)
+            .cloned()
+            .ok_or_else(|| PolicyError::MissingEntityBinding {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                entity: effective.to_string(),
+            })?;
+    Ok((effective, key_col))
+}
+
+fn require_utf8(table_name: &str, col_meta: &ColumnMeta, rule_label: &str) -> Result<()> {
+    if !matches!(
+        col_meta.logical_type,
+        LogicalType::Utf8 | LogicalType::LargeUtf8
+    ) {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: format!(
+                "`{rule_label}` requires Utf8/LargeUtf8 column, got `{}`",
+                col_meta.logical_type
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn require_key_ref(
+    table_name: &str,
+    col_name: &str,
+    rule_label: &str,
+    key_ref: &str,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<()> {
+    if key_ref.trim().is_empty() {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!("`{rule_label}` requires a non-empty key_ref"),
+        });
+    }
+    required_key_refs.insert(key_ref.to_owned());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_date_shift(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    key_ref: &str,
+    max_days: u16,
+    entity_type: Option<&EntityType>,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<(LogicalType, bool, Option<EntityType>, Option<String>)> {
+    require_key_ref(
+        table_name,
+        &col_meta.name,
+        "date_shift",
+        key_ref,
+        required_key_refs,
+    )?;
+    if max_days == 0 {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: "`date_shift` requires max_days >= 1".to_owned(),
+        });
+    }
+    if !matches!(
+        col_meta.logical_type,
+        LogicalType::Date32 | LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond
+    ) {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_meta.name.clone(),
+            reason: format!(
+                "`date_shift` requires Date32/TimestampMicrosecond/TimestampNanosecond, got `{}`",
+                col_meta.logical_type
+            ),
+        });
+    }
+    if let Some(ent) = entity_type {
+        ent.validate()?;
+    }
+    let preferred = entity_type
+        .cloned()
+        .or_else(|| entity_override.cloned())
+        .or(default_entity);
+    let (effective, key_col) =
+        resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
+    Ok((
+        col_meta.logical_type.clone(),
+        col_meta.nullable,
+        Some(effective),
+        Some(key_col),
+    ))
+}
+
+fn validate_column_rule(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    rule: &ColumnRule,
+    entity_override: Option<&EntityType>,
+    primary_binding: Option<&EntityBinding>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<(LogicalType, bool, Option<EntityType>, Option<String>)> {
+    if let Some(ent) = entity_override {
+        ent.validate()?;
+    }
+
+    let default_entity = primary_binding.map(|b| b.primary_entity.clone());
+
+    match rule {
+        ColumnRule::Keep | ColumnRule::Drop => {
+            Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
+        }
+        ColumnRule::Null => Ok((col_meta.logical_type.clone(), true, None, None)),
+        ColumnRule::Redact { .. } => {
+            require_utf8(table_name, col_meta, "redact")?;
+            Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
+        }
+        ColumnRule::Tokenize {
+            key_ref,
+            format_preserving,
+        } => {
+            require_key_ref(
+                table_name,
+                &col_meta.name,
+                "tokenize",
+                key_ref,
+                required_key_refs,
+            )?;
+            if *format_preserving {
+                require_utf8(table_name, col_meta, "tokenize(format_preserving)")?;
+            }
+            let effective_entity = entity_override
+                .cloned()
+                .or(default_entity)
+                .unwrap_or(EntityType::Patient);
+            Ok((
+                col_meta.logical_type.clone(),
+                col_meta.nullable,
+                Some(effective_entity),
+                None,
+            ))
+        }
+        ColumnRule::Fake { key_ref, .. } => {
+            require_key_ref(
+                table_name,
+                &col_meta.name,
+                "fake",
+                key_ref,
+                required_key_refs,
+            )?;
+            require_utf8(table_name, col_meta, "fake")?;
+            let (effective, key_col) = resolve_entity_key(
+                table_name,
+                &col_meta.name,
+                entity_override.cloned().or(default_entity),
+                entity_keys,
+            )?;
+            Ok((
+                col_meta.logical_type.clone(),
+                col_meta.nullable,
+                Some(effective),
+                Some(key_col),
+            ))
+        }
+        ColumnRule::DateShift {
+            key_ref,
+            max_days,
+            entity_type,
+            ..
+        } => validate_date_shift(
+            table_name,
+            col_meta,
+            key_ref,
+            *max_days,
+            entity_type.as_ref(),
+            entity_override,
+            default_entity,
+            entity_keys,
+            required_key_refs,
+        ),
+        ColumnRule::Generalize { mode } => {
+            validate_generalize(table_name, col_meta, *mode)?;
+            Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
+        }
+        ColumnRule::Cast(target) => {
+            target.validate()?;
+            Ok((target.clone(), col_meta.nullable, None, None))
+        }
+    }
+}
+
+fn validate_generalize(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    mode: GeneralizeMode,
+) -> Result<()> {
+    match mode {
+        GeneralizeMode::Zip3SafeHarbor => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Utf8 | LogicalType::LargeUtf8
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`generalize(zip3_safe_harbor)` requires Utf8/LargeUtf8, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+        }
+        GeneralizeMode::YearOnly => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Date32
+                    | LogicalType::TimestampMicrosecond
+                    | LogicalType::TimestampNanosecond
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`generalize(year_only)` requires Date32 or Timestamp, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+        }
+        GeneralizeMode::Bucket(width) => {
+            if width <= 0 {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: "`generalize(bucket)` width must be strictly positive".to_owned(),
+                });
+            }
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Int8
+                    | LogicalType::Int16
+                    | LogicalType::Int32
+                    | LogicalType::Int64
+                    | LogicalType::UInt8
+                    | LogicalType::Float32
+                    | LogicalType::Float64
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`generalize(bucket)` requires a numeric column, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
