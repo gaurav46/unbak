@@ -1,0 +1,209 @@
+{
+  "format_version": 1,
+  "description": "Planted 100% synthetic canary values in dbo.p0_synthetic_patients (rows 1..5). Lower-env outputs, logs, traces, metrics, and error messages MUST contain zero occurrences of these values.",
+  "canary_count": 25,
+  "exact_values": [
+    "900-00-0001",
+    "CANARY-MRN-00001",
+    "canary1@synthetic.invalid",
+    "CanaryAlpha",
+    "SyntheticOne",
+    "900-00-0002",
+    "CANARY-MRN-00002",
+    "canary2@synthetic.invalid",
+    "CanaryBravo",
+    "SyntheticTwo",
+    "900-00-0003",
+    "CANARY-MRN-00003",
+    "canary3@synthetic.invalid",
+    "CanaryCharlie",
+    "SyntheticThree",
+    "900-00-0004",
+    "CANARY-MRN-00004",
+    "canary4@synthetic.invalid",
+    "CanaryDelta",
+    "SyntheticFour",
+    "900-00-0005",
+    "CANARY-MRN-00005",
+    "canary5@synthetic.invalid",
+    "CanaryEcho",
+    "SyntheticFive"
+  ],
+  "entries": [
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 1,
+      "column": "ssn",
+      "kind": "ssn",
+      "value": "900-00-0001"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 1,
+      "column": "mrn",
+      "kind": "mrn",
+      "value": "CANARY-MRN-00001"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 1,
+      "column": "email",
+      "kind": "email",
+      "value": "canary1@synthetic.invalid"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 1,
+      "column": "first_name",
+      "kind": "first_name",
+      "value": "CanaryAlpha"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 1,
+      "column": "last_name",
+      "kind": "last_name",
+      "value": "SyntheticOne"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 2,
+      "column": "ssn",
+      "kind": "ssn",
+      "value": "900-00-0002"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 2,
+      "column": "mrn",
+      "kind": "mrn",
+      "value": "CANARY-MRN-00002"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 2,
+      "column": "email",
+      "kind": "email",
+      "value": "canary2@synthetic.invalid"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 2,
+      "column": "first_name",
+      "kind": "first_name",
+      "value": "CanaryBravo"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 2,
+      "column": "last_name",
+      "kind": "last_name",
+      "value": "SyntheticTwo"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 3,
+      "column": "ssn",
+      "kind": "ssn",
+      "value": "900-00-0003"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 3,
+      "column": "mrn",
+      "kind": "mrn",
+      "value": "CANARY-MRN-00003"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 3,
+      "column": "email",
+      "kind": "email",
+      "value": "canary3@synthetic.invalid"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 3,
+      "column": "first_name",
+      "kind": "first_name",
+      "value": "CanaryCharlie"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 3,
+      "column": "last_name",
+      "kind": "last_name",
+      "value": "SyntheticThree"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 4,
+      "column": "ssn",
+      "kind": "ssn",
+      "value": "900-00-0004"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 4,
+      "column": "mrn",
+      "kind": "mrn",
+      "value": "CANARY-MRN-00004"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 4,
+      "column": "email",
+      "kind": "email",
+      "value": "canary4@synthetic.invalid"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 4,
+      "column": "first_name",
+      "kind": "first_name",
+      "value": "CanaryDelta"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 4,
+      "column": "last_name",
+      "kind": "last_name",
+      "value": "SyntheticFour"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 5,
+      "column": "ssn",
+      "kind": "ssn",
+      "value": "900-00-0005"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 5,
+      "column": "mrn",
+      "kind": "mrn",
+      "value": "CANARY-MRN-00005"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 5,
+      "column": "email",
+      "kind": "email",
+      "value": "canary5@synthetic.invalid"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 5,
+      "column": "first_name",
+      "kind": "first_name",
+      "value": "CanaryEcho"
+    },
+    {
+      "table": "dbo.p0_synthetic_patients",
+      "patient_id": 5,
+      "column": "last_name",
+      "kind": "last_name",
+      "value": "SyntheticFive"
+    }
+  ]
+}
