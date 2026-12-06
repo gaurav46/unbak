@@ -1,0 +1,36 @@
+//! Core runtime contracts, bounded memory accounting, and plugin traits for unbak.
+//!
+//! `unbak-core` defines the v0 modularity seam documented in ADR 0011:
+//! - Plugin traits: [`Source`], [`Sink`], [`Transform`], [`KeyProvider`], and re-exported
+//!   [`TypeMapper`].
+//! - Bounded FIFO-fair memory allocator: [`ByteBudget`] and [`BudgetPermit`].
+//! - Redacting wrappers for sensitive values and key material: [`Sensitive`] and [`SecretBytes`].
+//! - Deny-by-default planning and deterministic partitioning: [`Projection`], [`Selection`],
+//!   [`ReadPlan`], [`Partition`], [`PartitionSpec`], and [`PartitionId`].
+//! - In-process connector discovery: [`ConnectorRegistry`].
+
+#![forbid(unsafe_code)]
+
+pub mod budget;
+pub mod catalog;
+pub mod ctx;
+pub mod error;
+pub mod plan;
+pub mod registry;
+pub mod sensitive;
+pub mod sink;
+pub mod traits;
+
+pub use budget::{BudgetPermit, BudgetStats, ByteBudget, MAX_BUDGET_CAPACITY};
+pub use catalog::{Catalog, ColumnMeta, ForeignKeyMeta, SourceCaps, TableId, TableMeta};
+pub use ctx::{Ctx, KeyProvider, RunId};
+pub use error::{Error, ErrorKind, Result};
+pub use plan::{
+    Partition, PartitionId, PartitionSpec, Projection, ReadMode, ReadPlan, SampleRequest, Selection,
+};
+pub use registry::ConnectorRegistry;
+pub use sensitive::{SecretBytes, Sensitive, secret_bytes};
+pub use sink::{CommitInfo, PartitionWrite, StageHandle, TargetSchema, WriteMode};
+pub use traits::{SendableBatchStream, Sink, Source, Transform};
+pub use unbak_types::TypeMapper;
+pub use zeroize::Zeroizing;

@@ -1,0 +1,26 @@
+# unbak-core
+
+Core runtime contracts for unbak: versioned plugin traits (`Source`, `Sink`, `Transform`,
+`KeyProvider`, plus re-exported `TypeMapper`), bounded FIFO-fair memory accounting (`ByteBudget`),
+redacting sensitive-value wrappers (`Sensitive<T>` / `SecretBytes`), deterministic partition
+identity (`PartitionId`), and `ConnectorRegistry`.
+
+## Invariants
+
+- `#![forbid(unsafe_code)]`.
+- Zero `unwrap()`, `expect()`, or `panic!` on any input-reachable path; checked arithmetic on all
+  untrusted/budget math.
+- **Data safety:** `Sensitive<T>` always formats as `<redacted>` in `Debug` and `Display`.
+  `Error` messages carry identifiers, offsets, and counts — never row values or key material.
+- **Deny by default (ADR 0006):** `Projection` is guaranteed non-empty by construction, and both
+  `Selection` and `SampleRequest` require an explicit `Projection`.
+- **Bounded memory:** `ByteBudget` enforces `in_use <= capacity` and `peak_in_use <= capacity` at
+  all times, rejects requests exceeding `capacity` immediately (no deadlock), preserves FIFO
+  fairness via `tokio::sync::Semaphore`, and releases permits cleanly on drop or cancellation.
+- **Deterministic partitioning (ADR 0010):** `PartitionId` is a canonical length-prefixed SHA-256
+  digest over data-only fields (`source_kind`, `Selection`, `PartitionSpec`), never wall-clock time
+  or run/worker identifiers.
+
+## Owner
+
+`architect` (`.claude/agents/architect.md`).

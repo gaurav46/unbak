@@ -1,0 +1,21 @@
+[package]
+name = "unbak-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+unbak-types = { path = "../crates/unbak-types" }
+
+[[bin]]
+name = "mssql_type_mapping"
+path = "fuzz_targets/mssql_type_mapping.rs"
+test = false
+doc = false
+bench = false

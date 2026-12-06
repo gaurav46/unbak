@@ -27,6 +27,7 @@ only the selected tables and columns. unbak keeps that engine design and general
 | Keys | Stored **encrypted in the metadata DB** (envelope encryption). The master key is supplied outside the DB. Vault and KMS providers come later behind the same trait. | [ADR 0008](../adr/0008-keys-in-metadata-db.md) |
 | Lake sink | Iceberg first (iceberg-rust), using the **SQL catalog in unbak's Postgres**. Object stores: S3-compatible, Azure Blob/ADLS Gen2, GCS and local filesystem. DuckDB is the reference reader. | [ADR 0004](../adr/0004-iceberg-first.md) |
 | Scale target | **10 TB+ backups, full import in ≤ 2 hours.** One run is split into partitions that many workers lease in parallel. | [ADR 0010](../adr/0010-distributed-runs.md) |
+| Plugin contracts v0 | Frozen v0 `Source`, `Sink`, `Transform`, `KeyProvider`, and `TypeMapper` traits, FIFO `ByteBudget`, deterministic SHA-256 `PartitionId`, and canonical MSSQL type mapping. | [ADR 0011](../adr/0011-trait-contracts-v0.md) |
 | `.bak` format scope | Production sources produce native `.bak` files and use **PAGE compression and columnstore**, so both are committed scope (P3), not gated on a survey. | [04](04-phases.md) |
 | UI | React, TypeScript and Vite, with shadcn/ui and TanStack Query/Table. TS types are generated from OpenAPI. | [ADR 0005](../adr/0005-react-ui.md) |
 | Data safety | **Deny by default.** A column or row is exported only if an approved policy allows it, and unselected columns are never decoded. | [ADR 0006](../adr/0006-deny-by-default.md) |

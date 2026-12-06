@@ -1,0 +1,29 @@
+[package]
+name = "unbak-core"
+description = "Core traits, ByteBudget allocator, sensitive-value wrappers, and planning/execution contracts for unbak."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+unbak-types.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+arrow-ipc.workspace = true
+proptest.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
