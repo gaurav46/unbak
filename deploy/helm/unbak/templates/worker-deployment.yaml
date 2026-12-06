@@ -1,0 +1,152 @@
+# Sandboxed unbak-worker pool Deployment (ADR 0010, Goal G3/G4).
+# Security invariants:
+# - ZERO inbound ports and NO Kubernetes Service (pull-only lease loop).
+# - Non-root UID 65532, readOnlyRootFilesystem, drop ALL capabilities, RuntimeDefault seccomp.
+# - Bounded emptyDir scratch with explicit sizeLimit for encrypted LOB spill files.
+# - Dedicated read-only KEK mount at /run/secrets/unbak/kek (UNBAK_KEK_FILE).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "unbak.fullname" . }}-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbak.worker.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- if not .Values.worker.autoscaling.enabled }}
+  replicas: {{ .Values.worker.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "unbak.worker.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "unbak.worker.labels" . | nindent 8 }}
+        {{- if .Values.sinks.objectStore.workloadIdentity.azureClientId }}
+        azure.workload.identity/use: "true"
+        {{- end }}
+        {{- with .Values.worker.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.worker.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "unbak.worker.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.worker.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ .Values.worker.terminationGracePeriodSeconds }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.worker.podSecurityContext | nindent 8 }}
+      containers:
+        - name: unbak-worker
+          image: {{ include "unbak.worker.image" . }}
+          imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          # Intentionally NO containerPorts: workers expose zero inbound surface.
+          args:
+            - {{ printf "--server-url=http://%s-server:%v" (include "unbak.fullname" .) .Values.server.service.port | quote }}
+            - "--token-file"
+            - {{ .Values.worker.auth.mountPath | quote }}
+            - {{ printf "--memory-limit=%v" .Values.worker.byteBudgetBytes | quote }}
+            - {{ printf "--scratch-dir=%s" .Values.worker.ephemeralScratch.mountPath | quote }}
+            - {{ printf "--poll-interval-secs=%v" .Values.worker.concurrency.leasePollIntervalSeconds | quote }}
+            - {{ printf "--heartbeat-interval-secs=%v" .Values.worker.concurrency.heartbeatIntervalSeconds | quote }}
+            - {{ printf "--max-concurrent-partitions=%v" .Values.worker.concurrency.maxConcurrentPartitions | quote }}
+          securityContext:
+            {{- toYaml .Values.worker.securityContext | nindent 12 }}
+          env:
+            - name: UNBAK_SERVER_URL
+              value: {{ printf "http://%s-server:%v" (include "unbak.fullname" .) .Values.server.service.port | quote }}
+            - name: UNBAK_WORKER_TOKEN_FILE
+              value: {{ .Values.worker.auth.mountPath | quote }}
+            - name: UNBAK_KEK_FILE
+              value: {{ .Values.kek.mountPath | quote }}
+            - name: UNBAK_BYTE_BUDGET_BYTES
+              value: {{ .Values.worker.byteBudgetBytes | quote }}
+            - name: UNBAK_SCRATCH_DIR
+              value: {{ .Values.worker.ephemeralScratch.mountPath | quote }}
+            - name: UNBAK_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: RUST_LOG
+              value: {{ .Values.worker.logLevel | quote }}
+            - name: UNBAK_LOG_FORMAT
+              value: {{ .Values.worker.logFormat | quote }}
+            {{- if .Values.sinks.objectStore.endpointUrl }}
+            - name: UNBAK_OBJECT_STORE_ENDPOINT
+              value: {{ .Values.sinks.objectStore.endpointUrl | quote }}
+            {{- end }}
+            {{- if .Values.sinks.objectStore.region }}
+            - name: UNBAK_OBJECT_STORE_REGION
+              value: {{ .Values.sinks.objectStore.region | quote }}
+            {{- end }}
+            {{- if .Values.sinks.iceberg.warehouseUri }}
+            - name: UNBAK_ICEBERG_WAREHOUSE
+              value: {{ .Values.sinks.iceberg.warehouseUri | quote }}
+            {{- end }}
+            {{- if .Values.tracing.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.tracing.otlpEndpoint | quote }}
+            {{- end }}
+            {{- with .Values.worker.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.worker.resources | nindent 12 }}
+          volumeMounts:
+            - name: kek
+              mountPath: {{ dir .Values.kek.mountPath | quote }}
+              readOnly: true
+            - name: worker-auth
+              mountPath: {{ dir .Values.worker.auth.mountPath | quote }}
+              readOnly: true
+            - name: scratch
+              mountPath: {{ .Values.worker.ephemeralScratch.mountPath | quote }}
+      volumes:
+        - name: kek
+          secret:
+            secretName: {{ include "unbak.kek.secretName" . }}
+            defaultMode: {{ .Values.kek.defaultMode }}
+            optional: false
+            items:
+              - key: {{ .Values.kek.keyName | quote }}
+                path: {{ base .Values.kek.mountPath | quote }}
+        - name: worker-auth
+          secret:
+            secretName: {{ include "unbak.worker.authSecretName" . }}
+            defaultMode: {{ .Values.worker.auth.defaultMode }}
+            optional: false
+            items:
+              - key: {{ .Values.worker.auth.keyName | quote }}
+                path: {{ base .Values.worker.auth.mountPath | quote }}
+        - name: scratch
+          emptyDir:
+            sizeLimit: {{ .Values.worker.ephemeralScratch.sizeLimit }}
+            {{- if .Values.worker.ephemeralScratch.medium }}
+            medium: {{ .Values.worker.ephemeralScratch.medium | quote }}
+            {{- end }}
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.worker.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

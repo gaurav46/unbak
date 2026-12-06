@@ -1,0 +1,26 @@
+apiVersion: v2
+name: unbak
+description: >-
+  Governed, documented, optionally de-identified data extraction from database
+  backups into ClickHouse and Apache Iceberg.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"
+home: https://github.com/gaurav46/unbak
+sources:
+  - https://github.com/gaurav46/unbak
+keywords:
+  - unbak
+  - backup
+  - mssql
+  - clickhouse
+  - iceberg
+  - de-identification
+  - governance
+  - data-pipeline
+maintainers:
+  - name: unbak maintainers
+    url: https://github.com/gaurav46/unbak
+annotations:
+  licenses: Apache-2.0

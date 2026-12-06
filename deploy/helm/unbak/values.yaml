@@ -1,0 +1,460 @@
+# Default values for unbak (production Kubernetes deployment).
+#
+# Security & Architecture References:
+# - ADR 0003: Control plane (Axum) + Postgres metadata DB
+# - ADR 0008: Envelope encryption in metadata DB; KEK supplied via UNBAK_KEK_FILE
+# - ADR 0010: Distributed partition-parallel runs (10 TB / 2 h target)
+# - Risk R7:  Keep the KEK in a separate external secret store / RBAC scope from
+#             the metadata DB credentials and backups.
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Common labels and annotations applied to all chart resources.
+commonLabels: {}
+commonAnnotations: {}
+
+# Optional image pull secrets for private registries.
+imagePullSecrets: []
+
+global:
+  # Optional image registry prefix override (for example "registry.example.com").
+  imageRegistry: ""
+
+# ------------------------------------------------------------------------------
+# Key-Encryption Key (KEK) configuration (ADR 0008 & Risk R7)
+# ------------------------------------------------------------------------------
+# REQUIRED: Supply a pre-created Kubernetes Secret synced from an isolated secret
+# store (External Secrets Operator, CSI Secrets Store Driver, or a dedicated
+# narrow-RBAC secret namespace). NEVER store the KEK in Helm values, Git, or the
+# same backup/RBAC blast radius as the Postgres metadata DB.
+kek:
+  # Name of the existing Kubernetes Secret holding the KEK file/keyring.
+  # Must be set before installing (template fails closed if empty).
+  existingSecretName: ""
+  # Key inside the Secret containing either a JSON keyring (recommended for
+  # zero-downtime rotation via rewrap_dek), line-delimited kek_id=<key>, or a
+  # raw 32-byte AES-256 key.
+  keyName: "kek.json"
+  # Container path exported as UNBAK_KEK_FILE. Mounted read-only from the parent
+  # directory (without subPath) so kubelet propagates secret updates atomically.
+  mountPath: "/run/secrets/unbak/kek"
+  # 288 decimal (0440 octal, -r--r-----): readable by non-root UID 65532 via
+  # fsGroup: 65532 when Kubernetes mounts Secret files owned by root:<fsGroup>.
+  # Satisfies unbak-keys strict FD permission check `(mode & 0o027) == 0`
+  # (rejects group-write and all world bits) and is unambiguous across YAML 1.1/1.2.
+  defaultMode: 288
+
+# ------------------------------------------------------------------------------
+# External Postgres metadata DB (ADR 0003 & ADR 0004)
+# ------------------------------------------------------------------------------
+# Holds catalog, policies, approvals, append-only audit log, envelope-encrypted
+# secrets, partition lease queue, and the Iceberg SQL catalog schema.
+postgres:
+  # REQUIRED: Pre-created Secret containing the Postgres connection string.
+  # Keep this Secret independent of `kek.existingSecretName` (Risk R7).
+  existingSecretName: ""
+  # Key inside `postgres.existingSecretName` holding the connection URL
+  # (e.g., postgresql://unbak:<password>@pg.example.internal:5432/unbak?sslmode=verify-full).
+  urlSecretKey: "database-url"
+  # Host/port metadata used for NetworkPolicy egress scoping and documentation.
+  port: 5432
+  # Maximum connections per unbak-server replica.
+  maxConnections: 20
+  # Dedicated Postgres schema used by iceberg-rust SQL catalog (ADR 0004).
+  icebergCatalogSchema: "iceberg"
+  # Run sqlx migrations automatically on server startup. For strict production
+  # change control, prefer running migrations in a dedicated pre-upgrade step.
+  runMigrationsOnStartup: false
+
+# ------------------------------------------------------------------------------
+# Control plane: unbak-server (Axum REST + OpenAPI)
+# ------------------------------------------------------------------------------
+# Stateless API server. Never streams raw row data; enforces RBAC, four-eyes
+# approval, masked sampling, and append-only hash-chained audit logging.
+server:
+  replicaCount: 2
+
+  image:
+    repository: ghcr.io/gaurav46/unbak-server
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+
+  serviceAccount:
+    create: true
+    name: ""
+    # Disabled by default: unbak-server does not need Kubernetes API access.
+    automountServiceAccountToken: false
+    annotations: {}
+
+  listenPort: 8080
+
+  service:
+    type: ClusterIP
+    port: 8080
+    annotations: {}
+
+  # Logging & governance defaults.
+  logLevel: "info"
+  logFormat: "json"
+  # Maximum days masked classification samples are retained (07-security.md).
+  sampleRetentionDays: 7
+
+  # Prometheus metrics exposed on /metrics on the server HTTP port.
+  metrics:
+    enabled: true
+    path: "/metrics"
+
+  podAnnotations: {}
+  podLabels: {}
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
+
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+  livenessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 10
+    periodSeconds: 15
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  readinessProbe:
+    httpGet:
+      path: /healthz
+      port: http
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 3
+
+  # Bounded temporary directory for readOnlyRootFilesystem compatibility.
+  tmpSizeLimit: 64Mi
+
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# ------------------------------------------------------------------------------
+# Sandboxed Worker Pool: unbak-worker (ADR 0010 & Goal G3/G4)
+# ------------------------------------------------------------------------------
+# Workers lease partitions via unbak-server, stream range reads from object
+# storage, decode/de-identify under a strict ByteBudget, and write directly to
+# ClickHouse or Iceberg. Workers expose NO inbound Service or network ports.
+worker:
+  # Used only when autoscaling.enabled is false.
+  replicaCount: 2
+
+  image:
+    repository: ghcr.io/gaurav46/unbak-worker
+    pullPolicy: IfNotPresent
+    # Overrides the image tag whose default is the chart appVersion.
+    tag: ""
+
+  serviceAccount:
+    create: true
+    name: ""
+    # Disabled by default to prevent pod access to the Kubernetes API.
+    # Only enable (or use projected tokens) if your cloud workload identity
+    # admission webhook requires a mounted token.
+    automountServiceAccountToken: false
+    # Additional ServiceAccount annotations merged with sinks.objectStore.workloadIdentity.
+    annotations: {}
+
+  # HorizontalPodAutoscaler configuration.
+  # Reference 10 TB / 2 h cluster (Goal G4, 312.8 MB/s E2E per core):
+  # 4-8x 8-core pods = 32-64 worker cores.
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+    behavior:
+      scaleUp:
+        stabilizationWindowSeconds: 30
+        policies:
+          - type: Pods
+            value: 4
+            periodSeconds: 60
+      scaleDown:
+        # Conservative cooldown avoids churning active partition leases.
+        stabilizationWindowSeconds: 300
+        policies:
+          - type: Pods
+            value: 1
+            periodSeconds: 120
+
+  # REQUIRED: Dedicated Secret containing the worker bearer token for
+  # authenticating partition leases and heartbeats against unbak-server.
+  # Must be distinct from `kek.existingSecretName` and `postgres.existingSecretName`
+  # (enforced at Helm render time per Risk R7).
+  auth:
+    existingSecretName: ""
+    keyName: "token"
+    # Mounted read-only from the parent directory (without subPath) so kubelet
+    # propagates token rotations atomically; passed via `--token-file`.
+    mountPath: "/run/secrets/unbak/worker/token"
+    # 288 decimal (0440 octal, -r--r-----): readable by UID 65532 via fsGroup: 65532.
+    defaultMode: 288
+
+  # Per-worker ByteBudget cap passed as --memory-limit and UNBAK_BYTE_BUDGET_BYTES
+  # (Goal G3: flat memory bounded by --memory-limit + fixed runtime overhead).
+  # Default: 4 GiB (4294967296 bytes), paired with a 6 GiB container memory limit.
+  byteBudgetBytes: 4294967296
+
+  concurrency:
+    leasePollIntervalSeconds: 2
+    heartbeatIntervalSeconds: 15
+    maxConcurrentPartitions: 1
+
+  # Grace period for in-flight partition checkpoints and clean lease release.
+  terminationGracePeriodSeconds: 120
+
+  # Bounded ephemeral scratch directory for encrypted LOB spill files (deleted on exit).
+  ephemeralScratch:
+    mountPath: "/var/tmp/unbak"
+    sizeLimit: 10Gi
+    # Leave empty for node ephemeral storage, or set "Memory" for tmpfs.
+    medium: ""
+
+  logLevel: "info"
+  logFormat: "json"
+
+  podAnnotations: {}
+  podLabels: {}
+
+  podSecurityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    capabilities:
+      drop:
+        - ALL
+    seccompProfile:
+      type: RuntimeDefault
+
+  # Sized for 8-core worker pods (4-8 pods = 32-64 cores for 10 TB / 2 h).
+  # Ensure limits.memory >= byteBudgetBytes + ~1.5-2 GiB fixed overhead.
+  resources:
+    requests:
+      cpu: "4"
+      memory: 4Gi
+      ephemeral-storage: 2Gi
+    limits:
+      cpu: "8"
+      memory: 6Gi
+      ephemeral-storage: 12Gi
+
+  extraEnv: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  topologySpreadConstraints: []
+
+# ------------------------------------------------------------------------------
+# OIDC Authentication & Group-to-Role Mapping (P2)
+# ------------------------------------------------------------------------------
+oidc:
+  enabled: false
+  # OpenID Connect discovery issuer URL (e.g. https://idp.example.com).
+  issuerUrl: ""
+  clientId: ""
+  # Existing Secret holding the OIDC client secret (never inline in values.yaml).
+  existingSecretName: ""
+  clientSecretKey: "client-secret"
+  # External callback URL (e.g. https://unbak.example.com/api/auth/oidc/callback).
+  redirectUrl: ""
+  scopes:
+    - openid
+    - profile
+    - email
+    - groups
+  groupsClaim: "groups"
+  # Map IdP group names to unbak RBAC roles (four-eyes enforced server-side).
+  roleMapping:
+    viewer: []
+    steward: []
+    approver: []
+    operator: []
+    admin: []
+  cookieSecure: true
+  sessionTtlHours: 8
+
+# ------------------------------------------------------------------------------
+# Sinks & Object Store Workload Identity (ClickHouse / Iceberg)
+# ------------------------------------------------------------------------------
+sinks:
+  objectStore:
+    # Optional custom endpoint URL (for S3-compatible / MinIO deployments).
+    endpointUrl: ""
+    # Cloud region (for S3 / GCS / Azure clients).
+    region: ""
+    # Cloud workload identity annotations applied to the worker ServiceAccount.
+    # Scope credentials read-only to the backup bucket/prefix and write-only to
+    # the Iceberg warehouse prefix (07-security.md).
+    workloadIdentity:
+      # AWS EKS IRSA: sets eks.amazonaws.com/role-arn
+      awsRoleArn: ""
+      # GKE Workload Identity: sets iam.gke.io/gcp-service-account
+      gcpServiceAccount: ""
+      # AKS Workload Identity: sets azure.workload.identity/client-id and pod label
+      azureClientId: ""
+
+  clickhouse:
+    # Ports used for ClickHouse HTTP (TLS 8443 / plain 8123) and Native TCP (9440 / 9000).
+    httpPort: 8443
+    nativePort: 9440
+
+  iceberg:
+    # Default Iceberg warehouse URI (e.g. s3://unbak-lake/warehouse).
+    warehouseUri: ""
+    # Object-store TLS port for Parquet data and Iceberg metadata writes.
+    objectStorePort: 443
+
+# ------------------------------------------------------------------------------
+# Network Policies (Zero-Trust Default)
+# ------------------------------------------------------------------------------
+# Workers enforce default-deny INGRESS (zero inbound connections) and explicit
+# EGRESS to DNS, unbak-server, Postgres (optional), ClickHouse, and object storage.
+# Server allows INGRESS only on port 8080 from workers, configured UI/Ingress
+# peers, and optional Prometheus scrapers.
+networkPolicy:
+  enabled: true
+
+  # DNS egress rule (CoreDNS / kube-dns).
+  dns:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: kube-system
+    podSelector:
+      matchLabels:
+        k8s-app: kube-dns
+    port: 53
+
+  # Explicit Postgres egress destination (server, and optionally workers).
+  # Provide `cidrs` (for external managed Postgres) and/or `namespaceSelector` +
+  # `podSelector` (for in-cluster Postgres). If both are empty, egress is still
+  # port-restricted to `postgres.port`.
+  postgres:
+    cidrs: []
+    # Example external Postgres VPC CIDR:
+    # - cidr: 10.20.0.0/16
+    #   except: []
+    namespaceSelector: {}
+    podSelector: {}
+
+  server:
+    # Additional peers allowed to reach unbak-server on `server.listenPort` (8080),
+    # such as your Ingress controller or frontend UI namespace/pods.
+    # Workers in the release namespace are always allowed automatically.
+    ingressFrom: []
+    # Example Ingress controller peer:
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: ingress-nginx
+    #   podSelector:
+    #     matchLabels:
+    #       app.kubernetes.io/name: ingress-nginx
+
+    # Peers allowed to scrape /metrics when server.metrics.enabled or serviceMonitor.enabled.
+    metricsIngressFrom: []
+    # Example Prometheus namespace:
+    # - namespaceSelector:
+    #     matchLabels:
+    #       kubernetes.io/metadata.name: monitoring
+
+    # Explicit OIDC IdP egress CIDRs (used when oidc.enabled is true).
+    oidcEgress:
+      port: 443
+      cidrs: []
+
+    extraEgress: []
+
+  worker:
+    # Allow workers to reach Postgres directly (e.g. Iceberg SQL catalog / checkpoints).
+    allowPostgresEgress: true
+
+    # Explicit ClickHouse sink egress destinations (ports from sinks.clickhouse).
+    clickhouse:
+      enabled: true
+      cidrs: []
+      namespaceSelector: {}
+      podSelector: {}
+
+    # Explicit Object Store egress destinations for .bak range reads and Iceberg writes.
+    # Defaults to blocking cloud instance/task metadata services (IMDS: 169.254.169.254/32,
+    # ECS/EKS task metadata: 169.254.170.2/32). Narrow further to VPC endpoint CIDRs in prod.
+    objectStore:
+      enabled: true
+      ports:
+        - 443
+      cidrs:
+        - cidr: 0.0.0.0/0
+          except:
+            - 169.254.169.254/32
+            - 169.254.170.2/32
+      namespaceSelector: {}
+      podSelector: {}
+
+    extraEgress: []
+
+# ------------------------------------------------------------------------------
+# Observability: Prometheus ServiceMonitor & OpenTelemetry Tracing
+# ------------------------------------------------------------------------------
+serviceMonitor:
+  # Enable only when the Prometheus Operator CRD (monitoring.coreos.com/v1) is installed.
+  enabled: false
+  # Optional namespace override for the ServiceMonitor resource.
+  namespace: ""
+  interval: 30s
+  scrapeTimeout: 10s
+  path: "/metrics"
+  additionalLabels: {}
+  relabelings: []
+  metricRelabelings: []
+
+tracing:
+  # Optional OpenTelemetry OTLP collector endpoint (e.g. http://otel-collector.monitoring:4317).
+  otlpEndpoint: ""
