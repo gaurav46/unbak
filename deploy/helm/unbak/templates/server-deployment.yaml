@@ -1,0 +1,142 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "unbak.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbak.server.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  replicas: {{ .Values.server.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "unbak.server.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "unbak.server.labels" . | nindent 8 }}
+        {{- with .Values.server.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.server.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "unbak.server.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.server.serviceAccount.automountServiceAccountToken }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.server.podSecurityContext | nindent 8 }}
+      containers:
+        - name: unbak-server
+          image: {{ include "unbak.server.image" . }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.server.securityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.server.listenPort }}
+              protocol: TCP
+          env:
+            - name: UNBAK_LISTEN_ADDR
+              value: {{ printf "0.0.0.0:%v" .Values.server.listenPort | quote }}
+            - name: UNBAK_KEK_FILE
+              value: {{ .Values.kek.mountPath | quote }}
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "unbak.postgres.secretName" . }}
+                  key: {{ .Values.postgres.urlSecretKey | quote }}
+            - name: UNBAK_DB_MAX_CONNECTIONS
+              value: {{ .Values.postgres.maxConnections | quote }}
+            - name: UNBAK_ICEBERG_SCHEMA
+              value: {{ .Values.postgres.icebergCatalogSchema | quote }}
+            - name: UNBAK_RUN_MIGRATIONS
+              value: {{ .Values.postgres.runMigrationsOnStartup | quote }}
+            - name: UNBAK_SAMPLE_RETENTION_DAYS
+              value: {{ .Values.server.sampleRetentionDays | quote }}
+            - name: UNBAK_METRICS_ENABLED
+              value: {{ .Values.server.metrics.enabled | quote }}
+            - name: RUST_LOG
+              value: {{ .Values.server.logLevel | quote }}
+            - name: UNBAK_LOG_FORMAT
+              value: {{ .Values.server.logFormat | quote }}
+            {{- if .Values.oidc.enabled }}
+            - name: UNBAK_OIDC_ENABLED
+              value: "true"
+            - name: UNBAK_OIDC_ISSUER_URL
+              value: {{ required "oidc.issuerUrl is required when oidc.enabled is true" .Values.oidc.issuerUrl | quote }}
+            - name: UNBAK_OIDC_CLIENT_ID
+              value: {{ required "oidc.clientId is required when oidc.enabled is true" .Values.oidc.clientId | quote }}
+            - name: UNBAK_OIDC_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "oidc.existingSecretName is required when oidc.enabled is true" .Values.oidc.existingSecretName }}
+                  key: {{ .Values.oidc.clientSecretKey | quote }}
+            - name: UNBAK_OIDC_REDIRECT_URL
+              value: {{ required "oidc.redirectUrl is required when oidc.enabled is true" .Values.oidc.redirectUrl | quote }}
+            - name: UNBAK_OIDC_SCOPES
+              value: {{ join " " .Values.oidc.scopes | quote }}
+            - name: UNBAK_OIDC_GROUPS_CLAIM
+              value: {{ .Values.oidc.groupsClaim | quote }}
+            - name: UNBAK_OIDC_ROLE_MAPPING_JSON
+              value: {{ .Values.oidc.roleMapping | toJson | quote }}
+            - name: UNBAK_COOKIE_SECURE
+              value: {{ .Values.oidc.cookieSecure | quote }}
+            - name: UNBAK_SESSION_TTL_HOURS
+              value: {{ .Values.oidc.sessionTtlHours | quote }}
+            {{- end }}
+            {{- if .Values.tracing.otlpEndpoint }}
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: {{ .Values.tracing.otlpEndpoint | quote }}
+            {{- end }}
+            {{- with .Values.server.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            {{- toYaml .Values.server.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.server.readinessProbe | nindent 12 }}
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          volumeMounts:
+            - name: kek
+              mountPath: {{ dir .Values.kek.mountPath | quote }}
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: kek
+          secret:
+            secretName: {{ include "unbak.kek.secretName" . }}
+            defaultMode: {{ .Values.kek.defaultMode }}
+            optional: false
+            items:
+              - key: {{ .Values.kek.keyName | quote }}
+                path: {{ base .Values.kek.mountPath | quote }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ .Values.server.tmpSizeLimit }}
+      {{- with .Values.server.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.server.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

@@ -1,0 +1,158 @@
+{{- if .Values.networkPolicy.enabled }}
+# 1. Worker NetworkPolicy: default-deny ALL ingress; explicit egress to DNS,
+#    unbak-server, Postgres (optional), ClickHouse, and object storage.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "unbak.fullname" . }}-worker
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbak.worker.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "unbak.worker.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  # Default-deny all inbound connections to workers.
+  ingress: []
+  egress:
+    # DNS resolution (CoreDNS / kube-dns)
+    - to:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dns.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.dns.podSelector | nindent 12 }}
+      ports:
+        - protocol: UDP
+          port: {{ .Values.networkPolicy.dns.port }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.dns.port }}
+    # Control plane lease, heartbeat, wrapped-secret fetch, and lineage reporting
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "unbak.server.selectorLabels" . | nindent 14 }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.listenPort }}
+    {{- if .Values.networkPolicy.worker.allowPostgresEgress }}
+    # Postgres metadata DB / Iceberg SQL catalog egress
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.postgres.port }}
+      {{- $pgPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.postgres | trim }}
+      {{- if $pgPeers }}
+      to:
+        {{- $pgPeers | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if .Values.networkPolicy.worker.clickhouse.enabled }}
+    # ClickHouse sink ingest egress
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.sinks.clickhouse.httpPort }}
+        - protocol: TCP
+          port: {{ .Values.sinks.clickhouse.nativePort }}
+      {{- $chPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.worker.clickhouse | trim }}
+      {{- if $chPeers }}
+      to:
+        {{- $chPeers | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- if .Values.networkPolicy.worker.objectStore.enabled }}
+    # Object storage egress (.bak parallel range reads & Iceberg Parquet writes)
+    - ports:
+        {{- range .Values.networkPolicy.worker.objectStore.ports }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+      {{- $objPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.worker.objectStore | trim }}
+      {{- if $objPeers }}
+      to:
+        {{- $objPeers | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.worker.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+---
+# 2. Server NetworkPolicy: allow ingress ONLY on port 8080 from workers,
+#    configured UI/Ingress peers, and optional Prometheus scrapers; explicit
+#    egress to DNS, Postgres, and optional OIDC IdP.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "unbak.fullname" . }}-server
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "unbak.server.labels" . | nindent 4 }}
+  {{- with .Values.commonAnnotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "unbak.server.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        # Workers in the same namespace call the partition lease API
+        - podSelector:
+            matchLabels:
+              {{- include "unbak.worker.selectorLabels" . | nindent 14 }}
+        {{- with .Values.networkPolicy.server.ingressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if or .Values.server.metrics.enabled .Values.serviceMonitor.enabled }}
+        {{- with .Values.networkPolicy.server.metricsIngressFrom }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.server.listenPort }}
+  egress:
+    # DNS resolution (CoreDNS / kube-dns)
+    - to:
+        - namespaceSelector:
+            {{- toYaml .Values.networkPolicy.dns.namespaceSelector | nindent 12 }}
+          podSelector:
+            {{- toYaml .Values.networkPolicy.dns.podSelector | nindent 12 }}
+      ports:
+        - protocol: UDP
+          port: {{ .Values.networkPolicy.dns.port }}
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.dns.port }}
+    # External Postgres metadata DB egress
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.postgres.port }}
+      {{- $pgPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.postgres | trim }}
+      {{- if $pgPeers }}
+      to:
+        {{- $pgPeers | nindent 8 }}
+      {{- end }}
+    {{- if .Values.oidc.enabled }}
+    # OIDC Identity Provider discovery/token endpoint egress
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.server.oidcEgress.port }}
+      {{- $oidcPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.server.oidcEgress | trim }}
+      {{- if $oidcPeers }}
+      to:
+        {{- $oidcPeers | nindent 8 }}
+      {{- end }}
+    {{- end }}
+    {{- with .Values.networkPolicy.server.extraEgress }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}
