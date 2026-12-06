@@ -29,6 +29,7 @@ only the selected tables and columns. unbak keeps that engine design and general
 | Scale target | **10 TB+ backups, full import in ≤ 2 hours.** One run is split into partitions that many workers lease in parallel. | [ADR 0010](../adr/0010-distributed-runs.md) |
 | `.bak` format scope | Production sources produce native `.bak` files and use **PAGE compression and columnstore**, so both are committed scope (P3), not gated on a survey. | [04](04-phases.md) |
 | UI | React, TypeScript and Vite, with shadcn/ui and TanStack Query/Table. TS types are generated from OpenAPI. | [ADR 0005](../adr/0005-react-ui.md) |
+| Trait contracts | `Source`, `Sink`, `Transform`, `TypeMapper` and `KeyProvider` frozen at **v0**, partition-aware, with a mandatory projection, a per-worker `ByteBudget` and the canonical SQL Server → Arrow type mapping. | [ADR 0011](../adr/0011-trait-contracts-v0.md) |
 | Data safety | **Deny by default.** A column or row is exported only if an approved policy allows it, and unselected columns are never decoded. | [ADR 0006](../adr/0006-deny-by-default.md) |
 | Detection | Rules plus value sampling produce *suggestions*. A human approves each one. | [03](03-governance-deid.md) |
 | Entity model | **Patient and member** are both first-class entity types, and policies bind each table and date column to one of them. | [03](03-governance-deid.md) |
