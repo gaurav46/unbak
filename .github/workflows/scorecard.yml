@@ -12,6 +12,11 @@ on:
 
 permissions: read-all
 
+env:
+  # This repository uses SHA-256 object IDs. actions/checkout runs `git init` with Git's default
+  # (SHA-1), which cannot parse 64-character commit IDs; make every `git init` use SHA-256.
+  GIT_DEFAULT_HASH: sha256
+
 jobs:
   analysis:
     if: vars.ENABLE_CODE_SCANNING == 'true'

@@ -20,6 +20,10 @@
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
 | `dependabot.yml` | weekly | Grouped updates for Cargo, npm (`/ui`) and GitHub Actions | Yes (Cargo/npm once their manifests exist) |
 
+**SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
+`GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
+IDs. Keep it in any new workflow, or checkout fails with "couldn't find remote ref".
+
 All workflows default to `permissions: contents: read`, check out with `persist-credentials: false`,
 and pass untrusted values (PR titles, SHAs) through `env`, never interpolated into scripts.
 
