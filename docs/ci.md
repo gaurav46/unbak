@@ -8,6 +8,7 @@
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo doc -D warnings` (all `--locked`) | When `Cargo.toml` lands |
 | `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip) | With Rust |
 | `ci.yml` · **deny** | same | `cargo-deny`: licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | With Rust |
+| `ci.yml` · **audit** | same | `cargo-audit --deny warnings` on `Cargo.lock` (RustSec advisories, unmaintained and yanked crates) | With Rust |
 | `ci.yml` · **fuzz-smoke** | same | Every `cargo-fuzz` target for 60 s; crash inputs uploaded as artifacts | When `fuzz/` lands |
 | `ci.yml` · **ui** | same | `npm ci`, lint, typecheck, test, build | When `ui/` lands |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
@@ -19,6 +20,11 @@
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
 | `dependabot.yml` | weekly | Grouped updates for Cargo, npm (`/ui`) and GitHub Actions | Yes (Cargo/npm once their manifests exist) |
+
+**Pinned toolchain.** `rust-toolchain.toml` pins the stable release (currently 1.100.1), the root
+`Cargo.toml` declares the same `rust-version`, and every workflow installs that release with
+`dtolnay/rust-toolchain@master` (`toolchain: "1.100.1"`). Bump all three together. The fuzz jobs
+use nightly explicitly (`cargo +nightly fuzz`); `fuzz/` is its own Cargo workspace.
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
@@ -56,7 +62,7 @@ Do these in **Settings** on GitHub; they can't be committed.
 - **release-please** to generate the changelog and version bumps from Conventional Commit titles.
 - **Pin actions to commit SHAs** (Scorecard flags tags). Dependabot keeps SHA pins up to date and
   rewrites the version comments. `pinact` or `ratchet` can do the first pass.
-- **MSRV job** once `rust-version` is set in `Cargo.toml` (`cargo +<msrv> check --workspace`).
+- **MSRV job** if `rust-version` ever falls behind the pinned toolchain (`cargo +<msrv> check --workspace`). Today they are equal, so the main Rust job is the MSRV check.
 - **Coverage** with `cargo-llvm-cov`, uploaded as an artifact; a coverage floor on the decoder and de-id crates.
 - **Scale tests** on a credentialed, maintainer-triggered workflow running on self-hosted or larger
   runners (1 TB nightly, 10 TB monthly), never on fork PRs.

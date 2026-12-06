@@ -49,8 +49,10 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      # Same release as rust-toolchain.toml (keep them in step).
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
@@ -69,7 +71,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       # Docker-backed tests are #[ignore]; the PR smoke set is the ones named smoke_*.
       # The full set runs nightly.
@@ -84,10 +88,33 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      # Installed as a binary rather than through cargo-deny-action, so it runs with the
+      # toolchain pinned in rust-toolchain.toml.
+      - uses: dtolnay/rust-toolchain@master
         with:
-          command: check
-          arguments: --all-features
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny --all-features --locked check
+
+  audit:
+    name: cargo-audit · RustSec advisories
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Reads Cargo.lock only; no build. --deny warnings also fails on unmaintained/yanked crates.
+      - run: cargo audit --deny warnings
 
   fuzz-smoke:
     name: Fuzz smoke (60 s per target)

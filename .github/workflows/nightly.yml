@@ -38,9 +38,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: dtolnay/rust-toolchain@master
         with:
-          command: check advisories
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny --all-features --locked check advisories
+      - run: cargo audit --deny warnings
 
   integration-full:
     name: Full integration and factory matrix (Docker)
@@ -52,7 +57,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --locked --release -- --ignored
 
