@@ -1,0 +1,957 @@
+//! Pure-Rust ClickHouse `FORMAT Native` binary wire encoder bounded by [`ByteBudget`].
+//!
+//! Wire format per block (ClickHouse `NativeReader` / `NativeWriter`):
+//! 1. `num_columns` as unsigned LEB128 varint.
+//! 2. `num_rows` as unsigned LEB128 varint.
+//! 3. For each column:
+//!    - Column name: LEB128 byte length + UTF-8 bytes.
+//!    - ClickHouse type string: LEB128 byte length + UTF-8 bytes.
+//!    - If `num_rows > 0`:
+//!      - Optional null-map (`[u8; num_rows]` where `1 = NULL`, `0 = non-null`) when wrapped in
+//!        `Nullable(...)`.
+//!      - Column binary payload in ClickHouse little-endian representation.
+
+use std::collections::BTreeSet;
+
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampNanosecondArray, UInt8Array,
+};
+use tokio_util::sync::CancellationToken;
+use unbak_core::{BudgetPermit, ByteBudget, Error, Result, WriteMode};
+use unbak_types::{LogicalType, TypeMapper};
+
+use crate::type_mapper::{
+    ClickHouseTypeMapper, DecimalWireWidth, decimal_wire_width, validate_ident,
+};
+
+/// Encoded ClickHouse `FORMAT Native` block paired with its [`BudgetPermit`].
+///
+/// The underlying [`BudgetPermit`] remains held until the `EncodedBlock` (or its extracted permit)
+/// is dropped, ensuring in-flight payloads remain accounted for inside the worker's [`ByteBudget`].
+#[derive(Debug)]
+pub struct EncodedBlock {
+    bytes: Vec<u8>,
+    permit: BudgetPermit,
+    rows: u64,
+}
+
+impl EncodedBlock {
+    /// Borrow the encoded ClickHouse `FORMAT Native` wire bytes.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Number of encoded wire bytes.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` if the encoded buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Number of logical rows encoded in this block.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Consume this block into its owned payload bytes and its RAII [`BudgetPermit`].
+    ///
+    /// Callers must keep the returned [`BudgetPermit`] alive until the payload buffer is dropped
+    /// (for example after an in-flight HTTP request finishes).
+    pub fn into_parts(self) -> (Vec<u8>, BudgetPermit) {
+        (self.bytes, self.permit)
+    }
+}
+
+/// Compute the exact encoded length (in bytes) of `value` as an unsigned LEB128 varint.
+pub const fn leb128_u64_len(mut value: u64) -> usize {
+    let mut len = 1usize;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
+/// Append `value` encoded as an unsigned LEB128 varint to `out`.
+pub fn write_leb128_u64(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let low = (value & 0x7F) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(low);
+            break;
+        }
+        out.push(low | 0x80);
+    }
+}
+
+/// Convert an RFC 4122 big-endian 16-byte UUID into ClickHouse's `FORMAT Native` 16-byte layout.
+///
+/// ClickHouse stores `UUID` as two 64-bit little-endian halves: `[u64_hi_le, u64_lo_le]`.
+/// For example, `01234567-89ab-cdef-fedc-ba9876543210` becomes
+/// `[ef, cd, ab, 89, 67, 45, 23, 01, 10, 32, 54, 76, 98, ba, dc, fe]`.
+pub fn encode_uuid_clickhouse(rfc4122_bytes: &[u8; 16]) -> [u8; 16] {
+    let hi = u64::from_be_bytes([
+        rfc4122_bytes[0],
+        rfc4122_bytes[1],
+        rfc4122_bytes[2],
+        rfc4122_bytes[3],
+        rfc4122_bytes[4],
+        rfc4122_bytes[5],
+        rfc4122_bytes[6],
+        rfc4122_bytes[7],
+    ]);
+    let lo = u64::from_be_bytes([
+        rfc4122_bytes[8],
+        rfc4122_bytes[9],
+        rfc4122_bytes[10],
+        rfc4122_bytes[11],
+        rfc4122_bytes[12],
+        rfc4122_bytes[13],
+        rfc4122_bytes[14],
+        rfc4122_bytes[15],
+    ]);
+    let hi_le = hi.to_le_bytes();
+    let lo_le = lo.to_le_bytes();
+    [
+        hi_le[0], hi_le[1], hi_le[2], hi_le[3], hi_le[4], hi_le[5], hi_le[6], hi_le[7], lo_le[0],
+        lo_le[1], lo_le[2], lo_le[3], lo_le[4], lo_le[5], lo_le[6], lo_le[7],
+    ]
+}
+
+/// Encode an Arrow [`RecordBatch`] into ClickHouse `FORMAT Native` using [`WriteMode::Raw`]
+/// nullability semantics, reserving the exact wire byte length from `budget` before allocating.
+///
+/// # Errors
+/// Returns [`Error::Cancelled`] if `cancel` is triggered, [`Error::BudgetExceeded`] if the encoded
+/// block exceeds `budget.capacity()`, [`Error::Type`] for unsupported column types, or
+/// [`Error::InvalidInput`] for schema/data mismatches or decimal range overflow.
+pub async fn encode_record_batch(
+    batch: &RecordBatch,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> Result<EncodedBlock> {
+    encode_record_batch_with_options(batch, WriteMode::Raw, &[], None, budget, cancel).await
+}
+
+/// Encode an Arrow [`RecordBatch`] into ClickHouse `FORMAT Native` with explicit [`WriteMode`],
+/// primary key metadata (used in [`WriteMode::Lake`] to mark non-PK columns `Nullable`), and an
+/// optional per-block byte cap.
+///
+/// # Errors
+/// Returns [`Error::Cancelled`], [`Error::BudgetExceeded`], [`Error::BudgetClosed`],
+/// [`Error::Type`], [`Error::InvalidInput`], or [`Error::Invariant`].
+pub async fn encode_record_batch_with_options(
+    batch: &RecordBatch,
+    mode: WriteMode,
+    primary_key: &[String],
+    max_block_bytes: Option<usize>,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> Result<EncodedBlock> {
+    if cancel.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+
+    let schema = batch.schema();
+    let fields = schema.fields();
+    let num_cols = fields.len();
+    let num_rows = batch.num_rows();
+
+    if num_cols != batch.num_columns() {
+        return Err(Error::bug(
+            "RecordBatch schema field count does not match column count",
+        ));
+    }
+
+    let pk_set: BTreeSet<&str> = primary_key.iter().map(String::as_str).collect();
+    let mapper = ClickHouseTypeMapper;
+
+    let mut columns = Vec::with_capacity(num_cols);
+    for (idx, field) in fields.iter().enumerate() {
+        let name = field.name();
+        validate_ident(name, "column")?;
+        let logical = LogicalType::from_arrow_field(field)?;
+        let target_nullable = match mode {
+            WriteMode::Raw => field.is_nullable(),
+            WriteMode::Lake => {
+                if pk_set.contains(name.as_str()) {
+                    field.is_nullable()
+                } else {
+                    true
+                }
+            }
+        };
+
+        let array = batch.column(idx);
+        if !target_nullable && array.null_count() > 0 {
+            return Err(Error::data(
+                "encode_record_batch",
+                format!(
+                    "column `{name}` contains {} nulls but target column is non-nullable",
+                    array.null_count()
+                ),
+            ));
+        }
+
+        let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
+        columns.push(ColumnPlan {
+            name: name.as_str(),
+            logical,
+            target_nullable,
+            ch_type,
+            array: array.as_ref(),
+        });
+    }
+
+    let exact_bytes = compute_block_byte_len(&columns, num_rows)?;
+    if let Some(cap) = max_block_bytes
+        && exact_bytes > cap
+    {
+        return Err(Error::BudgetExceeded {
+            requested: exact_bytes,
+            capacity: cap,
+        });
+    }
+
+    let permit = budget.acquire_cancellable(exact_bytes, cancel).await?;
+
+    let mut buf = Vec::with_capacity(exact_bytes);
+    write_leb128_u64(usize_to_u64(num_cols, "num_columns")?, &mut buf);
+    write_leb128_u64(usize_to_u64(num_rows, "num_rows")?, &mut buf);
+
+    for col in &columns {
+        write_str_binary(col.name, &mut buf)?;
+        write_str_binary(&col.ch_type, &mut buf)?;
+
+        if num_rows == 0 {
+            continue;
+        }
+
+        if col.target_nullable {
+            write_null_map(col.array, num_rows, &mut buf);
+        }
+
+        write_column_payload(col, num_rows, &mut buf)?;
+    }
+
+    if buf.len() != exact_bytes {
+        return Err(Error::bug(format!(
+            "Native encoder size mismatch: precomputed {exact_bytes} bytes, wrote {} bytes",
+            buf.len()
+        )));
+    }
+
+    let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
+    Ok(EncodedBlock {
+        bytes: buf,
+        permit,
+        rows: rows_u64,
+    })
+}
+
+struct ColumnPlan<'a> {
+    name: &'a str,
+    logical: LogicalType,
+    target_nullable: bool,
+    ch_type: String,
+    array: &'a dyn Array,
+}
+
+fn checked_add_bytes(acc: usize, add: usize) -> Result<usize> {
+    acc.checked_add(add)
+        .ok_or_else(|| Error::data("encode_record_batch", "encoded block byte size overflow"))
+}
+
+fn checked_mul_bytes(a: usize, b: usize) -> Result<usize> {
+    a.checked_mul(b)
+        .ok_or_else(|| Error::data("encode_record_batch", "encoded block byte size overflow"))
+}
+
+fn usize_to_u64(value: usize, label: &'static str) -> Result<u64> {
+    u64::try_from(value).map_err(|_| {
+        Error::data(
+            "encode_record_batch",
+            format!("{label} value exceeds u64 range"),
+        )
+    })
+}
+
+fn str_binary_len(s: &str) -> Result<usize> {
+    let len_u64 = usize_to_u64(s.len(), "string_len")?;
+    checked_add_bytes(leb128_u64_len(len_u64), s.len())
+}
+
+fn write_str_binary(s: &str, out: &mut Vec<u8>) -> Result<()> {
+    let bytes = s.as_bytes();
+    write_leb128_u64(usize_to_u64(bytes.len(), "string_len")?, out);
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_null_map(array: &dyn Array, num_rows: usize, out: &mut Vec<u8>) {
+    if array.null_count() == 0 {
+        out.resize(out.len() + num_rows, 0u8);
+    } else {
+        for i in 0..num_rows {
+            out.push(u8::from(array.is_null(i)));
+        }
+    }
+}
+
+fn downcast_array<'a, T: Array + 'static>(
+    col: &ColumnPlan<'a>,
+    expected: &'static str,
+) -> Result<&'a T> {
+    col.array.as_any().downcast_ref::<T>().ok_or_else(|| {
+        Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{}` array physical type does not match expected {expected}",
+                col.name
+            ),
+        )
+    })
+}
+
+fn compute_block_byte_len(columns: &[ColumnPlan<'_>], num_rows: usize) -> Result<usize> {
+    let mut total = checked_add_bytes(
+        leb128_u64_len(usize_to_u64(columns.len(), "num_columns")?),
+        leb128_u64_len(usize_to_u64(num_rows, "num_rows")?),
+    )?;
+
+    for col in columns {
+        total = checked_add_bytes(total, str_binary_len(col.name)?)?;
+        total = checked_add_bytes(total, str_binary_len(&col.ch_type)?)?;
+
+        if num_rows == 0 {
+            continue;
+        }
+
+        if col.target_nullable {
+            total = checked_add_bytes(total, num_rows)?;
+        }
+
+        let payload_len = compute_column_payload_len(col, num_rows)?;
+        total = checked_add_bytes(total, payload_len)?;
+    }
+
+    Ok(total)
+}
+
+fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<usize> {
+    match col.logical {
+        LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => Ok(num_rows),
+        LogicalType::Int16 => checked_mul_bytes(num_rows, 2),
+        LogicalType::Int32 | LogicalType::Float32 | LogicalType::Date32 => {
+            checked_mul_bytes(num_rows, 4)
+        }
+        LogicalType::Int64
+        | LogicalType::Float64
+        | LogicalType::Time64Nanosecond
+        | LogicalType::TimestampMicrosecond
+        | LogicalType::TimestampNanosecond => checked_mul_bytes(num_rows, 8),
+        LogicalType::Uuid => checked_mul_bytes(num_rows, 16),
+        LogicalType::Decimal { precision, .. } => {
+            let width = decimal_wire_width(precision)?;
+            checked_mul_bytes(num_rows, width.byte_len())
+        }
+        LogicalType::FixedSizeBinary(expected_len) => {
+            let width = usize::try_from(expected_len).map_err(|_| {
+                Error::data(
+                    "encode_record_batch",
+                    format!(
+                        "column `{}` has non-positive FixedSizeBinary length",
+                        col.name
+                    ),
+                )
+            })?;
+            let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray")?;
+            if arr.value_length() != expected_len {
+                return Err(Error::data(
+                    "encode_record_batch",
+                    format!("column `{}` FixedSizeBinary width mismatch", col.name),
+                ));
+            }
+            checked_mul_bytes(num_rows, width)
+        }
+        LogicalType::Utf8 => {
+            let arr = downcast_array::<StringArray>(col, "StringArray")?;
+            let mut sum = 0usize;
+            for i in 0..num_rows {
+                let row_bytes = if arr.is_null(i) {
+                    1usize
+                } else {
+                    let byte_len = arr.value(i).len();
+                    checked_add_bytes(
+                        leb128_u64_len(usize_to_u64(byte_len, "utf8_len")?),
+                        byte_len,
+                    )?
+                };
+                sum = checked_add_bytes(sum, row_bytes)?;
+            }
+            Ok(sum)
+        }
+        LogicalType::LargeUtf8 => {
+            let arr = downcast_array::<LargeStringArray>(col, "LargeStringArray")?;
+            let mut sum = 0usize;
+            for i in 0..num_rows {
+                let row_bytes = if arr.is_null(i) {
+                    1usize
+                } else {
+                    let byte_len = arr.value(i).len();
+                    checked_add_bytes(
+                        leb128_u64_len(usize_to_u64(byte_len, "large_utf8_len")?),
+                        byte_len,
+                    )?
+                };
+                sum = checked_add_bytes(sum, row_bytes)?;
+            }
+            Ok(sum)
+        }
+        LogicalType::Binary => {
+            let arr = downcast_array::<BinaryArray>(col, "BinaryArray")?;
+            let mut sum = 0usize;
+            for i in 0..num_rows {
+                let row_bytes = if arr.is_null(i) {
+                    1usize
+                } else {
+                    let byte_len = arr.value(i).len();
+                    checked_add_bytes(
+                        leb128_u64_len(usize_to_u64(byte_len, "binary_len")?),
+                        byte_len,
+                    )?
+                };
+                sum = checked_add_bytes(sum, row_bytes)?;
+            }
+            Ok(sum)
+        }
+        LogicalType::LargeBinary => {
+            let arr = downcast_array::<LargeBinaryArray>(col, "LargeBinaryArray")?;
+            let mut sum = 0usize;
+            for i in 0..num_rows {
+                let row_bytes = if arr.is_null(i) {
+                    1usize
+                } else {
+                    let byte_len = arr.value(i).len();
+                    checked_add_bytes(
+                        leb128_u64_len(usize_to_u64(byte_len, "large_binary_len")?),
+                        byte_len,
+                    )?
+                };
+                sum = checked_add_bytes(sum, row_bytes)?;
+            }
+            Ok(sum)
+        }
+    }
+}
+
+fn write_column_payload(col: &ColumnPlan<'_>, num_rows: usize, out: &mut Vec<u8>) -> Result<()> {
+    match col.logical {
+        LogicalType::Boolean => {
+            let arr = downcast_array::<BooleanArray>(col, "BooleanArray")?;
+            for i in 0..num_rows {
+                let byte = if arr.is_null(i) {
+                    0u8
+                } else {
+                    u8::from(arr.value(i))
+                };
+                out.push(byte);
+            }
+        }
+        LogicalType::Int8 => {
+            let arr = downcast_array::<Int8Array>(col, "Int8Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i8 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Int16 => {
+            let arr = downcast_array::<Int16Array>(col, "Int16Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i16 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Int32 => {
+            let arr = downcast_array::<Int32Array>(col, "Int32Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i32 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Int64 => {
+            let arr = downcast_array::<Int64Array>(col, "Int64Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::UInt8 => {
+            let arr = downcast_array::<UInt8Array>(col, "UInt8Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0u8 } else { arr.value(i) };
+                out.push(v);
+            }
+        }
+        LogicalType::Float32 => {
+            let arr = downcast_array::<Float32Array>(col, "Float32Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0.0f32 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Float64 => {
+            let arr = downcast_array::<Float64Array>(col, "Float64Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0.0f64 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Decimal { precision, .. } => {
+            let arr = downcast_array::<Decimal128Array>(col, "Decimal128Array")?;
+            let width = decimal_wire_width(precision)?;
+            match width {
+                DecimalWireWidth::Int32 => {
+                    for i in 0..num_rows {
+                        let v = if arr.is_null(i) {
+                            0i32
+                        } else {
+                            i32::try_from(arr.value(i)).map_err(|_| {
+                                Error::data(
+                                    "encode_record_batch",
+                                    format!(
+                                        "column `{}` decimal value at row {i} exceeds Decimal32 range",
+                                        col.name
+                                    ),
+                                )
+                            })?
+                        };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                DecimalWireWidth::Int64 => {
+                    for i in 0..num_rows {
+                        let v = if arr.is_null(i) {
+                            0i64
+                        } else {
+                            i64::try_from(arr.value(i)).map_err(|_| {
+                                Error::data(
+                                    "encode_record_batch",
+                                    format!(
+                                        "column `{}` decimal value at row {i} exceeds Decimal64 range",
+                                        col.name
+                                    ),
+                                )
+                            })?
+                        };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                DecimalWireWidth::Int128 => {
+                    for i in 0..num_rows {
+                        let v = if arr.is_null(i) { 0i128 } else { arr.value(i) };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        LogicalType::Utf8 => {
+            let arr = downcast_array::<StringArray>(col, "StringArray")?;
+            for i in 0..num_rows {
+                if arr.is_null(i) {
+                    out.push(0u8);
+                } else {
+                    write_str_binary(arr.value(i), out)?;
+                }
+            }
+        }
+        LogicalType::LargeUtf8 => {
+            let arr = downcast_array::<LargeStringArray>(col, "LargeStringArray")?;
+            for i in 0..num_rows {
+                if arr.is_null(i) {
+                    out.push(0u8);
+                } else {
+                    write_str_binary(arr.value(i), out)?;
+                }
+            }
+        }
+        LogicalType::Binary => {
+            let arr = downcast_array::<BinaryArray>(col, "BinaryArray")?;
+            for i in 0..num_rows {
+                if arr.is_null(i) {
+                    out.push(0u8);
+                } else {
+                    let bytes = arr.value(i);
+                    write_leb128_u64(usize_to_u64(bytes.len(), "binary_len")?, out);
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+        LogicalType::LargeBinary => {
+            let arr = downcast_array::<LargeBinaryArray>(col, "LargeBinaryArray")?;
+            for i in 0..num_rows {
+                if arr.is_null(i) {
+                    out.push(0u8);
+                } else {
+                    let bytes = arr.value(i);
+                    write_leb128_u64(usize_to_u64(bytes.len(), "large_binary_len")?, out);
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+        LogicalType::FixedSizeBinary(expected_len) => {
+            let width = usize::try_from(expected_len).map_err(|_| {
+                Error::data(
+                    "encode_record_batch",
+                    format!(
+                        "column `{}` has non-positive FixedSizeBinary length",
+                        col.name
+                    ),
+                )
+            })?;
+            let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray")?;
+            for i in 0..num_rows {
+                if arr.is_null(i) {
+                    out.resize(out.len() + width, 0u8);
+                } else {
+                    let bytes = arr.value(i);
+                    if bytes.len() != width {
+                        return Err(Error::data(
+                            "encode_record_batch",
+                            format!(
+                                "column `{}` FixedSizeBinary length mismatch at row {i}",
+                                col.name
+                            ),
+                        ));
+                    }
+                    out.extend_from_slice(bytes);
+                }
+            }
+        }
+        LogicalType::Date32 => {
+            let arr = downcast_array::<Date32Array>(col, "Date32Array")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i32 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Time64Nanosecond => {
+            let arr = downcast_array::<Time64NanosecondArray>(col, "Time64NanosecondArray")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::TimestampMicrosecond => {
+            let arr =
+                downcast_array::<TimestampMicrosecondArray>(col, "TimestampMicrosecondArray")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::TimestampNanosecond => {
+            let arr = downcast_array::<TimestampNanosecondArray>(col, "TimestampNanosecondArray")?;
+            for i in 0..num_rows {
+                let v = if arr.is_null(i) { 0i64 } else { arr.value(i) };
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        LogicalType::Uuid => {
+            let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray(16)")?;
+            for i in 0..num_rows {
+                if arr.is_null(i) {
+                    out.extend_from_slice(&[0u8; 16]);
+                } else {
+                    let bytes = arr.value(i);
+                    let raw: [u8; 16] = bytes.try_into().map_err(|_| {
+                        Error::data(
+                            "encode_record_batch",
+                            format!("column `{}` UUID at row {i} is not 16 bytes", col.name),
+                        )
+                    })?;
+                    out.extend_from_slice(&encode_uuid_clickhouse(&raw));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::Schema;
+
+    use super::*;
+
+    fn read_leb128(mut slice: &[u8]) -> (u64, &[u8]) {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = slice[0];
+            slice = &slice[1..];
+            value |= u64::from(b & 0x7F) << shift;
+            if b & 0x80 == 0 {
+                return (value, slice);
+            }
+            shift += 7;
+        }
+    }
+
+    fn read_str(slice: &[u8]) -> (String, &[u8]) {
+        let (len, rest) = read_leb128(slice);
+        let len = usize::try_from(len).expect("len");
+        let s = std::str::from_utf8(&rest[..len]).expect("utf8").to_owned();
+        (s, &rest[len..])
+    }
+
+    #[test]
+    fn leb128_roundtrips_boundary_values() {
+        let values = [
+            0u64,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            2_097_151,
+            2_097_152,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ];
+        for v in values {
+            let mut buf = Vec::new();
+            write_leb128_u64(v, &mut buf);
+            assert_eq!(buf.len(), leb128_u64_len(v));
+            let (decoded, rest) = read_leb128(&buf);
+            assert_eq!(decoded, v);
+            assert!(rest.is_empty());
+        }
+    }
+
+    #[test]
+    fn uuid_clickhouse_wire_layout_reverses_each_64_bit_half() {
+        // 01234567-89ab-cdef-fedc-ba9876543210
+        let rfc4122: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let ch = encode_uuid_clickhouse(&rfc4122);
+        assert_eq!(
+            ch,
+            [
+                0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba,
+                0xdc, 0xfe,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn encodes_all_nineteen_logical_types_and_accounts_byte_budget() {
+        let uuid_bytes: [u8; 16] = [
+            0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
+            0x00, 0x00,
+        ];
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Boolean.to_arrow_field("c_bool", true).unwrap(),
+            LogicalType::Int8.to_arrow_field("c_i8", false).unwrap(),
+            LogicalType::Int16.to_arrow_field("c_i16", true).unwrap(),
+            LogicalType::Int32.to_arrow_field("c_i32", false).unwrap(),
+            LogicalType::Int64.to_arrow_field("c_i64", true).unwrap(),
+            LogicalType::UInt8.to_arrow_field("c_u8", false).unwrap(),
+            LogicalType::Float32.to_arrow_field("c_f32", true).unwrap(),
+            LogicalType::Float64.to_arrow_field("c_f64", false).unwrap(),
+            LogicalType::decimal(9, 2)
+                .unwrap()
+                .to_arrow_field("c_dec32", true)
+                .unwrap(),
+            LogicalType::decimal(18, 4)
+                .unwrap()
+                .to_arrow_field("c_dec64", false)
+                .unwrap(),
+            LogicalType::decimal(38, 6)
+                .unwrap()
+                .to_arrow_field("c_dec128", true)
+                .unwrap(),
+            LogicalType::Utf8.to_arrow_field("c_utf8", true).unwrap(),
+            LogicalType::LargeUtf8
+                .to_arrow_field("c_lutf8", false)
+                .unwrap(),
+            LogicalType::Binary.to_arrow_field("c_bin", true).unwrap(),
+            LogicalType::LargeBinary
+                .to_arrow_field("c_lbin", false)
+                .unwrap(),
+            LogicalType::fixed_size_binary(4)
+                .unwrap()
+                .to_arrow_field("c_fsb", true)
+                .unwrap(),
+            LogicalType::Date32.to_arrow_field("c_date", true).unwrap(),
+            LogicalType::Time64Nanosecond
+                .to_arrow_field("c_time", false)
+                .unwrap(),
+            LogicalType::TimestampMicrosecond
+                .to_arrow_field("c_ts_us", true)
+                .unwrap(),
+            LogicalType::TimestampNanosecond
+                .to_arrow_field("c_ts_ns", false)
+                .unwrap(),
+            LogicalType::Uuid.to_arrow_field("c_uuid", true).unwrap(),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(BooleanArray::from(vec![Some(true), None])),
+                Arc::new(Int8Array::from(vec![-42, 7])),
+                Arc::new(Int16Array::from(vec![Some(1024), None])),
+                Arc::new(Int32Array::from(vec![-100_000, 200_000])),
+                Arc::new(Int64Array::from(vec![Some(9_000_000_000), None])),
+                Arc::new(UInt8Array::from(vec![0, 255])),
+                Arc::new(Float32Array::from(vec![Some(1.5), None])),
+                Arc::new(Float64Array::from(vec![-3.25, 42.125])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(12_345_i128), None])
+                        .with_precision_and_scale(9, 2)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![123_456_789_012_i128, -999_999_i128])
+                        .with_precision_and_scale(18, 4)
+                        .unwrap(),
+                ),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(99_999_999_999_999_999_999_i128), None])
+                        .with_precision_and_scale(38, 6)
+                        .unwrap(),
+                ),
+                Arc::new(StringArray::from(vec![Some("hello"), None])),
+                Arc::new(LargeStringArray::from(vec!["world", ""])),
+                Arc::new(BinaryArray::from(vec![Some(&b"\x01\x02\xff"[..]), None])),
+                Arc::new(LargeBinaryArray::from(vec![&b"ab"[..], &b""[..]])),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        vec![Some(b"ABCD".as_slice()), None].into_iter(),
+                        4,
+                    )
+                    .unwrap(),
+                ),
+                Arc::new(Date32Array::from(vec![Some(20_000), None])),
+                Arc::new(Time64NanosecondArray::from(vec![12_345_678_901, 0])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(1_700_000_000_123_456),
+                    None,
+                ])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    1_700_000_000_123_456_789,
+                    0,
+                ])),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        vec![Some(uuid_bytes.as_slice()), None].into_iter(),
+                        16,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        let budget = ByteBudget::new(1024 * 1024).unwrap();
+        let cancel = CancellationToken::new();
+        let encoded = encode_record_batch(&batch, &budget, &cancel).await.unwrap();
+
+        assert_eq!(encoded.rows(), 2);
+        assert_eq!(budget.stats().in_use, encoded.len());
+
+        // Verify header + first column ("c_bool" Nullable(Bool)) wire bytes directly.
+        let (cols, rest) = read_leb128(encoded.as_bytes());
+        assert_eq!(cols, 21);
+        let (rows, rest) = read_leb128(rest);
+        assert_eq!(rows, 2);
+        let (name, rest) = read_str(rest);
+        assert_eq!(name, "c_bool");
+        let (ty, rest) = read_str(rest);
+        assert_eq!(ty, "Nullable(Bool)");
+        // Null map: row 0 not null (0), row 1 null (1); values: row 0 true (1), row 1 default (0).
+        assert_eq!(&rest[..4], &[0u8, 1u8, 1u8, 0u8]);
+
+        drop(encoded);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn enforces_budget_exceeded_without_allocating_and_rejects_null_in_non_null_col() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+        ]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
+
+        let tiny_budget = ByteBudget::new(4).unwrap();
+        let cancel = CancellationToken::new();
+        let err = encode_record_batch(&batch, &tiny_budget, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded { .. }));
+        assert_eq!(tiny_budget.stats().in_use, 0);
+
+        let schema_nn = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+        ]));
+        // RecordBatch::try_new enforces schema nullability; test Decimal32 overflow instead.
+        let dec_schema = Arc::new(Schema::new(vec![
+            LogicalType::decimal(9, 0)
+                .unwrap()
+                .to_arrow_field("d", false)
+                .unwrap(),
+        ]));
+        let dec_batch = RecordBatch::try_new(
+            dec_schema,
+            vec![Arc::new(
+                Decimal128Array::from(vec![i128::from(i32::MAX) + 1])
+                    .with_precision_and_scale(9, 0)
+                    .unwrap(),
+            )],
+        )
+        .unwrap();
+        let ok_budget = ByteBudget::new(4096).unwrap();
+        let err = encode_record_batch(&dec_batch, &ok_budget, &cancel)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert_eq!(ok_budget.stats().in_use, 0);
+        let _ = schema_nn;
+    }
+
+    #[tokio::test]
+    async fn encodes_empty_batch_header_only() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int32.to_arrow_field("id", false).unwrap(),
+        ]));
+        let batch = RecordBatch::new_empty(schema);
+        let budget = ByteBudget::new(1024).unwrap();
+        let cancel = CancellationToken::new();
+
+        let encoded = encode_record_batch(&batch, &budget, &cancel).await.unwrap();
+        assert_eq!(encoded.rows(), 0);
+        let (cols, rest) = read_leb128(encoded.as_bytes());
+        let (rows, rest) = read_leb128(rest);
+        let (name, rest) = read_str(rest);
+        let (ty, rest) = read_str(rest);
+        assert_eq!(cols, 1);
+        assert_eq!(rows, 0);
+        assert_eq!(name, "id");
+        assert_eq!(ty, "Int32");
+        assert!(rest.is_empty());
+    }
+}

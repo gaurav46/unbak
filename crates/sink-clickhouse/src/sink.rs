@@ -1,0 +1,808 @@
+//! ClickHouse [`Sink`] implementation with atomic stage-and-swap commits, least-privilege
+//! insert/commit credentials, [`unbak_core::ByteBudget`]-bounded Native encoding, and
+//! deterministic deduplication tokens.
+
+use std::collections::{BTreeSet, HashMap};
+use std::sync::RwLock;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::StreamExt;
+use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+use reqwest::{Client, StatusCode, Url};
+use unbak_core::{
+    CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId, PartitionWrite, Result,
+    RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId, TargetSchema, TypeMapper,
+    WriteMode, Zeroizing,
+};
+
+use crate::native::encode_record_batch_with_options;
+use crate::type_mapper::{
+    ClickHouseTypeMapper, build_create_table_ddl, build_stage_table_ddl, quote_ident,
+    sanitize_run_id_segment, validate_ident,
+};
+
+/// Default per-batch encoded payload budget cap (64 MiB).
+pub const DEFAULT_BATCH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default HTTP request timeout for ClickHouse operations (60 seconds).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default `non_replicated_deduplication_window` attached to standalone `MergeTree` stage tables
+/// so retried batches with the same `insert_deduplication_token` are ignored idempotently.
+pub const DEFAULT_DEDUP_WINDOW: u64 = 1000;
+
+/// Maximum bytes drained from a 2xx response body to preserve HTTP/1.1 keep-alive reuse without
+/// unbounded allocation.
+const MAX_SUCCESS_DRAIN_BYTES: usize = 4096;
+
+static HEADER_CH_USER: HeaderName = HeaderName::from_static("x-clickhouse-user");
+static HEADER_CH_KEY: HeaderName = HeaderName::from_static("x-clickhouse-key");
+static HEADER_CH_EXCEPTION_CODE: HeaderName =
+    HeaderName::from_static("x-clickhouse-exception-code");
+
+/// Username and redacted, zeroizing password pair for ClickHouse HTTP authentication.
+///
+/// Credentials are sent via `X-ClickHouse-User` and `X-ClickHouse-Key` request headers (never in
+/// URL query parameters), and passwords are wrapped in [`Sensitive`]`<`[`Zeroizing`]`<String>>`
+/// so they are redacted in logs/debug output and zeroized on drop.
+#[derive(Debug)]
+pub struct ClickHouseCredentials {
+    /// ClickHouse account name.
+    pub username: String,
+    /// ClickHouse account password (redacted in `Debug` / `Display` and zeroized on drop).
+    pub password: Sensitive<Zeroizing<String>>,
+}
+
+impl ClickHouseCredentials {
+    /// Construct a new [`ClickHouseCredentials`] pair.
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: Sensitive::new(Zeroizing::new(password.into())),
+        }
+    }
+}
+
+/// Configuration for [`ClickHouseSink`].
+///
+/// Supports separate least-privilege credentials for data insertion (`insert_credentials`, used
+/// by [`Sink::write`]) and DDL/swap operations (`commit_credentials`, used by [`Sink::prepare`],
+/// [`Sink::commit`], and [`Sink::abort`]).
+#[derive(Debug)]
+pub struct ClickHouseConfig {
+    /// ClickHouse HTTP(S) base URL (for example `"http://127.0.0.1:8123"`). Must not embed
+    /// username or password userinfo.
+    pub endpoint: String,
+    /// Target ClickHouse database name.
+    pub database: String,
+    /// Optional least-privilege credentials used for `INSERT` calls during [`Sink::write`].
+    pub insert_credentials: Option<ClickHouseCredentials>,
+    /// Optional coordinator credentials used for `CREATE`/`EXCHANGE`/`DROP` DDL during
+    /// [`Sink::prepare`], [`Sink::commit`], and [`Sink::abort`]. Falls back to
+    /// `insert_credentials` when `None`.
+    pub commit_credentials: Option<ClickHouseCredentials>,
+    /// Maximum encoded Native block size in bytes (enforced alongside `ctx.budget()`).
+    pub batch_budget_bytes: usize,
+    /// HTTP timeout applied to each ClickHouse request.
+    pub request_timeout: Duration,
+    /// MergeTree `non_replicated_deduplication_window` configured on staging tables (`0` disables
+    /// the setting).
+    pub non_replicated_deduplication_window: u64,
+}
+
+impl ClickHouseConfig {
+    /// Construct a [`ClickHouseConfig`] with default batch budget, timeout, and dedup window.
+    pub fn new(endpoint: impl Into<String>, database: impl Into<String>) -> Self {
+        Self {
+            endpoint: endpoint.into(),
+            database: database.into(),
+            insert_credentials: None,
+            commit_credentials: None,
+            batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            non_replicated_deduplication_window: DEFAULT_DEDUP_WINDOW,
+        }
+    }
+
+    /// Attach least-privilege credentials for [`Sink::write`] inserts.
+    #[must_use]
+    pub fn with_insert_credentials(mut self, credentials: ClickHouseCredentials) -> Self {
+        self.insert_credentials = Some(credentials);
+        self
+    }
+
+    /// Attach separate coordinator credentials for [`Sink::prepare`], [`Sink::commit`], and
+    /// [`Sink::abort`].
+    #[must_use]
+    pub fn with_commit_credentials(mut self, credentials: ClickHouseCredentials) -> Self {
+        self.commit_credentials = Some(credentials);
+        self
+    }
+
+    /// Override the maximum encoded Native block size cap in bytes.
+    #[must_use]
+    pub fn with_batch_budget_bytes(mut self, bytes: usize) -> Self {
+        self.batch_budget_bytes = bytes;
+        self
+    }
+
+    /// Override the per-request HTTP timeout.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
+    /// Override the staging table `non_replicated_deduplication_window` setting.
+    #[must_use]
+    pub fn with_deduplication_window(mut self, window: u64) -> Self {
+        self.non_replicated_deduplication_window = window;
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum CredentialRole {
+    Insert,
+    Commit,
+}
+
+#[derive(Debug, Clone)]
+struct StageMeta {
+    primary_key: Vec<String>,
+}
+
+/// Partition-aware ClickHouse [`Sink`] writing `FORMAT Native` blocks into a per-run staging
+/// table and publishing atomically via `EXCHANGE TABLES`.
+#[derive(Debug)]
+pub struct ClickHouseSink {
+    config: ClickHouseConfig,
+    base_url: Url,
+    client: Client,
+    type_mapper: ClickHouseTypeMapper,
+    stages: RwLock<HashMap<String, StageMeta>>,
+}
+
+impl ClickHouseSink {
+    /// Construct and validate a new [`ClickHouseSink`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if `endpoint` is not a valid `http://` or `https://` URL
+    /// without embedded userinfo, `database` fails identifier validation, or `batch_budget_bytes`
+    /// is zero or exceeds [`MAX_BUDGET_CAPACITY`].
+    pub fn new(config: ClickHouseConfig) -> Result<Self> {
+        let base_url = Url::parse(&config.endpoint).map_err(|_| {
+            Error::data(
+                "ClickHouseSink::new",
+                "endpoint must be a valid http or https URL",
+            )
+        })?;
+        match base_url.scheme() {
+            "http" | "https" => {}
+            _ => {
+                return Err(Error::data(
+                    "ClickHouseSink::new",
+                    "endpoint URL scheme must be http or https",
+                ));
+            }
+        }
+        if base_url.host_str().is_none() {
+            return Err(Error::data(
+                "ClickHouseSink::new",
+                "endpoint URL must include a host",
+            ));
+        }
+        if !base_url.username().is_empty() || base_url.password().is_some() {
+            return Err(Error::data(
+                "ClickHouseSink::new",
+                "endpoint URL must not embed credentials; use ClickHouseCredentials instead",
+            ));
+        }
+        if base_url.query().is_some() || base_url.fragment().is_some() {
+            return Err(Error::data(
+                "ClickHouseSink::new",
+                "endpoint URL must not contain query parameters or fragments",
+            ));
+        }
+
+        validate_ident(&config.database, "database")?;
+
+        if config.batch_budget_bytes == 0 || config.batch_budget_bytes > MAX_BUDGET_CAPACITY {
+            return Err(Error::data(
+                "ClickHouseSink::new",
+                format!(
+                    "batch_budget_bytes ({}) must be in 1..={MAX_BUDGET_CAPACITY}",
+                    config.batch_budget_bytes
+                ),
+            ));
+        }
+
+        let client = Client::builder()
+            .timeout(config.request_timeout)
+            .redirect(Policy::none())
+            .build()
+            .map_err(|_| Error::transient("ClickHouseSink::new", "failed to build HTTP client"))?;
+
+        Ok(Self {
+            config,
+            base_url,
+            client,
+            type_mapper: ClickHouseTypeMapper,
+            stages: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Borrow the sink's configuration.
+    pub fn config(&self) -> &ClickHouseConfig {
+        &self.config
+    }
+
+    /// Resolve a [`TableId`] into its deterministic ClickHouse table name inside
+    /// `config.database`.
+    ///
+    /// When `table.schema` is empty or matches `config.database`, `table.name` is used directly.
+    /// Otherwise `"{schema}_{name}"` is used so tables from distinct source schemas never collide.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if either schema or table name fails strict SQL identifier
+    /// validation.
+    pub fn resolve_table_name(&self, table: &TableId) -> Result<String> {
+        validate_ident(&table.name, "table")?;
+        if table.schema.is_empty() || table.schema == self.config.database {
+            Ok(table.name.clone())
+        } else {
+            validate_ident(&table.schema, "schema")?;
+            let combined = format!("{}_{}", table.schema, table.name);
+            validate_ident(&combined, "table")?;
+            Ok(combined)
+        }
+    }
+
+    /// Derive the deterministic staging table name `<__unbak_stage_<run_id>_<table>>` for a run.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if `run_id` or `target_table` produces an invalid
+    /// ClickHouse identifier.
+    pub fn stage_table_name(&self, run_id: &RunId, target_table: &str) -> Result<String> {
+        validate_ident(target_table, "table")?;
+        let sanitized_run = sanitize_run_id_segment(run_id.as_str())?;
+        let stage = format!("__unbak_stage_{sanitized_run}_{target_table}");
+        validate_ident(&stage, "stage_table")?;
+        Ok(stage)
+    }
+
+    fn credentials_for(&self, role: CredentialRole) -> Option<&ClickHouseCredentials> {
+        match role {
+            CredentialRole::Insert => self.config.insert_credentials.as_ref(),
+            CredentialRole::Commit => self
+                .config
+                .commit_credentials
+                .as_ref()
+                .or(self.config.insert_credentials.as_ref()),
+        }
+    }
+
+    fn apply_auth_headers(
+        &self,
+        mut req: reqwest::RequestBuilder,
+        role: CredentialRole,
+        context: &'static str,
+    ) -> Result<reqwest::RequestBuilder> {
+        if let Some(creds) = self.credentials_for(role) {
+            let user_hdr = HeaderValue::from_str(&creds.username).map_err(|_| {
+                Error::data(context, "ClickHouse username contains invalid header bytes")
+            })?;
+            let mut key_hdr = HeaderValue::from_str(creds.password.expose_secret().as_str())
+                .map_err(|_| {
+                    Error::data(context, "ClickHouse password contains invalid header bytes")
+                })?;
+            key_hdr.set_sensitive(true);
+            req = req
+                .header(HEADER_CH_USER.clone(), user_hdr)
+                .header(HEADER_CH_KEY.clone(), key_hdr);
+        }
+        Ok(req)
+    }
+
+    async fn execute_ddl(
+        &self,
+        ctx: &Ctx,
+        sql: String,
+        role: CredentialRole,
+        context: &'static str,
+        observe_cancel: bool,
+    ) -> Result<()> {
+        if observe_cancel && ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut url = self.base_url.clone();
+        url.query_pairs_mut()
+            .append_pair("database", &self.config.database);
+
+        let req = self.client.post(url).body(sql);
+        let req = self.apply_auth_headers(req, role, context)?;
+
+        let response = if observe_cancel {
+            tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+                res = req.send() => res,
+            }
+        } else {
+            req.send().await
+        }
+        .map_err(|err| classify_transport_error(context, &err))?;
+
+        check_http_response(context, response).await
+    }
+
+    async fn post_native_block(
+        &self,
+        ctx: &Ctx,
+        stage_table: &str,
+        dedup_token: &str,
+        payload: Vec<u8>,
+    ) -> Result<()> {
+        let context = "sink-clickhouse::write";
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let quoted_db = quote_ident(&self.config.database)?;
+        let quoted_stage = quote_ident(stage_table)?;
+        let insert_query = format!("INSERT INTO {quoted_db}.{quoted_stage} FORMAT Native");
+
+        let mut url = self.base_url.clone();
+        url.query_pairs_mut()
+            .append_pair("database", &self.config.database)
+            .append_pair("query", &insert_query)
+            .append_pair("insert_deduplication_token", dedup_token);
+
+        let req = self
+            .client
+            .post(url)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )
+            .body(payload);
+        let req = self.apply_auth_headers(req, CredentialRole::Insert, context)?;
+
+        let response = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+            res = req.send() => res,
+        }
+        .map_err(|err| classify_transport_error(context, &err))?;
+
+        check_http_response(context, response).await
+    }
+
+    fn record_stage_meta(&self, stage_id: String, meta: StageMeta) {
+        if let Ok(mut guard) = self.stages.write() {
+            guard.insert(stage_id, meta);
+        }
+    }
+
+    fn lookup_stage_pk(&self, stage_id: &str) -> Vec<String> {
+        self.stages
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(stage_id).map(|m| m.primary_key.clone()))
+            .unwrap_or_default()
+    }
+
+    fn remove_stage_meta(&self, stage_id: &str) {
+        if let Ok(mut guard) = self.stages.write() {
+            guard.remove(stage_id);
+        }
+    }
+}
+
+#[async_trait]
+impl Sink for ClickHouseSink {
+    fn kind(&self) -> &'static str {
+        "clickhouse"
+    }
+
+    async fn prepare(
+        &self,
+        ctx: &Ctx,
+        schema: &TargetSchema,
+        mode: WriteMode,
+    ) -> Result<StageHandle> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let target_table = self.resolve_table_name(&schema.table)?;
+        let stage_table = self.stage_table_name(ctx.run_id(), &target_table)?;
+
+        let target_ddl =
+            build_create_table_ddl(&self.config.database, &target_table, schema, mode)?;
+        let dedup_window = (self.config.non_replicated_deduplication_window > 0)
+            .then_some(self.config.non_replicated_deduplication_window);
+        let stage_ddl = build_stage_table_ddl(
+            &self.config.database,
+            &stage_table,
+            schema,
+            mode,
+            dedup_window,
+        )?;
+
+        let quoted_db = quote_ident(&self.config.database)?;
+        let quoted_stage = quote_ident(&stage_table)?;
+        let drop_stage_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
+
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            database = %self.config.database,
+            target_table = %target_table,
+            stage_table = %stage_table,
+            mode = ?mode,
+            "preparing ClickHouse target and staging tables"
+        );
+
+        self.execute_ddl(
+            ctx,
+            target_ddl,
+            CredentialRole::Commit,
+            "sink-clickhouse::prepare",
+            true,
+        )
+        .await?;
+        self.execute_ddl(
+            ctx,
+            drop_stage_sql,
+            CredentialRole::Commit,
+            "sink-clickhouse::prepare",
+            true,
+        )
+        .await?;
+        self.execute_ddl(
+            ctx,
+            stage_ddl,
+            CredentialRole::Commit,
+            "sink-clickhouse::prepare",
+            true,
+        )
+        .await?;
+
+        self.record_stage_meta(
+            stage_table.clone(),
+            StageMeta {
+                primary_key: schema.primary_key.clone(),
+            },
+        );
+
+        Ok(StageHandle {
+            stage_id: stage_table,
+            target_table: schema.table.clone(),
+            mode,
+        })
+    }
+
+    async fn write(
+        &self,
+        ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        mut batches: SendableBatchStream,
+    ) -> Result<PartitionWrite> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        validate_ident(&handle.stage_id, "stage_table")?;
+
+        let primary_key = self.lookup_stage_pk(&handle.stage_id);
+        let part_hex = part.id.to_hex();
+
+        let mut batch_idx: u64 = 0;
+        let mut rows_written: u64 = 0;
+        let mut bytes_written: u64 = 0;
+        let mut artifact_ids = Vec::new();
+
+        loop {
+            let next_item = tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+                item = batches.next() => item,
+            };
+
+            let Some(batch_result) = next_item else {
+                break;
+            };
+            let batch = batch_result?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+
+            let encoded = encode_record_batch_with_options(
+                &batch,
+                handle.mode,
+                &primary_key,
+                Some(self.config.batch_budget_bytes),
+                ctx.budget(),
+                ctx.cancel(),
+            )
+            .await?;
+
+            let block_rows = encoded.rows();
+            let block_bytes = u64::try_from(encoded.len()).map_err(|_| {
+                Error::data("sink-clickhouse::write", "encoded block length exceeds u64")
+            })?;
+            let dedup_token = format!("{part_hex}-{batch_idx}");
+
+            let (payload, _permit) = encoded.into_parts();
+            self.post_native_block(ctx, &handle.stage_id, &dedup_token, payload)
+                .await?;
+            drop(_permit);
+
+            rows_written = rows_written.checked_add(block_rows).ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition rows_written overflow")
+            })?;
+            bytes_written = bytes_written.checked_add(block_bytes).ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition bytes_written overflow")
+            })?;
+            batch_idx = batch_idx.checked_add(1).ok_or_else(|| {
+                Error::data("sink-clickhouse::write", "partition batch index overflow")
+            })?;
+            artifact_ids.push(dedup_token);
+        }
+
+        tracing::debug!(
+            run_id = %ctx.run_id(),
+            stage_table = %handle.stage_id,
+            partition_id = %part_hex,
+            rows_written,
+            bytes_written,
+            batches = artifact_ids.len(),
+            "completed ClickHouse partition write"
+        );
+
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written,
+            bytes_written,
+            artifact_ids,
+        })
+    }
+
+    async fn commit(
+        &self,
+        ctx: &Ctx,
+        handle: StageHandle,
+        writes: Vec<PartitionWrite>,
+    ) -> Result<CommitInfo> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut seen: BTreeSet<PartitionId> = BTreeSet::new();
+        let mut total_rows: u64 = 0;
+        let mut total_bytes: u64 = 0;
+
+        for write in &writes {
+            if !seen.insert(write.partition_id) {
+                return Err(Error::DuplicatePartition {
+                    partition_id: write.partition_id.to_hex(),
+                });
+            }
+            total_rows = total_rows.checked_add(write.rows_written).ok_or_else(|| {
+                Error::data("sink-clickhouse::commit", "total_rows counter overflow")
+            })?;
+            total_bytes = total_bytes
+                .checked_add(write.bytes_written)
+                .ok_or_else(|| {
+                    Error::data("sink-clickhouse::commit", "total_bytes counter overflow")
+                })?;
+        }
+
+        let target_table = self.resolve_table_name(&handle.target_table)?;
+        validate_ident(&handle.stage_id, "stage_table")?;
+
+        let quoted_db = quote_ident(&self.config.database)?;
+        let quoted_target = quote_ident(&target_table)?;
+        let quoted_stage = quote_ident(&handle.stage_id)?;
+
+        let exchange_sql =
+            format!("EXCHANGE TABLES {quoted_db}.{quoted_target} AND {quoted_db}.{quoted_stage}");
+        let drop_old_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
+
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            database = %self.config.database,
+            target_table = %target_table,
+            stage_table = %handle.stage_id,
+            partitions = writes.len(),
+            total_rows,
+            total_bytes,
+            "atomically exchanging ClickHouse target and staging tables"
+        );
+
+        self.execute_ddl(
+            ctx,
+            exchange_sql,
+            CredentialRole::Commit,
+            "sink-clickhouse::commit",
+            true,
+        )
+        .await?;
+        self.execute_ddl(
+            ctx,
+            drop_old_sql,
+            CredentialRole::Commit,
+            "sink-clickhouse::commit",
+            false,
+        )
+        .await?;
+
+        self.remove_stage_meta(&handle.stage_id);
+
+        Ok(CommitInfo {
+            commit_id: format!("ch-exchange-{}-{}", ctx.run_id(), handle.stage_id),
+            partitions_committed: writes.len(),
+            total_rows,
+            total_bytes,
+        })
+    }
+
+    async fn abort(&self, ctx: &Ctx, handle: StageHandle) -> Result<()> {
+        validate_ident(&handle.stage_id, "stage_table")?;
+        let quoted_db = quote_ident(&self.config.database)?;
+        let quoted_stage = quote_ident(&handle.stage_id)?;
+        let drop_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
+
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            database = %self.config.database,
+            stage_table = %handle.stage_id,
+            "aborting ClickHouse staging table"
+        );
+
+        // Cleanup must run even when ctx.cancel() has already been triggered.
+        let result = self
+            .execute_ddl(
+                ctx,
+                drop_sql,
+                CredentialRole::Commit,
+                "sink-clickhouse::abort",
+                false,
+            )
+            .await;
+
+        self.remove_stage_meta(&handle.stage_id);
+        result
+    }
+
+    fn type_mapper(&self) -> &dyn TypeMapper {
+        &self.type_mapper
+    }
+}
+
+fn classify_transport_error(context: &'static str, err: &reqwest::Error) -> Error {
+    let reason = if err.is_timeout() {
+        "http request timed out"
+    } else if err.is_connect() {
+        "http connection failed"
+    } else if err.is_body() {
+        "http body transfer failed"
+    } else {
+        "http transport error"
+    };
+    Error::transient(context, reason)
+}
+
+async fn check_http_response(context: &'static str, mut response: reqwest::Response) -> Result<()> {
+    let status = response.status();
+    if status.is_success() {
+        // Drain at most MAX_SUCCESS_DRAIN_BYTES so normal empty/short ClickHouse responses reuse
+        // HTTP/1.1 keep-alive connections without permitting unbounded memory allocation.
+        let mut drained = 0usize;
+        while drained < MAX_SUCCESS_DRAIN_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    drained = drained.saturating_add(chunk.len());
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+        return Ok(());
+    }
+
+    // Read only ClickHouse's numeric exception-code header; discard the body so server error
+    // diagnostics can never echo a failing row value into unbak logs or errors.
+    let exception_code = response
+        .headers()
+        .get(&HEADER_CH_EXCEPTION_CODE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or("unknown")
+        .to_owned();
+
+    let detail = format!(
+        "clickhouse http {} (exception_code={exception_code})",
+        status.as_u16()
+    );
+
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        Err(Error::transient(context, detail))
+    } else {
+        Err(Error::data(context, detail))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_redacts_passwords_in_debug_output() {
+        let cfg = ClickHouseConfig::new("http://127.0.0.1:8123", "default")
+            .with_insert_credentials(ClickHouseCredentials::new(
+                "unbak_writer",
+                "SYNTHETIC_WRITER_SECRET",
+            ))
+            .with_commit_credentials(ClickHouseCredentials::new(
+                "unbak_committer",
+                "SYNTHETIC_COMMIT_SECRET",
+            ));
+
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("SYNTHETIC_WRITER_SECRET"));
+        assert!(!dbg.contains("SYNTHETIC_COMMIT_SECRET"));
+        assert!(dbg.contains("<redacted>"));
+    }
+
+    #[test]
+    fn sink_rejects_embedded_url_credentials_query_fragment_and_bad_identifiers() {
+        let with_creds = ClickHouseConfig::new("http://user:pass@127.0.0.1:8123", "default");
+        assert!(ClickHouseSink::new(with_creds).is_err());
+
+        let with_query = ClickHouseConfig::new("http://127.0.0.1:8123/?user=admin", "default");
+        assert!(ClickHouseSink::new(with_query).is_err());
+
+        let with_fragment = ClickHouseConfig::new("http://127.0.0.1:8123/#section", "default");
+        assert!(ClickHouseSink::new(with_fragment).is_err());
+
+        let bad_scheme = ClickHouseConfig::new("ftp://127.0.0.1:8123", "default");
+        assert!(ClickHouseSink::new(bad_scheme).is_err());
+
+        let bad_db = ClickHouseConfig::new("http://127.0.0.1:8123", "default; DROP TABLE x");
+        assert!(ClickHouseSink::new(bad_db).is_err());
+
+        let zero_budget =
+            ClickHouseConfig::new("http://127.0.0.1:8123", "default").with_batch_budget_bytes(0);
+        assert!(ClickHouseSink::new(zero_budget).is_err());
+    }
+
+    #[test]
+    fn resolves_table_and_stage_names_deterministically() {
+        let sink = ClickHouseSink::new(ClickHouseConfig::new("http://127.0.0.1:8123", "analytics"))
+            .unwrap();
+
+        assert_eq!(
+            sink.resolve_table_name(&TableId::new("dbo", "orders"))
+                .unwrap(),
+            "dbo_orders"
+        );
+        assert_eq!(
+            sink.resolve_table_name(&TableId::new("analytics", "orders"))
+                .unwrap(),
+            "orders"
+        );
+        assert_eq!(
+            sink.resolve_table_name(&TableId::new("", "orders"))
+                .unwrap(),
+            "orders"
+        );
+
+        let stage = sink
+            .stage_table_name(&RunId::new("run-2026-001"), "dbo_orders")
+            .unwrap();
+        assert_eq!(stage, "__unbak_stage_run_2026_001_dbo_orders");
+    }
+}
