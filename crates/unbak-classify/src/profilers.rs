@@ -1,0 +1,1480 @@
+//! Arrow `RecordBatch` value profilers and free-text possible-PHI heuristics.
+//!
+//! Every profiler inspects at most `max_sample_rows` non-null cells and emits only aggregate
+//! match counts, match rates, and non-sensitive diagnostic descriptions — never raw cell values.
+
+use std::collections::BTreeSet;
+
+use arrow_array::{
+    Array, Date32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
+    TimestampSecondArray,
+};
+use arrow_schema::{DataType, TimeUnit};
+
+use crate::error::{ClassifyError, Result};
+use crate::types::SensitivityLabel;
+
+/// Maximum UTF-8 byte prefix inspected per cell during value profiling (16 KiB).
+///
+/// Prevents multi-megabyte `VARCHAR(MAX)`/`NVARCHAR(MAX)` LOB cells from causing unbounded CPU
+/// work while remaining far above free-text length thresholds and token formats.
+pub const MAX_CELL_PROFILE_BYTES: usize = 16 * 1024;
+
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        s
+    } else {
+        let end = s.floor_char_boundary(max_bytes);
+        &s[..end]
+    }
+}
+
+/// Configuration knobs for value profilers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfilerConfig {
+    /// Whether to recognize synthetic SSA-invalid `900-xx-xxxx` test SSNs alongside real SSA
+    /// area/group/serial SSNs.
+    ///
+    /// Defaults to `true` so lower-environment synthetic datasets and canary fixtures are detected
+    /// by the SSN value profiler. Set to `false` for strict SSA-only matching.
+    pub detect_synthetic_ssns: bool,
+    /// Deterministic reference year used as the upper bound (`1900..=reference_year`) for human
+    /// date-of-birth plausibility checks.
+    ///
+    /// Defaults to `2026` to avoid wall-clock nondeterminism in classification runs and tests.
+    pub reference_year: i32,
+    /// Minimum character length for high-entropy secret detection (default `16`).
+    pub min_secret_len: usize,
+    /// Minimum Shannon entropy in bits/byte for high-entropy secret detection (default `3.8`).
+    pub min_secret_entropy: f64,
+    /// Minimum average string length for the free-text possible-PHI heuristic (default `40.0`).
+    pub free_text_min_avg_len: f64,
+    /// Minimum maximum string length for the free-text possible-PHI heuristic (default `80`).
+    pub free_text_min_max_len: usize,
+    /// Minimum match rate in `0.0..=1.0` required for format profilers to emit a hit
+    /// (default `0.10`). High-severity detectors (`JWT`, `PEM`, `FreeTextPossiblePhi`) fire on
+    /// any single match regardless of this threshold.
+    pub min_profiler_match_rate: f32,
+}
+
+impl Default for ProfilerConfig {
+    fn default() -> Self {
+        Self {
+            detect_synthetic_ssns: true,
+            reference_year: 2026,
+            min_secret_len: 16,
+            min_secret_entropy: 3.8,
+            free_text_min_avg_len: 40.0,
+            free_text_min_max_len: 80,
+            min_profiler_match_rate: 0.10,
+        }
+    }
+}
+
+impl ProfilerConfig {
+    /// Validate that all thresholds and bounds are finite and within sensible ranges.
+    ///
+    /// # Errors
+    /// Returns [`ClassifyError::InvalidConfig`] if any threshold is invalid.
+    pub fn validate(&self) -> Result<()> {
+        if self.reference_year < 1900 || self.reference_year > 2200 {
+            return Err(ClassifyError::InvalidConfig {
+                reason: "reference_year must be within 1900..=2200",
+            });
+        }
+        if self.min_secret_len == 0 {
+            return Err(ClassifyError::InvalidConfig {
+                reason: "min_secret_len must be greater than zero",
+            });
+        }
+        if !self.min_secret_entropy.is_finite()
+            || self.min_secret_entropy <= 0.0
+            || self.min_secret_entropy > 8.0
+        {
+            return Err(ClassifyError::InvalidConfig {
+                reason: "min_secret_entropy must be finite and within (0.0, 8.0]",
+            });
+        }
+        if !self.free_text_min_avg_len.is_finite() || self.free_text_min_avg_len < 0.0 {
+            return Err(ClassifyError::InvalidConfig {
+                reason: "free_text_min_avg_len must be finite and non-negative",
+            });
+        }
+        if !self.min_profiler_match_rate.is_finite()
+            || !(0.0..=1.0).contains(&self.min_profiler_match_rate)
+        {
+            return Err(ClassifyError::InvalidConfig {
+                reason: "min_profiler_match_rate must be finite and within 0.0..=1.0",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Aggregate result of running a single value profiler over a sampled column.
+///
+/// Carries only counts, rates, and non-sensitive diagnostic text — never raw cell values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfilerHit {
+    /// Stable profiler identifier (for example `"profiler.ssn"` or `"profiler.free_text_possible_phi"`).
+    pub profiler_id: &'static str,
+    /// Suggested sensitivity label for this detector.
+    pub label: SensitivityLabel,
+    /// Calibrated standalone confidence score in `0.0..=1.0`.
+    pub score: f32,
+    /// Number of sampled non-null values matched by this profiler.
+    pub matched_count: usize,
+    /// Total number of non-null sampled values inspected.
+    pub sample_size: usize,
+    /// Fraction `matched_count / sample_size` in `0.0..=1.0`.
+    pub match_rate: f32,
+    /// Non-sensitive human-readable summary fragment.
+    pub summary: String,
+}
+
+/// Result of profiling one column across all sample `RecordBatch`es.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ColumnProfile {
+    pub sample_size: usize,
+    pub hits: Vec<ProfilerHit>,
+}
+
+/// Profile a single column across a slice of Arrow [`RecordBatch`]es, respecting NULLs and
+/// `max_sample_rows`.
+#[must_use]
+pub(crate) fn profile_column(
+    column_name: &str,
+    samples: &[RecordBatch],
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> ColumnProfile {
+    if max_sample_rows == 0 || samples.is_empty() {
+        return ColumnProfile::default();
+    }
+
+    let first_dtype = samples.iter().find_map(|batch| {
+        batch
+            .schema()
+            .index_of(column_name)
+            .ok()
+            .map(|idx| batch.schema().field(idx).data_type().clone())
+    });
+
+    let Some(dtype) = first_dtype else {
+        return ColumnProfile::default();
+    };
+
+    match dtype {
+        DataType::Utf8 | DataType::LargeUtf8 => {
+            profile_string_column(column_name, samples, max_sample_rows, config)
+        }
+        DataType::Date32 => profile_date32_column(column_name, samples, max_sample_rows, config),
+        DataType::Timestamp(unit, _) => {
+            profile_timestamp_column(column_name, samples, unit, max_sample_rows, config)
+        }
+        DataType::Int64 => profile_int64_column(column_name, samples, max_sample_rows, config),
+        _ => ColumnProfile::default(),
+    }
+}
+
+#[derive(Default)]
+struct StringStats {
+    sample_size: usize,
+    total_chars: usize,
+    max_chars: usize,
+    ssn_matches: usize,
+    luhn_card_matches: usize,
+    npi_matches: usize,
+    email_matches: usize,
+    phone_matches: usize,
+    zip_matches: usize,
+    zip_plus4_matches: usize,
+    jwt_matches: usize,
+    pem_matches: usize,
+    high_entropy_matches: usize,
+    free_text_phi_matches: usize,
+}
+
+impl StringStats {
+    fn observe(&mut self, value: &str, config: &ProfilerConfig) {
+        self.sample_size += 1;
+        let bounded = truncate_utf8_prefix(value, MAX_CELL_PROFILE_BYTES);
+        let char_len = bounded.chars().count();
+        self.total_chars = self.total_chars.saturating_add(char_len);
+        if char_len > self.max_chars {
+            self.max_chars = char_len;
+        }
+
+        if is_valid_ssn(bounded, config.detect_synthetic_ssns) {
+            self.ssn_matches += 1;
+        }
+        if is_valid_luhn_card(bounded) {
+            self.luhn_card_matches += 1;
+        }
+        if is_valid_npi(bounded) {
+            self.npi_matches += 1;
+        }
+        if is_valid_email(bounded) {
+            self.email_matches += 1;
+        }
+        if is_valid_us_phone(bounded) {
+            self.phone_matches += 1;
+        }
+        if is_valid_us_zip(bounded) {
+            self.zip_matches += 1;
+            if bounded.trim().len() == 10 {
+                self.zip_plus4_matches += 1;
+            }
+        }
+        if is_jwt(bounded) {
+            self.jwt_matches += 1;
+        }
+        if is_pem_material(bounded) {
+            self.pem_matches += 1;
+        }
+        if is_high_entropy_secret(bounded, config.min_secret_len, config.min_secret_entropy) {
+            self.high_entropy_matches += 1;
+        }
+        if contains_free_text_phi_token(bounded, config.detect_synthetic_ssns) {
+            self.free_text_phi_matches += 1;
+        }
+    }
+}
+
+fn profile_string_column(
+    column_name: &str,
+    samples: &[RecordBatch],
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> ColumnProfile {
+    let stats = collect_string_stats(column_name, samples, max_sample_rows, config);
+    if stats.sample_size == 0 {
+        return ColumnProfile::default();
+    }
+    ColumnProfile {
+        sample_size: stats.sample_size,
+        hits: build_string_hits(&stats, config),
+    }
+}
+
+fn collect_string_stats(
+    column_name: &str,
+    samples: &[RecordBatch],
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> StringStats {
+    let mut stats = StringStats::default();
+    let mut visited_rows = 0_usize;
+
+    'batches: for batch in samples {
+        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+            continue;
+        };
+        let col = batch.column(col_idx).as_ref();
+        if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+            for row_idx in 0..arr.len() {
+                if visited_rows >= max_sample_rows {
+                    break 'batches;
+                }
+                visited_rows += 1;
+                if !arr.is_null(row_idx) {
+                    stats.observe(arr.value(row_idx), config);
+                }
+            }
+        } else if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+            for row_idx in 0..arr.len() {
+                if visited_rows >= max_sample_rows {
+                    break 'batches;
+                }
+                visited_rows += 1;
+                if !arr.is_null(row_idx) {
+                    stats.observe(arr.value(row_idx), config);
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+fn build_string_hits(stats: &StringStats, config: &ProfilerConfig) -> Vec<ProfilerHit> {
+    let n = stats.sample_size;
+    let mut hits = Vec::new();
+    let zip_weight = if stats.zip_plus4_matches > 0 {
+        0.78
+    } else {
+        0.62
+    };
+    let strict_rate = config.min_profiler_match_rate.min(0.05);
+
+    let threshold_specs = [
+        (
+            "profiler.ssn",
+            SensitivityLabel::PhiDirect,
+            stats.ssn_matches,
+            strict_rate,
+            0.94,
+            "matched SSN validator",
+        ),
+        (
+            "profiler.luhn_card",
+            SensitivityLabel::Pii,
+            stats.luhn_card_matches,
+            strict_rate,
+            0.90,
+            "matched Luhn 13-19 digit payment card validator",
+        ),
+        (
+            "profiler.npi",
+            SensitivityLabel::PhiDirect,
+            stats.npi_matches,
+            config.min_profiler_match_rate,
+            0.86,
+            "matched CMS NPI check-digit validator (80840 prefix)",
+        ),
+        (
+            "profiler.email",
+            SensitivityLabel::PhiDirect,
+            stats.email_matches,
+            config.min_profiler_match_rate,
+            0.92,
+            "matched email address format profiler",
+        ),
+        (
+            "profiler.us_phone",
+            SensitivityLabel::PhiDirect,
+            stats.phone_matches,
+            config.min_profiler_match_rate,
+            0.88,
+            "matched US NANP telephone format profiler",
+        ),
+        (
+            "profiler.us_zip",
+            SensitivityLabel::PhiQuasi,
+            stats.zip_matches,
+            config.min_profiler_match_rate,
+            zip_weight,
+            "matched US ZIP/ZIP+4 format profiler",
+        ),
+        (
+            "profiler.high_entropy_secret",
+            SensitivityLabel::Secret,
+            stats.high_entropy_matches,
+            config.min_profiler_match_rate,
+            0.84,
+            "matched high-entropy secret profiler",
+        ),
+    ];
+
+    for (id, label, matches, min_rate, weight, desc) in threshold_specs {
+        if let Some(hit) = build_threshold_hit(id, label, matches, n, min_rate, weight, desc) {
+            hits.push(hit);
+        }
+    }
+
+    append_high_severity_string_hits(stats, config, &mut hits);
+    hits
+}
+
+fn append_high_severity_string_hits(
+    stats: &StringStats,
+    config: &ProfilerConfig,
+    hits: &mut Vec<ProfilerHit>,
+) {
+    let n = stats.sample_size;
+
+    // High-severity secret detectors fire on any match (> 0).
+    if stats.pem_matches > 0 {
+        let rate = ratio_f32(stats.pem_matches, n);
+        hits.push(ProfilerHit {
+            profiler_id: "profiler.pem",
+            label: SensitivityLabel::Secret,
+            score: (0.90 + 0.08 * rate).clamp(0.0, 0.98),
+            matched_count: stats.pem_matches,
+            sample_size: n,
+            match_rate: rate,
+            summary: format!(
+                "PEM key/certificate marker matched {}/{n} sampled values ({:.1}%)",
+                stats.pem_matches,
+                f64::from(rate) * 100.0
+            ),
+        });
+    }
+
+    if stats.jwt_matches > 0 {
+        let rate = ratio_f32(stats.jwt_matches, n);
+        hits.push(ProfilerHit {
+            profiler_id: "profiler.jwt",
+            label: SensitivityLabel::Secret,
+            score: (0.88 + 0.09 * rate).clamp(0.0, 0.97),
+            matched_count: stats.jwt_matches,
+            sample_size: n,
+            match_rate: rate,
+            summary: format!(
+                "JWT token structure matched {}/{n} sampled values ({:.1}%)",
+                stats.jwt_matches,
+                f64::from(rate) * 100.0
+            ),
+        });
+    }
+
+    // Free-text possible-PHI heuristic: long string columns containing name/SSN/phone/email tokens.
+    let avg_len = ratio_f64(stats.total_chars, n);
+    let is_long_text =
+        avg_len > config.free_text_min_avg_len || stats.max_chars > config.free_text_min_max_len;
+    if is_long_text && stats.free_text_phi_matches > 0 {
+        let rate = ratio_f32(stats.free_text_phi_matches, n);
+        hits.push(ProfilerHit {
+            profiler_id: "profiler.free_text_possible_phi",
+            label: SensitivityLabel::FreeTextPossiblePhi,
+            score: (0.72 + 0.22 * rate).clamp(0.0, 0.94),
+            matched_count: stats.free_text_phi_matches,
+            sample_size: n,
+            match_rate: rate,
+            summary: format!(
+                "long free-text column (avg_len={avg_len:.1}, max_len={}) had PHI-like tokens in {}/{n} sampled values ({:.1}%); v1 default recommendation: drop",
+                stats.max_chars,
+                stats.free_text_phi_matches,
+                f64::from(rate) * 100.0
+            ),
+        });
+    }
+}
+
+fn profile_date32_column(
+    column_name: &str,
+    samples: &[RecordBatch],
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> ColumnProfile {
+    let mut visited_rows = 0_usize;
+    let mut sample_size = 0_usize;
+    let mut plausible_matches = 0_usize;
+    let mut distinct_years = BTreeSet::new();
+
+    'batches: for batch in samples {
+        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+            continue;
+        };
+        let Some(arr) = batch.column(col_idx).as_any().downcast_ref::<Date32Array>() else {
+            continue;
+        };
+        for row_idx in 0..arr.len() {
+            if visited_rows >= max_sample_rows {
+                break 'batches;
+            }
+            visited_rows += 1;
+            if !arr.is_null(row_idx) {
+                sample_size += 1;
+                let year = date32_year(arr.value(row_idx));
+                if (1900..=config.reference_year).contains(&year) {
+                    plausible_matches += 1;
+                    distinct_years.insert(year);
+                }
+            }
+        }
+    }
+
+    if sample_size == 0 {
+        return ColumnProfile::default();
+    }
+
+    let rate = ratio_f32(plausible_matches, sample_size);
+    let mut hits = Vec::new();
+    if rate >= config.min_profiler_match_rate {
+        let weight = if distinct_years.len() >= 5 {
+            0.70
+        } else {
+            0.60
+        };
+        hits.push(ProfilerHit {
+            profiler_id: "profiler.dob",
+            label: SensitivityLabel::PhiQuasi,
+            score: (weight * rate).clamp(0.0, 0.75),
+            matched_count: plausible_matches,
+            sample_size,
+            match_rate: rate,
+            summary: format!(
+                "Date32 values plausible for human DOB (1900..={}) matched {}/{} sampled values ({:.1}%)",
+                config.reference_year,
+                plausible_matches,
+                sample_size,
+                f64::from(rate) * 100.0
+            ),
+        });
+    }
+
+    ColumnProfile { sample_size, hits }
+}
+
+#[derive(Default)]
+struct TimestampStats {
+    sample_size: usize,
+    plausible_matches: usize,
+    midnight_matches: usize,
+    distinct_years: BTreeSet<i32>,
+}
+
+impl TimestampStats {
+    fn observe(&mut self, raw: i64, unit: TimeUnit, reference_year: i32) {
+        self.sample_size += 1;
+        let (year, is_midnight) = timestamp_year_and_is_midnight(raw, unit);
+        if (1900..=reference_year).contains(&year) {
+            self.plausible_matches += 1;
+            self.distinct_years.insert(year);
+            if is_midnight {
+                self.midnight_matches += 1;
+            }
+        }
+    }
+}
+
+fn profile_timestamp_column(
+    column_name: &str,
+    samples: &[RecordBatch],
+    unit: TimeUnit,
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> ColumnProfile {
+    let mut stats = TimestampStats::default();
+    let mut visited_rows = 0_usize;
+
+    'batches: for batch in samples {
+        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+            continue;
+        };
+        let col = batch.column(col_idx).as_ref();
+
+        match unit {
+            TimeUnit::Second => {
+                if let Some(arr) = col.as_any().downcast_ref::<TimestampSecondArray>() {
+                    for row_idx in 0..arr.len() {
+                        if visited_rows >= max_sample_rows {
+                            break 'batches;
+                        }
+                        visited_rows += 1;
+                        if !arr.is_null(row_idx) {
+                            stats.observe(arr.value(row_idx), unit, config.reference_year);
+                        }
+                    }
+                }
+            }
+            TimeUnit::Millisecond => {
+                if let Some(arr) = col.as_any().downcast_ref::<TimestampMillisecondArray>() {
+                    for row_idx in 0..arr.len() {
+                        if visited_rows >= max_sample_rows {
+                            break 'batches;
+                        }
+                        visited_rows += 1;
+                        if !arr.is_null(row_idx) {
+                            stats.observe(arr.value(row_idx), unit, config.reference_year);
+                        }
+                    }
+                }
+            }
+            TimeUnit::Microsecond => {
+                if let Some(arr) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+                    for row_idx in 0..arr.len() {
+                        if visited_rows >= max_sample_rows {
+                            break 'batches;
+                        }
+                        visited_rows += 1;
+                        if !arr.is_null(row_idx) {
+                            stats.observe(arr.value(row_idx), unit, config.reference_year);
+                        }
+                    }
+                }
+            }
+            TimeUnit::Nanosecond => {
+                if let Some(arr) = col.as_any().downcast_ref::<TimestampNanosecondArray>() {
+                    for row_idx in 0..arr.len() {
+                        if visited_rows >= max_sample_rows {
+                            break 'batches;
+                        }
+                        visited_rows += 1;
+                        if !arr.is_null(row_idx) {
+                            stats.observe(arr.value(row_idx), unit, config.reference_year);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if stats.sample_size == 0 {
+        return ColumnProfile::default();
+    }
+
+    let rate = ratio_f32(stats.plausible_matches, stats.sample_size);
+    let midnight_rate = ratio_f32(stats.midnight_matches, stats.sample_size);
+    let has_broad_birth_span = stats.distinct_years.len() >= 10
+        && stats
+            .distinct_years
+            .iter()
+            .next()
+            .is_some_and(|&min_year| min_year < config.reference_year - 1);
+
+    let mut hits = Vec::new();
+    // Avoid flagging system audit timestamps (e.g. `created_at` all in current year with
+    // non-midnight time components) as human DOBs.
+    if rate >= config.min_profiler_match_rate && (midnight_rate >= 0.50 || has_broad_birth_span) {
+        let weight = if midnight_rate >= 0.50 { 0.62 } else { 0.52 };
+        hits.push(ProfilerHit {
+            profiler_id: "profiler.dob",
+            label: SensitivityLabel::PhiQuasi,
+            score: (weight * rate).clamp(0.0, 0.70),
+            matched_count: stats.plausible_matches,
+            sample_size: stats.sample_size,
+            match_rate: rate,
+            summary: format!(
+                "Timestamp values plausible for human DOB (1900..={}) matched {}/{} sampled values ({:.1}%)",
+                config.reference_year,
+                stats.plausible_matches,
+                stats.sample_size,
+                f64::from(rate) * 100.0
+            ),
+        });
+    }
+
+    ColumnProfile {
+        sample_size: stats.sample_size,
+        hits,
+    }
+}
+
+fn profile_int64_column(
+    column_name: &str,
+    samples: &[RecordBatch],
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> ColumnProfile {
+    let mut visited_rows = 0_usize;
+    let mut sample_size = 0_usize;
+    let mut npi_matches = 0_usize;
+
+    'batches: for batch in samples {
+        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+            continue;
+        };
+        let Some(arr) = batch.column(col_idx).as_any().downcast_ref::<Int64Array>() else {
+            continue;
+        };
+        for row_idx in 0..arr.len() {
+            if visited_rows >= max_sample_rows {
+                break 'batches;
+            }
+            visited_rows += 1;
+            if !arr.is_null(row_idx) {
+                sample_size += 1;
+                let v = arr.value(row_idx);
+                if (1_000_000_000..=2_999_999_999).contains(&v) {
+                    let s = v.to_string();
+                    if is_valid_npi(&s) {
+                        npi_matches += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if sample_size == 0 {
+        return ColumnProfile::default();
+    }
+
+    let mut hits = Vec::new();
+    if let Some(hit) = build_threshold_hit(
+        "profiler.npi",
+        SensitivityLabel::PhiDirect,
+        npi_matches,
+        sample_size,
+        config.min_profiler_match_rate.max(0.50),
+        0.78,
+        "matched CMS NPI check-digit validator (80840 prefix) on Int64 values",
+    ) {
+        hits.push(hit);
+    }
+
+    ColumnProfile { sample_size, hits }
+}
+
+fn build_threshold_hit(
+    profiler_id: &'static str,
+    label: SensitivityLabel,
+    matched_count: usize,
+    sample_size: usize,
+    min_rate: f32,
+    weight: f32,
+    description: &str,
+) -> Option<ProfilerHit> {
+    if matched_count == 0 || sample_size == 0 {
+        return None;
+    }
+    let rate = ratio_f32(matched_count, sample_size);
+    if rate < min_rate {
+        return None;
+    }
+    let score = (weight * rate).clamp(0.0, 0.96);
+    Some(ProfilerHit {
+        profiler_id,
+        label,
+        score,
+        matched_count,
+        sample_size,
+        match_rate: rate,
+        summary: format!(
+            "{description} on {matched_count}/{sample_size} sampled values ({:.1}%)",
+            f64::from(rate) * 100.0
+        ),
+    })
+}
+
+/// Validate a US Social Security Number (`DDD-DD-DDDD` or 9 digits) against SSA area/group/serial
+/// rules, with optional recognition of synthetic `900-xx-xxxx` test SSNs.
+#[must_use]
+pub fn is_valid_ssn(raw: &str, allow_synthetic: bool) -> bool {
+    let Some((area, group, serial)) = parse_ssn_parts(raw) else {
+        return false;
+    };
+    if serial == 0 {
+        return false;
+    }
+    if area != 0 && area != 666 && area < 900 && group != 0 {
+        return true;
+    }
+    allow_synthetic && area == 900
+}
+
+/// Returns `true` if `raw` matches the synthetic SSA-invalid `900-xx-xxxx` (or `900xxxxxx`) test
+/// SSN pattern with non-zero serial.
+#[must_use]
+pub fn is_synthetic_ssn(raw: &str) -> bool {
+    parse_ssn_parts(raw).is_some_and(|(area, _group, serial)| area == 900 && serial != 0)
+}
+
+fn parse_ssn_parts(raw: &str) -> Option<(u16, u8, u16)> {
+    let bytes = raw.trim().as_bytes();
+    let digits: [u8; 9] = match bytes.len() {
+        11 if bytes[3] == b'-' && bytes[6] == b'-' => [
+            bytes[0], bytes[1], bytes[2], bytes[4], bytes[5], bytes[7], bytes[8], bytes[9],
+            bytes[10],
+        ],
+        9 => [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8],
+        ],
+        _ => return None,
+    };
+
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+
+    let d = |idx: usize| u16::from(digits[idx] - b'0');
+    let area = d(0) * 100 + d(1) * 10 + d(2);
+    let group = (digits[3] - b'0') * 10 + (digits[4] - b'0');
+    let serial = d(5) * 1000 + d(6) * 100 + d(7) * 10 + d(8);
+    Some((area, group, serial))
+}
+
+/// Evaluate the ISO/IEC 7812 Luhn checksum over a slice of ASCII digit bytes (`b'0'..=b'9'`).
+///
+/// Returns `false` if the slice is empty or contains any non-ASCII-digit byte.
+#[must_use]
+pub fn luhn_check(ascii_digits: &[u8]) -> bool {
+    if ascii_digits.is_empty() {
+        return false;
+    }
+    let mut sum: u32 = 0;
+    let mut double = false;
+    for &b in ascii_digits.iter().rev() {
+        if !b.is_ascii_digit() {
+            return false;
+        }
+        let mut digit = u32::from(b - b'0');
+        if double {
+            digit *= 2;
+            if digit > 9 {
+                digit -= 9;
+            }
+        }
+        sum = (sum + digit) % 10;
+        double = !double;
+    }
+    sum == 0
+}
+
+/// Validate a 13–19 digit payment card number using the Luhn checksum.
+///
+/// Permits single ASCII space or hyphen group separators and rejects trivial all-equal sequences.
+#[must_use]
+pub fn is_valid_luhn_card(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 13 || bytes.len() > 25 {
+        return false;
+    }
+
+    let mut digits = Vec::with_capacity(19);
+    let mut prev_sep = true;
+    for &b in bytes {
+        if b.is_ascii_digit() {
+            if digits.len() >= 19 {
+                return false;
+            }
+            digits.push(b);
+            prev_sep = false;
+        } else if (b == b' ' || b == b'-') && !prev_sep {
+            prev_sep = true;
+        } else {
+            return false;
+        }
+    }
+
+    if prev_sep || !(13..=19).contains(&digits.len()) {
+        return false;
+    }
+
+    // Reject degenerate all-identical sequences such as "0000000000000000".
+    let first = digits[0];
+    if digits.iter().all(|&d| d == first) {
+        return false;
+    }
+
+    luhn_check(&digits)
+}
+
+/// Validate a 10-digit CMS National Provider Identifier (NPI) using the Luhn algorithm with the
+/// `80840` US healthcare prefix per CMS NPI specification.
+#[must_use]
+pub fn is_valid_npi(raw: &str) -> bool {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 10 {
+        return false;
+    }
+    if !matches!(bytes[0], b'1' | b'2') {
+        return false;
+    }
+    if !bytes.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    let mut prefixed = [0_u8; 15];
+    prefixed[..5].copy_from_slice(b"80840");
+    prefixed[5..].copy_from_slice(bytes);
+    luhn_check(&prefixed)
+}
+
+/// Validate an email address format (including RFC 2606 `.invalid` synthetic addresses).
+#[must_use]
+pub fn is_valid_email(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return false;
+    };
+    if domain.contains('@') {
+        return false;
+    }
+    if local.is_empty() || local.len() > 64 || domain.len() < 3 || domain.len() > 253 {
+        return false;
+    }
+    if local.starts_with('.') || local.ends_with('.') || local.contains("..") {
+        return false;
+    }
+    if !local.bytes().all(is_email_local_byte) {
+        return false;
+    }
+
+    let mut label_count = 0_usize;
+    let mut last_label: &str = "";
+    for label in domain.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return false;
+        }
+        label_count += 1;
+        last_label = label;
+    }
+
+    label_count >= 2 && last_label.len() >= 2 && last_label.bytes().all(|b| b.is_ascii_alphabetic())
+}
+
+const fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'.' | b'!'
+                | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'/'
+                | b'='
+                | b'?'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'{'
+                | b'|'
+                | b'}'
+                | b'~'
+        )
+}
+
+/// Validate a formatted US NANP telephone number (for example `(212) 555-0199`, `212-555-0199`,
+/// `212.555.0199`, or `+1-212-555-0199`).
+#[must_use]
+pub fn is_valid_us_phone(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 11 || bytes.len() > 20 {
+        return false;
+    }
+
+    let mut digits = [0_u8; 11];
+    let mut digit_count = 0_usize;
+    let mut has_formatting = false;
+    let mut paren_depth: i32 = 0;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'0'..=b'9' => {
+                if digit_count >= 11 {
+                    return false;
+                }
+                digits[digit_count] = b;
+                digit_count += 1;
+            }
+            b'+' => {
+                if idx != 0 {
+                    return false;
+                }
+                has_formatting = true;
+            }
+            b'(' => {
+                if paren_depth != 0 {
+                    return false;
+                }
+                paren_depth += 1;
+                has_formatting = true;
+            }
+            b')' => {
+                if paren_depth != 1 {
+                    return false;
+                }
+                paren_depth -= 1;
+                has_formatting = true;
+            }
+            b'-' | b'.' | b' ' => {
+                has_formatting = true;
+            }
+            _ => return false,
+        }
+    }
+
+    if !has_formatting || paren_depth != 0 {
+        return false;
+    }
+
+    let national = match digit_count {
+        10 => &digits[..10],
+        11 if digits[0] == b'1' => &digits[1..11],
+        _ => return false,
+    };
+
+    // NANP rules: area code (NXX) and central office exchange (NXX) start with 2..=9.
+    (b'2'..=b'9').contains(&national[0]) && (b'2'..=b'9').contains(&national[3])
+}
+
+/// Validate a US 5-digit ZIP (`DDDDD`) or ZIP+4 (`DDDDD-DDDD`) postal code.
+#[must_use]
+pub fn is_valid_us_zip(raw: &str) -> bool {
+    let bytes = raw.trim().as_bytes();
+    match bytes.len() {
+        5 => bytes.iter().all(u8::is_ascii_digit),
+        10 => {
+            bytes[5] == b'-'
+                && bytes[..5].iter().all(u8::is_ascii_digit)
+                && bytes[6..].iter().all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
+}
+
+/// Compute Shannon entropy in bits per byte over `s` (`0.0` for empty or single-symbol strings).
+#[must_use]
+pub fn shannon_entropy(s: &str) -> f64 {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0_u32; 256];
+    for &b in bytes {
+        counts[usize::from(b)] = counts[usize::from(b)].saturating_add(1);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let total = bytes.len() as f64;
+    let mut entropy = 0.0_f64;
+    for &count in &counts {
+        if count > 0 {
+            let p = f64::from(count) / total;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+/// Returns `true` if `raw` looks like a high-entropy secret (non-whitespace, `len >= min_len`,
+/// exceeding `min_entropy`, and not already a structured email/phone/SSN/payment-card value).
+#[must_use]
+pub fn is_high_entropy_secret(raw: &str, min_len: usize, min_entropy: f64) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.len() < min_len || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    if is_valid_email(trimmed)
+        || is_valid_us_phone(trimmed)
+        || is_valid_ssn(trimmed, true)
+        || is_valid_luhn_card(trimmed)
+    {
+        return false;
+    }
+
+    let entropy = shannon_entropy(trimmed);
+    let is_long_hex = trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_long_hex && entropy >= 3.5 {
+        return true;
+    }
+
+    if entropy <= min_entropy {
+        return false;
+    }
+
+    let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
+    let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
+    let has_symbol = trimmed
+        .bytes()
+        .any(|b| b.is_ascii_punctuation() && !b.is_ascii_alphanumeric());
+    let class_count =
+        u8::from(has_upper) + u8::from(has_lower) + u8::from(has_digit) + u8::from(has_symbol);
+
+    class_count >= 3 || entropy >= 4.2
+}
+
+/// Detect JSON Web Token (`eyJ<header>.<payload>.<signature>`) values.
+#[must_use]
+pub fn is_jwt(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("eyJ") || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return false;
+    }
+    let mut parts = trimmed.split('.');
+    let (Some(header), Some(payload), Some(sig), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+
+    header.len() >= 10
+        && payload.len() >= 8
+        && sig.len() >= 8
+        && is_base64url_segment(header)
+        && is_base64url_segment(payload)
+        && is_base64url_segment(sig)
+}
+
+fn is_base64url_segment(seg: &str) -> bool {
+    let trimmed = seg.trim_end_matches('=');
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Detect PEM-encoded cryptographic keys or certificates (`-----BEGIN ... KEY-----` or
+/// `-----BEGIN ... CERTIFICATE-----`).
+#[must_use]
+pub fn is_pem_material(raw: &str) -> bool {
+    const PREFIX: &str = "-----BEGIN ";
+    let Some(start) = raw.find(PREFIX) else {
+        return false;
+    };
+    let rest = &raw[start + PREFIX.len()..];
+    let Some(end) = rest.find("-----") else {
+        return false;
+    };
+    if end == 0 || end > 64 {
+        return false;
+    }
+    let label = &rest[..end];
+    label.contains("KEY")
+        || label.contains("CERTIFICATE")
+        || label.contains("PKCS")
+        || label.contains("PGP")
+}
+
+/// Scan free-text content for embedded SSN, email, US phone, or person-name-like tokens.
+///
+/// Operates in a single streaming pass over at most [`MAX_CELL_PROFILE_BYTES`] bytes with zero
+/// heap allocations.
+#[must_use]
+pub fn contains_free_text_phi_token(text: &str, allow_synthetic_ssns: bool) -> bool {
+    let bounded = truncate_utf8_prefix(text, MAX_CELL_PROFILE_BYTES);
+    if bounded.is_empty() {
+        return false;
+    }
+
+    let mut prev_raw: Option<&str> = None;
+    let mut prev_tok: Option<&str> = None;
+
+    for raw_tok in bounded.split_whitespace() {
+        let tok = trim_token_punctuation(raw_tok);
+
+        if !tok.is_empty() {
+            // Check two-token patterns against the immediately preceding token.
+            if let Some(prev) = prev_tok {
+                if is_two_token_us_phone(prev, tok) {
+                    return true;
+                }
+                if is_title_case_name_word(prev) && is_title_case_name_word(tok) {
+                    return true;
+                }
+            }
+
+            if prev_raw.is_some_and(is_phi_label_prefix)
+                && (is_title_case_name_word(tok) || tok.len() >= 4)
+            {
+                return true;
+            }
+
+            // Embedded SSN (`DDD-DD-DDDD`)
+            if tok.len() == 11 && is_valid_ssn(tok, allow_synthetic_ssns) {
+                return true;
+            }
+            // Embedded email
+            if tok.contains('@') && is_valid_email(tok) {
+                return true;
+            }
+            // Single-token hyphenated/dotted US phone (`212-555-0199`, `+1-212-555-0199`)
+            if is_valid_us_phone(tok) {
+                return true;
+            }
+        }
+
+        prev_raw = Some(raw_tok);
+        prev_tok = (!tok.is_empty()).then_some(tok);
+    }
+
+    false
+}
+
+fn is_phi_label_prefix(raw_tok: &str) -> bool {
+    raw_tok.eq_ignore_ascii_case("dr.")
+        || raw_tok.eq_ignore_ascii_case("mr.")
+        || raw_tok.eq_ignore_ascii_case("mrs.")
+        || raw_tok.eq_ignore_ascii_case("ms.")
+        || raw_tok.eq_ignore_ascii_case("patient:")
+        || raw_tok.eq_ignore_ascii_case("name:")
+        || raw_tok.eq_ignore_ascii_case("member:")
+        || raw_tok.eq_ignore_ascii_case("ssn:")
+        || raw_tok.eq_ignore_ascii_case("mrn:")
+}
+
+fn is_two_token_us_phone(area_tok: &str, local_tok: &str) -> bool {
+    let a = area_tok.as_bytes();
+    let b = local_tok.as_bytes();
+    if a.len() != 5 || b.len() != 8 {
+        return false;
+    }
+    if a[0] != b'(' || a[4] != b')' {
+        return false;
+    }
+    let mut buf = [0_u8; 14];
+    buf[..5].copy_from_slice(a);
+    buf[5] = b' ';
+    buf[6..14].copy_from_slice(b);
+    std::str::from_utf8(&buf).is_ok_and(is_valid_us_phone)
+}
+
+fn trim_token_punctuation(tok: &str) -> &str {
+    tok.trim_matches(|c: char| {
+        matches!(
+            c,
+            ',' | ';' | ':' | '!' | '?' | '.' | '"' | '\'' | '[' | ']'
+        )
+    })
+}
+
+fn is_title_case_name_word(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_uppercase() {
+        return false;
+    }
+    let mut tail_count = 0_usize;
+    for ch in chars {
+        if !(ch.is_lowercase() || ch == '-' || ch == '\'') {
+            return false;
+        }
+        tail_count += 1;
+    }
+    tail_count >= 1
+}
+
+/// Convert Arrow `Date32` (days since 1970-01-01) to proleptic Gregorian calendar year using
+/// Howard Hinnant's overflow-safe civil-from-days algorithm.
+#[must_use]
+pub fn date32_year(days_since_epoch: i32) -> i32 {
+    civil_year_from_days(i64::from(days_since_epoch))
+}
+
+/// Convert an Arrow `Timestamp` scalar and [`TimeUnit`] into `(calendar_year, is_midnight)`.
+#[must_use]
+pub fn timestamp_year_and_is_midnight(value: i64, unit: TimeUnit) -> (i32, bool) {
+    let units_per_day: i64 = match unit {
+        TimeUnit::Second => 86_400,
+        TimeUnit::Millisecond => 86_400_000,
+        TimeUnit::Microsecond => 86_400_000_000,
+        TimeUnit::Nanosecond => 86_400_000_000_000,
+    };
+    let days = value.div_euclid(units_per_day);
+    let rem = value.rem_euclid(units_per_day);
+    (civil_year_from_days(days), rem == 0)
+}
+
+fn civil_year_from_days(days_since_unix_epoch: i64) -> i32 {
+    let z = days_since_unix_epoch.saturating_add(719_468);
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    i32::try_from(year).unwrap_or(i32::MIN)
+}
+
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn ratio_f32(num: usize, den: usize) -> f32 {
+    if den == 0 {
+        return 0.0;
+    }
+    ((num as f64) / (den as f64)).clamp(0.0, 1.0) as f32
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn ratio_f64(num: usize, den: usize) -> f64 {
+    if den == 0 {
+        return 0.0;
+    }
+    (num as f64) / (den as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssn_validator_enforces_ssa_rules_and_synthetic_option() {
+        // Real SSA-valid structural patterns (fictional values)
+        assert!(is_valid_ssn("123-45-6789", false));
+        assert!(is_valid_ssn("123456789", false));
+        assert!(is_valid_ssn("899-99-9999", false));
+
+        // SSA-invalid patterns
+        assert!(!is_valid_ssn("000-12-3456", false));
+        assert!(!is_valid_ssn("666-12-3456", false));
+        assert!(!is_valid_ssn("123-00-3456", false));
+        assert!(!is_valid_ssn("123-45-0000", false));
+        assert!(!is_valid_ssn("900-16-0006", false));
+        assert!(!is_valid_ssn("900-00-0001", false));
+
+        // Synthetic test pattern option enabled
+        assert!(is_valid_ssn("900-16-0006", true));
+        assert!(is_valid_ssn("900-00-0001", true));
+        assert!(is_synthetic_ssn("900-00-0001"));
+        assert!(!is_valid_ssn("900-00-0000", true));
+        assert!(!is_valid_ssn("901-12-3456", true));
+        assert!(!is_valid_ssn("666-12-3456", true));
+        assert!(!is_valid_ssn("abc-de-fghi", true));
+    }
+
+    #[test]
+    fn luhn_card_validator_checks_checksum_length_and_separators() {
+        // Standard synthetic test card numbers (Luhn valid)
+        assert!(is_valid_luhn_card("4111111111111111"));
+        assert!(is_valid_luhn_card("4111-1111-1111-1111"));
+        assert!(is_valid_luhn_card("4111 1111 1111 1111"));
+        assert!(is_valid_luhn_card("378282246310005")); // 15-digit Amex test number
+        assert!(is_valid_luhn_card("4000000000000002"));
+
+        // Invalid checksum / length / degenerate
+        assert!(!is_valid_luhn_card("4111111111111112"));
+        assert!(!is_valid_luhn_card("0000000000000000"));
+        assert!(!is_valid_luhn_card("123456789012")); // 12 digits (too short)
+        assert!(!is_valid_luhn_card("4111--1111-1111-1111"));
+        assert!(!is_valid_luhn_card("not-a-card-number"));
+    }
+
+    #[test]
+    fn npi_validator_checks_cms_80840_prefix_luhn() {
+        assert!(is_valid_npi("1234567893"));
+        assert!(is_valid_npi("1245319599"));
+        assert!(is_valid_npi("2000000002"));
+
+        assert!(!is_valid_npi("1234567890"));
+        assert!(!is_valid_npi("123456789")); // 9 digits
+        assert!(!is_valid_npi("3234567891")); // does not start with 1 or 2
+        assert!(!is_valid_npi("123-456-7893"));
+    }
+
+    #[test]
+    fn email_phone_and_zip_profilers_validate_expected_formats() {
+        assert!(is_valid_email("patient06@synthetic.invalid"));
+        assert!(is_valid_email("first.last+tag@example-org.co"));
+        assert!(!is_valid_email("not-an-email"));
+        assert!(!is_valid_email(".leadingdot@example.com"));
+        assert!(!is_valid_email("user@localhost"));
+
+        assert!(is_valid_us_phone("(212) 555-0199"));
+        assert!(is_valid_us_phone("212-555-0199"));
+        assert!(is_valid_us_phone("+1-212-555-0199"));
+        assert!(is_valid_us_phone("212.555.0199"));
+        assert!(!is_valid_us_phone("2125550199")); // unformatted 10-digit number
+        assert!(!is_valid_us_phone("111-555-0199")); // invalid NANP area code
+        assert!(!is_valid_us_phone("212-055-0199")); // invalid NANP exchange
+
+        assert!(is_valid_us_zip("00106"));
+        assert!(is_valid_us_zip("00108-0001"));
+        assert!(!is_valid_us_zip("1234"));
+        assert!(!is_valid_us_zip("12345-678"));
+        assert!(!is_valid_us_zip("ABCDE"));
+    }
+
+    #[test]
+    fn shannon_entropy_jwt_and_pem_detectors_work() {
+        assert_eq!(shannon_entropy(""), 0.0);
+        assert_eq!(shannon_entropy("aaaaaaaa"), 0.0);
+        assert!((shannon_entropy("0123456789abcdef") - 4.0).abs() < 1e-9);
+
+        assert!(is_high_entropy_secret("k9XmP2vL8qR4wN7zB3cF6hJ1", 16, 3.8));
+        assert!(is_high_entropy_secret(
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+            16,
+            3.8
+        ));
+        assert!(!is_high_entropy_secret("CANARY-MRN-00001", 16, 3.8));
+        assert!(!is_high_entropy_secret(
+            "patient06@synthetic.invalid",
+            16,
+            3.8
+        ));
+        assert!(!is_high_entropy_secret("short123!", 16, 3.8));
+
+        let synth_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert!(is_jwt(synth_jwt));
+        assert!(!is_jwt("not.a.jwt"));
+        assert!(!is_jwt("eyJshort.a.b"));
+
+        let synth_pem =
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\n-----END PRIVATE KEY-----";
+        assert!(is_pem_material(synth_pem));
+        assert!(is_pem_material("-----BEGIN CERTIFICATE-----\nMIIB..."));
+        assert!(!is_pem_material("-----BEGIN NOT A SECRET-----"));
+    }
+
+    #[test]
+    fn free_text_phi_heuristic_detects_embedded_phi_tokens_without_false_positives() {
+        assert!(contains_free_text_phi_token(
+            "Patient Alice Smith called regarding follow-up visit and billing question",
+            true
+        ));
+        assert!(contains_free_text_phi_token(
+            "Contact at 212-555-0199 or patient01@synthetic.invalid for lab results",
+            true
+        ));
+        assert!(contains_free_text_phi_token(
+            "Verified identity with SSN 900-16-0006 during intake",
+            true
+        ));
+        assert!(contains_free_text_phi_token(
+            "Referred by Dr. Jones for routine imaging next Tuesday",
+            true
+        ));
+        assert!(!contains_free_text_phi_token(
+            "Synthetic patient record #6 (non-production test data)",
+            true
+        ));
+        assert!(!contains_free_text_phi_token(
+            "Planted canary 1 for leak-scanner verification",
+            true
+        ));
+    }
+
+    #[test]
+    fn date32_and_timestamp_year_conversion_is_exact() {
+        assert_eq!(date32_year(0), 1970);
+        assert_eq!(date32_year(-25_567), 1900);
+        assert_eq!(date32_year(20_454), 2026);
+
+        // 1970-01-01T00:00:00Z -> midnight
+        assert_eq!(
+            timestamp_year_and_is_midnight(0, TimeUnit::Microsecond),
+            (1970, true)
+        );
+        // 1970-01-01T00:00:01Z -> not midnight
+        assert_eq!(
+            timestamp_year_and_is_midnight(1_000_000, TimeUnit::Microsecond),
+            (1970, false)
+        );
+    }
+
+    #[test]
+    fn cell_prefix_truncation_and_null_row_cap_bound_work() {
+        use std::sync::Arc;
+
+        use arrow_schema::{Field, Schema};
+
+        // Multi-byte UTF-8 boundary check: 'é' is 2 bytes; truncating inside it lands cleanly.
+        let accented = "é".repeat(MAX_CELL_PROFILE_BYTES);
+        let truncated = truncate_utf8_prefix(&accented, MAX_CELL_PROFILE_BYTES - 1);
+        assert_eq!(truncated.len(), MAX_CELL_PROFILE_BYTES - 2);
+        assert!(truncated.is_char_boundary(truncated.len()));
+
+        // Oversized cell with PHI token past MAX_CELL_PROFILE_BYTES is bounded cleanly.
+        let mut oversized = "a ".repeat(MAX_CELL_PROFILE_BYTES);
+        oversized.push_str("900-16-0006");
+        assert!(!contains_free_text_phi_token(&oversized, true));
+
+        // Two-token phone still detected with zero heap allocations.
+        assert!(contains_free_text_phi_token(
+            "Please call (212) 555-0199 regarding billing.",
+            true
+        ));
+
+        // Oversized all-NULL prefix followed by SSNs stops at max_sample_rows visited rows.
+        let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Utf8, true)]));
+        let mut rows: Vec<Option<&str>> = vec![None; 50];
+        rows.extend(std::iter::repeat_n(Some("900-16-0006"), 10));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(StringArray::from(rows))]).expect("batch");
+        let profile = profile_column("col", &[batch], 25, &ProfilerConfig::default());
+        assert_eq!(profile.sample_size, 0);
+        assert_eq!(profile.hits, Vec::new());
+    }
+}
