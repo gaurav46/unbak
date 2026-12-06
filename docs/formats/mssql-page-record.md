@@ -109,3 +109,54 @@ All 24 P0 SQL Server types verified byte-exact against SQL Server 2022 restore o
 | `datetime` (`61`) | 4-byte `i32` LE ticks (`1/300` s; `ms = (ticks * 1000 + 150) / 300`) + 4-byte `i32` LE days since `1900-01-01` (`- 25_567`) | `Timestamp(Microsecond, None)` |
 | `smalldatetime` (`58`) | 2-byte `u16` LE minutes + 2-byte `u16` LE days since `1900-01-01` (`- 25_567`) | `Timestamp(Microsecond, None)` |
 | `datetime2(p)` (`42`) | 3/4/5-byte LE ticks (`10^-p` s) + 3-byte LE days since `0001-01-01` (`- 719_162`) | `Timestamp(Microsecond, None)` (`p <= 6`) / `Timestamp(Nanosecond, None)` (`p == 7`) |
+
+## 5. Allocation Map Pages (`selective.rs`)
+
+### 5.1 Index Allocation Map (`IAM`, `m_type = 10`)
+
+Verified against synthetic SQL Server 2022 factory backups (`p0_none.bak`, `p0_xpress.bak`):
+
+- **Header (`0..96`)**: `m_type = 10`, `allocation_unit_id` computed from `(m_indexId, m_objId)`,
+  and `m_nextPage` linking to the next IAM page for multi-GAM-interval files.
+- **Slot 0 (94-byte IAM header record)**:
+  - `+40..46`: `start_pg` (`page_id: i32` LE, `file_id: i16` LE) — base page of the ~4 GiB GAM
+    interval covered by this IAM page.
+  - `+46..94`: 8 single-page mixed-extent slots (`8 × (page_id: i32 LE, file_id: i16 LE)`).
+- **Slot 1 (Extent allocation bitmap)**:
+  - `+0..4`: 4-byte fixed record header (`fixed_len = 7992`).
+  - `+4..7992`: 7988-byte extent bitmap (`63,904` uniform extents = `511,232` pages). Bit `e` marks
+    pages `[start_page + e * 8 .. start_page + e * 8 + 8)` allocated to this allocation unit.
+
+### 5.2 Page Free Space (`PFS`, `m_type = 11`)
+
+Located at `(file_id:1)` and every `8088` pages thereafter:
+
+- **Slot 0 (`fixed_len = 8092`)**: 4-byte record header followed by `8088` 1-byte per-page status
+  entries covering `[start_page .. start_page + 8088)` (`start_page = 0` for page 1):
+  - Bit `6` (`0x40`): page is allocated
+  - Bit `5` (`0x20`): page belongs to a mixed extent
+  - Bit `4` (`0x10`): page is an IAM page
+  - Bit `3` (`0x08`): page contains ghost records
+  - Bits `0..=2`: page fullness category
+
+## 6. Row-Overflow & In-Row LOB Pointers (`lob.rs`)
+
+When bit 15 (`0x8000`) is set on a variable-length or `CD` long-region offset entry, the inline
+column slice carries a complex pointer:
+
+- **`RowOverflowPointer` (`pointer_type = 0x02`, 24 bytes)**:
+  - `+0`: `0x02`, `+1`: `level`, `+3`: `update_seq`, `+4..8`: `timestamp: u32` LE,
+    `+12..16`: `length: u32` LE, `+16..20`: `page_id: i32` LE, `+20..22`: `file_id: i16` LE,
+    `+22..24`: `slot: u16` LE.
+- **`InRowLobRoot` (`pointer_type = 0x04`)**:
+  - 12-byte header (`type`, `level`, `timestamp`, `cur_links`, `max_links`) followed by `cur_links`
+    12-byte child links `(size: u32 LE, page_id: i32 LE, file_id: i16 LE, slot: u16 LE)`.
+- **`BlobFragment` records on `TextMix` (`m_type = 3`) and `TextTree` (`m_type = 4`) pages**:
+  - 14-byte header (`status_a`, `status_b`, `length: u16 LE`, `blob_id: u64 LE`, `blob_type: u16 LE`)
+    where `blob_type = 0` (`SmallRoot`), `2` (`Internal`), `3` (`Data`), `5` (`LargeRoot`).
+
+## 7. Boot Page Checkpoint LSN (`fuzzy.rs`)
+
+On Boot page `(1:9)` (`m_type = 13`), `dbi_checkptLSN` resides at slot 0 offset `+348..358`
+(`vlf_seq: u32 LE`, `block_offset: u32 LE`, `slot_number: u16 LE`). Any database page whose header
+`m_lsn > dbi_checkptLSN` was modified concurrently during the online backup window.

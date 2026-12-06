@@ -92,6 +92,30 @@ pub enum BakError {
         detail: &'static str,
     },
 
+    /// Cycle detected while traversing a row-overflow or LOB pointer chain.
+    #[error("LOB pointer cycle detected at page ({file_id}:{page_id}) slot {slot}")]
+    LobCycle {
+        /// Database file id of the revisited LOB node.
+        file_id: i16,
+        /// Page id of the revisited LOB node.
+        page_id: i32,
+        /// Slot index of the revisited LOB node.
+        slot: u16,
+    },
+
+    /// Malformed row-overflow pointer or LOB fragment structure.
+    #[error("invalid LOB structure at page ({file_id}:{page_id}) slot {slot}: {detail}")]
+    InvalidLob {
+        /// Database file id (0 if pointer-level).
+        file_id: i16,
+        /// Page id (0 if pointer-level).
+        page_id: i32,
+        /// Slot index (0 if pointer-level).
+        slot: u16,
+        /// Value-free description of the structural violation.
+        detail: &'static str,
+    },
+
     /// Wire-encoding decode failure for a projected column value (never includes the value).
     #[error("failed to decode column `{column}` ({sql_type}): {detail}")]
     InvalidValue {

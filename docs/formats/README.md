@@ -14,4 +14,5 @@ All format notes follow **ADR 0007 (Clean-Room Licensing)**:
 |---|---|---|
 | [mssql-bak-container.md](mssql-bak-container.md) | Uncompressed MTF 1.0 (`TAPE`) and compressed `MSSQLBAK` v2 container framing, `MQDA` page streams, and seek index | `crates/source-mssql-bak` |
 | [mssql-xpress.md](mssql-xpress.md) | `[MS-XCA]` §2.2 LZ77+Huffman (XPRESS) compression algorithm used by SQL Server backup compression | `crates/source-mssql-bak` |
-| [mssql-page-record.md](mssql-page-record.md) | 8 KiB SQL Server page header, reverse slot array, fixed/variable record layout, system catalog tables, and P0 wire type encodings | `crates/source-mssql-bak` |
+| [mssql-page-record.md](mssql-page-record.md) | 8 KiB SQL Server page header, reverse slot array, fixed/variable record layout, IAM/PFS allocation pages, row-overflow/LOB fragments, system catalog tables, and wire type encodings | `crates/source-mssql-bak` |
+| [mssql-row-compression.md](mssql-row-compression.md) | SQL Server `ROW` data-compression (`CD`) record format (`0x05` tag, 4-bit column descriptors, short/long regions, and compressed wire type encodings) | `crates/source-mssql-bak` |

@@ -79,6 +79,31 @@ pub struct PageLsn {
     pub slot_number: u16,
 }
 
+impl PageLsn {
+    /// All-zero LSN (`00000000:00000000:0000`), used on uninitialized pages.
+    pub const ZERO: Self = Self {
+        vlf_seq: 0,
+        block_offset: 0,
+        slot_number: 0,
+    };
+
+    /// Returns `true` if all three LSN components are zero.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.vlf_seq == 0 && self.block_offset == 0 && self.slot_number == 0
+    }
+}
+
+impl std::fmt::Display for PageLsn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:08x}:{:08x}:{:04x}",
+            self.vlf_seq, self.block_offset, self.slot_number
+        )
+    }
+}
+
 /// Parsed 96-byte SQL Server database page header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageHeader {

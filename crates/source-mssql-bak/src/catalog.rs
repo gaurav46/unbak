@@ -18,7 +18,7 @@ use unbak_core::{Catalog, ColumnMeta, TableId, TableMeta};
 use unbak_types::{LogicalType, MssqlTypeMapper, NativeType, TypeMapper};
 
 use crate::error::{BakError, BakResult};
-use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::page::{PAGE_SIZE, Page, PageLsn, PageType, is_zeroed_page};
 use crate::record::parse_record;
 use crate::values::decode_utf16le_into;
 
@@ -39,9 +39,18 @@ const SYS_SCHEMA_ID: i32 = 4;
 /// Allocation unit type `1` is `IN_ROW_DATA`.
 const ALLOC_TYPE_IN_ROW_DATA: u8 = 1;
 
+/// Allocation unit type `2` is `LOB_DATA`.
+const ALLOC_TYPE_LOB_DATA: u8 = 2;
+
+/// Allocation unit type `3` is `ROW_OVERFLOW_DATA`.
+const ALLOC_TYPE_ROW_OVERFLOW_DATA: u8 = 3;
+
 /// Boot page `(file_id = 1, page_id = 9)` offset of `dbi_dbname` relative to slot 0 (`128` UTF-16LE chars).
 const BOOT_DBNAME_OFFSET: usize = 52;
 const BOOT_DBNAME_MAX_BYTES: usize = 256;
+
+/// Boot page `(file_id = 1, page_id = 9)` offset of `dbi_checkptLSN` relative to slot 0 (10-byte LSN).
+const BOOT_CHECKPT_LSN_OFFSET: usize = 348;
 
 /// Physical storage descriptor for a single table column inside a SQL Server leaf data record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +80,8 @@ pub struct PhysicalColumn {
     pub leaf_null_bit: u16,
     /// Bit position (`0..=7`) inside the byte at `leaf_offset` for `bit` columns.
     pub leaf_bit_position: u8,
+    /// Zero-based column ordinal inside SQL Server `ROW`-compressed (`CD`) records.
+    pub cd_ordinal: usize,
 }
 
 /// Complete physical storage layout of a discovered user table needed to route data pages and
@@ -83,8 +94,33 @@ pub struct TablePhysicalLayout {
     pub object_id: i32,
     /// Primary `IN_ROW_DATA` allocation unit IDs for this table's heap or clustered index.
     pub allocation_unit_ids: Vec<u64>,
+    /// Secondary `LOB_DATA` (`type = 2`) and `ROW_OVERFLOW_DATA` (`type = 3`) allocation unit IDs.
+    pub lob_allocation_unit_ids: Vec<u64>,
     /// Columns in source ordinal (`column_id`) order.
     pub columns: Vec<PhysicalColumn>,
+}
+
+impl TablePhysicalLayout {
+    /// Build a dense boolean mask indexed by `cd_ordinal` indicating which columns are SQL Server
+    /// `bit` columns (`system_type_id == 104`), as required by the `ROW` compression CD parser.
+    #[must_use]
+    pub fn cd_bit_column_mask(&self) -> Vec<bool> {
+        let len = self
+            .columns
+            .iter()
+            .map(|c| c.cd_ordinal.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let mut mask = vec![false; len];
+        for col in &self.columns {
+            if col.system_type_id == 104
+                && let Some(slot) = mask.get_mut(col.cd_ordinal)
+            {
+                *slot = true;
+            }
+        }
+        mask
+    }
 }
 
 /// Result of automatic catalog discovery from a SQL Server `.bak` file.
@@ -94,6 +130,8 @@ pub struct DiscoveredBackup {
     pub catalog: Catalog,
     /// Physical storage layouts keyed by [`TableId`] for page routing and record decoding.
     pub layouts: BTreeMap<TableId, TablePhysicalLayout>,
+    /// Checkpoint LSN extracted from the database boot page `(1:9)` (`dbi_checkptLSN`), if present.
+    pub checkpoint_lsn: Option<PageLsn>,
 }
 
 struct SysObjectRow {
@@ -111,6 +149,7 @@ struct SysRowsetRow {
 
 struct SysAllocUnitRow {
     auid: u64,
+    alloc_type: u8,
     owner_hobt_id: u64,
     data_pages: i64,
 }
@@ -142,6 +181,7 @@ struct SysRsColRow {
 #[allow(clippy::too_many_lines)]
 pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
     let mut database_name: Option<String> = None;
+    let mut checkpoint_lsn: Option<PageLsn> = None;
     let mut owners: HashMap<i32, String> = HashMap::new();
     let mut objects: Vec<SysObjectRow> = Vec::new();
     let mut rowsets: Vec<SysRowsetRow> = Vec::new();
@@ -158,10 +198,13 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
         let page = Page::parse(raw_page)?;
         let hdr = page.header();
 
-        // Boot page (1:9) carries the database name (`dbi_dbname`).
+        // Boot page (1:9) carries the database name (`dbi_dbname`) and checkpoint LSN.
         if hdr.page_type == PageType::Boot && hdr.file_id == 1 && hdr.page_id == 9 {
             if let Some(name) = parse_boot_database_name(&page, &mut scratch)? {
                 database_name = Some(name);
+            }
+            if let Some(lsn) = parse_boot_checkpoint_lsn(&page)? {
+                checkpoint_lsn = Some(lsn);
             }
             continue;
         }
@@ -212,6 +255,7 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
         };
 
         let mut au_ids = Vec::new();
+        let mut lob_au_ids = Vec::new();
         let mut total_rows: u64 = 0;
         let mut total_data_pages: u64 = 0;
         let mut primary_hobt: Option<u64> = None;
@@ -225,15 +269,23 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
             }
             if let Some(aus) = aunits_by_hobt.get(&rs.hobt_id) {
                 for au in aus {
-                    au_ids.push(au.auid);
-                    if let Ok(dp) = u64::try_from(au.data_pages) {
-                        total_data_pages = total_data_pages.saturating_add(dp);
+                    if au.alloc_type == ALLOC_TYPE_IN_ROW_DATA {
+                        au_ids.push(au.auid);
+                        if let Ok(dp) = u64::try_from(au.data_pages) {
+                            total_data_pages = total_data_pages.saturating_add(dp);
+                        }
+                    } else if au.alloc_type == ALLOC_TYPE_LOB_DATA
+                        || au.alloc_type == ALLOC_TYPE_ROW_OVERFLOW_DATA
+                    {
+                        lob_au_ids.push(au.auid);
                     }
                 }
             }
         }
         au_ids.sort_unstable();
         au_ids.dedup();
+        lob_au_ids.sort_unstable();
+        lob_au_ids.dedup();
 
         let Some(hobt_id) = primary_hobt else {
             continue;
@@ -295,6 +347,12 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
                 is_primary_key,
             });
 
+            let cd_ordinal = if rscol.leaf_null_bit > 0 {
+                usize::from(rscol.leaf_null_bit - 1)
+            } else {
+                ordinal_idx
+            };
+
             physical_cols.push(PhysicalColumn {
                 name: col.name.clone(),
                 column_id: col.col_id,
@@ -308,6 +366,7 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
                 leaf_offset: rscol.leaf_offset,
                 leaf_null_bit: rscol.leaf_null_bit,
                 leaf_bit_position: bit_pos,
+                cd_ordinal,
             });
         }
 
@@ -330,6 +389,7 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
                 table_id,
                 object_id: obj.object_id,
                 allocation_unit_ids: au_ids,
+                lob_allocation_unit_ids: lob_au_ids,
                 columns: physical_cols,
             },
         );
@@ -341,11 +401,43 @@ pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
     let catalog = Catalog {
         source_kind: "mssql-bak".to_owned(),
         database_name,
-        snapshot_id: None,
+        snapshot_id: checkpoint_lsn.map(|lsn| lsn.to_string()),
         tables: table_metas,
     };
 
-    Ok(DiscoveredBackup { catalog, layouts })
+    Ok(DiscoveredBackup {
+        catalog,
+        layouts,
+        checkpoint_lsn,
+    })
+}
+
+/// Extract `dbi_checkptLSN` (10-byte LSN at slot 0 offset `348`) from SQL Server boot page `(1:9)`.
+fn parse_boot_checkpoint_lsn(page: &Page<'_>) -> BakResult<Option<PageLsn>> {
+    if page.header().slot_count == 0 {
+        return Ok(None);
+    }
+    let Some(slot0) = page.record_slice(0)? else {
+        return Ok(None);
+    };
+    let end = BOOT_CHECKPT_LSN_OFFSET
+        .checked_add(10)
+        .ok_or(BakError::Overflow {
+            context: "boot_checkpt_lsn_end",
+        })?;
+    let Some(raw) = slot0.get(BOOT_CHECKPT_LSN_OFFSET..end) else {
+        return Ok(None);
+    };
+    let lsn = PageLsn {
+        vlf_seq: u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
+        block_offset: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
+        slot_number: u16::from_le_bytes([raw[8], raw[9]]),
+    };
+    if lsn.is_zero() {
+        Ok(None)
+    } else {
+        Ok(Some(lsn))
+    }
 }
 
 fn parse_boot_database_name(page: &Page<'_>, scratch: &mut String) -> BakResult<Option<String>> {
@@ -500,7 +592,10 @@ fn parse_sysallocunits_page(
             continue;
         }
         let alloc_type = rec.fixed_slice(12, 1)?[0];
-        if alloc_type != ALLOC_TYPE_IN_ROW_DATA {
+        if alloc_type != ALLOC_TYPE_IN_ROW_DATA
+            && alloc_type != ALLOC_TYPE_LOB_DATA
+            && alloc_type != ALLOC_TYPE_ROW_OVERFLOW_DATA
+        {
             continue;
         }
         let auid_b = rec.fixed_slice(4, 8)?;
@@ -525,6 +620,7 @@ fn parse_sysallocunits_page(
         ]);
         alloc_units.push(SysAllocUnitRow {
             auid,
+            alloc_type,
             owner_hobt_id,
             data_pages,
         });

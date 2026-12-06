@@ -12,15 +12,24 @@ streams without restoring the backup to a running SQL Server instance:
   database pages from `MQDA` streams.
 - **MS-XCA XPRESS decompressor** (`xpress`): clean-room `[MS-XCA]` §2.2 LZ77+Huffman decompressor
   with two-level lookup tables, checked bounds, and decompression-bomb caps.
-- **Page & record decoder** (`page`, `record`, `values`, `arrow_builder`): 8 KiB page headers,
-  reverse slot arrays, fixed + variable-length data records, and all 24 P0 SQL Server types.
+- **Page & record decoder** (`page`, `record`, `record_cd`, `values`, `arrow_builder`): 8 KiB page
+  headers, reverse slot arrays, uncompressed (`NONE`) and `ROW`-compressed (`CD`) data records,
+  and all P0+P1 SQL Server types.
+- **Row-overflow & in-row LOBs** (`lob`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
+  multi-chunk reassembly over `TextMix` (`3`) / `TextTree` (`4`) pages with cycle detection,
+  bomb caps, `ByteBudget` reservation, and zero fetches for unselected columns.
+- **Selective mode** (`selective`): `IAM` (`10`) and `PFS` (`11`) page filtering, `0x2c` seek-index
+  chunk location, and selective compressed-chunk decompression skipping non-target chunks.
+- **Fuzzy-backup measurement** (`fuzzy`): page-LSN span tracking (`min_lsn`, `max_lsn`) against
+  boot page `dbi_checkptLSN` with per-table attribution for compliance reports.
 - **Automatic catalog discovery** (`catalog`): discovers schemas, user tables, columns, primary
-  keys, row counts, and allocation units directly from SQL Server's internal system base tables
-  (`sys.sysowners`, `sys.sysschobjs`, `sys.sysrowsets`, `sys.sysallocunits`, `sys.syscolpars`,
-  `sys.sysrscols`, and boot page `(1:9)`).
+  keys, row counts, boot checkpoint LSN, and allocation units directly from SQL Server's internal
+  system base tables (`sys.sysowners`, `sys.sysschobjs`, `sys.sysrowsets`, `sys.sysallocunits`,
+  `sys.syscolpars`, `sys.sysrscols`, and boot page `(1:9)`).
 - **`Source` contract** (`source`): `MssqlBakSource` implementing `unbak_core::Source` with
   mandatory projection pushdown (ADR 0006), deterministic `PartitionId` planning (ADR 0010),
-  `ByteBudget` memory accounting, and `CancellationToken` cooperation.
+  bounded `tokio::sync::mpsc` streaming with per-batch `ByteBudget` backpressure, and
+  `CancellationToken` cooperation.
 
 ## Safety and Security Invariants
 
