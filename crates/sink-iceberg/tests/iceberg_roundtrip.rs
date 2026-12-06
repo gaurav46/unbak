@@ -1,0 +1,1101 @@
+//! End-to-end integration tests for `sink-iceberg`:
+//! - Full oracle round-trip (`p0_types_matrix` 30×24 and `p0_synthetic_patients` 50×11) with
+//!   multi-partition writes, idempotent partition retry verification, Iceberg v2 metadata &
+//!   manifest verification, ZSTD compression verification, canary leak scanning, and 100% exact
+//!   cell-by-cell comparison via `unbak-testkit`.
+//! - Concurrent CAS conflict test proving racing coordinators cannot corrupt table metadata.
+//! - Safe DuckDB SQL view generation and SQL injection rejection tests.
+//! - `ByteBudget` zero-leak verification on completion, error, cancellation, and `abort` cleanup.
+//! - `proptest` coverage of `IcebergTypeMapper` across all 19 `LogicalType` variants.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field, Schema};
+use futures::stream;
+use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::Compression;
+use proptest::prelude::*;
+use tokio::sync::Barrier;
+use tokio_util::sync::CancellationToken;
+use unbak_core::{
+    ByteBudget, Ctx, Error, ErrorKind, Partition, PartitionSpec, Projection, RunId, Selection,
+    SendableBatchStream, Sink, TableId, TargetSchema, TypeMapper, WriteMode,
+};
+use unbak_testkit::{
+    CanaryRegistry, CanaryScanner, CompareOrder, OracleTable, compare_batch_slices,
+    load_p0_synthetic_patients, load_p0_types_matrix, p0_canaries_path,
+};
+use unbak_types::LogicalType;
+
+use sink_iceberg::{
+    DuckDbViewSpec, ICEBERG_FORMAT_VERSION, IcebergConfig, IcebergSink, IcebergTypeMapper,
+    InMemorySqlCatalog, LakeCatalog, TableMetadataV2, deterministic_data_file_path,
+    read_parquet_batches, render_duckdb_views_from_catalog, render_duckdb_views_sql,
+};
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempWarehouse {
+    path: PathBuf,
+}
+
+impl TempWarehouse {
+    fn new(label: &str) -> Self {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("unbak-sink-iceberg-{label}-{pid}-{seq}"));
+        std::fs::create_dir_all(&path).expect("create temp warehouse");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempWarehouse {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn batches_stream(batches: Vec<RecordBatch>) -> SendableBatchStream {
+    Box::pin(stream::iter(batches.into_iter().map(Ok)))
+}
+
+fn make_target_schema(oracle: &OracleTable) -> TargetSchema {
+    let meta = oracle.metadata();
+    TargetSchema {
+        table: TableId::new(meta.schema.clone(), meta.table.clone()),
+        arrow_schema: oracle.schema(),
+        primary_key: meta.order_by.clone(),
+    }
+}
+
+fn make_partition(oracle: &OracleTable, ordinal: u64, start: usize, end: usize) -> Partition {
+    let meta = oracle.metadata();
+    let cols: Vec<String> = oracle
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.name().clone())
+        .collect();
+    let selection = Selection::new(
+        TableId::new(meta.schema.clone(), meta.table.clone()),
+        Projection::new(cols).expect("non-empty projection"),
+    );
+    Partition::new(
+        "mssql-bak",
+        selection,
+        PartitionSpec::Range {
+            ordinal,
+            start_offset: u64::try_from(start).expect("start u64"),
+            end_offset: u64::try_from(end).expect("end u64"),
+        },
+        None,
+    )
+}
+
+fn verify_zstd_and_field_ids(parquet_path: &Path, expected_cols: usize) {
+    let file = File::open(parquet_path).expect("open parquet");
+    let builder = ParquetRecordBatchReaderBuilder::try_new(file).expect("parquet builder");
+    let parquet_meta = builder.metadata();
+    assert!(
+        parquet_meta.num_row_groups() >= 1,
+        "parquet file must contain at least one row group"
+    );
+    for rg in parquet_meta.row_groups() {
+        assert_eq!(rg.num_columns(), expected_cols);
+        for col in rg.columns() {
+            assert!(
+                matches!(col.compression(), Compression::ZSTD(_)),
+                "expected ZSTD compression, found {:?}",
+                col.compression()
+            );
+        }
+    }
+
+    let arrow_schema = builder.schema();
+    assert_eq!(arrow_schema.fields().len(), expected_cols);
+    for (idx, field) in arrow_schema.fields().iter().enumerate() {
+        let expected_id = (idx + 1).to_string();
+        assert_eq!(
+            field.metadata().get(PARQUET_FIELD_ID_META_KEY),
+            Some(&expected_id),
+            "field `{}` must carry deterministic PARQUET:field_id {expected_id}",
+            field.name()
+        );
+    }
+}
+
+async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &str) {
+    let warehouse = TempWarehouse::new(oracle.metadata().table.as_str());
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_test_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    assert_eq!(sink.kind(), "iceberg");
+    assert_eq!(sink.type_mapper().kind(), "iceberg");
+
+    let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new(run_id),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let target = make_target_schema(oracle);
+    let handle = sink
+        .prepare(&ctx, &target, mode)
+        .await
+        .expect("prepare succeeds");
+
+    let full_batch = oracle.batch();
+    let total_rows = full_batch.num_rows();
+    let split1 = total_rows / 3;
+    let split2 = (total_rows * 2) / 3;
+
+    // Partition 0: two sub-batches to test multi-batch files per partition.
+    let p0 = make_partition(oracle, 0, 0, split1);
+    let p0_mid = split1 / 2;
+    let p0_b0 = full_batch.slice(0, p0_mid);
+    let p0_b1 = full_batch.slice(p0_mid, split1 - p0_mid);
+
+    // Partition 1: single batch (we will write it TWICE to prove retry idempotency!).
+    let p1 = make_partition(oracle, 1, split1, split2);
+    let p1_b0 = full_batch.slice(split1, split2 - split1);
+
+    // Partition 2: includes an empty batch interspersed to verify 0-row batches are skipped.
+    let p2 = make_partition(oracle, 2, split2, total_rows);
+    let p2_empty = RecordBatch::new_empty(oracle.schema());
+    let p2_b0 = full_batch.slice(split2, total_rows - split2);
+
+    let w0 = sink
+        .write(&ctx, &handle, &p0, batches_stream(vec![p0_b0, p0_b1]))
+        .await
+        .expect("write p0");
+    assert_eq!(w0.artifact_ids.len(), 2);
+
+    // First attempt for partition 1.
+    let w1_first = sink
+        .write(&ctx, &handle, &p1, batches_stream(vec![p1_b0.clone()]))
+        .await
+        .expect("write p1 attempt 1");
+    assert_eq!(w1_first.artifact_ids.len(), 1);
+    let p1_expected_path = deterministic_data_file_path(
+        &sink
+            .table_location(&oracle.metadata().schema, &oracle.metadata().table)
+            .expect("table_location"),
+        run_id,
+        &p1.id,
+        0,
+    )
+    .expect("p1 path");
+    assert_eq!(PathBuf::from(&w1_first.artifact_ids[0]), p1_expected_path);
+    let p1_bytes_first = std::fs::read(&p1_expected_path).expect("read p1 attempt 1 bytes");
+
+    // Retry partition 1 idempotently: must overwrite exact same path with byte-identical Parquet!
+    let w1_retry = sink
+        .write(&ctx, &handle, &p1, batches_stream(vec![p1_b0]))
+        .await
+        .expect("write p1 retry");
+    assert_eq!(w1_retry, w1_first);
+    let p1_bytes_retry = std::fs::read(&p1_expected_path).expect("read p1 retry bytes");
+    assert_eq!(
+        p1_bytes_first, p1_bytes_retry,
+        "retried partition must produce byte-identical Parquet output"
+    );
+
+    let w2 = sink
+        .write(&ctx, &handle, &p2, batches_stream(vec![p2_empty, p2_b0]))
+        .await
+        .expect("write p2");
+    assert_eq!(w2.artifact_ids.len(), 1);
+
+    // Commit in intentionally shuffled order to verify deterministic snapshot manifest ordering.
+    let commit_info = sink
+        .commit(&ctx, handle, vec![w2, w0, w1_retry])
+        .await
+        .expect("commit succeeds");
+
+    assert_eq!(commit_info.partitions_committed, 3);
+    assert_eq!(
+        commit_info.total_rows,
+        u64::try_from(total_rows).expect("rows u64")
+    );
+    assert!(commit_info.total_bytes > 0);
+    assert!(commit_info.commit_id.starts_with("iceberg-snap-"));
+
+    // ByteBudget must have been used and fully released back to 0.
+    let stats = budget.stats();
+    assert_eq!(stats.in_use, 0, "all ByteBudget permits must be released");
+    assert!(stats.peak_in_use > 0, "ByteBudget must have been exercised");
+
+    // Load committed metadata.json via the SQL catalog entry.
+    let entry = catalog
+        .load_table(&oracle.metadata().schema, &oracle.metadata().table)
+        .await
+        .expect("catalog load")
+        .expect("table entry exists");
+    assert!(entry.metadata_location.ends_with(".metadata.json"));
+    assert!(entry.previous_metadata_location.is_some());
+
+    let meta_path = PathBuf::from(&entry.metadata_location);
+    let meta = TableMetadataV2::load_from_file(&meta_path).expect("load metadata.json");
+    assert_eq!(meta.format_version, ICEBERG_FORMAT_VERSION);
+    assert_eq!(meta.last_sequence_number, 1);
+    assert_eq!(
+        meta.last_column_id,
+        i32::try_from(oracle.num_columns()).expect("col count i32")
+    );
+    assert_eq!(meta.schemas.len(), 1);
+    assert_eq!(meta.schemas[0].fields.len(), oracle.num_columns());
+    assert_eq!(meta.partition_specs.len(), 1);
+    assert!(meta.current_snapshot_id.is_some());
+    assert_eq!(meta.snapshots.len(), 1);
+    assert_eq!(meta.snapshot_log.len(), 1);
+    assert_eq!(meta.metadata_log.len(), 1);
+
+    let snap = meta.current_snapshot().expect("current snapshot");
+    assert_eq!(
+        snap.summary.get("added-data-files").map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        snap.summary.get("added-records").map(String::as_str),
+        Some(total_rows.to_string().as_str())
+    );
+    assert_eq!(
+        snap.summary.get("total-records").map(String::as_str),
+        Some(total_rows.to_string().as_str())
+    );
+
+    // Scan metadata.json and manifest.json with unbak-testkit's CanaryScanner to prove zero PHI
+    // or canary values leak into Iceberg metadata (ADR 0009).
+    let registry = CanaryRegistry::from_file(p0_canaries_path()).expect("canaries");
+    let scanner = CanaryScanner::new(registry);
+    let meta_json_text = std::fs::read_to_string(&meta_path).expect("read metadata.json");
+    let meta_hits = scanner.scan_text("iceberg_metadata_json", &meta_json_text);
+    assert!(
+        meta_hits.is_empty(),
+        "metadata.json must contain zero canary values, found: {meta_hits:?}"
+    );
+    let manifest_json_text =
+        std::fs::read_to_string(&snap.manifest_list).expect("read manifest.json");
+    let manifest_hits = scanner.scan_text("iceberg_manifest_json", &manifest_json_text);
+    assert!(
+        manifest_hits.is_empty(),
+        "manifest.json must contain zero canary values, found: {manifest_hits:?}"
+    );
+
+    // Read back EVERY Parquet file referenced by the committed Iceberg v2 metadata.json.
+    let manifest = meta
+        .load_current_manifest()
+        .expect("load manifest")
+        .expect("manifest exists");
+    assert_eq!(manifest.data_files.len(), 4);
+
+    let mut read_batches = Vec::new();
+    let mut manifest_rows: u64 = 0;
+    for data_file in &manifest.data_files {
+        assert_eq!(data_file.file_format, "PARQUET");
+        assert_eq!(data_file.column_metrics.len(), oracle.num_columns());
+        let file_path = Path::new(&data_file.file_path);
+        verify_zstd_and_field_ids(file_path, oracle.num_columns());
+        let (_schema, batches) = read_parquet_batches(file_path).expect("read parquet");
+        let file_rows: u64 = batches
+            .iter()
+            .map(|b| u64::try_from(b.num_rows()).expect("rows u64"))
+            .sum();
+        assert_eq!(file_rows, data_file.record_count);
+        manifest_rows += file_rows;
+        read_batches.extend(batches);
+    }
+    assert_eq!(
+        manifest_rows,
+        u64::try_from(total_rows).expect("total_rows u64")
+    );
+
+    // 100% exact row counts & cell-by-cell typed equality against the oracle!
+    let sort_keys: Vec<&str> = oracle
+        .metadata()
+        .order_by
+        .iter()
+        .map(String::as_str)
+        .collect();
+    compare_batch_slices(
+        std::slice::from_ref(full_batch),
+        &read_batches,
+        CompareOrder::SortByKeys(&sort_keys),
+    )
+    .expect("committed Iceberg Parquet files must match oracle 100% cell-for-cell");
+}
+
+#[tokio::test]
+async fn roundtrip_p0_types_matrix_30x24_exact_equality() {
+    let oracle = load_p0_types_matrix().expect("load p0_types_matrix oracle");
+    assert_eq!(oracle.row_count(), 30);
+    assert_eq!(oracle.num_columns(), 24);
+    run_oracle_roundtrip(&oracle, WriteMode::Raw, "run-p0-types-matrix").await;
+}
+
+#[tokio::test]
+async fn roundtrip_p0_synthetic_patients_50x11_exact_equality() {
+    let oracle = load_p0_synthetic_patients().expect("load p0_synthetic_patients oracle");
+    assert_eq!(oracle.row_count(), 50);
+    assert_eq!(oracle.num_columns(), 11);
+    run_oracle_roundtrip(&oracle, WriteMode::Lake, "run-p0-synthetic-patients").await;
+}
+
+#[tokio::test]
+async fn sequential_commits_append_snapshots_and_preserve_history() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("multi-snap");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    // Snapshot 1: rows 0..20.
+    let ctx1 = Ctx::new(
+        RunId::new("run-snap-1"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&ctx1, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 1");
+    let p1 = make_partition(&oracle, 0, 0, 20);
+    let w1 = sink
+        .write(
+            &ctx1,
+            &h1,
+            &p1,
+            batches_stream(vec![oracle.batch().slice(0, 20)]),
+        )
+        .await
+        .expect("write 1");
+    sink.commit(&ctx1, h1, vec![w1]).await.expect("commit 1");
+
+    let entry1 = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load 1")
+        .expect("exists 1");
+    let meta1 = TableMetadataV2::load_from_file(Path::new(&entry1.metadata_location)).expect("m1");
+    let snap1_id = meta1.current_snapshot_id.expect("snap1 id");
+
+    // Snapshot 2: rows 20..50 appended on top of snapshot 1.
+    let ctx2 = Ctx::new(
+        RunId::new("run-snap-2"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h2 = sink
+        .prepare(&ctx2, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 2");
+    let p2 = make_partition(&oracle, 1, 20, 50);
+    let w2 = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p2,
+            batches_stream(vec![oracle.batch().slice(20, 30)]),
+        )
+        .await
+        .expect("write 2");
+    sink.commit(&ctx2, h2, vec![w2]).await.expect("commit 2");
+
+    let entry2 = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load 2")
+        .expect("exists 2");
+    assert_eq!(
+        entry2.previous_metadata_location.as_deref(),
+        Some(entry1.metadata_location.as_str())
+    );
+
+    let meta2 = TableMetadataV2::load_from_file(Path::new(&entry2.metadata_location)).expect("m2");
+    assert_eq!(meta2.last_sequence_number, 2);
+    assert_eq!(meta2.snapshots.len(), 2);
+    assert_eq!(meta2.snapshot_log.len(), 2);
+    assert_eq!(meta2.metadata_log.len(), 2);
+    let snap2 = meta2.current_snapshot().expect("snap2");
+    assert_eq!(snap2.parent_snapshot_id, Some(snap1_id));
+    assert_eq!(
+        snap2.summary.get("added-records").map(String::as_str),
+        Some("30")
+    );
+    assert_eq!(
+        snap2.summary.get("total-records").map(String::as_str),
+        Some("50")
+    );
+
+    let manifest = meta2
+        .load_current_manifest()
+        .expect("manifest 2")
+        .expect("some");
+    assert_eq!(manifest.data_files.len(), 2);
+    let mut actual = Vec::new();
+    for file in &manifest.data_files {
+        let (_, batches) = read_parquet_batches(Path::new(&file.file_path)).expect("read");
+        actual.extend(batches);
+    }
+    compare_batch_slices(
+        std::slice::from_ref(oracle.batch()),
+        &actual,
+        CompareOrder::SortByKeys(&["patient_id"]),
+    )
+    .expect("cumulative two-snapshot table must equal full oracle");
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn duplicate_partition_commit_is_rejected() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("dup-partition");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(RunId::new("run-dup"), budget, CancellationToken::new());
+    let target = make_target_schema(&oracle);
+    let handle = sink
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("prepare");
+
+    let p0 = make_partition(&oracle, 0, 0, 10);
+    let w0 = sink
+        .write(
+            &ctx,
+            &handle,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 10)]),
+        )
+        .await
+        .expect("write");
+
+    let err = sink
+        .commit(&ctx, handle, vec![w0.clone(), w0])
+        .await
+        .expect_err("duplicate partition must fail commit");
+    assert!(matches!(err, Error::DuplicatePartition { .. }));
+}
+
+#[tokio::test]
+async fn distributed_worker_writes_and_separate_coordinator_commit() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("distributed");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+
+    let coordinator = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("coordinator");
+    let worker = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("worker");
+
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(RunId::new("run-dist-01"), budget, CancellationToken::new());
+    let target = make_target_schema(&oracle);
+
+    let coord_handle = coordinator
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("coord prepare");
+    let worker_handle = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("worker prepare");
+
+    let p0 = make_partition(&oracle, 0, 0, 25);
+    let p1 = make_partition(&oracle, 1, 25, 50);
+
+    let w0 = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(0, 25)]),
+        )
+        .await
+        .expect("worker write p0");
+    let w1 = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p1,
+            batches_stream(vec![oracle.batch().slice(25, 25)]),
+        )
+        .await
+        .expect("worker write p1");
+
+    // Coordinator commits PartitionWrites produced by the separate worker instance.
+    let info = coordinator
+        .commit(&ctx, coord_handle, vec![w0, w1])
+        .await
+        .expect("coordinator commit");
+    assert_eq!(info.total_rows, 50);
+    assert_eq!(info.partitions_committed, 2);
+
+    let entry = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+    let mut actual = Vec::new();
+    for file in &manifest.data_files {
+        let (_, batches) = read_parquet_batches(Path::new(&file.file_path)).expect("read");
+        actual.extend(batches);
+    }
+    compare_batch_slices(
+        std::slice::from_ref(oracle.batch()),
+        &actual,
+        CompareOrder::SortByKeys(&["patient_id"]),
+    )
+    .expect("distributed roundtrip must match oracle");
+}
+
+#[tokio::test]
+async fn concurrent_cas_conflict_prevents_metadata_corruption() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("cas-race");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+
+    let sink_a = Arc::new(
+        IcebergSink::new(
+            IcebergConfig::new(warehouse.path(), "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink a"),
+    );
+    let sink_b = Arc::new(
+        IcebergSink::new(
+            IcebergConfig::new(warehouse.path(), "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink b"),
+    );
+
+    let budget_a = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget a"));
+    let budget_b = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget b"));
+    let ctx_a = Ctx::new(RunId::new("coord-a"), budget_a, CancellationToken::new());
+    let ctx_b = Ctx::new(RunId::new("coord-b"), budget_b, CancellationToken::new());
+    let target = make_target_schema(&oracle);
+
+    // Both coordinators prepare against the same initial v0 metadata location.
+    let handle_a = sink_a
+        .prepare(&ctx_a, &target, WriteMode::Raw)
+        .await
+        .expect("prepare a");
+    let handle_b = sink_b
+        .prepare(&ctx_b, &target, WriteMode::Raw)
+        .await
+        .expect("prepare b");
+
+    let part_a = make_partition(&oracle, 0, 0, 25);
+    let part_b = make_partition(&oracle, 1, 25, 50);
+
+    let write_a = sink_a
+        .write(
+            &ctx_a,
+            &handle_a,
+            &part_a,
+            batches_stream(vec![oracle.batch().slice(0, 25)]),
+        )
+        .await
+        .expect("write a");
+    let write_b = sink_b
+        .write(
+            &ctx_b,
+            &handle_b,
+            &part_b,
+            batches_stream(vec![oracle.batch().slice(25, 25)]),
+        )
+        .await
+        .expect("write b");
+
+    // Synchronize both coordinators at a barrier so both race to commit simultaneously.
+    let barrier = Arc::new(Barrier::new(2));
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+
+    let task_a = tokio::spawn(async move {
+        b1.wait().await;
+        sink_a.commit(&ctx_a, handle_a, vec![write_a]).await
+    });
+    let task_b = tokio::spawn(async move {
+        b2.wait().await;
+        sink_b.commit(&ctx_b, handle_b, vec![write_b]).await
+    });
+
+    let (res_a, res_b) = tokio::join!(task_a, task_b);
+    let res_a = res_a.expect("join a");
+    let res_b = res_b.expect("join b");
+
+    let (winner_info, loser_err, expected_slice) = match (res_a, res_b) {
+        (Ok(info), Err(err)) => (info, err, oracle.batch().slice(0, 25)),
+        (Err(err), Ok(info)) => (info, err, oracle.batch().slice(25, 25)),
+        (Ok(_), Ok(_)) => panic!("both racing CAS commits must NEVER succeed"),
+        (Err(e1), Err(e2)) => panic!("at least one CAS commit must succeed: {e1}; {e2}"),
+    };
+
+    assert_eq!(winner_info.total_rows, 25);
+    assert_eq!(loser_err.kind(), ErrorKind::Transient);
+    assert!(
+        loser_err.to_string().contains("CAS conflict"),
+        "expected CAS conflict error, got: {loser_err}"
+    );
+
+    // Table metadata in catalog must remain 100% consistent and readable for the winning snapshot.
+    let entry = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    assert_eq!(meta.last_sequence_number, 1);
+    assert_eq!(meta.snapshots.len(), 1);
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+    assert_eq!(manifest.data_files.len(), 1);
+    let (_, actual) = read_parquet_batches(Path::new(&manifest.data_files[0].file_path))
+        .expect("read winning parquet");
+    compare_batch_slices(
+        std::slice::from_ref(&expected_slice),
+        &actual,
+        CompareOrder::Exact,
+    )
+    .expect("winning snapshot data must be intact");
+}
+
+#[tokio::test]
+async fn duckdb_views_generation_and_sqli_rejection() {
+    let oracle_types = load_p0_types_matrix().expect("types matrix");
+    let oracle_patients = load_p0_synthetic_patients().expect("patients");
+    let warehouse = TempWarehouse::new("duckdb-views");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+
+    let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(RunId::new("run-duckdb"), budget, CancellationToken::new());
+
+    for oracle in [&oracle_types, &oracle_patients] {
+        let target = make_target_schema(oracle);
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let part = make_partition(oracle, 0, 0, oracle.row_count());
+        let write = sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                batches_stream(vec![oracle.batch().clone()]),
+            )
+            .await
+            .expect("write");
+        sink.commit(&ctx, handle, vec![write])
+            .await
+            .expect("commit");
+    }
+
+    let sql = render_duckdb_views_from_catalog(catalog.as_ref())
+        .await
+        .expect("render views from catalog");
+
+    let patients_entry = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load")
+        .expect("exists");
+    let types_entry = catalog
+        .load_table("dbo", "p0_types_matrix")
+        .await
+        .expect("load")
+        .expect("exists");
+
+    assert!(sql.contains(&format!(
+        "CREATE OR REPLACE VIEW \"dbo_p0_synthetic_patients\" AS SELECT * FROM iceberg_scan('{}');",
+        patients_entry.metadata_location
+    )));
+    assert!(sql.contains(&format!(
+        "CREATE OR REPLACE VIEW \"dbo_p0_types_matrix\" AS SELECT * FROM iceberg_scan('{}');",
+        types_entry.metadata_location
+    )));
+
+    // Single quotes in object-store paths are safely doubled.
+    let quoted_sql = render_duckdb_views_sql(&[DuckDbViewSpec::new(
+        "dbo",
+        "safe_table",
+        "s3://lake/o'connor/v1.metadata.json",
+    )])
+    .expect("escaped quote");
+    assert_eq!(
+        quoted_sql,
+        "CREATE OR REPLACE VIEW \"dbo_safe_table\" AS SELECT * FROM iceberg_scan('s3://lake/o''connor/v1.metadata.json');\n"
+    );
+
+    // SQL injection attempts in identifiers and control characters in paths are rejected.
+    let sqli_cases = [
+        DuckDbViewSpec::new("dbo\"; DROP TABLE x; --", "tbl", "/v1.metadata.json"),
+        DuckDbViewSpec::new("dbo", "tbl\" AS SELECT 1; --", "/v1.metadata.json"),
+        DuckDbViewSpec::new("dbo", "1invalid_start", "/v1.metadata.json"),
+        DuckDbViewSpec::new("dbo", "tbl", ""),
+        DuckDbViewSpec::new("dbo", "tbl", "/v1.metadata.json\nDROP TABLE x;"),
+        DuckDbViewSpec::new("dbo", "tbl", "/v1.metadata.json\0"),
+    ];
+    for bad in sqli_cases {
+        let err = render_duckdb_views_sql(&[bad]).expect_err("SQLi input must be rejected");
+        assert!(matches!(err, Error::InvalidInput { .. }));
+    }
+}
+
+#[tokio::test]
+async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_files() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("budget-abort");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+
+    // 1. Commit an initial snapshot (partition 0) so we verify abort NEVER deletes committed files.
+    let budget_ok = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx_ok = Ctx::new(
+        RunId::new("run-committed"),
+        Arc::clone(&budget_ok),
+        CancellationToken::new(),
+    );
+    let h_commit = sink
+        .prepare(&ctx_ok, &target, WriteMode::Raw)
+        .await
+        .expect("prepare");
+    let p_committed = make_partition(&oracle, 0, 0, 10);
+    let w_committed = sink
+        .write(
+            &ctx_ok,
+            &h_commit,
+            &p_committed,
+            batches_stream(vec![oracle.batch().slice(0, 10)]),
+        )
+        .await
+        .expect("write committed");
+    let committed_file = PathBuf::from(&w_committed.artifact_ids[0]);
+    sink.commit(&ctx_ok, h_commit, vec![w_committed])
+        .await
+        .expect("commit");
+    assert!(committed_file.exists());
+    assert_eq!(budget_ok.stats().in_use, 0);
+
+    // 2. Tiny budget error releases ByteBudget to 0.
+    let tiny_budget = Arc::new(ByteBudget::new(128).expect("tiny budget"));
+    let ctx_tiny = Ctx::new(
+        RunId::new("run-tiny"),
+        Arc::clone(&tiny_budget),
+        CancellationToken::new(),
+    );
+    let h_tiny = sink
+        .prepare(&ctx_tiny, &target, WriteMode::Raw)
+        .await
+        .expect("prepare tiny");
+    let p_tiny = make_partition(&oracle, 1, 10, 20);
+    let err = sink
+        .write(
+            &ctx_tiny,
+            &h_tiny,
+            &p_tiny,
+            batches_stream(vec![oracle.batch().slice(10, 10)]),
+        )
+        .await
+        .expect_err("oversized batch must fail with BudgetExceeded");
+    assert!(matches!(err, Error::BudgetExceeded { .. }));
+    assert_eq!(tiny_budget.stats().in_use, 0);
+    sink.abort(&ctx_tiny, h_tiny).await.expect("abort tiny");
+
+    // 3. Cancellation releases ByteBudget to 0 cleanly.
+    let cancel = CancellationToken::new();
+    let budget_cancel = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx_cancel = Ctx::new(
+        RunId::new("run-cancel"),
+        Arc::clone(&budget_cancel),
+        cancel.clone(),
+    );
+    let h_cancel = sink
+        .prepare(&ctx_cancel, &target, WriteMode::Raw)
+        .await
+        .expect("prepare cancel");
+    cancel.cancel();
+    let p_cancel = make_partition(&oracle, 2, 20, 30);
+    let cancel_err = sink
+        .write(
+            &ctx_cancel,
+            &h_cancel,
+            &p_cancel,
+            batches_stream(vec![oracle.batch().slice(20, 10)]),
+        )
+        .await
+        .expect_err("cancelled write must return Cancelled");
+    assert!(matches!(cancel_err, Error::Cancelled));
+    assert_eq!(budget_cancel.stats().in_use, 0);
+    sink.abort(&ctx_cancel, h_cancel)
+        .await
+        .expect("abort cancel");
+
+    // 4. Stage uncommitted Parquet files, fail mid-partition on schema mismatch, and verify abort
+    //    deletes EVERY uncommitted file while preserving the previously committed snapshot file!
+    let budget_abort = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx_abort = Ctx::new(
+        RunId::new("run-abort"),
+        Arc::clone(&budget_abort),
+        CancellationToken::new(),
+    );
+    let h_abort = sink
+        .prepare(&ctx_abort, &target, WriteMode::Raw)
+        .await
+        .expect("prepare abort");
+
+    let p_staged = make_partition(&oracle, 3, 30, 40);
+    let w_staged = sink
+        .write(
+            &ctx_abort,
+            &h_abort,
+            &p_staged,
+            batches_stream(vec![oracle.batch().slice(30, 10)]),
+        )
+        .await
+        .expect("write staged");
+    let staged_file = PathBuf::from(&w_staged.artifact_ids[0]);
+    assert!(staged_file.exists());
+
+    // Write a partial partition where batch 0 succeeds and batch 1 has a bad schema.
+    let p_partial = make_partition(&oracle, 4, 40, 50);
+    let wrong_schema = Arc::new(Schema::new(vec![Field::new(
+        "wrong",
+        DataType::Int32,
+        false,
+    )]));
+    let wrong_batch = RecordBatch::new_empty(wrong_schema);
+    let schema_err = sink
+        .write(
+            &ctx_abort,
+            &h_abort,
+            &p_partial,
+            batches_stream(vec![oracle.batch().slice(40, 5), wrong_batch]),
+        )
+        .await
+        .expect_err("schema mismatch must fail");
+    assert!(matches!(schema_err, Error::InvalidInput { .. }));
+    assert_eq!(budget_abort.stats().in_use, 0);
+
+    let partial_file = deterministic_data_file_path(
+        &sink
+            .table_location("dbo", "p0_synthetic_patients")
+            .expect("table_location"),
+        "run-abort",
+        &p_partial.id,
+        0,
+    )
+    .expect("partial path");
+    assert!(partial_file.exists());
+
+    sink.abort(&ctx_abort, h_abort).await.expect("abort run");
+    assert!(
+        !staged_file.exists(),
+        "abort must delete staged Parquet file"
+    );
+    assert!(
+        !partial_file.exists(),
+        "abort must delete partially written Parquet file"
+    );
+    assert!(
+        committed_file.exists(),
+        "abort must NOT delete previously committed Parquet file"
+    );
+    assert_eq!(budget_abort.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn cross_run_same_partition_abort_preserves_committed_snapshot_immutable() {
+    let oracle = load_p0_synthetic_patients().expect("oracle");
+    let warehouse = TempWarehouse::new("cross-run-immutability");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo"),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+    let target = make_target_schema(&oracle);
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    // Run 1 commits partition p0 with rows 0..10.
+    let ctx1 = Ctx::new(
+        RunId::new("run-1"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&ctx1, &target, WriteMode::Raw)
+        .await
+        .expect("prepare run-1");
+    let p0 = make_partition(&oracle, 0, 0, 10);
+    let run1_slice = oracle.batch().slice(0, 10);
+    let w1 = sink
+        .write(&ctx1, &h1, &p0, batches_stream(vec![run1_slice.clone()]))
+        .await
+        .expect("write run-1");
+    let run1_file = PathBuf::from(&w1.artifact_ids[0]);
+    sink.commit(&ctx1, h1, vec![w1])
+        .await
+        .expect("commit run-1");
+
+    let run1_bytes_before = std::fs::read(&run1_file).expect("read run-1 parquet");
+    assert!(
+        run1_file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("run-1-")),
+        "run-1 file must be scoped by run_id"
+    );
+
+    // Run 2 executes the EXACT SAME PartitionId (p0) with different row content, then aborts.
+    let ctx2 = Ctx::new(
+        RunId::new("run-2"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h2 = sink
+        .prepare(&ctx2, &target, WriteMode::Raw)
+        .await
+        .expect("prepare run-2");
+    let w2 = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p0,
+            batches_stream(vec![oracle.batch().slice(10, 15)]),
+        )
+        .await
+        .expect("write run-2");
+    let run2_file = PathBuf::from(&w2.artifact_ids[0]);
+
+    assert_ne!(
+        run1_file, run2_file,
+        "distinct runs with the same PartitionId must write distinct run-scoped files"
+    );
+    assert!(run2_file.exists());
+
+    sink.abort(&ctx2, h2).await.expect("abort run-2");
+    assert!(!run2_file.exists(), "aborted run-2 file must be deleted");
+    assert!(
+        run1_file.exists(),
+        "committed run-1 file must remain intact"
+    );
+
+    // Verify run-1's Parquet bytes are 100% unchanged and snapshot data matches run1_slice.
+    let run1_bytes_after = std::fs::read(&run1_file).expect("re-read run-1 parquet");
+    assert_eq!(run1_bytes_before, run1_bytes_after);
+
+    let entry = catalog
+        .load_table("dbo", "p0_synthetic_patients")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+    assert_eq!(manifest.data_files.len(), 1);
+    assert_eq!(PathBuf::from(&manifest.data_files[0].file_path), run1_file);
+
+    let (_, actual) = read_parquet_batches(&run1_file).expect("read committed parquet");
+    compare_batch_slices(
+        std::slice::from_ref(&run1_slice),
+        &actual,
+        CompareOrder::Exact,
+    )
+    .expect("run-1 committed snapshot data must remain 100% intact after run-2 abort");
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+fn arb_valid_logical_type() -> impl Strategy<Value = LogicalType> {
+    prop_oneof![
+        Just(LogicalType::Boolean),
+        Just(LogicalType::Int8),
+        Just(LogicalType::Int16),
+        Just(LogicalType::Int32),
+        Just(LogicalType::Int64),
+        Just(LogicalType::UInt8),
+        Just(LogicalType::Float32),
+        Just(LogicalType::Float64),
+        (1_u8..=38_u8).prop_flat_map(|p| {
+            let max_s = i8::try_from(p).unwrap_or(38);
+            (Just(p), 0_i8..=max_s)
+                .prop_map(|(precision, scale)| LogicalType::Decimal { precision, scale })
+        }),
+        Just(LogicalType::Utf8),
+        Just(LogicalType::LargeUtf8),
+        Just(LogicalType::Binary),
+        Just(LogicalType::LargeBinary),
+        (1_i32..=4096_i32).prop_map(LogicalType::FixedSizeBinary),
+        Just(LogicalType::Date32),
+        Just(LogicalType::Time64Nanosecond),
+        Just(LogicalType::TimestampMicrosecond),
+        Just(LogicalType::TimestampNanosecond),
+        Just(LogicalType::Uuid),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn iceberg_type_mapper_accepts_every_valid_logical_type(
+        logical in arb_valid_logical_type(),
+        nullable in any::<bool>()
+    ) {
+        let mapper = IcebergTypeMapper;
+        let ddl = mapper.to_sink_ddl(&logical, nullable).expect("valid logical type maps");
+        prop_assert!(!ddl.is_empty());
+        prop_assert!(ddl.is_ascii());
+    }
+}

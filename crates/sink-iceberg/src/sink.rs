@@ -1,0 +1,793 @@
+//! Apache Iceberg v2 [`Sink`] implementation with ZSTD Parquet writes under
+//! [`unbak_core::ByteBudget`], deterministic idempotent partition retries, single-coordinator CAS
+//! commits on [`LakeCatalog`], and clean `abort` rollback (ADR 0004, ADR 0010).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use arrow_schema::Schema;
+use async_trait::async_trait;
+use futures::StreamExt;
+use unbak_core::{
+    CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId, PartitionWrite, Result,
+    SendableBatchStream, Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode,
+};
+use unbak_types::LOGICAL_TYPE_METADATA_KEY;
+
+use crate::catalog::{CatalogError, LakeCatalog};
+use crate::metadata::{
+    DataFileEntry, SnapshotCommitParams, SnapshotManifest, TableMetadataV2, current_timestamp_ms,
+    deterministic_snapshot_id, deterministic_table_uuid,
+};
+use crate::type_mapper::{
+    IcebergSchema, IcebergTypeMapper, sanitize_run_id_segment, validate_ident,
+};
+use crate::writer::{
+    DEFAULT_ZSTD_LEVEL, MAX_ZSTD_LEVEL, MIN_ZSTD_LEVEL, ParquetWriteOptions, inspect_parquet_file,
+    write_parquet_batch,
+};
+
+/// Default per-batch Parquet encode budget cap (64 MiB).
+pub const DEFAULT_BATCH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Configuration for [`IcebergSink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcebergConfig {
+    /// Root warehouse directory on local or mounted object storage.
+    pub warehouse_root: PathBuf,
+    /// Fallback Iceberg namespace used when [`TableId::schema`] is empty.
+    pub default_namespace: String,
+    /// ZSTD compression level applied to Parquet data files (`1..=22`, default `3`).
+    pub zstd_level: i32,
+    /// Maximum per-batch memory reservation in bytes (enforced alongside `ctx.budget()`).
+    pub batch_budget_bytes: usize,
+}
+
+impl IcebergConfig {
+    /// Construct an [`IcebergConfig`] with default ZSTD level (`3`) and 64 MiB batch budget.
+    pub fn new(warehouse_root: impl Into<PathBuf>, default_namespace: impl Into<String>) -> Self {
+        Self {
+            warehouse_root: warehouse_root.into(),
+            default_namespace: default_namespace.into(),
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
+        }
+    }
+
+    /// Override the Parquet ZSTD compression level (`1..=22`).
+    #[must_use]
+    pub const fn with_zstd_level(mut self, level: i32) -> Self {
+        self.zstd_level = level;
+        self
+    }
+
+    /// Override the maximum per-batch byte budget ceiling.
+    #[must_use]
+    pub const fn with_batch_budget_bytes(mut self, bytes: usize) -> Self {
+        self.batch_budget_bytes = bytes;
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+struct StageState {
+    namespace: String,
+    table: String,
+    target_table: TableId,
+    table_location: PathBuf,
+    arrow_schema: Arc<Schema>,
+    iceberg_schema: IcebergSchema,
+    base_metadata_location: String,
+    committed_paths: BTreeSet<String>,
+    staged_files: BTreeMap<PartitionId, Vec<DataFileEntry>>,
+    created_paths: BTreeSet<PathBuf>,
+}
+
+/// Partition-aware Apache Iceberg v2 [`Sink`] writing ZSTD Parquet data files under
+/// [`unbak_core::ByteBudget`] and publishing snapshots atomically via a single compare-and-swap
+/// commit on [`LakeCatalog`].
+pub struct IcebergSink {
+    config: IcebergConfig,
+    catalog: Arc<dyn LakeCatalog>,
+    type_mapper: IcebergTypeMapper,
+    stages: RwLock<HashMap<String, StageState>>,
+}
+
+impl std::fmt::Debug for IcebergSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcebergSink")
+            .field("config", &self.config)
+            .field("catalog_name", &self.catalog.catalog_name())
+            .finish_non_exhaustive()
+    }
+}
+
+impl IcebergSink {
+    /// Construct and validate a new [`IcebergSink`] backed by `catalog`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if `warehouse_root` is empty, `default_namespace` fails
+    /// identifier validation, `zstd_level` is outside `1..=22`, or `batch_budget_bytes` is zero or
+    /// exceeds [`MAX_BUDGET_CAPACITY`].
+    pub fn new(config: IcebergConfig, catalog: Arc<dyn LakeCatalog>) -> Result<Self> {
+        if config.warehouse_root.as_os_str().is_empty() {
+            return Err(Error::data(
+                "IcebergSink::new",
+                "warehouse_root must not be empty",
+            ));
+        }
+        validate_ident(&config.default_namespace, "default_namespace")?;
+        if !(MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&config.zstd_level) {
+            return Err(Error::data(
+                "IcebergSink::new",
+                format!(
+                    "zstd_level ({}) must be in {MIN_ZSTD_LEVEL}..={MAX_ZSTD_LEVEL}",
+                    config.zstd_level
+                ),
+            ));
+        }
+        if config.batch_budget_bytes == 0 || config.batch_budget_bytes > MAX_BUDGET_CAPACITY {
+            return Err(Error::data(
+                "IcebergSink::new",
+                format!(
+                    "batch_budget_bytes ({}) must be in 1..={MAX_BUDGET_CAPACITY}",
+                    config.batch_budget_bytes
+                ),
+            ));
+        }
+
+        Ok(Self {
+            config,
+            catalog,
+            type_mapper: IcebergTypeMapper,
+            stages: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Borrow the sink's configuration.
+    #[must_use]
+    pub const fn config(&self) -> &IcebergConfig {
+        &self.config
+    }
+
+    /// Borrow the underlying [`LakeCatalog`].
+    #[must_use]
+    pub fn catalog(&self) -> &Arc<dyn LakeCatalog> {
+        &self.catalog
+    }
+
+    /// Resolve a [`TableId`] into validated `(namespace, table)` identifiers.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if either identifier fails strict validation.
+    pub fn resolve_namespace_and_table(&self, table: &TableId) -> Result<(String, String)> {
+        let namespace = if table.schema.is_empty() {
+            self.config.default_namespace.clone()
+        } else {
+            table.schema.clone()
+        };
+        validate_ident(&namespace, "namespace")?;
+        validate_ident(&table.name, "table")?;
+        Ok((namespace, table.name.clone()))
+    }
+
+    /// Return the root filesystem path for `(namespace, table)` inside `warehouse_root` after
+    /// strictly validating both identifiers against path traversal and SQL injection.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if `namespace` or `table` fails [`validate_ident`].
+    pub fn table_location(&self, namespace: &str, table: &str) -> Result<PathBuf> {
+        validate_ident(namespace, "namespace")?;
+        validate_ident(table, "table")?;
+        Ok(self.config.warehouse_root.join(namespace).join(table))
+    }
+
+    fn get_stage_clone(&self, stage_id: &str) -> Result<StageState> {
+        let guard = self
+            .stages
+            .read()
+            .map_err(|_| Error::bug("IcebergSink stages read lock poisoned"))?;
+        guard.get(stage_id).cloned().ok_or_else(|| {
+            Error::data(
+                "IcebergSink",
+                format!("unknown or already finalized stage handle `{stage_id}`"),
+            )
+        })
+    }
+
+    fn record_created_file(&self, stage_id: &str, file_path: &Path) -> Result<()> {
+        let mut guard = self
+            .stages
+            .write()
+            .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
+        if let Some(stage) = guard.get_mut(stage_id) {
+            let path_str = file_path.to_str().unwrap_or_default();
+            if !stage.committed_paths.contains(path_str) {
+                stage.created_paths.insert(file_path.to_path_buf());
+            }
+        }
+        Ok(())
+    }
+
+    fn record_partition_files(
+        &self,
+        stage_id: &str,
+        partition_id: PartitionId,
+        entries: Vec<DataFileEntry>,
+    ) -> Result<()> {
+        let mut guard = self
+            .stages
+            .write()
+            .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
+        let stage = guard.get_mut(stage_id).ok_or_else(|| {
+            Error::data(
+                "IcebergSink::write",
+                format!("stage handle `{stage_id}` was aborted or finalized during write"),
+            )
+        })?;
+        for entry in &entries {
+            if !stage.committed_paths.contains(&entry.file_path) {
+                stage.created_paths.insert(PathBuf::from(&entry.file_path));
+            }
+        }
+        stage.staged_files.insert(partition_id, entries);
+        Ok(())
+    }
+
+    fn remove_stage(&self, stage_id: &str) -> Result<Option<StageState>> {
+        let mut guard = self
+            .stages
+            .write()
+            .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
+        Ok(guard.remove(stage_id))
+    }
+    async fn ensure_table_initialized(
+        &self,
+        namespace: &str,
+        table: &str,
+        table_location: &Path,
+        metadata_dir: &Path,
+        iceberg_schema: &IcebergSchema,
+    ) -> Result<String> {
+        if let Some(entry) = self.catalog.load_table(namespace, table).await? {
+            return Ok(entry.metadata_location);
+        }
+
+        let table_uuid = deterministic_table_uuid(self.catalog.catalog_name(), namespace, table);
+        let location_str = path_to_utf8(table_location, "IcebergSink::prepare")?;
+        let v0 = TableMetadataV2::new_empty(
+            table_uuid,
+            location_str,
+            iceberg_schema.clone(),
+            current_timestamp_ms(),
+        )?;
+        let meta_dir_clone = metadata_dir.to_path_buf();
+        let v0_path = tokio::task::spawn_blocking(move || v0.write_atomic(&meta_dir_clone))
+            .await
+            .map_err(|_| {
+                Error::transient("IcebergSink::prepare", "metadata write task aborted")
+            })??;
+        let v0_path_str = path_to_utf8(&v0_path, "IcebergSink::prepare")?;
+
+        match self
+            .catalog
+            .create_table(namespace, table, &v0_path_str)
+            .await
+        {
+            Ok(entry) => Ok(entry.metadata_location),
+            Err(CatalogError::TableAlreadyExists { .. }) => {
+                // A competing coordinator initialized the table first; clean up our unused v0 file
+                // (only if it has a distinct path) and load the canonical entry.
+                let existing = self
+                    .catalog
+                    .load_table(namespace, table)
+                    .await?
+                    .ok_or_else(|| {
+                        Error::transient(
+                            "IcebergSink::prepare",
+                            "table disappeared after concurrent create",
+                        )
+                    })?;
+                if existing.metadata_location != v0_path_str {
+                    let _ = tokio::fs::remove_file(&v0_path).await;
+                }
+                Ok(existing.metadata_location)
+            }
+            Err(err) => {
+                let _ = tokio::fs::remove_file(&v0_path).await;
+                Err(err.into())
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Sink for IcebergSink {
+    fn kind(&self) -> &'static str {
+        "iceberg"
+    }
+
+    async fn prepare(
+        &self,
+        ctx: &Ctx,
+        schema: &TargetSchema,
+        mode: WriteMode,
+    ) -> Result<StageHandle> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let run_segment = sanitize_run_id_segment(ctx.run_id().as_str())?;
+        let (namespace, table) = self.resolve_namespace_and_table(&schema.table)?;
+        let iceberg_schema = self.type_mapper.build_iceberg_schema(schema, mode)?;
+
+        let table_location = self.table_location(&namespace, &table)?;
+        let data_dir = table_location.join("data");
+        let metadata_dir = table_location.join("metadata");
+        tokio::fs::create_dir_all(&data_dir).await?;
+        tokio::fs::create_dir_all(&metadata_dir).await?;
+
+        let base_metadata_location = self
+            .ensure_table_initialized(
+                &namespace,
+                &table,
+                &table_location,
+                &metadata_dir,
+                &iceberg_schema,
+            )
+            .await?;
+
+        let base_meta_path = PathBuf::from(&base_metadata_location);
+        let committed_paths = tokio::task::spawn_blocking(move || -> Result<BTreeSet<String>> {
+            let meta = TableMetadataV2::load_from_file(&base_meta_path)?;
+            let mut paths = BTreeSet::new();
+            if let Some(manifest) = meta.load_current_manifest()? {
+                for entry in manifest.data_files {
+                    paths.insert(entry.file_path);
+                }
+            }
+            Ok(paths)
+        })
+        .await
+        .map_err(|_| Error::transient("IcebergSink::prepare", "metadata load task aborted"))??;
+
+        let stage_id = format!("iceberg:{namespace}.{table}:{run_segment}");
+        let state = StageState {
+            namespace: namespace.clone(),
+            table: table.clone(),
+            target_table: schema.table.clone(),
+            table_location,
+            arrow_schema: Arc::clone(&schema.arrow_schema),
+            iceberg_schema,
+            base_metadata_location,
+            committed_paths,
+            staged_files: BTreeMap::new(),
+            created_paths: BTreeSet::new(),
+        };
+
+        {
+            let mut guard = self
+                .stages
+                .write()
+                .map_err(|_| Error::bug("IcebergSink stages write lock poisoned"))?;
+            guard.insert(stage_id.clone(), state);
+        }
+
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            catalog = %self.catalog.catalog_name(),
+            namespace = %namespace,
+            table = %table,
+            stage_id = %stage_id,
+            "prepared Iceberg v2 sink stage"
+        );
+
+        Ok(StageHandle {
+            stage_id,
+            target_table: schema.table.clone(),
+            mode,
+        })
+    }
+
+    async fn write(
+        &self,
+        ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        mut batches: SendableBatchStream,
+    ) -> Result<PartitionWrite> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let stage = self.get_stage_clone(&handle.stage_id)?;
+        if stage.target_table != handle.target_table {
+            return Err(Error::data(
+                "IcebergSink::write",
+                "stage handle target table does not match prepared stage",
+            ));
+        }
+
+        let mut batch_seq: u64 = 0;
+        let mut rows_written: u64 = 0;
+        let mut bytes_written: u64 = 0;
+        let mut entries: Vec<DataFileEntry> = Vec::new();
+        let mut artifact_ids: Vec<String> = Vec::new();
+
+        loop {
+            if ctx.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+
+            let next_item = tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+                item = batches.next() => item,
+            };
+
+            let Some(batch_res) = next_item else {
+                break;
+            };
+            let batch = batch_res?;
+            validate_batch_schema(stage.arrow_schema.as_ref(), batch.schema().as_ref())?;
+
+            if batch.num_rows() == 0 {
+                continue;
+            }
+
+            let entry = write_parquet_batch(
+                ctx,
+                &stage.table_location,
+                &part.id,
+                batch_seq,
+                &batch,
+                &stage.iceberg_schema,
+                ParquetWriteOptions {
+                    zstd_level: self.config.zstd_level,
+                    batch_budget_bytes: self.config.batch_budget_bytes,
+                },
+            )
+            .await?;
+
+            self.record_created_file(&handle.stage_id, Path::new(&entry.file_path))?;
+
+            rows_written = rows_written
+                .checked_add(entry.record_count)
+                .ok_or_else(|| Error::data("IcebergSink::write", "rows_written overflow"))?;
+            bytes_written = bytes_written
+                .checked_add(entry.file_size_in_bytes)
+                .ok_or_else(|| Error::data("IcebergSink::write", "bytes_written overflow"))?;
+            batch_seq = batch_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::data("IcebergSink::write", "batch sequence overflow"))?;
+
+            artifact_ids.push(entry.file_path.clone());
+            entries.push(entry);
+        }
+
+        self.record_partition_files(&handle.stage_id, part.id, entries)?;
+
+        tracing::debug!(
+            run_id = %ctx.run_id(),
+            namespace = %stage.namespace,
+            table = %stage.table,
+            partition_id = %part.id,
+            rows_written,
+            bytes_written,
+            files = artifact_ids.len(),
+            "completed Iceberg partition write"
+        );
+
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written,
+            bytes_written,
+            artifact_ids,
+        })
+    }
+
+    async fn commit(
+        &self,
+        ctx: &Ctx,
+        handle: StageHandle,
+        mut writes: Vec<PartitionWrite>,
+    ) -> Result<CommitInfo> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let mut seen: BTreeSet<PartitionId> = BTreeSet::new();
+        let mut total_rows: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        for write in &writes {
+            if !seen.insert(write.partition_id) {
+                return Err(Error::DuplicatePartition {
+                    partition_id: write.partition_id.to_hex(),
+                });
+            }
+            total_rows = total_rows
+                .checked_add(write.rows_written)
+                .ok_or_else(|| Error::data("IcebergSink::commit", "total_rows counter overflow"))?;
+            total_bytes = total_bytes
+                .checked_add(write.bytes_written)
+                .ok_or_else(|| {
+                    Error::data("IcebergSink::commit", "total_bytes counter overflow")
+                })?;
+        }
+
+        // Order partition writes deterministically by PartitionId so parallel worker completion
+        // order never changes manifest ordering or deterministic snapshot IDs.
+        writes.sort_by_key(|w| w.partition_id);
+
+        let stage = self.get_stage_clone(&handle.stage_id)?;
+        let run_segment = sanitize_run_id_segment(ctx.run_id().as_str())?;
+        let data_dir = stage.table_location.join("data");
+        let metadata_dir = stage.table_location.join("metadata");
+        let base_meta_path = PathBuf::from(&stage.base_metadata_location);
+
+        let stage_for_build = stage.clone();
+        let writes_for_build = writes.clone();
+        let run_for_build = run_segment;
+
+        let (snapshot_id, manifest_path, new_meta_path, new_meta_location) =
+            tokio::task::spawn_blocking(move || {
+                build_snapshot_files_blocking(
+                    &stage_for_build,
+                    &writes_for_build,
+                    &run_for_build,
+                    &data_dir,
+                    &metadata_dir,
+                    &base_meta_path,
+                )
+            })
+            .await
+            .map_err(|_| {
+                Error::transient("IcebergSink::commit", "metadata commit build task aborted")
+            })??;
+
+        let cas_result = self
+            .catalog
+            .commit_metadata_cas(
+                &stage.namespace,
+                &stage.table,
+                &stage.base_metadata_location,
+                &new_meta_location,
+            )
+            .await;
+
+        if let Err(err) = cas_result {
+            // Best-effort cleanup of orphaned metadata/manifest written by this losing commit.
+            let _ = tokio::fs::remove_file(&new_meta_path).await;
+            let _ = tokio::fs::remove_file(&manifest_path).await;
+            return Err(err.into());
+        }
+
+        let _ = self.remove_stage(&handle.stage_id)?;
+
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            catalog = %self.catalog.catalog_name(),
+            namespace = %stage.namespace,
+            table = %stage.table,
+            snapshot_id,
+            partitions = writes.len(),
+            total_rows,
+            total_bytes,
+            "committed Iceberg v2 snapshot via catalog CAS"
+        );
+
+        Ok(CommitInfo {
+            commit_id: format!("iceberg-snap-{snapshot_id}"),
+            partitions_committed: writes.len(),
+            total_rows,
+            total_bytes,
+        })
+    }
+
+    async fn abort(&self, ctx: &Ctx, handle: StageHandle) -> Result<()> {
+        let Some(stage) = self.remove_stage(&handle.stage_id)? else {
+            return Ok(());
+        };
+
+        let mut removed: usize = 0;
+        for path in &stage.created_paths {
+            match tokio::fs::remove_file(path).await {
+                Ok(()) => {
+                    removed = removed.saturating_add(1);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
+
+        tracing::info!(
+            run_id = %ctx.run_id(),
+            namespace = %stage.namespace,
+            table = %stage.table,
+            stage_id = %handle.stage_id,
+            removed_files = removed,
+            "aborted Iceberg sink stage and cleaned up uncommitted Parquet files"
+        );
+
+        Ok(())
+    }
+
+    fn type_mapper(&self) -> &dyn TypeMapper {
+        &self.type_mapper
+    }
+}
+
+fn build_snapshot_files_blocking(
+    stage: &StageState,
+    writes: &[PartitionWrite],
+    run_id: &str,
+    data_dir: &Path,
+    metadata_dir: &Path,
+    base_meta_path: &Path,
+) -> Result<(i64, PathBuf, PathBuf, String)> {
+    let mut added_files = Vec::new();
+    for write in writes {
+        if let Some(staged) = stage.staged_files.get(&write.partition_id) {
+            let staged_paths: Vec<&str> = staged.iter().map(|e| e.file_path.as_str()).collect();
+            let write_paths: Vec<&str> = write.artifact_ids.iter().map(String::as_str).collect();
+            if staged_paths == write_paths {
+                added_files.extend(staged.iter().cloned());
+                continue;
+            }
+        }
+
+        // Distributed-worker fallback: inspect Parquet files written by other workers after
+        // verifying every path stays strictly under `<table_location>/data/`.
+        for artifact in &write.artifact_ids {
+            let candidate = PathBuf::from(artifact);
+            ensure_path_within_dir(&candidate, data_dir)?;
+            let entry = inspect_parquet_file(&candidate, &stage.iceberg_schema)?;
+            added_files.push(entry);
+        }
+    }
+
+    let base_meta = TableMetadataV2::load_from_file(base_meta_path)?;
+    let mut prior_files: Vec<DataFileEntry> = base_meta
+        .load_current_manifest()?
+        .map_or_else(Vec::new, |manifest| manifest.data_files);
+
+    // Replace any file path overwritten idempotently, preserving all other prior files.
+    let added_path_set: BTreeSet<&str> = added_files.iter().map(|f| f.file_path.as_str()).collect();
+    prior_files.retain(|f| !added_path_set.contains(f.file_path.as_str()));
+
+    let mut total_files = prior_files;
+    total_files.extend(added_files.iter().cloned());
+
+    let next_seq = base_meta.next_sequence_number()?;
+    let snap_id = deterministic_snapshot_id(&base_meta.table_uuid, next_seq, run_id, &added_files);
+    let manifest = SnapshotManifest {
+        format_version: crate::metadata::ICEBERG_FORMAT_VERSION,
+        snapshot_id: snap_id,
+        sequence_number: next_seq,
+        schema_id: base_meta.current_schema_id,
+        data_files: total_files.clone(),
+    };
+    let manifest_path = manifest.write_atomic(metadata_dir)?;
+    let manifest_path_str = path_to_utf8(&manifest_path, "IcebergSink::commit")?;
+
+    let timestamp_ms = current_timestamp_ms();
+    let (next_meta, _snap) = base_meta.with_appended_snapshot(&SnapshotCommitParams {
+        previous_metadata_file: &stage.base_metadata_location,
+        snapshot_id: snap_id,
+        sequence_number: next_seq,
+        manifest_list_path: &manifest_path_str,
+        added_files: &added_files,
+        total_files: &total_files,
+        run_id,
+        partitions_committed: writes.len(),
+        timestamp_ms,
+    })?;
+
+    let new_meta_path = next_meta.write_atomic(metadata_dir)?;
+    let new_meta_location = path_to_utf8(&new_meta_path, "IcebergSink::commit")?;
+    Ok((snap_id, manifest_path, new_meta_path, new_meta_location))
+}
+
+fn path_to_utf8(path: &Path, context: &'static str) -> Result<String> {
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| Error::data(context, "filesystem path is not valid UTF-8"))
+}
+
+fn ensure_path_within_dir(candidate: &Path, expected_dir: &Path) -> Result<()> {
+    let canonical_dir = std::fs::canonicalize(expected_dir)?;
+    let canonical_file = std::fs::canonicalize(candidate)?;
+    if !canonical_file.starts_with(&canonical_dir) {
+        return Err(Error::data(
+            "IcebergSink::commit",
+            "artifact path escapes table data directory",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_batch_schema(expected: &Schema, actual: &Schema) -> Result<()> {
+    if expected.fields().len() != actual.fields().len() {
+        return Err(Error::data(
+            "IcebergSink::write",
+            format!(
+                "batch column count ({}) does not match prepared schema ({})",
+                actual.fields().len(),
+                expected.fields().len()
+            ),
+        ));
+    }
+
+    for (idx, (exp, act)) in expected
+        .fields()
+        .iter()
+        .zip(actual.fields().iter())
+        .enumerate()
+    {
+        if exp.name() != act.name() {
+            return Err(Error::data(
+                "IcebergSink::write",
+                format!(
+                    "column {idx} name mismatch: expected `{}`, got `{}`",
+                    exp.name(),
+                    act.name()
+                ),
+            ));
+        }
+        if exp.data_type() != act.data_type() {
+            return Err(Error::data(
+                "IcebergSink::write",
+                format!(
+                    "column `{}` data type mismatch: expected {:?}, got {:?}",
+                    exp.name(),
+                    exp.data_type(),
+                    act.data_type()
+                ),
+            ));
+        }
+        if exp.is_nullable() != act.is_nullable() {
+            return Err(Error::data(
+                "IcebergSink::write",
+                format!(
+                    "column `{}` nullability mismatch: expected {}, got {}",
+                    exp.name(),
+                    exp.is_nullable(),
+                    act.is_nullable()
+                ),
+            ));
+        }
+        if exp.metadata().get(LOGICAL_TYPE_METADATA_KEY)
+            != act.metadata().get(LOGICAL_TYPE_METADATA_KEY)
+        {
+            return Err(Error::data(
+                "IcebergSink::write",
+                format!("column `{}` logical type metadata mismatch", exp.name()),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::InMemorySqlCatalog;
+
+    #[test]
+    fn table_location_rejects_path_traversal_identifiers() {
+        let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new("/tmp/unbak_warehouse", "dbo"),
+            catalog as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        let ok = sink.table_location("dbo", "patients").expect("valid");
+        assert_eq!(ok, PathBuf::from("/tmp/unbak_warehouse/dbo/patients"));
+        assert!(sink.table_location("../etc", "passwd").is_err());
+        assert!(sink.table_location("dbo", "../../secret").is_err());
+        assert!(sink.table_location("dbo/sub", "patients").is_err());
+    }
+}
