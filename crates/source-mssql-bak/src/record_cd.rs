@@ -1,0 +1,1165 @@
+//! Clean-room SQL Server `ROW` data-compression (`CD` — Column Descriptor) record parser and
+//! compressed wire-value decoders.
+//!
+//! Reference: Microsoft SQL Server Documentation (*Row Compression Implementation*, *Data
+//! Compression*) and clean-room specification in `docs/formats/mssql-row-compression.md`.
+//!
+//! # Invariants
+//! - Zero-copy parsing with lazy per-column slicing for mandatory projection pushdown (ADR 0006).
+//! - Checked arithmetic and `.get(a..b)` bounds checks on every offset and length read from input.
+//! - Zero raw row values embedded in error messages or logs.
+
+use crate::error::{BakError, BakResult};
+use crate::record::VarColumnSlice;
+use crate::values::{
+    decode_cp1252_into, decode_date, decode_datetime_us, decode_datetime2_ns, decode_datetime2_us,
+    decode_smalldatetime_us, decode_time_ns, decode_uniqueidentifier, decode_utf16le_into,
+};
+
+/// Mask selecting the 3-bit CD record format tag in header byte 0.
+pub const CD_TAG_MASK: u8 = 0x07;
+
+/// Format tag identifying a SQL Server `ROW`-compressed (`CD`) data record (`0x05`).
+pub const CD_TAG_PRIMARY: u8 = 0x05;
+
+/// CD header bit 3 (`0x08`): indicates a Long Data Region follows the Short Data Region.
+pub const CD_FLAG_HAS_LONG_DATA: u8 = 0x08;
+
+/// CD header bit 4 (`0x10`): indicates a 14-byte versioning tag is present at record end.
+pub const CD_FLAG_VERSIONING: u8 = 0x10;
+
+/// CD header bit 5 (`0x20`): indicates a forwarded heap record.
+pub const CD_FLAG_FORWARDED: u8 = 0x20;
+
+/// CD header bit 6 (`0x40`): indicates a ghost (logically deleted) CD record.
+pub const CD_FLAG_GHOST: u8 = 0x40;
+
+/// Hard upper bound on columns allowed inside a single CD record (loop cap).
+pub const MAX_CD_COLUMNS: usize = 4096;
+
+/// Bit 15 of a long-column offset entry flags a complex (row-overflow / LOB) payload.
+const LONG_OFFSET_COMPLEX_FLAG: u16 = 0x8000;
+
+/// Mask extracting the 15-bit byte offset from a long-column offset entry.
+const LONG_OFFSET_MASK: u16 = 0x7fff;
+
+/// 4-bit Column Descriptor (`CD`) entry decoded from the CD nibble array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdDescriptor {
+    /// `0x0`: SQL `NULL` (0 bytes in short/long regions).
+    Null,
+    /// `0x1`: 0-byte value (`0` for numerics, `false` for `bit`, empty string/binary).
+    ShortZero,
+    /// `0x2..=0x9`: Short inline payload of `1..=8` bytes (for `bit`, `0x2` encodes `true` in 0 bytes).
+    ShortLen(u8),
+    /// `0xA`: Value resides in the Long Data Region (length `> 8` bytes or complex pointer).
+    Long,
+    /// `0xB`: Page-dictionary symbol reference (used by `PAGE` compression; reserved for P3).
+    PageSymbol,
+}
+
+impl CdDescriptor {
+    /// Decode a 4-bit CD nibble (`0x0..=0xF`).
+    fn from_nibble(nibble: u8, file_id: i16, page_id: i32, slot: u16) -> BakResult<Self> {
+        match nibble & 0x0f {
+            0x0 => Ok(Self::Null),
+            0x1 => Ok(Self::ShortZero),
+            n @ 0x2..=0x9 => Ok(Self::ShortLen(n - 1)),
+            0xa => Ok(Self::Long),
+            0xb => Ok(Self::PageSymbol),
+            _ => Err(BakError::InvalidRecord {
+                file_id,
+                page_id,
+                slot,
+                detail: "unrecognized 4-bit CD column descriptor nibble",
+            }),
+        }
+    }
+
+    /// Number of bytes consumed in the Short Data Region by this descriptor.
+    #[inline]
+    fn short_byte_len(self, is_bit: bool) -> BakResult<usize> {
+        match self {
+            Self::Null | Self::ShortZero | Self::Long => Ok(0),
+            Self::ShortLen(_) if is_bit => Ok(0),
+            Self::ShortLen(len) => Ok(usize::from(len)),
+            Self::PageSymbol => Err(BakError::UnsupportedFeature {
+                detail: "PAGE compression dictionary symbols (CD 0xB) are deferred to P3",
+            }),
+        }
+    }
+}
+
+/// Lazily sliced column payload from a [`ParsedCdRecord`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdColumnValue<'a> {
+    /// Column is SQL `NULL`.
+    Null,
+    /// Column has a 0-byte short descriptor (`0` / empty / `bit = false`).
+    ZeroOrEmpty,
+    /// `bit` column decoded directly from its 4-bit CD nibble (`0x1` = `false`, `0x2` = `true`).
+    Bit(bool),
+    /// Short inline payload (`1..=8` bytes) from the Short Data Region.
+    Short(&'a [u8]),
+    /// Long payload (`> 8` bytes or complex row-overflow/LOB pointer) from the Long Data Region.
+    Long(VarColumnSlice<'a>),
+}
+
+/// Returns `true` if `record_bytes` begins with the SQL Server `ROW`-compression (`CD`) format
+/// tag (`(byte0 & 0x07) == 0x05`).
+///
+/// Uncompressed SQL Server records always have bit 0 equal to `0`, so this check never collides
+/// with uncompressed `Primary`, `Forwarded`, `ForwardingStub`, `Index`, `BlobFragment`, or
+/// `Ghost` records.
+#[must_use]
+#[inline]
+pub fn is_cd_record(record_bytes: &[u8]) -> bool {
+    record_bytes
+        .first()
+        .is_some_and(|&b| (b & CD_TAG_MASK) == CD_TAG_PRIMARY)
+}
+
+/// Zero-copy parsed representation of a single SQL Server `ROW`-compressed (`CD`) record.
+///
+/// Structural boundaries (header, column count, CD nibble array, short data region, and optional
+/// long data offset array) are validated once during [`parse_cd_record`]; individual projected
+/// columns are sliced lazily via [`Self::column_value`].
+#[derive(Debug, Clone, Copy)]
+pub struct ParsedCdRecord<'a> {
+    bytes: &'a [u8],
+    bit_columns: &'a [bool],
+    file_id: i16,
+    page_id: i32,
+    slot: u16,
+    header: u8,
+    num_columns: u16,
+    cd_array: &'a [u8],
+    short_data_start: usize,
+    short_data_end: usize,
+    long_col_count: u16,
+    long_offsets_bytes: &'a [u8],
+    long_data_start: usize,
+}
+
+/// Parse a SQL Server `ROW`-compressed (`CD`) record from `record_bytes`.
+///
+/// `bit_columns` indicates which 0-based CD column ordinals have SQL type `bit` (since `bit`
+/// columns store `true` in the CD nibble `0x2` using 0 payload bytes in the Short Data Region).
+/// Any column ordinal `>= bit_columns.len()` is treated as non-`bit`.
+///
+/// # Errors
+/// Returns [`BakError::InvalidRecord`] if the CD header, column count, CD nibble array, short
+/// data region, or long offset array are truncated or malformed, or
+/// [`BakError::UnsupportedFeature`] if a `PAGE`-compression dictionary symbol (`0xB`) is present.
+#[allow(clippy::too_many_lines)]
+pub fn parse_cd_record<'a>(
+    record_bytes: &'a [u8],
+    bit_columns: &'a [bool],
+    file_id: i16,
+    page_id: i32,
+    slot: u16,
+) -> BakResult<ParsedCdRecord<'a>> {
+    let header = *record_bytes.first().ok_or(BakError::InvalidRecord {
+        file_id,
+        page_id,
+        slot,
+        detail: "empty CD record slice",
+    })?;
+
+    if (header & CD_TAG_MASK) != CD_TAG_PRIMARY {
+        return Err(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "record does not carry CD format tag 0x05",
+        });
+    }
+
+    // Read 1-byte or 2-byte column count starting at offset 1.
+    let count_b0 = *record_bytes.get(1).ok_or(BakError::InvalidRecord {
+        file_id,
+        page_id,
+        slot,
+        detail: "CD record truncated before column count",
+    })?;
+
+    let (num_columns, cd_start) = if (count_b0 & 0x80) == 0 {
+        (u16::from(count_b0), 2usize)
+    } else {
+        let count_b1 = *record_bytes.get(2).ok_or(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "CD record truncated in 2-byte column count",
+        })?;
+        let combined = (u16::from(count_b0 & 0x7f) << 8) | u16::from(count_b1);
+        (combined, 3usize)
+    };
+
+    let num_cols_usize = usize::from(num_columns);
+    if num_cols_usize > MAX_CD_COLUMNS {
+        return Err(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "CD record column count exceeds maximum supported cap",
+        });
+    }
+
+    // Validate 4-bit CD nibble array (2 columns per byte).
+    let cd_array_len = num_cols_usize.div_ceil(2);
+    let short_data_start = cd_start
+        .checked_add(cd_array_len)
+        .ok_or(BakError::Overflow {
+            context: "cd_array_end",
+        })?;
+    let cd_array = record_bytes
+        .get(cd_start..short_data_start)
+        .ok_or(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "CD nibble array truncated",
+        })?;
+
+    // Compute exact Short Data Region length and count of Long (`0xA`) columns.
+    let mut short_total = 0usize;
+    let mut expected_long_cols = 0usize;
+
+    for col_idx in 0..num_cols_usize {
+        let nibble = read_cd_nibble(cd_array, col_idx);
+        let desc = CdDescriptor::from_nibble(nibble, file_id, page_id, slot)?;
+        let is_bit = bit_columns.get(col_idx).copied().unwrap_or(false);
+        if desc == CdDescriptor::Long {
+            expected_long_cols += 1;
+        } else {
+            let step = desc.short_byte_len(is_bit)?;
+            short_total = short_total.checked_add(step).ok_or(BakError::Overflow {
+                context: "cd_short_region_len",
+            })?;
+        }
+    }
+
+    let short_data_end = short_data_start
+        .checked_add(short_total)
+        .ok_or(BakError::Overflow {
+            context: "cd_short_region_end",
+        })?;
+    if short_data_end > record_bytes.len() {
+        return Err(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "CD short data region extends past record bounds",
+        });
+    }
+
+    // Parse optional Long Data Region when header bit 3 (`0x08`) is set.
+    let mut long_col_count = 0u16;
+    let mut long_offsets_bytes: &'a [u8] = &[];
+    let mut long_data_start = short_data_end;
+
+    if (header & CD_FLAG_HAS_LONG_DATA) != 0 {
+        let lc_end = short_data_end.checked_add(2).ok_or(BakError::Overflow {
+            context: "cd_long_count_end",
+        })?;
+        let lc_bytes = record_bytes
+            .get(short_data_end..lc_end)
+            .ok_or(BakError::InvalidRecord {
+                file_id,
+                page_id,
+                slot,
+                detail: "CD long data region missing column count",
+            })?;
+        long_col_count = u16::from_le_bytes([lc_bytes[0], lc_bytes[1]]);
+        let lc_usize = usize::from(long_col_count);
+        if lc_usize > MAX_CD_COLUMNS {
+            return Err(BakError::InvalidRecord {
+                file_id,
+                page_id,
+                slot,
+                detail: "CD long column count exceeds maximum supported cap",
+            });
+        }
+        if lc_usize < expected_long_cols {
+            return Err(BakError::InvalidRecord {
+                file_id,
+                page_id,
+                slot,
+                detail: "CD long column count smaller than number of 0xA descriptors",
+            });
+        }
+
+        let offs_len = lc_usize.checked_mul(2).ok_or(BakError::Overflow {
+            context: "cd_long_offsets_len",
+        })?;
+        let offs_end = lc_end.checked_add(offs_len).ok_or(BakError::Overflow {
+            context: "cd_long_offsets_end",
+        })?;
+        long_offsets_bytes = record_bytes
+            .get(lc_end..offs_end)
+            .ok_or(BakError::InvalidRecord {
+                file_id,
+                page_id,
+                slot,
+                detail: "CD long offset array truncated",
+            })?;
+        long_data_start = offs_end;
+    } else if expected_long_cols > 0 {
+        return Err(BakError::InvalidRecord {
+            file_id,
+            page_id,
+            slot,
+            detail: "CD record has 0xA long descriptors without CD_FLAG_HAS_LONG_DATA",
+        });
+    }
+
+    Ok(ParsedCdRecord {
+        bytes: record_bytes,
+        bit_columns,
+        file_id,
+        page_id,
+        slot,
+        header,
+        num_columns,
+        cd_array,
+        short_data_start,
+        short_data_end,
+        long_col_count,
+        long_offsets_bytes,
+        long_data_start,
+    })
+}
+
+impl<'a> ParsedCdRecord<'a> {
+    /// Raw CD header byte (`@ +0`).
+    #[must_use]
+    pub fn header(&self) -> u8 {
+        self.header
+    }
+
+    /// Returns `true` if this is a live (non-ghost) CD data record.
+    #[must_use]
+    pub fn is_live_data(&self) -> bool {
+        (self.header & CD_FLAG_GHOST) == 0
+    }
+
+    /// Returns `true` if the CD record contains a Long Data Region (`header & 0x08 != 0`).
+    #[must_use]
+    pub fn has_long_data(&self) -> bool {
+        (self.header & CD_FLAG_HAS_LONG_DATA) != 0
+    }
+
+    /// Number of columns encoded in the CD nibble array.
+    #[must_use]
+    pub fn num_columns(&self) -> u16 {
+        self.num_columns
+    }
+
+    /// Number of entries in the Long Data Region offset array (`0` if absent).
+    #[must_use]
+    pub fn long_col_count(&self) -> u16 {
+        self.long_col_count
+    }
+
+    /// Return the decoded 4-bit [`CdDescriptor`] for zero-based column ordinal `col_idx`.
+    ///
+    /// Columns with `col_idx >= self.num_columns` are treated as trailing `NULL` (SQL Server omits
+    /// trailing NULL columns added by `ALTER TABLE`).
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidRecord`] on an unrecognized descriptor nibble.
+    pub fn descriptor(&self, col_idx: usize) -> BakResult<CdDescriptor> {
+        if col_idx >= usize::from(self.num_columns) {
+            return Ok(CdDescriptor::Null);
+        }
+        CdDescriptor::from_nibble(
+            read_cd_nibble(self.cd_array, col_idx),
+            self.file_id,
+            self.page_id,
+            self.slot,
+        )
+    }
+
+    /// Lazily slice the value for zero-based CD column ordinal `col_idx`.
+    ///
+    /// Unselected columns are never sliced or decoded (ADR 0006).
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidRecord`] if short/long offsets are malformed or out of bounds.
+    pub fn column_value(&self, col_idx: usize) -> BakResult<CdColumnValue<'a>> {
+        if col_idx >= usize::from(self.num_columns) {
+            return Ok(CdColumnValue::Null);
+        }
+
+        let target_desc = self.descriptor(col_idx)?;
+        let target_is_bit = self.bit_columns.get(col_idx).copied().unwrap_or(false);
+
+        match target_desc {
+            CdDescriptor::Null => return Ok(CdColumnValue::Null),
+            CdDescriptor::ShortZero => {
+                return if target_is_bit {
+                    Ok(CdColumnValue::Bit(false))
+                } else {
+                    Ok(CdColumnValue::ZeroOrEmpty)
+                };
+            }
+            CdDescriptor::ShortLen(1) if target_is_bit => {
+                return Ok(CdColumnValue::Bit(true));
+            }
+            CdDescriptor::ShortLen(_) if target_is_bit => {
+                return Err(BakError::InvalidRecord {
+                    file_id: self.file_id,
+                    page_id: self.page_id,
+                    slot: self.slot,
+                    detail: "invalid CD descriptor nibble for bit column",
+                });
+            }
+            CdDescriptor::PageSymbol => {
+                return Err(BakError::UnsupportedFeature {
+                    detail: "PAGE compression dictionary symbols (CD 0xB) are deferred to P3",
+                });
+            }
+            CdDescriptor::ShortLen(_) | CdDescriptor::Long => {}
+        }
+
+        // Compute the offset in either the Short or Long Data Region by walking only the 4-bit CD
+        // nibbles preceding `col_idx` (never touching unselected column payload bytes).
+        let mut short_offset = self.short_data_start;
+        let mut long_idx = 0usize;
+
+        for prev in 0..col_idx {
+            let prev_desc = CdDescriptor::from_nibble(
+                read_cd_nibble(self.cd_array, prev),
+                self.file_id,
+                self.page_id,
+                self.slot,
+            )?;
+            if prev_desc == CdDescriptor::Long {
+                long_idx += 1;
+            } else {
+                let prev_is_bit = self.bit_columns.get(prev).copied().unwrap_or(false);
+                let step = prev_desc.short_byte_len(prev_is_bit)?;
+                short_offset = short_offset.checked_add(step).ok_or(BakError::Overflow {
+                    context: "cd_short_offset",
+                })?;
+            }
+        }
+
+        match target_desc {
+            CdDescriptor::ShortLen(len) => {
+                let end = short_offset
+                    .checked_add(usize::from(len))
+                    .ok_or(BakError::Overflow {
+                        context: "cd_short_slice_end",
+                    })?;
+                if end > self.short_data_end {
+                    return Err(BakError::InvalidRecord {
+                        file_id: self.file_id,
+                        page_id: self.page_id,
+                        slot: self.slot,
+                        detail: "CD short column slice exceeds short data region",
+                    });
+                }
+                let slice = self
+                    .bytes
+                    .get(short_offset..end)
+                    .ok_or(BakError::InvalidRecord {
+                        file_id: self.file_id,
+                        page_id: self.page_id,
+                        slot: self.slot,
+                        detail: "CD short column slice out of record bounds",
+                    })?;
+                Ok(CdColumnValue::Short(slice))
+            }
+            CdDescriptor::Long => {
+                let var = self.long_slice(long_idx)?;
+                Ok(CdColumnValue::Long(var))
+            }
+            CdDescriptor::Null | CdDescriptor::ShortZero | CdDescriptor::PageSymbol => {
+                Err(BakError::InvalidRecord {
+                    file_id: self.file_id,
+                    page_id: self.page_id,
+                    slot: self.slot,
+                    detail: "unexpected CD descriptor state",
+                })
+            }
+        }
+    }
+
+    fn long_slice(&self, long_idx: usize) -> BakResult<VarColumnSlice<'a>> {
+        if long_idx >= usize::from(self.long_col_count) {
+            return Err(BakError::InvalidRecord {
+                file_id: self.file_id,
+                page_id: self.page_id,
+                slot: self.slot,
+                detail: "CD long column index exceeds long_col_count",
+            });
+        }
+
+        let start = if long_idx == 0 {
+            self.long_data_start
+        } else {
+            let prev = self.read_long_offset_entry(long_idx - 1)?;
+            usize::from(prev & LONG_OFFSET_MASK)
+        };
+
+        let cur = self.read_long_offset_entry(long_idx)?;
+        let is_complex = (cur & LONG_OFFSET_COMPLEX_FLAG) != 0;
+        let end = usize::from(cur & LONG_OFFSET_MASK);
+
+        if start < self.long_data_start || end < start || end > self.bytes.len() {
+            return Err(BakError::InvalidRecord {
+                file_id: self.file_id,
+                page_id: self.page_id,
+                slot: self.slot,
+                detail: "CD long column offset range is invalid or out of bounds",
+            });
+        }
+
+        let bytes = self.bytes.get(start..end).ok_or(BakError::InvalidRecord {
+            file_id: self.file_id,
+            page_id: self.page_id,
+            slot: self.slot,
+            detail: "CD long column slice out of bounds",
+        })?;
+
+        Ok(VarColumnSlice { bytes, is_complex })
+    }
+
+    fn read_long_offset_entry(&self, idx: usize) -> BakResult<u16> {
+        let pos = idx.checked_mul(2).ok_or(BakError::Overflow {
+            context: "cd_long_offset_pos",
+        })?;
+        let end = pos.checked_add(2).ok_or(BakError::Overflow {
+            context: "cd_long_offset_end",
+        })?;
+        let pair = self
+            .long_offsets_bytes
+            .get(pos..end)
+            .ok_or(BakError::InvalidRecord {
+                file_id: self.file_id,
+                page_id: self.page_id,
+                slot: self.slot,
+                detail: "CD long offset entry out of bounds",
+            })?;
+        Ok(u16::from_le_bytes([pair[0], pair[1]]))
+    }
+}
+
+#[inline]
+fn read_cd_nibble(cd_array: &[u8], col_idx: usize) -> u8 {
+    let byte = cd_array.get(col_idx / 2).copied().unwrap_or(0);
+    if col_idx.is_multiple_of(2) {
+        byte & 0x0f
+    } else {
+        (byte >> 4) & 0x0f
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ROW-compression wire-value decoders for all P0 + P1 SQL Server data types
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn cd_val_err(column: &str, sql_type: &str, detail: &'static str) -> BakError {
+    BakError::InvalidValue {
+        column: column.to_owned(),
+        sql_type: sql_type.to_owned(),
+        detail,
+    }
+}
+
+/// Decode a SQL Server `ROW`-compressed variable-width signed integer (`0..=8` bytes).
+///
+/// Format: empty slice represents `0`. Non-empty slices (`1..=8` bytes) are stored big-endian
+/// with the sign bit (MSB of byte 0) flipped (`^ 0x80`) so compressed values preserve B-tree
+/// byte-comparison order.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw.len() > 8`.
+pub fn decode_cd_signed_int(raw: &[u8], column: &str, sql_type: &str) -> BakResult<i64> {
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    if raw.len() > 8 {
+        return Err(cd_val_err(
+            column,
+            sql_type,
+            "CD signed integer payload exceeds 8 bytes",
+        ));
+    }
+    let first_signed = i8::from_ne_bytes([raw[0] ^ 0x80]);
+    let mut acc = i64::from(first_signed);
+    for &b in &raw[1..] {
+        acc = (acc << 8) | i64::from(b);
+    }
+    Ok(acc)
+}
+
+/// Decode a `ROW`-compressed `tinyint` (`0` bytes -> `0`, `1` byte -> `u8`).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw.len() > 1`.
+pub fn decode_cd_tinyint(raw: &[u8], column: &str) -> BakResult<u8> {
+    match raw {
+        [] => Ok(0),
+        [b] => Ok(*b),
+        _ => Err(cd_val_err(column, "tinyint", "expected 0 or 1 byte in CD")),
+    }
+}
+
+/// Decode a `ROW`-compressed `smallint` (`0..=2` bytes) into `i16`.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 2` or value overflows `i16`.
+pub fn decode_cd_smallint(raw: &[u8], column: &str) -> BakResult<i16> {
+    if raw.len() > 2 {
+        return Err(cd_val_err(column, "smallint", "expected 0..=2 bytes in CD"));
+    }
+    let v = decode_cd_signed_int(raw, column, "smallint")?;
+    i16::try_from(v).map_err(|_| cd_val_err(column, "smallint", "CD value overflows i16"))
+}
+
+/// Decode a `ROW`-compressed `int` (`0..=4` bytes) into `i32`.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 4` or value overflows `i32`.
+pub fn decode_cd_int(raw: &[u8], column: &str) -> BakResult<i32> {
+    if raw.len() > 4 {
+        return Err(cd_val_err(column, "int", "expected 0..=4 bytes in CD"));
+    }
+    let v = decode_cd_signed_int(raw, column, "int")?;
+    i32::try_from(v).map_err(|_| cd_val_err(column, "int", "CD value overflows i32"))
+}
+
+/// Decode a `ROW`-compressed `bigint` (`0..=8` bytes) into `i64`.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 8`.
+pub fn decode_cd_bigint(raw: &[u8], column: &str) -> BakResult<i64> {
+    decode_cd_signed_int(raw, column, "bigint")
+}
+
+/// Decode a `ROW`-compressed `smallmoney` (`0..=4` bytes) into unscaled `i128` (`10^-4`).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 4` or value overflows `i32`.
+pub fn decode_cd_smallmoney(raw: &[u8], column: &str) -> BakResult<i128> {
+    if raw.len() > 4 {
+        return Err(cd_val_err(
+            column,
+            "smallmoney",
+            "expected 0..=4 bytes in CD",
+        ));
+    }
+    let v = decode_cd_signed_int(raw, column, "smallmoney")?;
+    let i32_v =
+        i32::try_from(v).map_err(|_| cd_val_err(column, "smallmoney", "CD value overflows i32"))?;
+    Ok(i128::from(i32_v))
+}
+
+/// Decode a `ROW`-compressed `money` (`0..=8` bytes) into unscaled `i128` (`10^-4`).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 8`.
+pub fn decode_cd_money(raw: &[u8], column: &str) -> BakResult<i128> {
+    let v = decode_cd_signed_int(raw, column, "money")?;
+    Ok(i128::from(v))
+}
+
+/// Decode a `ROW`-compressed `real` (`0..=4` bytes; restores trailing stripped `0x00` bytes).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw.len() > 4`.
+pub fn decode_cd_real(raw: &[u8], column: &str) -> BakResult<f32> {
+    if raw.len() > 4 {
+        return Err(cd_val_err(column, "real", "expected 0..=4 bytes in CD"));
+    }
+    let mut buf = [0u8; 4];
+    buf[..raw.len()].copy_from_slice(raw);
+    Ok(f32::from_le_bytes(buf))
+}
+
+/// Decode a `ROW`-compressed `float` (`0..=8` bytes; restores trailing stripped `0x00` bytes).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw.len() > 8`.
+pub fn decode_cd_float(raw: &[u8], column: &str) -> BakResult<f64> {
+    if raw.len() > 8 {
+        return Err(cd_val_err(column, "float", "expected 0..=8 bytes in CD"));
+    }
+    let mut buf = [0u8; 8];
+    buf[..raw.len()].copy_from_slice(raw);
+    Ok(f64::from_le_bytes(buf))
+}
+
+/// Decode a `ROW`-compressed `decimal`/`numeric` value into an unscaled `i128`.
+///
+/// Accepts:
+/// - 0 bytes (`ShortZero`): returns `0`.
+/// - `2..=17` bytes: 1-byte sign (`1` = non-negative, `0` = negative) followed by `1..=16`
+///   little-endian unsigned magnitude bytes with trailing zero bytes stripped.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] on invalid length, sign byte, or magnitude overflow.
+pub fn decode_cd_decimal(raw: &[u8], column: &str, sql_type: &str) -> BakResult<i128> {
+    if raw.is_empty() {
+        return Ok(0);
+    }
+    if raw.len() < 2 || raw.len() > 17 {
+        return Err(cd_val_err(
+            column,
+            sql_type,
+            "CD decimal byte length must be 0 or in 2..=17",
+        ));
+    }
+    let sign = raw[0];
+    if sign != 0 && sign != 1 {
+        return Err(cd_val_err(
+            column,
+            sql_type,
+            "CD decimal sign byte must be 0 (negative) or 1 (positive)",
+        ));
+    }
+    let mut mag_bytes = [0u8; 16];
+    let mag_slice = raw
+        .get(1..)
+        .ok_or_else(|| cd_val_err(column, sql_type, "missing CD decimal magnitude"))?;
+    mag_bytes[..mag_slice.len()].copy_from_slice(mag_slice);
+    let mag = u128::from_le_bytes(mag_bytes);
+    let signed = i128::try_from(mag)
+        .map_err(|_| cd_val_err(column, sql_type, "CD decimal magnitude overflows i128"))?;
+    if sign == 1 {
+        Ok(signed)
+    } else {
+        signed
+            .checked_neg()
+            .ok_or_else(|| cd_val_err(column, sql_type, "CD decimal negation overflow"))
+    }
+}
+
+/// Decode a `ROW`-compressed `char(n)` or `varchar(n)` value (CP1252) into `scratch`.
+///
+/// For fixed-length `char(n)` (`fixed_char_len = Some(n)`), trailing ASCII spaces stripped by
+/// `ROW` compression are restored up to `n` characters.
+pub fn decode_cd_char_into<'a>(
+    raw: &[u8],
+    fixed_char_len: Option<usize>,
+    scratch: &'a mut String,
+) -> &'a str {
+    scratch.clear();
+    if raw.is_ascii()
+        && let Ok(s) = std::str::from_utf8(raw)
+    {
+        if let Some(target_len) = fixed_char_len {
+            scratch.reserve(target_len.max(s.len()));
+            scratch.push_str(s);
+            for _ in s.len()..target_len {
+                scratch.push(' ');
+            }
+        } else {
+            scratch.push_str(s);
+        }
+        return scratch.as_str();
+    }
+
+    let _ = decode_cp1252_into(raw, scratch);
+    if let Some(target_len) = fixed_char_len {
+        let char_count = scratch.chars().count();
+        if char_count < target_len {
+            scratch.reserve(target_len - char_count);
+            for _ in char_count..target_len {
+                scratch.push(' ');
+            }
+        }
+    }
+    scratch.as_str()
+}
+
+/// Decode a `ROW`-compressed `nchar(n)` or `nvarchar(n)` value (UTF-16LE) into `scratch`.
+///
+/// For fixed-length `nchar(n)` (`fixed_char_len = Some(n)`), trailing Unicode spaces stripped by
+/// `ROW` compression are restored up to `n` characters.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw` has an odd byte length or invalid UTF-16LE.
+pub fn decode_cd_nchar_into<'a>(
+    raw: &[u8],
+    fixed_char_len: Option<usize>,
+    scratch: &'a mut String,
+    column: &str,
+    sql_type: &str,
+) -> BakResult<&'a str> {
+    let _ = decode_utf16le_into(raw, scratch, column, sql_type)?;
+    if let Some(target_len) = fixed_char_len {
+        let char_count = scratch.chars().count();
+        if char_count < target_len {
+            scratch.reserve(target_len - char_count);
+            for _ in char_count..target_len {
+                scratch.push(' ');
+            }
+        }
+    }
+    Ok(scratch.as_str())
+}
+
+/// Decode a `ROW`-compressed fixed-length `binary(n)` value into `out`, restoring trailing `0x00`
+/// bytes stripped by `ROW` compression.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw.len() > fixed_len`.
+pub fn decode_cd_fixed_binary<'a>(
+    raw: &[u8],
+    fixed_len: usize,
+    out: &'a mut Vec<u8>,
+    column: &str,
+) -> BakResult<&'a [u8]> {
+    if raw.len() > fixed_len {
+        return Err(cd_val_err(
+            column,
+            "binary",
+            "CD binary payload exceeds declared fixed length",
+        ));
+    }
+    out.clear();
+    out.reserve(fixed_len);
+    out.extend_from_slice(raw);
+    out.resize(fixed_len, 0);
+    Ok(out.as_slice())
+}
+
+/// Decode a `ROW`-compressed `uniqueidentifier` (0 bytes -> nil UUID, 16 bytes -> RFC 4122 BE).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if `raw.len()` is neither `0` nor `16`.
+pub fn decode_cd_uniqueidentifier(raw: &[u8], column: &str) -> BakResult<[u8; 16]> {
+    if raw.is_empty() {
+        return Ok([0u8; 16]);
+    }
+    decode_uniqueidentifier(raw, column)
+}
+
+/// Decode a `ROW`-compressed `date` (`0..=3` bytes LE unsigned days since `0001-01-01`).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 3` or date exceeds `9999-12-31`.
+pub fn decode_cd_date(raw: &[u8], column: &str) -> BakResult<i32> {
+    if raw.len() > 3 {
+        return Err(cd_val_err(column, "date", "expected 0..=3 bytes in CD"));
+    }
+    let mut buf = [0u8; 3];
+    buf[..raw.len()].copy_from_slice(raw);
+    decode_date(&buf, column)
+}
+
+/// Decode a `ROW`-compressed `time(scale)` (`0..=expected` bytes LE ticks).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length exceeds scale width or time is out of range.
+pub fn decode_cd_time_ns(raw: &[u8], scale: u8, column: &str) -> BakResult<i64> {
+    let expected = match scale {
+        0..=2 => 3,
+        3..=4 => 4,
+        5..=7 => 5,
+        _ => {
+            return Err(cd_val_err(
+                column,
+                "time",
+                "temporal scale must be in 0..=7",
+            ));
+        }
+    };
+    if raw.len() > expected {
+        return Err(cd_val_err(
+            column,
+            "time",
+            "CD time payload exceeds scale byte width",
+        ));
+    }
+    let mut buf = [0u8; 5];
+    buf[..raw.len()].copy_from_slice(raw);
+    decode_time_ns(&buf[..expected], scale, column)
+}
+
+/// Decode a `ROW`-compressed `smalldatetime` (`0..=4` bytes).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 4` or minutes out of range.
+pub fn decode_cd_smalldatetime_us(raw: &[u8], column: &str) -> BakResult<i64> {
+    if raw.len() > 4 {
+        return Err(cd_val_err(
+            column,
+            "smalldatetime",
+            "expected 0..=4 bytes in CD",
+        ));
+    }
+    let mut buf = [0u8; 4];
+    buf[..raw.len()].copy_from_slice(raw);
+    decode_smalldatetime_us(&buf, column)
+}
+
+/// Decode a `ROW`-compressed `datetime` (`0..=8` bytes).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] if length `> 8` or ticks out of range.
+pub fn decode_cd_datetime_us(raw: &[u8], column: &str) -> BakResult<i64> {
+    if raw.len() > 8 {
+        return Err(cd_val_err(column, "datetime", "expected 0..=8 bytes in CD"));
+    }
+    let mut buf = [0u8; 8];
+    buf[..raw.len()].copy_from_slice(raw);
+    decode_datetime_us(&buf, column)
+}
+
+/// Decode a `ROW`-compressed `datetime2(scale)` (`scale <= 6`, `0..=expected` bytes).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] on invalid length, scale, or range.
+pub fn decode_cd_datetime2_us(raw: &[u8], scale: u8, column: &str) -> BakResult<i64> {
+    let time_len = match scale {
+        0..=2 => 3,
+        3..=4 => 4,
+        5..=6 => 5,
+        _ => {
+            return Err(cd_val_err(
+                column,
+                "datetime2",
+                "microsecond decoder requires scale in 0..=6",
+            ));
+        }
+    };
+    let expected = time_len + 3;
+    if raw.len() > expected {
+        return Err(cd_val_err(
+            column,
+            "datetime2",
+            "CD datetime2 payload exceeds scale byte width",
+        ));
+    }
+    let mut buf = [0u8; 8];
+    buf[..raw.len()].copy_from_slice(raw);
+    decode_datetime2_us(&buf[..expected], scale, column)
+}
+
+/// Decode a `ROW`-compressed `datetime2(7)` (`0..=8` bytes).
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] on invalid length or out-of-range timestamp.
+pub fn decode_cd_datetime2_ns(raw: &[u8], column: &str) -> BakResult<i64> {
+    if raw.len() > 8 {
+        return Err(cd_val_err(
+            column,
+            "datetime2",
+            "expected 0..=8 bytes in CD for datetime2(7)",
+        ));
+    }
+    let mut buf = [0u8; 8];
+    buf[..raw.len()].copy_from_slice(raw);
+    decode_datetime2_ns(&buf, column)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode a signed integer using SQL Server ROW compression's big-endian sign-bit-flipped
+    /// minimal-width encoding (`0` -> empty, otherwise `1..=8` bytes).
+    fn encode_cd_signed_int(value: i64) -> Vec<u8> {
+        if value == 0 {
+            return Vec::new();
+        }
+        let be = value.to_be_bytes();
+        // Strip redundant sign-extension leading bytes while preserving sign bit in first kept byte.
+        let mut start = 0usize;
+        while start < 7 {
+            let cur = be[start];
+            let next = be[start + 1];
+            if (cur == 0x00 && (next & 0x80) == 0) || (cur == 0xff && (next & 0x80) != 0) {
+                start += 1;
+            } else {
+                break;
+            }
+        }
+        let mut out = be[start..].to_vec();
+        out[0] ^= 0x80;
+        out
+    }
+
+    fn pack_cd_nibbles(nibbles: &[u8]) -> Vec<u8> {
+        let mut out = vec![0u8; nibbles.len().div_ceil(2)];
+        for (i, &n) in nibbles.iter().enumerate() {
+            if i % 2 == 0 {
+                out[i / 2] |= n & 0x0f;
+            } else {
+                out[i / 2] |= (n & 0x0f) << 4;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn roundtrips_cd_signed_integers_across_widths_and_extremes() {
+        let cases: &[i64] = &[
+            0,
+            1,
+            -1,
+            127,
+            -128,
+            128,
+            -129,
+            255,
+            256,
+            -256,
+            i64::from(i16::MAX),
+            i64::from(i16::MIN),
+            i64::from(i32::MAX),
+            i64::from(i32::MIN),
+            i64::MAX,
+            i64::MIN,
+            42_000_000_000,
+            -42_000_000_000,
+        ];
+        for &v in cases {
+            let encoded = encode_cd_signed_int(v);
+            assert!(encoded.len() <= 8);
+            let decoded = decode_cd_signed_int(&encoded, "c", "bigint").expect("decode");
+            assert_eq!(decoded, v, "roundtrip mismatch for {v}");
+        }
+    }
+
+    #[test]
+    fn parses_synthetic_cd_record_with_nulls_zero_bits_short_ints_decimals_and_long_strings() {
+        // 8 columns:
+        // col 0: int = 0                 -> CD 0x1 (ShortZero, 0 bytes)
+        // col 1: int = NULL              -> CD 0x0 (Null, 0 bytes)
+        // col 2: int = 42                -> CD 0x2 (1 byte: 0x80 ^ 42 = 0xAA)
+        // col 3: bit = true              -> CD 0x2 (bit true, 0 bytes!)
+        // col 4: bit = false             -> CD 0x1 (bit false, 0 bytes!)
+        // col 5: decimal(10,2) = -123.45 -> CD 0x4 (3 bytes: sign=0, 12345u16 LE = [0x39, 0x30])
+        // col 6: varchar(50) = "hi"      -> CD 0x3 (2 bytes: b"hi")
+        // col 7: varchar(100) = "hello compressed world!" -> CD 0xA (Long Data Region, 23 bytes)
+        let bit_mask = [false, false, false, true, true, false, false, false];
+        let nibbles = [0x1, 0x0, 0x2, 0x2, 0x1, 0x4, 0x3, 0xa];
+
+        let mut rec = Vec::new();
+        rec.push(CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA); // 0x0d
+        rec.push(8u8); // 8 columns
+        rec.extend_from_slice(&pack_cd_nibbles(&nibbles));
+
+        // Short data region:
+        let col2_bytes = encode_cd_signed_int(42);
+        assert_eq!(col2_bytes.len(), 1);
+        rec.extend_from_slice(&col2_bytes); // col 2 (1 byte)
+        // col 3 (bit=true) & col 4 (bit=false) consume 0 bytes!
+        rec.extend_from_slice(&[0x00, 0x39, 0x30]); // col 5: decimal -12345 (3 bytes)
+        rec.extend_from_slice(b"hi"); // col 6 (2 bytes)
+
+        // Long data region:
+        let long_str = b"hello compressed world!";
+        rec.extend_from_slice(&1u16.to_le_bytes()); // long_col_count = 1
+        let long_data_start = rec.len() + 2;
+        let long_end = u16::try_from(long_data_start + long_str.len()).expect("u16");
+        rec.extend_from_slice(&long_end.to_le_bytes());
+        rec.extend_from_slice(long_str);
+
+        assert!(is_cd_record(&rec));
+        let parsed = parse_cd_record(&rec, &bit_mask, 1, 500, 0).expect("valid CD record");
+        assert!(parsed.is_live_data());
+        assert!(parsed.has_long_data());
+        assert_eq!(parsed.num_columns(), 8);
+        assert_eq!(parsed.long_col_count(), 1);
+
+        assert_eq!(
+            parsed.column_value(0).expect("c0"),
+            CdColumnValue::ZeroOrEmpty
+        );
+        assert_eq!(decode_cd_int(&[], "c0").expect("c0 int"), 0);
+
+        assert_eq!(parsed.column_value(1).expect("c1"), CdColumnValue::Null);
+
+        let CdColumnValue::Short(c2) = parsed.column_value(2).expect("c2") else {
+            panic!("expected short col 2");
+        };
+        assert_eq!(decode_cd_int(c2, "c2").expect("c2 int"), 42);
+
+        assert_eq!(
+            parsed.column_value(3).expect("c3"),
+            CdColumnValue::Bit(true)
+        );
+        assert_eq!(
+            parsed.column_value(4).expect("c4"),
+            CdColumnValue::Bit(false)
+        );
+
+        let CdColumnValue::Short(c5) = parsed.column_value(5).expect("c5") else {
+            panic!("expected short col 5");
+        };
+        assert_eq!(
+            decode_cd_decimal(c5, "c5", "decimal").expect("c5 dec"),
+            -12_345
+        );
+
+        let CdColumnValue::Short(c6) = parsed.column_value(6).expect("c6") else {
+            panic!("expected short col 6");
+        };
+        let mut scratch = String::new();
+        assert_eq!(decode_cd_char_into(c6, None, &mut scratch), "hi");
+        assert_eq!(decode_cd_char_into(c6, Some(5), &mut scratch), "hi   ");
+
+        let CdColumnValue::Long(c7) = parsed.column_value(7).expect("c7") else {
+            panic!("expected long col 7");
+        };
+        assert!(!c7.is_complex);
+        assert_eq!(c7.bytes, long_str);
+
+        // Trailing column beyond num_columns resolves cleanly as NULL.
+        assert_eq!(parsed.column_value(99).expect("c99"), CdColumnValue::Null);
+    }
+
+    #[test]
+    fn parses_complex_long_column_and_two_byte_column_count_and_rejects_malformed() {
+        // 130 columns (requires 2-byte column count with bit 7 set: 0x80, 0x82), all NULL except
+        // col 129 which is Long + complex (0x8000 flag).
+        let mut nibbles = vec![0x0u8; 130];
+        nibbles[129] = 0xa;
+        let mut rec = Vec::new();
+        rec.push(CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA);
+        rec.push(0x80); // high byte with bit 7 set -> (0 << 8) | 130 = 130
+        rec.push(130u8);
+        rec.extend_from_slice(&pack_cd_nibbles(&nibbles));
+        rec.extend_from_slice(&1u16.to_le_bytes()); // 1 long col
+        let payload = [0x02u8; 24];
+        let end = u16::try_from(rec.len() + 2 + payload.len()).expect("u16");
+        rec.extend_from_slice(&(end | LONG_OFFSET_COMPLEX_FLAG).to_le_bytes());
+        rec.extend_from_slice(&payload);
+
+        let parsed = parse_cd_record(&rec, &[], 1, 10, 0).expect("2-byte col count");
+        assert_eq!(parsed.num_columns(), 130);
+        let CdColumnValue::Long(v) = parsed.column_value(129).expect("col 129") else {
+            panic!("expected long");
+        };
+        assert!(v.is_complex);
+        assert_eq!(v.bytes.len(), 24);
+
+        // Reject missing long flag when 0xA descriptor is present.
+        let mut bad = rec.clone();
+        bad[0] = CD_TAG_PRIMARY;
+        assert!(matches!(
+            parse_cd_record(&bad, &[], 1, 10, 0),
+            Err(BakError::InvalidRecord { .. })
+        ));
+
+        // Reject PAGE dictionary symbol (0xB) cleanly as UnsupportedFeature.
+        let page_sym_rec = [CD_TAG_PRIMARY, 1, 0x0b];
+        assert!(matches!(
+            parse_cd_record(&page_sym_rec, &[], 1, 10, 0),
+            Err(BakError::UnsupportedFeature { .. })
+        ));
+
+        // Ghost flag marks record as not live.
+        let ghost_rec = [CD_TAG_PRIMARY | CD_FLAG_GHOST, 0];
+        let ghost = parse_cd_record(&ghost_rec, &[], 1, 10, 0).expect("ghost");
+        assert!(!ghost.is_live_data());
+    }
+}

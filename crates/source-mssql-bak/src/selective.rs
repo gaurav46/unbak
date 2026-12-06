@@ -1,0 +1,1138 @@
+//! Clean-room SQL Server `IAM` (`m_type == 10`) & `PFS` (`m_type == 11`) allocation-map parsers,
+//! target [`PageSet`] builder, and selective compressed-chunk reader.
+//!
+//! Reference: Microsoft SQL Server Documentation (*Pages and Extents Architecture Guide* —
+//! Managing Extent Allocations and Free Space: GAM, SGAM, IAM, PFS) and clean-room binary
+//! verification against synthetic SQL Server 2022 factory backups (`p0_none.bak`, `p0_xpress.bak`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
+
+use crate::container::{BakContainer, ChunkKind};
+use crate::error::{BakError, BakResult};
+use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::xpress::XpressHuffmanDecoder;
+
+/// Number of 8 KiB SQL Server database pages in one uniform extent.
+pub const PAGES_PER_EXTENT: i32 = 8;
+
+/// Number of mixed-extent single-page slots in an IAM page's slot 0 header record.
+pub const IAM_SINGLE_PAGE_SLOTS: usize = 8;
+
+/// Byte offset of `start_pg` (`page_id: i32 LE`, `file_id: i16 LE`) inside IAM slot 0.
+const IAM_START_PAGE_OFFSET: usize = 40;
+
+/// Byte offset of the 8 single-page slots (`8 * 6 = 48` bytes) inside IAM slot 0.
+const IAM_SINGLE_SLOTS_OFFSET: usize = 46;
+
+/// Minimum length of IAM slot 0 (`46 + 48 = 94` bytes).
+const IAM_HEADER_RECORD_MIN_LEN: usize = IAM_SINGLE_SLOTS_OFFSET + IAM_SINGLE_PAGE_SLOTS * 6;
+
+/// Maximum extent-bitmap bytes in IAM slot 1 (`7988` bytes = `63,904` extents ≈ 4 GiB GAM interval).
+pub const IAM_BITMAP_MAX_BYTES: usize = 7988;
+
+/// Number of pages tracked by a single SQL Server `PFS` page (`m_type == 11`).
+pub const PFS_INTERVAL_PAGES: i32 = 8088;
+
+/// PFS status bit 6 (`0x40`): page is allocated.
+pub const PFS_FLAG_ALLOCATED: u8 = 0x40;
+
+/// PFS status bit 5 (`0x20`): page belongs to a mixed extent.
+pub const PFS_FLAG_MIXED_EXTENT: u8 = 0x20;
+
+/// PFS status bit 4 (`0x10`): page is an IAM page.
+pub const PFS_FLAG_IAM_PAGE: u8 = 0x10;
+
+/// PFS status bit 3 (`0x08`): page contains ghost records.
+pub const PFS_FLAG_HAS_GHOST: u8 = 0x08;
+
+/// Physical `(file_id, page_id)` identifier of an 8 KiB SQL Server database page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageId {
+    /// Database file id (`1` for primary `.mdf`).
+    pub file_id: i16,
+    /// Zero-based page number within `file_id`.
+    pub page_id: i32,
+}
+
+impl PageId {
+    /// Construct a [`PageId`].
+    #[must_use]
+    pub const fn new(file_id: i16, page_id: i32) -> Self {
+        Self { file_id, page_id }
+    }
+
+    /// Compute the zero-based extent number (`page_id / 8`) containing this page, if non-negative.
+    #[must_use]
+    pub fn extent_id(self) -> Option<u64> {
+        if self.page_id < 0 {
+            return None;
+        }
+        u64::try_from(self.page_id / PAGES_PER_EXTENT).ok()
+    }
+}
+
+/// Parsed SQL Server Index Allocation Map (`IAM`, `m_type == 10`) page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IamPage {
+    /// 64-bit allocation unit identifier from the IAM page header.
+    pub allocation_unit_id: u64,
+    /// Physical address of this IAM page itself.
+    pub iam_page_id: PageId,
+    /// Next IAM page in the allocation-unit IAM chain, if any.
+    pub next_iam_page: Option<PageId>,
+    /// Starting page of the ~4 GiB GAM interval covered by this IAM page's extent bitmap.
+    pub start_page: PageId,
+    /// Individual mixed-extent pages owned by this allocation unit (up to 8 entries).
+    pub single_page_slots: Vec<PageId>,
+    /// Global uniform extent IDs (`extent_id * 8 .. extent_id * 8 + 8` in `start_page.file_id`)
+    /// marked allocated in this IAM page's extent bitmap.
+    pub allocated_extents: Vec<u64>,
+}
+
+impl IamPage {
+    /// Parse an [`IamPage`] from a validated [`Page`] whose `page_type == PageType::Iam`.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if `page` is not an IAM page or its slot 0 / slot 1
+    /// structures are malformed.
+    pub fn parse(page: &Page<'_>) -> BakResult<Self> {
+        let hdr = page.header();
+        if hdr.page_type != PageType::Iam {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "expected IAM page (m_type == 10)",
+            });
+        }
+        if hdr.file_id <= 0 || hdr.page_id < 0 {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "IAM page has non-positive file_id or negative page_id",
+            });
+        }
+        if hdr.slot_count < 2 {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "IAM page requires at least 2 slots (header + extent bitmap)",
+            });
+        }
+
+        let slot0 = page.record_slice(0)?.ok_or(BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "IAM page slot 0 (header record) is empty",
+        })?;
+        let hdr_rec = slot0
+            .get(0..IAM_HEADER_RECORD_MIN_LEN)
+            .ok_or(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "IAM slot 0 record shorter than 94 bytes",
+            })?;
+
+        let base_page_num = i32::from_le_bytes([
+            hdr_rec[IAM_START_PAGE_OFFSET],
+            hdr_rec[IAM_START_PAGE_OFFSET + 1],
+            hdr_rec[IAM_START_PAGE_OFFSET + 2],
+            hdr_rec[IAM_START_PAGE_OFFSET + 3],
+        ]);
+        let base_file_num = i16::from_le_bytes([
+            hdr_rec[IAM_START_PAGE_OFFSET + 4],
+            hdr_rec[IAM_START_PAGE_OFFSET + 5],
+        ]);
+        let start_page = PageId::new(base_file_num, base_page_num);
+
+        let mut single_page_slots = Vec::new();
+        for slot_i in 0..IAM_SINGLE_PAGE_SLOTS {
+            let base = IAM_SINGLE_SLOTS_OFFSET
+                .checked_add(slot_i.checked_mul(6).ok_or(BakError::Overflow {
+                    context: "iam_single_slot_mul",
+                })?)
+                .ok_or(BakError::Overflow {
+                    context: "iam_single_slot_off",
+                })?;
+            let page_num = i32::from_le_bytes([
+                hdr_rec[base],
+                hdr_rec[base + 1],
+                hdr_rec[base + 2],
+                hdr_rec[base + 3],
+            ]);
+            let file_num = i16::from_le_bytes([hdr_rec[base + 4], hdr_rec[base + 5]]);
+            if file_num > 0 && page_num >= 0 {
+                single_page_slots.push(PageId::new(file_num, page_num));
+            }
+        }
+
+        // Slot 1 contains a 4-byte fixed record header followed by up to 7988 extent-bitmap bytes.
+        let slot1 = page.record_slice(1)?.ok_or(BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "IAM page slot 1 (extent bitmap) is empty",
+        })?;
+        let allocated_extents =
+            parse_iam_extent_bitmap(slot1, base_page_num, hdr.file_id, hdr.page_id)?;
+
+        let next_iam_page = if hdr.next_file_id > 0 && hdr.next_page_id > 0 {
+            Some(PageId::new(hdr.next_file_id, hdr.next_page_id))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            allocation_unit_id: hdr.allocation_unit_id(),
+            iam_page_id: PageId::new(hdr.file_id, hdr.page_id),
+            next_iam_page,
+            start_page,
+            single_page_slots,
+            allocated_extents,
+        })
+    }
+}
+
+fn parse_iam_extent_bitmap(
+    slot1: &[u8],
+    base_page_num: i32,
+    file_id: i16,
+    page_id: i32,
+) -> BakResult<Vec<u64>> {
+    let slot1_hdr = slot1.get(0..4).ok_or(BakError::InvalidPage {
+        file_id,
+        page_id,
+        detail: "IAM slot 1 shorter than 4-byte record header",
+    })?;
+    let slot1_len = usize::from(u16::from_le_bytes([slot1_hdr[2], slot1_hdr[3]]));
+    let bitmap_end = slot1_len.min(slot1.len()).min(4 + IAM_BITMAP_MAX_BYTES);
+    let bitmap = if bitmap_end > 4 {
+        slot1.get(4..bitmap_end).unwrap_or(&[])
+    } else {
+        &[]
+    };
+
+    let base_extent = if base_page_num >= 0 {
+        u64::try_from(base_page_num / PAGES_PER_EXTENT).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut allocated_extents = Vec::new();
+    for (byte_idx, &byte) in bitmap.iter().enumerate() {
+        if byte == 0 {
+            continue;
+        }
+        for bit in 0..8usize {
+            if ((byte >> bit) & 1) != 0 {
+                let local_ext = byte_idx
+                    .checked_mul(8)
+                    .and_then(|v| v.checked_add(bit))
+                    .ok_or(BakError::Overflow {
+                        context: "iam_extent_bit",
+                    })?;
+                let local_ext_u64 = u64::try_from(local_ext).map_err(|_| BakError::Overflow {
+                    context: "iam_extent_u64",
+                })?;
+                let global_ext =
+                    base_extent
+                        .checked_add(local_ext_u64)
+                        .ok_or(BakError::Overflow {
+                            context: "iam_global_extent",
+                        })?;
+                allocated_extents.push(global_ext);
+            }
+        }
+    }
+
+    Ok(allocated_extents)
+}
+
+/// Parsed SQL Server Page Free Space (`PFS`, `m_type == 11`) page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PfsPage {
+    /// Database file id covered by this PFS page.
+    pub file_id: i16,
+    /// First page id covered by this PFS page (`0` for PFS page 1, else `header.page_id`).
+    pub start_page_id: i32,
+    /// Allocation status bytes (1 byte per page in `[start_page_id .. start_page_id + len)`).
+    status_bytes: Vec<u8>,
+}
+
+impl PfsPage {
+    /// Parse a [`PfsPage`] from a validated [`Page`] whose `page_type == PageType::Pfs`.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if `page` is not a PFS page or its slot 0 status byte
+    /// array is malformed.
+    pub fn parse(page: &Page<'_>) -> BakResult<Self> {
+        let hdr = page.header();
+        if hdr.page_type != PageType::Pfs {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "expected PFS page (m_type == 11)",
+            });
+        }
+        if hdr.file_id <= 0 || hdr.page_id < 0 {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "PFS page has non-positive file_id or negative page_id",
+            });
+        }
+        if hdr.slot_count < 1 {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "PFS page has zero slots",
+            });
+        }
+        let slot0 = page.record_slice(0)?.ok_or(BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "PFS page slot 0 is empty",
+        })?;
+        let rec_hdr = slot0.get(0..4).ok_or(BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "PFS slot 0 shorter than 4-byte record header",
+        })?;
+        let fixed_len = usize::from(u16::from_le_bytes([rec_hdr[2], rec_hdr[3]]));
+        let max_bytes = usize::try_from(PFS_INTERVAL_PAGES).unwrap_or(8088);
+        let end = fixed_len.min(slot0.len()).min(4 + max_bytes);
+        if end < 4 {
+            return Err(BakError::InvalidPage {
+                file_id: hdr.file_id,
+                page_id: hdr.page_id,
+                detail: "PFS slot 0 fixed_len smaller than 4",
+            });
+        }
+        let status_bytes = slot0.get(4..end).unwrap_or(&[]).to_vec();
+        let start_page_id = if hdr.page_id == 1 { 0 } else { hdr.page_id };
+
+        Ok(Self {
+            file_id: hdr.file_id,
+            start_page_id,
+            status_bytes,
+        })
+    }
+
+    /// Return the raw PFS status byte for `page_id`, or `None` if outside this PFS interval.
+    #[must_use]
+    pub fn status_byte(&self, page_id: i32) -> Option<u8> {
+        let delta = page_id.checked_sub(self.start_page_id)?;
+        let idx = usize::try_from(delta).ok()?;
+        self.status_bytes.get(idx).copied()
+    }
+
+    /// Returns `Some(true)` if `page_id` has `PFS_FLAG_ALLOCATED` (`0x40`) set.
+    #[must_use]
+    pub fn is_allocated(&self, page_id: i32) -> Option<bool> {
+        self.status_byte(page_id)
+            .map(|b| (b & PFS_FLAG_ALLOCATED) != 0)
+    }
+
+    /// Returns `Some(true)` if `page_id` is marked as an IAM page (`0x10`).
+    #[must_use]
+    pub fn is_iam_page(&self, page_id: i32) -> Option<bool> {
+        self.status_byte(page_id)
+            .map(|b| (b & PFS_FLAG_IAM_PAGE) != 0)
+    }
+
+    /// Returns `Some(true)` if `page_id` belongs to a mixed extent (`0x20`).
+    #[must_use]
+    pub fn is_mixed_extent(&self, page_id: i32) -> Option<bool> {
+        self.status_byte(page_id)
+            .map(|b| (b & PFS_FLAG_MIXED_EXTENT) != 0)
+    }
+
+    /// Returns `Some(true)` if `page_id` has ghost records (`0x08`).
+    #[must_use]
+    pub fn has_ghost_records(&self, page_id: i32) -> Option<bool> {
+        self.status_byte(page_id)
+            .map(|b| (b & PFS_FLAG_HAS_GHOST) != 0)
+    }
+
+    /// Count of pages marked allocated in this PFS page.
+    #[must_use]
+    pub fn allocated_page_count(&self) -> usize {
+        self.status_bytes
+            .iter()
+            .filter(|&&b| (b & PFS_FLAG_ALLOCATED) != 0)
+            .count()
+    }
+}
+
+/// Collection of parsed [`PfsPage`]s indexed by `(file_id, pfs_interval_index)`.
+#[derive(Debug, Default, Clone)]
+pub struct PfsMap {
+    intervals: HashMap<(i16, i32), PfsPage>,
+}
+
+impl PfsMap {
+    /// Insert a parsed [`PfsPage`] into this map.
+    pub fn insert(&mut self, pfs: PfsPage) {
+        let interval = pfs.start_page_id / PFS_INTERVAL_PAGES;
+        self.intervals.insert((pfs.file_id, interval), pfs);
+    }
+
+    /// Number of indexed PFS intervals.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.intervals.len()
+    }
+
+    /// Returns `true` if no PFS pages are indexed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.intervals.is_empty()
+    }
+
+    /// Check whether `pid` is allocated according to its covering [`PfsPage`].
+    ///
+    /// If no PFS page covers `(pid.file_id, pid.page_id)` (for example in a partial synthetic
+    /// fixture), returns `true` so IAM-allocated pages are not spuriously dropped.
+    #[must_use]
+    pub fn is_allocated(&self, pid: PageId) -> bool {
+        if pid.page_id < 0 {
+            return false;
+        }
+        let interval = pid.page_id / PFS_INTERVAL_PAGES;
+        match self.intervals.get(&(pid.file_id, interval)) {
+            Some(pfs) => pfs.is_allocated(pid.page_id).unwrap_or(false),
+            None => true,
+        }
+    }
+}
+
+/// Contiguous half-open extent range `[start_extent, end_extent)` within a single database file,
+/// directly corresponding to [`unbak_core::PartitionSpec::Selective`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExtentRange {
+    /// Database file id.
+    pub file_id: u16,
+    /// Inclusive starting extent number (`page_id / 8`).
+    pub start_extent: u64,
+    /// Exclusive ending extent number.
+    pub end_extent: u64,
+}
+
+/// Deterministic set of target SQL Server data pages belonging to selected allocation units,
+/// constructed from `IAM` pages and filtered through `PFS` allocation status bytes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct PageSet {
+    pages: BTreeSet<PageId>,
+}
+
+impl PageSet {
+    /// Build a [`PageSet`] from parsed `iam_pages` matching `target_aus`, filtering out any
+    /// unallocated pages via `pfs_map`.
+    #[must_use]
+    pub fn from_iam_and_pfs(
+        iam_pages: &[IamPage],
+        pfs_map: &PfsMap,
+        target_aus: &HashSet<u64>,
+    ) -> Self {
+        let mut pages = BTreeSet::new();
+
+        for iam in iam_pages {
+            if !target_aus.contains(&iam.allocation_unit_id) {
+                continue;
+            }
+            for &single in &iam.single_page_slots {
+                if pfs_map.is_allocated(single) {
+                    pages.insert(single);
+                }
+            }
+            let fid = iam.start_page.file_id;
+            if fid <= 0 {
+                continue;
+            }
+            for &ext in &iam.allocated_extents {
+                let Some(ext_i32) = i32::try_from(ext).ok() else {
+                    continue;
+                };
+                let Some(first_pid) = ext_i32.checked_mul(PAGES_PER_EXTENT) else {
+                    continue;
+                };
+                for delta in 0..PAGES_PER_EXTENT {
+                    let Some(pid) = first_pid.checked_add(delta) else {
+                        break;
+                    };
+                    let page_id = PageId::new(fid, pid);
+                    if pfs_map.is_allocated(page_id) {
+                        pages.insert(page_id);
+                    }
+                }
+            }
+        }
+
+        Self { pages }
+    }
+
+    /// Returns `true` if `pid` is included in this target page set.
+    #[must_use]
+    pub fn contains(&self, pid: PageId) -> bool {
+        self.pages.contains(&pid)
+    }
+
+    /// Number of target pages in this set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Returns `true` if this set contains no pages.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.pages.is_empty()
+    }
+
+    /// Iterate over target [`PageId`]s in deterministic ascending `(file_id, page_id)` order.
+    pub fn iter(&self) -> impl Iterator<Item = &PageId> {
+        self.pages.iter()
+    }
+
+    /// Coalesce target pages into deterministic contiguous [`ExtentRange`]s per database file,
+    /// splitting any range exceeding `max_extents_per_partition` extents.
+    #[must_use]
+    pub fn extent_ranges(&self, max_extents_per_partition: u64) -> Vec<ExtentRange> {
+        let cap = max_extents_per_partition.max(1);
+        let mut extents_by_file: BTreeMap<u16, BTreeSet<u64>> = BTreeMap::new();
+
+        for &pid in &self.pages {
+            let Ok(fid_u16) = u16::try_from(pid.file_id) else {
+                continue;
+            };
+            if let Some(ext) = pid.extent_id() {
+                extents_by_file.entry(fid_u16).or_default().insert(ext);
+            }
+        }
+
+        let mut ranges = Vec::new();
+        for (file_id, extents) in extents_by_file {
+            let mut cur_start: Option<u64> = None;
+            let mut cur_end: u64 = 0;
+
+            for ext in extents {
+                match cur_start {
+                    None => {
+                        cur_start = Some(ext);
+                        cur_end = ext.saturating_add(1);
+                    }
+                    Some(start) => {
+                        if ext == cur_end && cur_end.saturating_sub(start) < cap {
+                            cur_end = ext.saturating_add(1);
+                        } else {
+                            ranges.push(ExtentRange {
+                                file_id,
+                                start_extent: start,
+                                end_extent: cur_end,
+                            });
+                            cur_start = Some(ext);
+                            cur_end = ext.saturating_add(1);
+                        }
+                    }
+                }
+            }
+
+            if let Some(start) = cur_start {
+                ranges.push(ExtentRange {
+                    file_id,
+                    start_extent: start,
+                    end_extent: cur_end,
+                });
+            }
+        }
+
+        ranges
+    }
+}
+
+/// Extracted allocation metadata and page-to-MTF-offset mapping collected during backup inspection.
+#[derive(Debug, Default, Clone)]
+pub struct AllocationIndex {
+    /// All parsed `IAM` pages (`m_type == 10`).
+    pub iam_pages: Vec<IamPage>,
+    /// All parsed `PFS` pages (`m_type == 11`).
+    pub pfs_map: PfsMap,
+    /// Mapping from `(file_id, page_id)` to its byte offset inside the uncompressed MTF stream.
+    pub page_mtf_offsets: BTreeMap<PageId, u64>,
+}
+
+impl AllocationIndex {
+    /// Build an [`AllocationIndex`] by scanning `(mtf_offset, raw_page)` pairs from an MTF stream,
+    /// indexing every non-zero page's MTF offset.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if any non-zero page header or IAM/PFS page is corrupt.
+    pub fn from_mtf_pages<'a, I>(pages: I) -> BakResult<Self>
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        Self::build_from_mtf_pages(pages, None)
+    }
+
+    /// Build a compact [`AllocationIndex`] that retains `page_mtf_offsets` ONLY for pages
+    /// belonging to `relevant_aus` (typically discovered user `IN_ROW_DATA` and
+    /// `LOB_DATA`/`ROW_OVERFLOW_DATA` allocation units), bounding metadata memory on large backups.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if any non-zero page header or IAM/PFS page is corrupt.
+    pub fn from_mtf_pages_for_aus<'a, I>(pages: I, relevant_aus: &HashSet<u64>) -> BakResult<Self>
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        Self::build_from_mtf_pages(pages, Some(relevant_aus))
+    }
+
+    fn build_from_mtf_pages<'a, I>(pages: I, relevant_aus: Option<&HashSet<u64>>) -> BakResult<Self>
+    where
+        I: IntoIterator<Item = (u64, &'a [u8])>,
+    {
+        let mut index = Self::default();
+        for (mtf_off, raw_page) in pages {
+            if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
+                continue;
+            }
+            let page = Page::parse(raw_page)?;
+            let hdr = page.header();
+            if hdr.file_id > 0 && hdr.page_id >= 0 {
+                let keep_offset = relevant_aus.is_none_or(|aus| {
+                    matches!(
+                        hdr.page_type,
+                        PageType::Data | PageType::TextMix | PageType::TextTree
+                    ) && aus.contains(&hdr.allocation_unit_id())
+                });
+                if keep_offset {
+                    index
+                        .page_mtf_offsets
+                        .insert(PageId::new(hdr.file_id, hdr.page_id), mtf_off);
+                }
+            }
+            match hdr.page_type {
+                PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
+                    index.iam_pages.push(IamPage::parse(&page)?);
+                }
+                PageType::Pfs if hdr.file_id > 0 && hdr.page_id >= 0 => {
+                    index.pfs_map.insert(PfsPage::parse(&page)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(index)
+    }
+
+    /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.
+    #[must_use]
+    pub fn page_set_for_aus(&self, target_aus: &HashSet<u64>) -> PageSet {
+        PageSet::from_iam_and_pfs(&self.iam_pages, &self.pfs_map, target_aus)
+    }
+
+    /// Resolve the sorted, deduplicated list of compressed container chunk indices overlapping
+    /// all pages inside `[start_extent, end_extent)` of `file_id` (and optionally also filtered
+    /// by `page_set` if provided).
+    #[must_use]
+    pub fn chunks_for_extent_range(
+        &self,
+        container: &BakContainer,
+        range: ExtentRange,
+    ) -> Vec<usize> {
+        let Ok(fid_i16) = i16::try_from(range.file_id) else {
+            return Vec::new();
+        };
+        let Ok(start_pid) = i32::try_from(range.start_extent.saturating_mul(8)) else {
+            return Vec::new();
+        };
+        let end_pid = i32::try_from(range.end_extent.saturating_mul(8)).unwrap_or(i32::MAX);
+
+        let mut chunk_set = BTreeSet::new();
+        let lower = PageId::new(fid_i16, start_pid);
+        let upper = PageId::new(fid_i16, end_pid);
+
+        for (&pid, &mtf_off) in self.page_mtf_offsets.range(lower..upper) {
+            if pid.file_id != fid_i16 {
+                break;
+            }
+            for c_idx in chunks_overlapping_page(container, mtf_off) {
+                chunk_set.insert(c_idx);
+            }
+        }
+
+        chunk_set.into_iter().collect()
+    }
+}
+
+/// Statistics describing how many compressed chunks and bytes were read in selective mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectiveReadStats {
+    /// Total chunks indexed in the `MSSQLBAK` v2 container.
+    pub total_chunks: usize,
+    /// Number of chunks actually decompressed for the target selection.
+    pub chunks_decompressed: usize,
+    /// Total compressed payload bytes read for the target chunks.
+    pub compressed_bytes_read: u64,
+    /// Total compressed payload bytes across all chunks in the container.
+    pub total_compressed_bytes: u64,
+}
+
+impl SelectiveReadStats {
+    /// Fraction of container chunks decompressed (`chunks_decompressed / total_chunks`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn chunk_fraction(&self) -> f64 {
+        if self.total_chunks == 0 {
+            0.0
+        } else {
+            self.chunks_decompressed as f64 / self.total_chunks as f64
+        }
+    }
+
+    /// Fraction of container compressed bytes read (`compressed_bytes_read / total_compressed_bytes`).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn byte_fraction(&self) -> f64 {
+        if self.total_compressed_bytes == 0 {
+            0.0
+        } else {
+            self.compressed_bytes_read as f64 / self.total_compressed_bytes as f64
+        }
+    }
+}
+
+/// Locate the compressed chunk index containing `target_mtf_offset`, using the container's `0x2c`
+/// seek index when available to bound the search before binary-searching `container.chunks`.
+#[must_use]
+pub fn locate_chunk_via_seek_index(
+    container: &BakContainer,
+    target_mtf_offset: u64,
+) -> Option<usize> {
+    if container.chunks.is_empty() {
+        return None;
+    }
+
+    // Use `0x2c` seek-index entries as a lower-bound hint when they map cleanly onto chunks.
+    let mut lo = 0usize;
+    if !container.seek_index.is_empty() {
+        let mut best_seek_uncomp: Option<u64> = None;
+        for entry in &container.seek_index {
+            if entry.uncompressed_offset <= target_mtf_offset
+                && best_seek_uncomp.is_none_or(|b| entry.uncompressed_offset > b)
+            {
+                best_seek_uncomp = Some(entry.uncompressed_offset);
+            }
+        }
+        if let Some(hint_uncomp) = best_seek_uncomp {
+            // Find the first chunk whose exclusive end exceeds `hint_uncomp` so non-chunk-aligned
+            // `0x2c` seek-index offsets never skip the containing chunk.
+            let hint_idx = container.chunks.partition_point(|c| {
+                c.uncompressed_offset
+                    .saturating_add(u64::try_from(c.uncompressed_len).unwrap_or(0))
+                    <= hint_uncomp
+            });
+            lo = hint_idx.min(container.chunks.len().saturating_sub(1));
+        }
+    }
+
+    let slice = &container.chunks[lo..];
+    let rel = slice.partition_point(|c| {
+        let end = c
+            .uncompressed_offset
+            .saturating_add(u64::try_from(c.uncompressed_len).unwrap_or(0));
+        end <= target_mtf_offset
+    });
+    let idx = lo + rel;
+    let chunk = container.chunks.get(idx)?;
+    let end = chunk
+        .uncompressed_offset
+        .saturating_add(u64::try_from(chunk.uncompressed_len).unwrap_or(0));
+    if target_mtf_offset >= chunk.uncompressed_offset && target_mtf_offset < end {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+/// Return all compressed chunk indices overlapping the 8 KiB page at
+/// `[page_mtf_offset .. page_mtf_offset + PAGE_SIZE)`.
+#[must_use]
+pub fn chunks_overlapping_page(container: &BakContainer, page_mtf_offset: u64) -> Vec<usize> {
+    let Some(first) = locate_chunk_via_seek_index(container, page_mtf_offset) else {
+        return Vec::new();
+    };
+    let page_end = page_mtf_offset.saturating_add(PAGE_SIZE as u64);
+    let mut out = vec![first];
+    let mut idx = first + 1;
+    while let Some(chunk) = container.chunks.get(idx) {
+        if chunk.uncompressed_offset >= page_end {
+            break;
+        }
+        out.push(idx);
+        idx += 1;
+    }
+    out
+}
+
+/// A contiguous run of selectively decompressed MTF bytes starting at `uncompressed_offset`.
+#[derive(Debug)]
+pub struct DecompressedChunkRun {
+    /// Starting logical offset in the uncompressed MTF stream.
+    pub uncompressed_offset: u64,
+    /// Decompressed bytes covering one or more contiguous chunks.
+    pub bytes: Vec<u8>,
+    /// Held budget permit for `bytes`, released on drop.
+    permit: Option<BudgetPermit>,
+}
+
+impl DecompressedChunkRun {
+    /// Bytes reserved in [`ByteBudget`] by this run's permit (`0` if unbudgeted).
+    #[must_use]
+    pub fn permit_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+}
+
+/// Decompress ONLY the requested `chunk_indices` from an `MSSQLBAK` v2 container, skipping all
+/// non-target compressed chunks, and return the contiguous decompressed runs along with
+/// [`SelectiveReadStats`].
+///
+/// # Errors
+/// Returns [`BakError`] if any chunk index is out of bounds, decompression fails, output exceeds
+/// `max_output_bytes`, or `budget` rejects the reservation.
+pub fn decompress_selected_chunks(
+    raw_bak: &[u8],
+    container: &BakContainer,
+    chunk_indices: &[usize],
+    max_output_bytes: usize,
+    budget: Option<&ByteBudget>,
+) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
+    let total_compressed_bytes: u64 = container
+        .chunks
+        .iter()
+        .filter(|c| c.kind != ChunkKind::Sfmb)
+        .map(|c| u64::try_from(c.payload_len).unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+
+    let mut unique: Vec<usize> = chunk_indices.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+
+    if unique.is_empty() {
+        return Ok((
+            Vec::new(),
+            SelectiveReadStats {
+                total_chunks: container.chunks.len(),
+                chunks_decompressed: 0,
+                compressed_bytes_read: 0,
+                total_compressed_bytes,
+            },
+        ));
+    }
+
+    let runs = merge_contiguous_chunk_runs(&unique)?;
+
+    let mut decoder = XpressHuffmanDecoder::new();
+    let mut out_runs = Vec::with_capacity(runs.len());
+    let mut cumulative_uncomp = 0usize;
+    let mut compressed_bytes_read = 0u64;
+
+    for (start, end) in runs {
+        let slice = container
+            .chunks
+            .get(start..end)
+            .ok_or(BakError::InvalidContainer {
+                offset: 0,
+                detail: "selective chunk run out of bounds",
+            })?;
+        let mut run_uncomp = 0usize;
+        for c in slice {
+            run_uncomp = run_uncomp
+                .checked_add(c.uncompressed_len)
+                .ok_or(BakError::Overflow {
+                    context: "selective_run_uncomp_len",
+                })?;
+            compressed_bytes_read =
+                compressed_bytes_read.saturating_add(u64::try_from(c.payload_len).unwrap_or(0));
+        }
+        cumulative_uncomp =
+            cumulative_uncomp
+                .checked_add(run_uncomp)
+                .ok_or(BakError::Overflow {
+                    context: "selective_cumulative_uncomp",
+                })?;
+        if cumulative_uncomp > max_output_bytes {
+            return Err(BakError::DecompressionBomb {
+                context: "selective_decompress_total",
+                actual: cumulative_uncomp,
+                limit: max_output_bytes,
+            });
+        }
+
+        let permit = if let Some(b) = budget {
+            Some(
+                b.try_acquire(run_uncomp)?
+                    .ok_or(CoreError::BudgetExceeded {
+                        requested: run_uncomp,
+                        capacity: b.capacity(),
+                    })?,
+            )
+        } else {
+            None
+        };
+
+        let mut buf = Vec::with_capacity(run_uncomp);
+        container.decompress_chunk_range(
+            raw_bak,
+            start,
+            end,
+            run_uncomp,
+            &mut decoder,
+            &mut buf,
+        )?;
+
+        out_runs.push(DecompressedChunkRun {
+            uncompressed_offset: slice[0].uncompressed_offset,
+            bytes: buf,
+            permit,
+        });
+    }
+
+    let stats = SelectiveReadStats {
+        total_chunks: container.chunks.len(),
+        chunks_decompressed: unique.len(),
+        compressed_bytes_read,
+        total_compressed_bytes,
+    };
+
+    Ok((out_runs, stats))
+}
+
+fn merge_contiguous_chunk_runs(sorted_unique: &[usize]) -> BakResult<Vec<(usize, usize)>> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut run_start = sorted_unique[0];
+    let mut run_end = run_start.checked_add(1).ok_or(BakError::Overflow {
+        context: "selective_run_end",
+    })?;
+    for &idx in &sorted_unique[1..] {
+        if idx == run_end {
+            run_end = idx.checked_add(1).ok_or(BakError::Overflow {
+                context: "selective_run_extend",
+            })?;
+        } else {
+            runs.push((run_start, run_end));
+            run_start = idx;
+            run_end = idx.checked_add(1).ok_or(BakError::Overflow {
+                context: "selective_run_new",
+            })?;
+        }
+    }
+    runs.push((run_start, run_end));
+    Ok(runs)
+}
+
+/// Extract an 8 KiB SQL Server page slice at logical `page_mtf_offset` from selectively
+/// decompressed [`DecompressedChunkRun`]s (sorted by `uncompressed_offset`) using binary search.
+#[must_use]
+pub fn slice_page_from_runs(runs: &[DecompressedChunkRun], page_mtf_offset: u64) -> Option<&[u8]> {
+    let idx = runs.partition_point(|run| {
+        let run_len_u64 = u64::try_from(run.bytes.len()).unwrap_or(0);
+        run.uncompressed_offset.saturating_add(run_len_u64) <= page_mtf_offset
+    });
+    let run = runs.get(idx)?;
+    let run_len_u64 = u64::try_from(run.bytes.len()).ok()?;
+    let run_end = run.uncompressed_offset.checked_add(run_len_u64)?;
+    let page_end = page_mtf_offset.checked_add(PAGE_SIZE as u64)?;
+    if page_mtf_offset >= run.uncompressed_offset && page_end <= run_end {
+        let rel_start = usize::try_from(page_mtf_offset - run.uncompressed_offset).ok()?;
+        let rel_end = rel_start.checked_add(PAGE_SIZE)?;
+        return run.bytes.get(rel_start..rel_end);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn craft_iam_page(
+        file_id: i16,
+        page_id: i32,
+        obj_id: i32,
+        index_id: u16,
+        start_page: PageId,
+        single_slots: &[PageId],
+        extents: &[usize],
+    ) -> [u8; PAGE_SIZE] {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 10; // PageType::Iam
+        raw[6..8].copy_from_slice(&index_id.to_le_bytes());
+        raw[22..24].copy_from_slice(&2u16.to_le_bytes());
+        raw[24..28].copy_from_slice(&obj_id.to_le_bytes());
+        raw[32..36].copy_from_slice(&page_id.to_le_bytes());
+        raw[36..38].copy_from_slice(&file_id.to_le_bytes());
+
+        // Slot 0 @ 96 (94 bytes), Slot 1 @ 190 (4 + 7988 = 7992 bytes).
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        raw[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&190u16.to_le_bytes());
+
+        raw[98..100].copy_from_slice(&94u16.to_le_bytes());
+        raw[96 + IAM_START_PAGE_OFFSET..96 + IAM_START_PAGE_OFFSET + 4]
+            .copy_from_slice(&start_page.page_id.to_le_bytes());
+        raw[96 + IAM_START_PAGE_OFFSET + 4..96 + IAM_START_PAGE_OFFSET + 6]
+            .copy_from_slice(&start_page.file_id.to_le_bytes());
+
+        for (i, pid) in single_slots.iter().take(IAM_SINGLE_PAGE_SLOTS).enumerate() {
+            let off = 96 + IAM_SINGLE_SLOTS_OFFSET + i * 6;
+            raw[off..off + 4].copy_from_slice(&pid.page_id.to_le_bytes());
+            raw[off + 4..off + 6].copy_from_slice(&pid.file_id.to_le_bytes());
+        }
+
+        // Slot 1 bitmap header
+        raw[192..194].copy_from_slice(&7992u16.to_le_bytes());
+        for &ext in extents {
+            raw[194 + ext / 8] |= 1u8 << (ext % 8);
+        }
+        raw
+    }
+
+    fn craft_pfs_page(file_id: i16, allocated_pages: &[usize]) -> [u8; PAGE_SIZE] {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 11; // PageType::Pfs
+        raw[22..24].copy_from_slice(&1u16.to_le_bytes());
+        raw[32..36].copy_from_slice(&1i32.to_le_bytes());
+        raw[36..38].copy_from_slice(&file_id.to_le_bytes());
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        raw[98..100].copy_from_slice(&8092u16.to_le_bytes());
+        for &p in allocated_pages {
+            raw[100 + p] = PFS_FLAG_ALLOCATED;
+        }
+        raw
+    }
+
+    #[test]
+    fn parses_iam_and_pfs_and_builds_filtered_page_set_and_extent_ranges() {
+        let iam_raw = craft_iam_page(
+            1,
+            239,
+            222,
+            256,
+            PageId::new(1, 0),
+            &[PageId::new(1, 50), PageId::new(1, 51)],
+            &[42, 43, 50],
+        );
+        // Mark page 50 allocated, page 51 UNALLOCATED, and pages 336..338 (extent 42),
+        // 344 (extent 43), and 400 (extent 50) allocated in PFS.
+        let pfs_raw = craft_pfs_page(1, &[50, 336, 337, 344, 400]);
+
+        let iam = IamPage::parse(&Page::parse(&iam_raw).expect("iam page")).expect("parse iam");
+        let pfs = PfsPage::parse(&Page::parse(&pfs_raw).expect("pfs page")).expect("parse pfs");
+
+        assert_eq!(iam.single_page_slots.len(), 2);
+        assert_eq!(iam.allocated_extents, vec![42, 43, 50]);
+        assert_eq!(pfs.allocated_page_count(), 5);
+        assert_eq!(pfs.is_allocated(50), Some(true));
+        assert_eq!(pfs.is_allocated(51), Some(false));
+
+        let mut pfs_map = PfsMap::default();
+        pfs_map.insert(pfs);
+
+        let target_aus = HashSet::from([iam.allocation_unit_id]);
+        let page_set = PageSet::from_iam_and_pfs(&[iam], &pfs_map, &target_aus);
+
+        // Page 51 was filtered out by PFS; 50, 336, 337, 344, 400 remain!
+        assert_eq!(page_set.len(), 5);
+        assert!(page_set.contains(PageId::new(1, 50)));
+        assert!(!page_set.contains(PageId::new(1, 51)));
+        assert!(page_set.contains(PageId::new(1, 336)));
+        assert!(!page_set.contains(PageId::new(1, 338)));
+        assert!(page_set.contains(PageId::new(1, 344)));
+        assert!(page_set.contains(PageId::new(1, 400)));
+
+        // Coalesced extent ranges: [6..7) for page 50, [42..44) for extents 42+43, [50..51) for 50.
+        let ranges = page_set.extent_ranges(64);
+        assert_eq!(
+            ranges,
+            vec![
+                ExtentRange {
+                    file_id: 1,
+                    start_extent: 6,
+                    end_extent: 7
+                },
+                ExtentRange {
+                    file_id: 1,
+                    start_extent: 42,
+                    end_extent: 44
+                },
+                ExtentRange {
+                    file_id: 1,
+                    start_extent: 50,
+                    end_extent: 51
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn locate_chunk_via_seek_index_handles_non_chunk_aligned_hint() {
+        use crate::container::{
+            CompressedChunkDesc, CompressionAlgorithm, ContainerFormat, SeekIndexEntry,
+        };
+
+        // 4 contiguous 64 KiB chunks covering [0..262144), with a non-chunk-aligned 0x2c
+        // seek-index hint at offset 70_000 (strictly inside chunk 1: [65536..131072)).
+        let chunks = (0..4usize)
+            .map(|i| CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Compressed,
+                payload_offset: 0x1e0 + i * 1024,
+                payload_len: 1000,
+                uncompressed_offset: (i as u64) * 65_536,
+                uncompressed_len: 65_536,
+            })
+            .collect();
+        let container = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks,
+            seek_index: vec![SeekIndexEntry {
+                uncompressed_offset: 70_000,
+                compressed_offset: 0x1e0 + 1024,
+            }],
+            total_uncompressed_bytes: 4 * 65_536,
+        };
+
+        // Target 72_000 lies inside chunk 1, after the non-aligned hint 70_000.
+        // An off-by-one lower-bound (`uncompressed_offset < hint`) would skip chunk 1 and return None!
+        assert_eq!(locate_chunk_via_seek_index(&container, 72_000), Some(1));
+        assert_eq!(locate_chunk_via_seek_index(&container, 70_000), Some(1));
+        assert_eq!(locate_chunk_via_seek_index(&container, 65_536), Some(1));
+        assert_eq!(locate_chunk_via_seek_index(&container, 131_071), Some(1));
+        assert_eq!(locate_chunk_via_seek_index(&container, 131_072), Some(2));
+    }
+
+    #[test]
+    fn rejects_negative_page_or_non_positive_file_id_on_iam_and_pfs() {
+        let bad_iam = craft_iam_page(0, 10, 222, 256, PageId::new(1, 0), &[], &[]);
+        assert!(matches!(
+            IamPage::parse(&Page::parse(&bad_iam).expect("page")),
+            Err(BakError::InvalidPage { .. })
+        ));
+        let neg_iam = craft_iam_page(1, -5, 222, 256, PageId::new(1, 0), &[], &[]);
+        assert!(matches!(
+            IamPage::parse(&Page::parse(&neg_iam).expect("page")),
+            Err(BakError::InvalidPage { .. })
+        ));
+
+        let mut bad_pfs = craft_pfs_page(1, &[1]);
+        bad_pfs[32..36].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(matches!(
+            PfsPage::parse(&Page::parse(&bad_pfs).expect("page")),
+            Err(BakError::InvalidPage { .. })
+        ));
+    }
+}

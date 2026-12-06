@@ -41,3 +41,10 @@ path = "fuzz_targets/mssql_page_record.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mssql_cd_record"
+path = "fuzz_targets/mssql_cd_record.rs"
+test = false
+doc = false
+bench = false
