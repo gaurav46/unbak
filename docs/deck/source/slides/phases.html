@@ -1,0 +1,14 @@
+<section id="phases" class="dark">
+<div class="head"><p class="eyebrow">Phases</p><h2>Five phases behind a P0 go/no-go</h2></div>
+<table class="rise" style="--i:1">
+<tr class="hd"><th style="width:33%">Phase</th><th style="width:14%">Effort</th><th>Exit criterion</th></tr>
+<tr><td>P0 · Foundations and spike</td><td>9–12 pw</td><td>One table byte-exact; per-core rate measured against 10 TB / 2 h</td></tr>
+<tr><td>P1 · MVP vertical slice</td><td>30–40 pw</td><td>Backup → select → de-identify → ClickHouse, from the UI</td></tr>
+<tr><td>P2 · Scale-out and Iceberg</td><td>35–45 pw</td><td>10 TB in ≤ 2 hours; DuckDB reads unbak’s Iceberg tables</td></tr>
+<tr><td>P3 · PAGE and columnstore</td><td>35–50 pw</td><td>Every production table decodes, across SQL Server 2017–2025</td></tr>
+<tr><td>P4 · More sources</td><td>10–20 pw each</td><td>Postgres, MySQL and CDC pass the same governance suite</td></tr>
+<tr><td>P5 · Embedding (optional)</td><td>To size</td><td>Stable embedding API; ADBC or Arrow Flight façade</td></tr>
+</table>
+<p class="note">Rough calendar with 4–5 engineers: P0 6–8 weeks, P1 10–12, P2 12–14, with P3 overlapping. Every estimate is re-baselined at the P0 gate. PAGE and columnstore reverse-engineering is the critical path; agents speed up the parallel breadth, not that.</p>
+<aside>pw = person-weeks. P3 is now committed scope because production sources use PAGE compression and columnstore; its research starts in the second half of P1 against the backup factory. P1 exit also requires zero leaks in the canary scan and identical output from one worker and four.</aside>
+</section>

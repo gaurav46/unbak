@@ -4,25 +4,33 @@
 
 | # | Risk | L | I | Mitigation |
 |---|---|---|---|---|
-| R1 | PAGE compression and columnstore formats cost more to reverse-engineer than estimated | M | H | Phase them late (P3), gate columnstore on a usage survey, and lean on the factory and oracle |
-| R2 | Payer environments can't produce native `.bak` files (Azure SQL DB) | M | H | Survey in P0. The P4 live/CDC sources cover those cases |
-| R3 | Fuzzy backups produce inconsistent rows | M | M | Page-LSN measurement, per-table re-pull or fail, reported in the compliance report |
-| R4 | De-identified data still re-identifiable (quasi-identifiers, free text) | M | H | Drop free text by default, the quasi-identifier pack, steward plus approver review. Expert determination stays out of scope and that is stated in the reports |
-| R5 | Entity key not present on every table, so date shifts and fakes are inconsistent | H | M | Declared FK paths plus an optional entity-map materialization (spike in P1) |
-| R6 | Trait churn blocks the parallel workstreams | M | M | Freeze at P0, use ADR-gated changes, and depend on fixtures instead of live code |
-| R7 | iceberg-rust write-path maturity (commits, partitioning, deletes for CDC) | M | M | Spike in early P2. The fallback is Parquet plus catalog commits via PyIceberg sidecar, or Delta via delta-rs |
-| R8 | The UI scope grows faster than the engine | M | M | P1 UI covers screens 1–6 at minimum fidelity only. Docs, lineage and admin wait for P2 |
-| R9 | Agent-written code in safety-critical paths | M | H | The security-reviewer and the human reviewer are both required on decoder, key, de-id and auth PRs. Fuzz and oracle tests are gates |
-| R10 | Clean-room violation (GPL code copied) | L | H | cargo-deny, a provenance note in every format doc, review checklist |
+| R1 | PAGE compression and columnstore (now committed scope) cost more to reverse-engineer than estimated | H | H | Start the research in late P1 against the factory, keep exact oracle tests, and ship RAW fallbacks per table (skip and report) until each is done |
+| R2 | The 10 TB / 2 h target is not reachable at a sensible cluster size | M | H | Measure per-core throughput in P0 (W0.5). Partition-parallel design from P1. Profile the hot loops (XPRESS, record decode, Native encode). The reference cluster size goes in the docs |
+| R3 | Storage can't serve ~1.5 GB/s of range reads | M | H | Parallel range reads across stripes, read-ahead under the byte budget, and guidance on storage tiers and stripe counts in the docs |
+| R4 | Fuzzy backups produce inconsistent rows | M | M | Page-LSN measurement, per-table re-pull or fail, reported in the compliance report |
+| R5 | De-identified data still re-identifiable (quasi-identifiers, free text) | M | H | Drop free text by default, the quasi-identifier pack, steward plus approver review. Expert determination stays out of scope and that is stated in the reports |
+| R6 | Patient/member entity keys missing on some tables, so shifts and fakes are inconsistent | H | M | Declared FK paths, an optional entity map, and an optional patient ↔ member link table (P1 spike) |
+| R7 | The KEK and the metadata DB end up in the same blast radius (for example both in one k8s namespace with broad access) | M | H | Deployment docs and the Helm chart keep the KEK in a separate secret with narrow RBAC. Vault/KMS providers come in P4 |
+| R8 | iceberg-rust write-path maturity (SQL catalog, partitioned writes, deletes for CDC) | M | M | Spike in early P2. Fallbacks are to contribute upstream fixes, or write Parquet and manifests ourselves and commit through the SQL catalog |
+| R9 | Agent-written code in safety-critical paths | M | H | The security-reviewer and a maintainer must both review decoder, key, de-id and auth PRs. Fuzz and oracle tests are gates |
+| R10 | Open-source exposure: internal names, data or backups leak into the public repo or its history | M | H | No internal data from day one, a CI grep for internal identifiers, and squash or fresh-history the repo before it goes public (see Q2 below) |
 
-## Open questions to settle (ordered by impact)
+## Resolved (2026-12-06)
 
-1. **Can production payer databases produce native `.bak` files at all**, and do they use PAGE compression or columnstore? This carries over from the original plan and decides P3.
-2. **Which key management system:** Azure Key Vault, HashiCorp Vault, or AWS KMS? Is there one per environment?
-3. **Iceberg catalog:** Lakekeeper, Apache Polaris, AWS Glue, or Unity? Where does object storage live (Azure Blob/ADLS, S3, MinIO)?
-4. **Entity model:** what is the canonical subject key in the payer schemas (patient, member, both)? Is a cross-database entity map needed?
-5. **Scale targets:** largest backup size, widest table, rows per day, and the time window an import must finish in.
-6. **Lower-env consumers:** analytics and test datasets only (as decided), or will some tests need the app to run on it later? If so, that becomes a P4+ SQL Server/Postgres writer sink.
-7. **Team:** how many engineers, and who owns review of agent-produced PRs in each area?
-8. **Governor integration timing:** is P5 (the governor adapter) needed before or after Iceberg?
-9. **Distribution:** will unbak stay internal, or ship to payers on-prem? That affects packaging, Windows support, licensing and telemetry.
+| Question | Answer |
+|---|---|
+| Can production sources produce native `.bak` files, and do they use PAGE or columnstore? | Yes. Both are committed scope (P3) |
+| Key management system | Keys encrypted in the metadata DB for now (ADR 0008). Vault and KMS come later |
+| Iceberg catalog and object store | The SQL catalog in unbak's Postgres. S3-compatible, Azure Blob/ADLS Gen2, GCS and local filesystem (ADR 0004) |
+| Canonical entity key | Both patient and member, as separate entity types with an optional link |
+| Scale | 10 TB+ backups, with a full import in ≤ 2 hours (ADR 0010) |
+| Distribution | Open source (ADR 0009) |
+
+## Still open
+
+1. **Reference cluster:** what hardware and cloud should the 10 TB / 2 h claim be benchmarked and documented on?
+2. **Going public:** when does the repo go public? Should it start from a fresh history or a squashed `main`, so early internal-context commits are not published?
+3. **Governance of the project:** who are the maintainers? Is a DCO enough, or is a CLA needed? Where do discussions happen?
+4. **KEK delivery in production:** a mounted k8s secret is the default. Is that acceptable to your security team until the Vault/KMS providers land?
+5. **Patient ↔ member link:** is there an authoritative mapping source, or is the link only needed for some datasets?
+6. **Team:** how many engineers, and who owns review of agent-produced PRs in each area?

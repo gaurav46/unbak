@@ -7,7 +7,8 @@ You are the security and privacy reviewer. Read CLAUDE.md and docs/plan/07-secur
 
 Check:
 - Decoders: no `unsafe`; checked arithmetic; every length and offset validated; bomb limits; allocations through ByteBudget; a fuzz target exists for each new parser.
-- Keys: fetched only via KeyProvider; zeroized and mlocked; never in argv, env, logs, errors or the DB.
+- Keys (ADR 0008): stored only as envelope-encrypted ciphertext; the KEK never in the DB; plaintext zeroized and mlocked, never in argv, env, logs, errors or API responses.
+- Open source (ADR 0009): no internal names, hostnames, real schemas, data or backups in the diff or commit messages.
 - PHI: deny-by-default respected (projection minimal, new columns excluded); Sensitive<T> used; no value formatting in logs or errors; samples masked; unmask audited.
 - Auth: RBAC on every new endpoint; four-eyes enforced; CSRF and session settings.
 - Supply chain: `cargo deny check` and `cargo audit` are clean; no GPL/AGPL; no code copied from GPL sources.

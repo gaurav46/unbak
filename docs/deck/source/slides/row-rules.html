@@ -1,0 +1,17 @@
+<section id="row-rules">
+<div class="head"><p class="eyebrow">Rows and secrets</p><h2>Row rules handle the sensitive rows</h2></div>
+<div class="grid2" style="grid-template-columns:1.05fr 1fr;align-items:start">
+<p class="code rise" style="--i:1">table: dbo.FeatureKeys<br>rows:<br>&#160;&#160;- exclude_when: key_name RLIKE<br>&#160;&#160;&#160;&#160;&#160;&#160;'(?i)secret|password|token|api_key'<br>&#160;&#160;- when: category = 'integration'<br>&#160;&#160;&#160;&#160;columns: { key_value: redact }<br>columns:<br>&#160;&#160;key_name:&#160;&#160;keep<br>&#160;&#160;key_value: tokenize</p>
+<div class="card rise" style="--i:2">
+<h3>What a row rule can do</h3>
+<ul>
+<li>Drop rows that match a predicate, such as secret-looking feature keys</li>
+<li>Keep a row but mask one column when a condition holds</li>
+<li>Run as Arrow expressions in the worker, or push down to live SQL sources</li>
+<li>Count every hit in the run’s compliance report</li>
+</ul>
+</div>
+</div>
+<p class="note">Policies are stored as immutable, versioned rows in Postgres. YAML like this is only the export and import format, used to promote a policy between environments.</p>
+<aside>The example shows both patterns: excluding rows outright, and conditional masking. Predicates are DataFusion expressions evaluated on Arrow batches.</aside>
+</section>

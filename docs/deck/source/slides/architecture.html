@@ -1,0 +1,13 @@
+<section id="architecture" style="gap:28px">
+<div class="head"><p class="eyebrow">Architecture</p><h2>Control plane decides, workers move data</h2></div>
+<div class="cp rise" style="--i:1"><div><h3>Control plane</h3><p class="s">Axum API · Postgres: metadata, encrypted keys, Iceberg catalog, partition queue · audit</p></div><p class="ui">React UI · CLI</p></div>
+<p class="link">Workers lease jobs from the control plane and report stats and lineage back. Only workers touch row data.</p>
+<div class="arch">
+<div class="col rise" style="--i:2"><p class="lbl">Sources</p><p class="node on">SQL Server .bak</p><p class="node later">Postgres (later)</p><p class="node later">MySQL (later)</p><p class="node later">CDC / replication (later)</p></div>
+<x-shape kind="arrow-right" class="arr"></x-shape>
+<div class="worker rise" style="--i:3"><p class="lbl">Workers · many per run, sandboxed</p><p class="step">1 · Decode only the selected columns</p><p class="step">2 · Filter tables, columns and rows by policy</p><p class="step">3 · De-identify</p><p class="step">4 · Encode and write: stage, then commit</p><p class="note">Arrow batches · one byte budget · bounded queues</p></div>
+<x-shape kind="arrow-right" class="arr"></x-shape>
+<div class="col rise" style="--i:4"><p class="lbl">Sinks</p><p class="node on">ClickHouse (Native)</p><p class="node on">Iceberg on S3, Azure, GCS or disk</p><p class="node later">Delta Lake (later)</p></div>
+</div>
+<aside>The worker is the only component that sees decrypted pages or unmasked values. The server holds metadata, policies and the audit trail. Host systems can link the core crates, drive the CLI with JSON, or implement the lease API; host-specific adapters live in their own repositories.</aside>
+</section>

@@ -50,8 +50,9 @@ and the checks it must run before handing back.
 Rules for every session:
 
 - Stay inside your owned paths. A change outside them goes to the owning agent, or into a separate PR.
-- No real PHI, ever. Use only factory-generated synthetic data. Payer backups are used only in the P0
-  measurement, on a controlled machine, and never committed.
+- No real PHI, ever, and nothing internal: the repo is open source. Use only factory-generated synthetic
+  data. Real production backups are used only for the private P0 measurement, on a controlled machine,
+  and are never committed. Their results are reported as aggregate numbers only.
 - Every PR runs `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, `cargo deny check`,
   and `npm run lint && npm test` for UI changes.
 

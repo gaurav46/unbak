@@ -1,14 +1,25 @@
-# ADR 0004 · Iceberg first for the lake sink; DuckDB as reference reader
+# ADR 0004 · Iceberg first, with a SQL catalog in unbak's Postgres; DuckDB as reference reader
 
 - Status: accepted (2026-12-06)
 
 ## Context
-"DuckDB distributed" means open table-format tables on object storage that DuckDB (and other engines) can query.
+"DuckDB distributed" means open table-format tables on object storage that DuckDB (and other engines)
+can query. An Iceberg table needs a catalog, the record of which metadata file is current, so commits
+are atomic and readers can find tables.
 
 ## Decision
-`sink-iceberg` uses iceberg-rust with Parquet (ZSTD), a REST catalog (the implementation is decided
-in P2) and object storage (MinIO in dev). DuckDB `iceberg_scan` is part of the round-trip test suite.
-`sink-delta` (delta-rs) is a later option behind the same lake-table abstraction.
+- `sink-iceberg` uses iceberg-rust with Parquet (ZSTD).
+- **Catalog:** iceberg-rust's SQL catalog, stored in an `iceberg` schema in unbak's own Postgres.
+  There is no extra service. Commits are a compare-and-swap of the table's metadata location, made
+  once per run by the coordinator (ADR 0010).
+- **Object stores at launch:** S3-compatible (AWS, MinIO, Ceph, R2), Azure Blob/ADLS Gen2, GCS and
+  local filesystem, through one `object_store` URL per sink.
+- **DuckDB access:** `unbak lake views` (and an API endpoint) emits a DuckDB script with one view per
+  table over `iceberg_scan('<current metadata.json>')` plus storage secret stubs. DuckDB
+  `iceberg_scan` is part of the round-trip test suite.
+- A REST catalog endpoint and `sink-delta` are later options behind the `LakeCatalog` / lake-table abstraction.
 
 ## Consequences
-- The maturity of iceberg-rust's write path is a risk (R7). An early P2 spike has a defined fallback.
+- Engines that only speak the REST catalog can't discover tables by name until the REST endpoint
+  exists. Generated views and metadata paths cover DuckDB in the meantime.
+- The maturity of iceberg-rust's write path is a risk (R8). An early P2 spike has a defined fallback.

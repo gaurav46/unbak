@@ -1,0 +1,19 @@
+<section id="decisions">
+<div class="head"><p class="eyebrow">Decisions taken</p><h2>What is already settled</h2></div>
+<table>
+<tr class="hd"><th style="width:22%">Topic</th><th>Decision</th></tr>
+<tr><td>Positioning</td><td>Open source (Apache-2.0), standalone, with an embeddable Rust core</td></tr>
+<tr><td>Engine</td><td>Rust, with Arrow record batches between sources, transforms and sinks</td></tr>
+<tr><td>Control plane</td><td>Rust (Axum) and Postgres; policies live in the database, versioned and audited</td></tr>
+<tr><td>Keys</td><td>Encrypted in the metadata database; the master key is supplied outside it</td></tr>
+<tr><td>Scale</td><td>10 TB+ backups in ≤ 2 hours, split into partitions across many workers</td></tr>
+<tr><td>Lake sink</td><td>Iceberg with a SQL catalog in unbak’s Postgres; S3, Azure, GCS or local disk</td></tr>
+<tr><td>.bak scope</td><td>PAGE compression and columnstore are committed, not optional</td></tr>
+<tr><td>UI</td><td>React, TypeScript and Vite, with API types generated from OpenAPI</td></tr>
+<tr><td>Governance</td><td>Rules and sampling suggest labels; a person approves; patient and member entities</td></tr>
+<tr><td>Lower environments</td><td>Analytic sinks only; no write-back into OLTP databases</td></tr>
+<tr><td>Deploy and auth</td><td>Compose for dev, k8s for prod; local users first, then OIDC and roles</td></tr>
+<tr><td>Agent workflow</td><td>Committed agent roles, plus one cloud session per workstream</td></tr>
+</table>
+<aside>Each row has an ADR in docs/adr or a section in docs/plan. These were settled in the planning Q&amp;A on 6 December 2026.</aside>
+</section>

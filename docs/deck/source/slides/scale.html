@@ -1,0 +1,16 @@
+<section id="scale" class="dark">
+<div class="head"><p class="eyebrow">Scale target</p><h2>10 TB backups, imported in two hours</h2></div>
+<div class="grid4">
+<div class="card rise" style="--i:1"><h3>1.4 GB/s</h3><p class="txt">of compressed backup read, sustained for two hours</p></div>
+<div class="card rise" style="--i:2"><h3>~4 GB/s</h3><p class="txt">of page data to decompress, decode, de-identify and write</p></div>
+<div class="card rise" style="--i:3"><h3>50–100 cores</h3><p class="txt">across workers, at the original design’s per-core rates</p></div>
+<div class="card rise" style="--i:4"><h3>8–20 nodes</h3><p class="txt">of ClickHouse ingest, or parallel Iceberg file writers</p></div>
+</div>
+<div class="grid3">
+<p class="pt rise" style="--i:5"><b>Plan once.</b> One worker reads the header, index and catalog and splits the run into partitions.</p>
+<p class="pt rise" style="--i:6"><b>Execute in parallel.</b> Many workers lease partitions: stripe ranges, extents or rowgroups.</p>
+<p class="pt rise" style="--i:7"><b>Commit once.</b> One ClickHouse swap or one Iceberg snapshot, and retries are idempotent.</p>
+</div>
+<p class="note">Estimates from the original planning figures; P0 measures the real per-core rate on production backups and sets the reference cluster.</p>
+<aside>10 TB in 7,200 seconds is about 1.4 GB/s of compressed input. At a 2.8x compression ratio that is roughly 4 GB/s of pages. XPRESS decompression ran at about 0.3 GB/s per core in the reference decoder, and ClickHouse ingests roughly 0.2 to 0.5 GB/s per node. Partition boundaries depend only on the data, so a retried partition rewrites identical blocks and files. ADR 0010.</aside>
+</section>

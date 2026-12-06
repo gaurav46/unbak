@@ -1,0 +1,23 @@
+<section id="risks">
+<div class="head"><p class="eyebrow">Risks and open questions</p><h2>What could change the plan</h2></div>
+<div class="grid2">
+<div class="card rise" style="--i:1"><h3>Top risks</h3>
+<ul>
+<li>PAGE compression and columnstore cost more than estimated. Research starts early, against exact oracle tests</li>
+<li>10 TB in two hours needs too large a cluster. Measure per-core rates in P0 and profile the hot loops</li>
+<li>Storage can’t serve 1.5 GB/s of range reads. Parallel reads across stripes; storage guidance</li>
+<li>The master key ends up next to the database. Separate secret with narrow access; Vault or KMS later</li>
+<li>Internal names or data leak into the public repo. CI checks; fresh history before going public</li>
+</ul></div>
+<div class="card rise" style="--i:2"><h3>Questions still open</h3>
+<ol>
+<li>Which hardware and cloud define the reference cluster for the 10 TB claim?</li>
+<li>When does the repo go public, and from a fresh history or a squashed main?</li>
+<li>Who are the maintainers; DCO or CLA?</li>
+<li>Is a mounted secret acceptable for the master key until Vault or KMS lands?</li>
+<li>Is there an authoritative patient ↔ member mapping?</li>
+<li>Team size, and who reviews agent PRs in each area?</li>
+</ol></div>
+</div>
+<aside>The full register of ten risks, the resolved questions and the open ones is in docs/plan/08-risks-open-questions.md.</aside>
+</section>

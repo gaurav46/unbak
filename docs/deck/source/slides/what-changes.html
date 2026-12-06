@@ -1,0 +1,10 @@
+<section id="what-changes">
+<div class="head"><p class="eyebrow">What changes</p><h2>One export pipeline becomes a platform</h2></div>
+<div class="grid3">
+<div class="card rise" style="--i:1"><p class="tag">1 · Modular connectors</p><h3>Any source, any sink</h3><p class="txt">SQL Server .bak first. Postgres, MySQL and CDC replication plug into the same traits later. Sinks: ClickHouse first, then Iceberg tables that DuckDB queries.</p></div>
+<div class="card rise" style="--i:2"><p class="tag">2 · Governance UI</p><h3>Choose what may leave</h3><p class="txt">Pick tables, columns and rows. Classify PHI, PII and secrets. Document every column. A second person approves each policy before data moves.</p></div>
+<div class="card rise" style="--i:3"><p class="tag">3 · De-identification</p><h3>Safe data for dev and QA</h3><p class="txt">Tokenize, fake, date-shift and redact so lower environments get data that joins and validates like production, without real identities.</p></div>
+</div>
+<p class="note">Kept as designed: the Rust decoder with no restore and no SQL Server, flat memory, selective and streaming read modes, stage-and-swap loads, key handling and the backup test factory.</p>
+<aside>Three extensions. The engine research from the November plan carries over unchanged; what is new is the connector seam, the governance layer and de-identification.</aside>
+</section>
