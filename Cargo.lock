@@ -1398,6 +1398,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "source-mssql-bak"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-ipc",
+ "arrow-schema",
+ "async-trait",
+ "futures",
+ "proptest",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "unbak-core",
+ "unbak-types",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

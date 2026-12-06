@@ -1,0 +1,391 @@
+//! Clean-room 8 KiB SQL Server database page header and reverse slot-array parser.
+//!
+//! Reference: Microsoft SQL Server Storage Engine documentation ("Pages and Extents Architecture
+//! Guide") and clean-room analysis in `docs/formats/mssql-page-record.md`.
+
+use crate::error::{BakError, BakResult};
+
+/// Fixed size of a SQL Server database page in bytes (8 KiB).
+pub const PAGE_SIZE: usize = 8192;
+
+/// Fixed size of the SQL Server page header (`m_headerVersion` .. end of header) in bytes.
+pub const PAGE_HEADER_SIZE: usize = 96;
+
+/// Hard upper bound on slot entries per 8 KiB page (`(8192 - 96) / 2 = 4048`).
+pub const MAX_SLOTS_PER_PAGE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 2;
+
+/// SQL Server page type (`m_type` at header offset `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageType {
+    /// Table/clustered-index data page (`1`).
+    Data,
+    /// B-tree index page (`2`).
+    Index,
+    /// LOB mixed page (`3`).
+    TextMix,
+    /// LOB tree page (`4`).
+    TextTree,
+    /// Sort page (`7`).
+    Sort,
+    /// Global Allocation Map (`8`).
+    Gam,
+    /// Shared Global Allocation Map (`9`).
+    Sgam,
+    /// Index Allocation Map (`10`).
+    Iam,
+    /// Page Free Space (`11`).
+    Pfs,
+    /// Database boot page (`13`, located at `(1:9)`).
+    Boot,
+    /// File header page (`15`, located at `(file_id:0)`).
+    FileHeader,
+    /// Differential Changed Map (`16`).
+    DiffMap,
+    /// Bulk Changed Map / Minimally Logged Map (`17`).
+    MlMap,
+    /// Any other page type value.
+    Unknown(u8),
+}
+
+impl From<u8> for PageType {
+    fn from(raw: u8) -> Self {
+        match raw {
+            1 => Self::Data,
+            2 => Self::Index,
+            3 => Self::TextMix,
+            4 => Self::TextTree,
+            7 => Self::Sort,
+            8 => Self::Gam,
+            9 => Self::Sgam,
+            10 => Self::Iam,
+            11 => Self::Pfs,
+            13 => Self::Boot,
+            15 => Self::FileHeader,
+            16 => Self::DiffMap,
+            17 => Self::MlMap,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+/// 10-byte Log Sequence Number (`m_lsn`) embedded in a SQL Server [`PageHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PageLsn {
+    /// Virtual Log File sequence number (`+40..44`).
+    pub vlf_seq: u32,
+    /// Log block offset (`+44..48`).
+    pub block_offset: u32,
+    /// Slot number within the log block (`+48..50`).
+    pub slot_number: u16,
+}
+
+/// Parsed 96-byte SQL Server database page header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageHeader {
+    /// Header format version (`m_headerVersion`, offset `0`; always `1` on modern SQL Server).
+    pub header_version: u8,
+    /// Page type (`m_type`, offset `1`).
+    pub page_type: PageType,
+    /// Type-specific flag bits (`m_typeFlagBits`, offset `2`).
+    pub type_flag_bits: u8,
+    /// B-tree level (`m_level`, offset `3`; `0` for leaf data pages).
+    pub level: u8,
+    /// Page flag bits (`m_flagBits`, offset `4`).
+    pub flag_bits: u16,
+    /// Allocation-unit index identifier (`m_indexId`, offset `6`).
+    pub index_id: u16,
+    /// Previous page id in doubly linked leaf chain (`m_prevPage.pageId`, offset `8`).
+    pub prev_page_id: i32,
+    /// Previous page file id (`m_prevPage.fileId`, offset `12`).
+    pub prev_file_id: i16,
+    /// Minimum fixed record length (`pminlen`, offset `14`).
+    pub pminlen: u16,
+    /// Next page id in doubly linked leaf chain (`m_nextPage.pageId`, offset `16`).
+    pub next_page_id: i32,
+    /// Next page file id (`m_nextPage.fileId`, offset `20`).
+    pub next_file_id: i16,
+    /// Number of entries in the reverse slot array (`m_slotCnt`, offset `22`).
+    pub slot_count: u16,
+    /// Allocation-unit object identifier (`m_objId`, offset `24`).
+    pub obj_id: i32,
+    /// Free byte count on the page (`m_freeCnt`, offset `28`).
+    pub free_cnt: u16,
+    /// Byte offset to start of contiguous free space (`m_freeData`, offset `30`).
+    pub free_data: u16,
+    /// This page's page number (`m_pageId.pageId`, offset `32`).
+    pub page_id: i32,
+    /// This page's database file id (`m_pageId.fileId`, offset `36`).
+    pub file_id: i16,
+    /// Log Sequence Number of the last modification to this page (`m_lsn`, offset `40..50`).
+    pub lsn: PageLsn,
+}
+
+impl PageHeader {
+    /// Compute the 64-bit SQL Server `allocation_unit_id` from `(m_indexId, m_objId)`:
+    /// `((u64::from(index_id)) << 48) | ((u64::from(obj_id_bits)) << 16)`.
+    #[must_use]
+    pub fn allocation_unit_id(&self) -> u64 {
+        let obj_bits = u32::from_ne_bytes(self.obj_id.to_ne_bytes());
+        (u64::from(self.index_id) << 48) | (u64::from(obj_bits) << 16)
+    }
+}
+
+/// Returns `true` if the 96-byte page header is completely zeroed (unallocated page slot).
+#[must_use]
+pub fn is_zeroed_page(page: &[u8]) -> bool {
+    page.get(0..PAGE_HEADER_SIZE)
+        .is_some_and(|hdr| hdr.iter().all(|&b| b == 0))
+}
+
+/// Parse the 96-byte [`PageHeader`] from an 8 KiB SQL Server page buffer.
+///
+/// # Errors
+/// Returns [`BakError::InvalidPage`] if `page.len() != PAGE_SIZE` or `m_slotCnt` exceeds the
+/// space available after the 96-byte header.
+pub fn parse_page_header(page: &[u8]) -> BakResult<PageHeader> {
+    if page.len() != PAGE_SIZE {
+        return Err(BakError::InvalidPage {
+            file_id: 0,
+            page_id: 0,
+            detail: "page slice is not exactly 8192 bytes",
+        });
+    }
+
+    let hdr = page.get(0..PAGE_HEADER_SIZE).ok_or(BakError::InvalidPage {
+        file_id: 0,
+        page_id: 0,
+        detail: "missing 96-byte page header",
+    })?;
+
+    let header_version = hdr[0];
+    let page_type = PageType::from(hdr[1]);
+    let type_flag_bits = hdr[2];
+    let level = hdr[3];
+    let flag_bits = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let index_id = u16::from_le_bytes([hdr[6], hdr[7]]);
+    let prev_page_id = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let prev_file_id = i16::from_le_bytes([hdr[12], hdr[13]]);
+    let pminlen = u16::from_le_bytes([hdr[14], hdr[15]]);
+    let next_page_id = i32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let next_file_id = i16::from_le_bytes([hdr[20], hdr[21]]);
+    let slot_count = u16::from_le_bytes([hdr[22], hdr[23]]);
+    let obj_id = i32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+    let free_cnt = u16::from_le_bytes([hdr[28], hdr[29]]);
+    let free_data = u16::from_le_bytes([hdr[30], hdr[31]]);
+    let page_id = i32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
+    let file_id = i16::from_le_bytes([hdr[36], hdr[37]]);
+    let lsn = PageLsn {
+        vlf_seq: u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]),
+        block_offset: u32::from_le_bytes([hdr[44], hdr[45], hdr[46], hdr[47]]),
+        slot_number: u16::from_le_bytes([hdr[48], hdr[49]]),
+    };
+
+    if usize::from(slot_count) > MAX_SLOTS_PER_PAGE {
+        return Err(BakError::InvalidPage {
+            file_id,
+            page_id,
+            detail: "slot count exceeds maximum possible slots in an 8192-byte page",
+        });
+    }
+
+    Ok(PageHeader {
+        header_version,
+        page_type,
+        type_flag_bits,
+        level,
+        flag_bits,
+        index_id,
+        prev_page_id,
+        prev_file_id,
+        pminlen,
+        next_page_id,
+        next_file_id,
+        slot_count,
+        obj_id,
+        free_cnt,
+        free_data,
+        page_id,
+        file_id,
+        lsn,
+    })
+}
+
+/// Zero-copy view of a validated 8 KiB SQL Server page with checked reverse-slot access.
+#[derive(Debug, Clone, Copy)]
+pub struct Page<'a> {
+    bytes: &'a [u8],
+    header: PageHeader,
+    slot_array_start: usize,
+}
+
+impl<'a> Page<'a> {
+    /// Parse and validate an 8 KiB SQL Server page.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if the page size or header slot count is invalid.
+    pub fn parse(bytes: &'a [u8]) -> BakResult<Self> {
+        let header = parse_page_header(bytes)?;
+        let slot_bytes =
+            usize::from(header.slot_count)
+                .checked_mul(2)
+                .ok_or(BakError::Overflow {
+                    context: "page_slot_array_bytes",
+                })?;
+        let slot_array_start = PAGE_SIZE
+            .checked_sub(slot_bytes)
+            .ok_or(BakError::InvalidPage {
+                file_id: header.file_id,
+                page_id: header.page_id,
+                detail: "slot array underflows page size",
+            })?;
+        if slot_array_start < PAGE_HEADER_SIZE {
+            return Err(BakError::InvalidPage {
+                file_id: header.file_id,
+                page_id: header.page_id,
+                detail: "slot array overlaps 96-byte page header",
+            });
+        }
+        Ok(Self {
+            bytes,
+            header,
+            slot_array_start,
+        })
+    }
+
+    /// Borrow the parsed 96-byte [`PageHeader`].
+    #[must_use]
+    pub fn header(&self) -> &PageHeader {
+        &self.header
+    }
+
+    /// Borrow the raw 8192-byte page slice.
+    #[must_use]
+    pub fn raw(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    /// Read the raw 2-byte slot offset for `slot` (`0..self.header.slot_count`) from the reverse
+    /// slot array at the end of the page.
+    ///
+    /// Returns `Ok(None)` when the slot offset is `0` (unused/deleted slot).
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if `slot >= slot_count` or the non-zero offset falls
+    /// outside `[96..slot_array_start)`.
+    pub fn slot_offset(&self, slot: u16) -> BakResult<Option<usize>> {
+        if slot >= self.header.slot_count {
+            return Err(BakError::InvalidPage {
+                file_id: self.header.file_id,
+                page_id: self.header.page_id,
+                detail: "slot index out of bounds",
+            });
+        }
+
+        let rev_delta = (usize::from(slot) + 1)
+            .checked_mul(2)
+            .ok_or(BakError::Overflow {
+                context: "page_slot_rev_delta",
+            })?;
+        let entry_pos = PAGE_SIZE
+            .checked_sub(rev_delta)
+            .ok_or(BakError::InvalidPage {
+                file_id: self.header.file_id,
+                page_id: self.header.page_id,
+                detail: "slot entry offset underflow",
+            })?;
+        let pair = self
+            .bytes
+            .get(entry_pos..entry_pos + 2)
+            .ok_or(BakError::InvalidPage {
+                file_id: self.header.file_id,
+                page_id: self.header.page_id,
+                detail: "slot entry out of page bounds",
+            })?;
+        let offset = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+
+        if offset == 0 {
+            return Ok(None);
+        }
+        if offset < PAGE_HEADER_SIZE || offset >= self.slot_array_start {
+            return Err(BakError::InvalidPage {
+                file_id: self.header.file_id,
+                page_id: self.header.page_id,
+                detail: "slot offset falls outside valid record area [96..slot_array_start)",
+            });
+        }
+
+        Ok(Some(offset))
+    }
+
+    /// Return the bounded record slice starting at `slot`'s offset and ending at the start of the
+    /// reverse slot array (preventing any record parser from reading into slot-array metadata).
+    ///
+    /// Returns `Ok(None)` if the slot is unused (`offset == 0`).
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] on out-of-range slot index or invalid offset.
+    pub fn record_slice(&self, slot: u16) -> BakResult<Option<&'a [u8]>> {
+        let Some(offset) = self.slot_offset(slot)? else {
+            return Ok(None);
+        };
+        let slice = self
+            .bytes
+            .get(offset..self.slot_array_start)
+            .ok_or(BakError::InvalidPage {
+                file_id: self.header.file_id,
+                page_id: self.header.page_id,
+                detail: "record slice out of page bounds",
+            })?;
+        Ok(Some(slice))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_page_header_and_computes_allocation_unit_id() {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1; // header_version
+        raw[1] = 1; // Data
+        raw[6..8].copy_from_slice(&256u16.to_le_bytes()); // m_indexId
+        raw[22..24].copy_from_slice(&2u16.to_le_bytes()); // m_slotCnt
+        raw[24..28].copy_from_slice(&222i32.to_le_bytes()); // m_objId
+        raw[32..36].copy_from_slice(&336i32.to_le_bytes()); // m_pageId
+        raw[36..38].copy_from_slice(&1i16.to_le_bytes()); // m_fileId
+        // Slot 0 @ 96, Slot 1 @ 200
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        raw[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&200u16.to_le_bytes());
+
+        let page = Page::parse(&raw).expect("valid page");
+        assert_eq!(page.header().page_type, PageType::Data);
+        assert_eq!(page.header().allocation_unit_id(), 72_057_594_052_476_928);
+        assert_eq!(page.slot_offset(0).expect("slot 0"), Some(96));
+        assert_eq!(page.slot_offset(1).expect("slot 1"), Some(200));
+    }
+
+    #[test]
+    fn rejects_invalid_page_sizes_and_out_of_bounds_slots() {
+        assert!(matches!(
+            Page::parse(&[0u8; 100]),
+            Err(BakError::InvalidPage { .. })
+        ));
+
+        let mut bad_slots = [0u8; PAGE_SIZE];
+        bad_slots[22..24].copy_from_slice(&5000u16.to_le_bytes());
+        assert!(matches!(
+            Page::parse(&bad_slots),
+            Err(BakError::InvalidPage { .. })
+        ));
+
+        let mut bad_off = [0u8; PAGE_SIZE];
+        bad_off[22..24].copy_from_slice(&1u16.to_le_bytes());
+        bad_off[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&50u16.to_le_bytes()); // inside 96-byte header!
+        let page = Page::parse(&bad_off).expect("header parses");
+        assert!(matches!(
+            page.slot_offset(0),
+            Err(BakError::InvalidPage { .. })
+        ));
+    }
+}

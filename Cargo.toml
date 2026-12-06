@@ -4,6 +4,7 @@ members = [
   "crates/unbak-types",
   "crates/unbak-core",
   "crates/unbak-testkit",
+  "crates/source-mssql-bak",
   "crates/sink-clickhouse",
 ]
 exclude = ["fuzz"]
