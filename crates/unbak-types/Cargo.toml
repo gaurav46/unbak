@@ -1,0 +1,18 @@
+[package]
+name = "unbak-types"
+description = "Canonical logical type system, Arrow schema mapping, and connector type mappers for unbak."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arrow-schema.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

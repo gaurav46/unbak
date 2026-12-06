@@ -1,0 +1,22 @@
+# unbak-types
+
+Canonical logical type system for unbak, lossless conversion between [`LogicalType`] and Apache
+Arrow [`arrow_schema::Field`] / [`arrow_schema::DataType`], and per-connector [`TypeMapper`]
+implementations (avoiding N×M source-to-sink type mappers).
+
+## Invariants
+
+- `#![forbid(unsafe_code)]`.
+- Zero `unwrap()`, `expect()`, or `panic!` on any input-reachable path.
+- Lossless one-to-one round-trip between every valid [`LogicalType`] and an Arrow `Field`, using
+  field metadata key `unbak.logical_type` to disambiguate semantic types that share an Arrow
+  representation (such as `Uuid` over `FixedSizeBinary(16)`).
+- Decimal precision is bounded to `1..=38` with `0 <= scale <= precision`.
+- Unsupported native types (including SQL Server `(max)`, `text`, `ntext`, `image`, `xml`,
+  `datetimeoffset`, `hierarchyid`, `geometry`, and `geography` in P0) fail explicitly with
+  `TypeError::Unsupported` rather than silently coercing.
+- Error messages include only type names and metadata bounds — never row data values.
+
+## Owner
+
+`architect` (`.claude/agents/architect.md`).
