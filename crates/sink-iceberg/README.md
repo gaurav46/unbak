@@ -1,0 +1,53 @@
+# sink-iceberg
+
+Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core::Sink` and
+`unbak_types::TypeMapper` (ADR 0004, ADR 0010).
+
+## Purpose
+
+- **`IcebergTypeMapper` (`type_mapper.rs`):** maps all 19 canonical `LogicalType` variants into
+  Apache Iceberg v2 primitive types (`boolean`, `int`, `long`, `float`, `double`, `decimal(P,S)`,
+  `string`, `binary`, `fixed[N]`, `date`, `time`, `timestamp`, `timestamptz`, `uuid`) with
+  deterministic Iceberg field IDs (`1..=N`) and strict identifier validation.
+- **SQL Catalog (`catalog.rs`):** `LakeCatalog` async trait (`load_table`, `create_table`,
+  `commit_metadata_cas`, `list_tables`), canonical Postgres SQL queries targeting
+  `iceberg.iceberg_tables` with compare-and-swap (CAS) metadata updates, and `InMemorySqlCatalog`
+  implementing exact CAS conflict detection.
+- **Iceberg v2 Metadata (`metadata.rs`):** builds Apache Iceberg v2 `metadata.json` documents
+  (`format-version: 2`, `table-uuid`, `location`, `last-sequence-number`, `last-updated-ms`,
+  `last-column-id`, `schemas`, `partition-specs`, `current-snapshot-id`, `snapshots`,
+  `snapshot-log`, `metadata-log`) and companion snapshot data-file manifests (file paths, record
+  counts, byte sizes, partition values, and data-safe column metrics) serialized atomically to
+  `<location>/metadata/v<seq>-<hash>.metadata.json`.
+- **Parquet/ZSTD Writer (`writer.rs`):** streams Arrow `RecordBatch`es directly into ZSTD-compressed
+  Parquet files with Iceberg `PARQUET:field_id` metadata at run-scoped deterministic partition-keyed
+  paths (`data/<run_segment>-<partition_id>-<batch_seq:06>.parquet`) under `unbak_core::ByteBudget`.
+- **Iceberg Sink (`sink.rs`):** `IcebergSink` implementing `unbak_core::Sink` (`prepare` ->
+  `write` -> `commit` / `abort`) with idempotent partition retries, single-coordinator CAS commits,
+  duplicate-partition rejection, and clean `abort` rollback of uncommitted staged files.
+- **DuckDB View Generator (`duckdb.rs`):** renders safe
+  `CREATE OR REPLACE VIEW "<ns>_<table>" AS SELECT * FROM iceberg_scan('<current_metadata_json>');`
+  SQL scripts with strict identifier validation and single-quote escaping.
+
+## Invariants
+
+- `#![forbid(unsafe_code)]` and `#![warn(clippy::pedantic)]`; zero `unwrap()`, `expect()`, or
+  `panic!` on library paths; checked arithmetic on all size, row, sequence, and counter updates.
+- **Bounded memory:** every Parquet encode/write buffer reserves permits from
+  `unbak_core::ByteBudget` via `acquire_cancellable` before allocating and releases permits on
+  completion, error, or cancellation.
+- **Data safety (ADR 0009):** never logs, returns in errors, or persists raw row/cell values in
+  metadata or column metrics. Column metrics record only counts and sizes (never min/max value
+  bounds).
+- **Idempotent retries & snapshot immutability (ADR 0010):** Parquet data file names are pure
+  functions of `(run_id, partition_id, batch_seq)` and are streamed atomically via temp file +
+  `sync_all()` + rename, so same-run partition retries overwrite the exact same path with
+  byte-identical output while distinct runs never overwrite previously committed immutable snapshot
+  files.
+- **Atomic coordinator commits (ADR 0004):** table metadata advances only via a single
+  compare-and-swap on `iceberg.iceberg_tables`; concurrent conflicting commits fail cleanly
+  without corrupting committed table state.
+
+## Owner
+
+`sink-engineer` (`.claude/agents/sink-engineer.md`).

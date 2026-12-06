@@ -1,0 +1,50 @@
+//! Apache Iceberg v2 lake sink connector for unbak (ADR 0004, ADR 0010).
+//!
+//! Provides:
+//! - [`IcebergTypeMapper`] mapping all 19 canonical [`unbak_types::LogicalType`] variants to
+//!   Apache Iceberg v2 primitive types with deterministic column field IDs (`1..=N`).
+//! - [`LakeCatalog`] async trait, canonical Postgres `iceberg.iceberg_tables` SQL queries, and
+//!   [`InMemorySqlCatalog`] with exact compare-and-swap (CAS) commit semantics.
+//! - [`TableMetadataV2`] and [`SnapshotManifest`] builders serialized atomically to
+//!   `<location>/metadata/v<seq>-<hash>.metadata.json`.
+//! - ZSTD-compressed Parquet writer ([`write_parquet_batch`]) streaming deterministic
+//!   run-scoped partition-keyed files (`data/<run_segment>-<partition_id>-<batch_seq:06>.parquet`)
+//!   under [`unbak_core::ByteBudget`].
+//! - [`IcebergSink`] implementing [`unbak_core::Sink`] (`prepare` -> `write` -> `commit`/`abort`).
+//! - Safe `DuckDB` view generator ([`render_duckdb_views_sql`], [`render_duckdb_views_from_catalog`]).
+
+#![forbid(unsafe_code)]
+#![warn(clippy::pedantic)]
+
+pub mod catalog;
+pub mod duckdb;
+pub mod metadata;
+pub mod sink;
+pub mod type_mapper;
+pub mod writer;
+
+pub use catalog::{
+    CatalogError, CatalogTableEntry, InMemorySqlCatalog, LakeCatalog, SQL_COMMIT_METADATA_CAS,
+    SQL_CREATE_ICEBERG_SCHEMA, SQL_CREATE_ICEBERG_TABLES_DDL, SQL_CREATE_TABLE, SQL_LIST_TABLES,
+    SQL_LOAD_TABLE,
+};
+pub use duckdb::{
+    DuckDbViewSpec, escape_sql_string_literal, render_duckdb_views_from_catalog,
+    render_duckdb_views_sql,
+};
+pub use metadata::{
+    ColumnMetric, DEFAULT_LAST_PARTITION_ID, DataFileEntry, ICEBERG_FORMAT_VERSION,
+    MetadataLogEntry, PartitionFieldV2, PartitionSpecV2, SnapshotCommitParams, SnapshotLogEntry,
+    SnapshotManifest, SnapshotV2, SortFieldV2, SortOrderV2, TableMetadataV2, current_timestamp_ms,
+    deterministic_snapshot_id, deterministic_table_uuid,
+};
+pub use sink::{DEFAULT_BATCH_BUDGET_BYTES, IcebergConfig, IcebergSink};
+pub use type_mapper::{
+    IcebergField, IcebergPrimitiveType, IcebergSchema, IcebergTypeMapper, MAX_IDENT_LEN,
+    sanitize_run_id_segment, validate_ident,
+};
+pub use writer::{
+    DEFAULT_ZSTD_LEVEL, MAX_ZSTD_LEVEL, MIN_ZSTD_LEVEL, PARQUET_WRITER_OVERHEAD_BYTES,
+    ParquetWriteOptions, deterministic_data_file_path, deterministic_data_file_rel_path,
+    inspect_parquet_file, read_parquet_batches, write_parquet_batch,
+};

@@ -1,0 +1,206 @@
+//! Safe `DuckDB` SQL view generator over Apache Iceberg v2 `metadata.json` files (ADR 0004).
+//!
+//! Produces `CREATE OR REPLACE VIEW "<ns>_<table>" AS SELECT * FROM iceberg_scan('<metadata>');`
+//! statements with strict identifier validation and SQL single-quote escaping to prevent SQL
+//! injection.
+
+use std::collections::BTreeSet;
+
+use unbak_core::{Error, Result};
+
+use crate::catalog::{CatalogTableEntry, LakeCatalog};
+use crate::type_mapper::{MAX_IDENT_LEN, validate_ident};
+
+/// Descriptor for a single Iceberg table exposed as a `DuckDB` view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DuckDbViewSpec {
+    /// Iceberg namespace (strictly validated SQL identifier).
+    pub namespace: String,
+    /// Iceberg table name (strictly validated SQL identifier).
+    pub table: String,
+    /// Current Iceberg v2 `metadata.json` path or object-store URL.
+    pub metadata_location: String,
+}
+
+impl DuckDbViewSpec {
+    /// Construct a [`DuckDbViewSpec`] from explicit namespace, table, and metadata location.
+    pub fn new(
+        namespace: impl Into<String>,
+        table: impl Into<String>,
+        metadata_location: impl Into<String>,
+    ) -> Self {
+        Self {
+            namespace: namespace.into(),
+            table: table.into(),
+            metadata_location: metadata_location.into(),
+        }
+    }
+
+    /// Construct a [`DuckDbViewSpec`] from a [`CatalogTableEntry`].
+    #[must_use]
+    pub fn from_catalog_entry(entry: &CatalogTableEntry) -> Self {
+        Self {
+            namespace: entry.namespace.clone(),
+            table: entry.table_name.clone(),
+            metadata_location: entry.metadata_location.clone(),
+        }
+    }
+}
+
+impl From<&CatalogTableEntry> for DuckDbViewSpec {
+    fn from(entry: &CatalogTableEntry) -> Self {
+        Self::from_catalog_entry(entry)
+    }
+}
+
+/// Escape a string for safe inclusion inside a single-quoted SQL string literal by doubling any
+/// `'` characters (`'` -> `''`), after rejecting empty strings and ASCII control characters
+/// (`\0`, `\r`, `\n`, etc.).
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] if `value` is empty or contains ASCII control characters.
+pub fn escape_sql_string_literal(value: &str) -> Result<String> {
+    if value.is_empty() {
+        return Err(Error::data(
+            "escape_sql_string_literal",
+            "metadata location must not be empty",
+        ));
+    }
+    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(Error::data(
+            "escape_sql_string_literal",
+            "metadata location must not contain ASCII control characters",
+        ));
+    }
+    Ok(value.replace('\'', "''"))
+}
+
+/// Render a safe `DuckDB` SQL script creating one view per Iceberg table:
+///
+/// ```sql
+/// CREATE OR REPLACE VIEW "<ns>_<table>" AS SELECT * FROM iceberg_scan('<current_metadata_json>');
+/// ```
+///
+/// Every `namespace` and `table` is strictly validated against `[A-Za-z_][A-Za-z0-9_]{0,254}`,
+/// the combined `<ns>_<table>` view name is checked for length and uniqueness, and every
+/// `metadata_location` is validated against control characters and single-quote escaped.
+///
+/// # Errors
+/// Returns [`Error::InvalidInput`] if any identifier is invalid, any combined view name exceeds
+/// [`MAX_IDENT_LEN`] or collides with another view, or any `metadata_location` is empty or
+/// contains control characters.
+pub fn render_duckdb_views_sql(views: &[DuckDbViewSpec]) -> Result<String> {
+    let mut seen_views: BTreeSet<String> = BTreeSet::new();
+    let mut lines: Vec<String> = Vec::with_capacity(views.len());
+
+    for spec in views {
+        validate_ident(&spec.namespace, "namespace")?;
+        validate_ident(&spec.table, "table")?;
+
+        let view_name = format!("{}_{}", spec.namespace, spec.table);
+        if view_name.len() > MAX_IDENT_LEN {
+            return Err(Error::data(
+                "render_duckdb_views_sql",
+                format!(
+                    "combined view identifier length {} exceeds maximum {MAX_IDENT_LEN}",
+                    view_name.len()
+                ),
+            ));
+        }
+        if !seen_views.insert(view_name.clone()) {
+            return Err(Error::data(
+                "render_duckdb_views_sql",
+                format!("duplicate DuckDB view name `{view_name}`"),
+            ));
+        }
+
+        let escaped_location = escape_sql_string_literal(&spec.metadata_location)?;
+        lines.push(format!(
+            "CREATE OR REPLACE VIEW \"{view_name}\" AS SELECT * FROM iceberg_scan('{escaped_location}');"
+        ));
+    }
+
+    if lines.is_empty() {
+        Ok(String::new())
+    } else {
+        let mut out = lines.join("\n");
+        out.push('\n');
+        Ok(out)
+    }
+}
+
+/// Load all tables from `catalog` in deterministic `(namespace, table)` order and render their
+/// `DuckDB` views SQL via [`render_duckdb_views_sql`].
+///
+/// # Errors
+/// Returns [`Error`] on catalog lookup failure or view validation failure.
+pub async fn render_duckdb_views_from_catalog(catalog: &dyn LakeCatalog) -> Result<String> {
+    let entries = catalog.list_tables().await?;
+    let specs: Vec<DuckDbViewSpec> = entries.iter().map(DuckDbViewSpec::from).collect();
+    render_duckdb_views_sql(&specs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_clean_duckdb_views_and_escapes_single_quotes() {
+        let specs = vec![
+            DuckDbViewSpec::new(
+                "dbo",
+                "p0_types_matrix",
+                "/lake/dbo/p0_types_matrix/metadata/v1-abcd.metadata.json",
+            ),
+            DuckDbViewSpec::new(
+                "analytics",
+                "o_brien_patients",
+                "s3://bucket/o'brien/metadata/v2-ef01.metadata.json",
+            ),
+        ];
+
+        let sql = render_duckdb_views_sql(&specs).expect("valid SQL");
+        let expected = "\
+CREATE OR REPLACE VIEW \"dbo_p0_types_matrix\" AS SELECT * FROM iceberg_scan('/lake/dbo/p0_types_matrix/metadata/v1-abcd.metadata.json');
+CREATE OR REPLACE VIEW \"analytics_o_brien_patients\" AS SELECT * FROM iceberg_scan('s3://bucket/o''brien/metadata/v2-ef01.metadata.json');
+";
+        assert_eq!(sql, expected);
+    }
+
+    #[test]
+    fn rejects_sqli_identifiers_and_control_chars_in_paths() {
+        let bad_ns = vec![DuckDbViewSpec::new(
+            "dbo\"; DROP TABLE users; --",
+            "patients",
+            "/lake/v1.metadata.json",
+        )];
+        assert!(render_duckdb_views_sql(&bad_ns).is_err());
+
+        let bad_table = vec![DuckDbViewSpec::new(
+            "dbo",
+            "patients; SELECT 1",
+            "/lake/v1.metadata.json",
+        )];
+        assert!(render_duckdb_views_sql(&bad_table).is_err());
+
+        let newline_path = vec![DuckDbViewSpec::new(
+            "dbo",
+            "patients",
+            "/lake/v1.metadata.json\nDROP TABLE x;",
+        )];
+        assert!(render_duckdb_views_sql(&newline_path).is_err());
+
+        let nul_path = vec![DuckDbViewSpec::new(
+            "dbo",
+            "patients",
+            "/lake/v1\0.metadata.json",
+        )];
+        assert!(render_duckdb_views_sql(&nul_path).is_err());
+
+        let dup_views = vec![
+            DuckDbViewSpec::new("a", "b_c", "/lake/v1.metadata.json"),
+            DuckDbViewSpec::new("a_b", "c", "/lake/v2.metadata.json"),
+        ];
+        assert!(render_duckdb_views_sql(&dup_views).is_err());
+    }
+}
