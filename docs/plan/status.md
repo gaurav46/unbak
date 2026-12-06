@@ -44,14 +44,40 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 
 ---
 
-## P1 · MVP Vertical Slice — **IN PROGRESS**
+## P1 · MVP Vertical Slice — **COMPLETE (GO!)** (2026-12-06)
 
-Parallel workstreams active on `main`:
+**Decision:** **GO** — all 12 Rust workspace crates and the React governance UI (`ui/`) are merged and verified end-to-end across the full `.bak → classify → envelope keys → LowerEnv policy → de-id → 4-worker pool → ClickHouse stage/swap` vertical slice, with **0 of 25 planted PHI canaries leaking** anywhere (classifier suggestions, `SampleMasker` previews, Arrow IPC batches, ClickHouse HTTP Native wire payloads, or live ClickHouse 24.8 landed table rows).
 
-- **W1.1 (`mssql-format`)**: `.bak` source v1 — selective IAM/PFS page filtering, `ROW` compression (`CD` records), row-overflow & in-row LOBs, fuzzy-page LSN measurement, bounded streaming channel.
-- **W1.2 (`governance`)**: `unbak-keys` (AES-256-GCM envelope encryption), `unbak-policy` (deny-by-default compiler + row predicates), `unbak-deid` (tokenize/FPE, consistent fakes, per-entity date shift, redact/generalize, patient & member entity separation).
-- **W1.3 (`governance`)**: `unbak-classify` (HIPAA-18 + secrets packs, SSN/Luhn/NPI/DOB/entropy/JWT/PEM profilers, `SampleMasker`).
-- **W1.4 (`control-plane`)**: `unbak-server` (Axum + OpenAPI 3.1 + argon2 RBAC + four-eyes + hash-chained audit + partition lease queue), `unbak-worker`, `unbak-cli`, reversible Postgres migrations, `deploy/docker-compose.yml`.
-- **W1.5 (`sink-engineer`)**: ClickHouse sink v1 multi-worker stage & swap hardening (`REPLACE PARTITION`, P1 control-plane integration).
-- **W1.6 (`frontend`)**: `ui/` React + TS + Vite + TanStack Query/Table + OpenAPI generated types + Screens 1–6 + MSW + Vitest/Playwright smoke.
-- **W1.7 & W1.8**: Full P1 E2E Compose demo, leak scan, and security review gate.
+### Merged Deliverables
+
+| Workstream | Crate / Scope | PR | Highlights |
+|---|---|---|---|
+| **W1.1** `.bak` source v1 | `crates/source-mssql-bak` | #18 | `ROW` compression (`CD` records), row-overflow & in-row LOB fragment reassembly with cycle detection and zero unselected fetches (ADR 0006), `IAM`/`PFS` Selective Mode with `0x2c` seek index skipping non-target compressed chunks, fuzzy-backup page-LSN measurement & per-table attribution, bounded `tokio::sync::mpsc` streaming under `ByteBudget` (47 tests) |
+| **W1.2** Keys, policy & de-id engines | `crates/unbak-keys`, `crates/unbak-policy`, `crates/unbak-deid` | #16 | AES-256-GCM envelope encryption + strict `0o600` `FileKekProvider` (ADR 0008), deny-by-default `PolicyCompiler` + safe row-predicate evaluator + `LowerEnv` `keep`-on-PHI rejection (ADR 0006), Arrow-native `DeidTransform` (HMAC-SHA256 Tokenize & mixed-radix Feistel FPE, consistent Fake, per-entity DateShift with Safe Harbor DOB > 89 & `patient ↔ member` link inheritance, Redact, Safe Harbor ZIP3 Generalize, Cast, Drop) (30 property & unit tests) |
+| **W1.3** Classifier v1 | `crates/unbak-classify` | #14 | Built-in **HIPAA-18** and **Secrets** rule packs, bounded Arrow value profilers (SSN, Luhn card, NPI, US phone/ZIP, DOB, JWT, PEM, Shannon entropy), free-text possible-PHI heuristic, `SampleMasker` steward previews, zero canary leaks verified via `CanaryScanner` (26 tests) |
+| **W1.4** Control plane v1 | `crates/unbak-server`, `crates/unbak-worker`, `crates/unbak-cli`, `migrations/`, `deploy/` | #17 | Axum REST API + OpenAPI 3.1 contract, Argon2id RBAC with four-eyes policy approvals & audited approver-only unmask, hash-chained tamper-evident audit log, partition lease queue with TTL reclaim & idempotent completion, bounded `WorkerRunner` with deterministic `run_coordinated_pool`, CLI `--json` contract, reversible Postgres migrations, Compose stack (18 tests) |
+| **W1.5** ClickHouse sink v1 | `crates/sink-clickhouse` | #11 | RAW & LAKE DDL, pure-Rust `FORMAT Native` binary encoder under `ByteBudget`, least-privilege `insert_credentials` vs `commit_credentials`, deterministic `insert_deduplication_token` idempotency, atomic `EXCHANGE TABLES` stage/swap, multi-worker writes verified offline and against live ClickHouse 24.8 (21 tests + 1 Docker `smoke_*`) |
+| **W1.6** Governance UI v1 | `ui/` | #15 | React + strict TypeScript + Vite + TanStack Query/Table/Virtual + OpenAPI-generated API types; Screens 1–6 (Connections, virtualized Catalog Explorer, Classification Queue, Policy Editor, Four-Eyes Approvals, Pipelines/Runs & Compliance Report); MSW mocks, 13 Vitest tests + Playwright smoke spec |
+| **W1.7 & W1.8** P1 E2E verification & gate sign-off | `crates/unbak-worker/tests/p1_e2e_vertical_slice.rs`, `docs/plan/status.md` | W1.7 (this PR) | Full offline + real-`.bak` + live Docker ClickHouse 24.8 vertical-slice E2E suite proving 0/25 canary leaks, 1-worker vs 4-worker byte-identical Arrow IPC output, FK join preservation, `patient` vs `member` entity domain separation, Selective Mode ≤ 10% chunk reads, and `ByteBudget` clean drain (`in_use == 0`) (2 offline/bak E2E tests + 1 live Docker `smoke_*`) |
+
+### Exit Gate Verification
+
+| Gate Criterion | Result | Evidence |
+|---|---|---|
+| Full P1 vertical slice (`.bak → classify → keys → policy → de-id → ClickHouse`) passes in CI | **PASS** | `p1_vertical_slice_offline_e2e_zero_leaks_and_4_worker_determinism` (offline CI), `p1_real_bak_to_deid_selective_e2e` (real SQL Server 2022 `p0_xpress.bak`), and `smoke_p1_e2e_bak_deid_clickhouse_docker` (live Docker `clickhouse/clickhouse-server:24.8-alpine` landing all 50 de-identified rows via atomic `EXCHANGE TABLES`) |
+| Leak scan finds 0 unapproved PHI in lower-env outputs; FK joins & entity domain separation hold | **PASS** | `CanaryScanner::load_p0()` confirms **0 / 25 planted PHI canaries** survive in classifier `Display`/`Debug`/JSON, `SampleMasker` previews, de-identified Arrow batches, Arrow IPC bytes, ClickHouse HTTP Native wire payloads, or live ClickHouse `JSONEachRow` query results. `PolicyCompiler` rejects `Keep` on `ssn` (`PhiDirect`) in `LowerEnv` and excludes dropped `notes`. All **9 shared `member_id` FK join groups** (41 distinct `member_id`s across 50 patients) are preserved identically; `EntityType::Patient` vs `EntityType::Member` domain separation verified |
+| Bounded memory (`ByteBudget`) and 4-worker determinism | **PASS** | `WorkerRunner::run_coordinated_pool` with **4 concurrent workers** produces **100% byte-identical Arrow IPC output** to **1 worker** (`CompareOrder::Exact`), and `ByteBudget` returns to `in_use == 0` across every test and cancellation path |
+| Selective mode reads ≤ 10% of compressed chunks | **PASS** | On real SQL Server 2022 `p0_xpress.bak`, `MssqlBakSource` selects `ReadMode::Selective` and decompresses **1 / 59 compressed chunks (1.69% ≤ 10%)** for `dbo.p0_synthetic_patients` |
+| Compliance report & governance audit trail generated | **PASS** | `unbak-server` emits hash-chained tamper-evident audit logs, enforces four-eyes policy approvals and RBAC unmasking (`api_rbac`), and `source-mssql-bak` produces `FuzzyBackupReport` page-LSN attribution (`0` dirty pages on quiescent `p0_xpress.bak`) |
+| Workspace verification suite green | **PASS** | **200 Rust tests passed** (195 unit/property/integration/E2E + 5 doc-tests) + **3 Docker `smoke_*` tests passed** (`0 failed`) across all 12 workspace crates (`cargo fmt`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo deny check`, `lychee --offline`, zero internal names) + 13 UI Vitest tests & Playwright smoke spec |
+
+---
+
+## Upcoming Phases
+
+| Phase | Status | Target Scope |
+|---|---|---|
+| **P2 · Scale-out, Lake Sink & Governance Depth** | **NEXT** | Distributed streaming partitions & 1 TB / 10 TB scale runs, Apache Iceberg sink (`iceberg-rust` + Postgres SQL catalog + DuckDB verification), OIDC auth, Helm chart & OpenTelemetry, ZSTD/differential/encrypted `.bak` support, ClickHouse LAKE mode |
+| **P3 · `.bak` Format Depth** | **PLANNED** | `PAGE` compression (column prefix & page dictionary), Columnstore rowgroups, sparse/XML/CLR types, 3DES/AES-128/192 backup encryption, full SQL Server 2017–2025 oracle matrix |
+| **P4 · Additional Sources & CDC** | **PLANNED** | `source-postgres`, `source-mysql`, CDC/Change Tracking / logical replication with `ChangeBatch` merge support, Vault/KMS KEK providers |
+
