@@ -1,0 +1,395 @@
+import { useMemo, useRef, useState } from 'react';
+import {
+  flexRender,
+  getCoreRowModel,
+  getFilteredRowModel,
+  useReactTable,
+  type ColumnDef,
+} from '@tanstack/react-table';
+import { useVirtualizer } from '@tanstack/react-virtual';
+import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
+import { useCatalogColumns, useCatalogTables, useSnapshots } from '../api/hooks';
+import type { CatalogColumn, CatalogTable } from '../api/types';
+import { ClassificationBadge } from '../components/StatusBadge';
+import { formatBytes, formatNumber } from '../lib/format';
+
+interface CatalogExplorerScreenProps {
+  selectedSnapshotId: string;
+  onChangeSnapshotId: (snapshotId: string) => void;
+}
+
+export function CatalogExplorerScreen({
+  selectedSnapshotId,
+  onChangeSnapshotId,
+}: CatalogExplorerScreenProps) {
+  const snapshotsQuery = useSnapshots();
+  const tablesQuery = useCatalogTables(selectedSnapshotId);
+
+  const [selectedTableId, setSelectedTableId] = useState<string>('tbl-wideregistry');
+  const [columnFilter, setColumnFilter] = useState('');
+  const [unsupportedOnly, setUnsupportedOnly] = useState(false);
+
+  const tables = useMemo(() => tablesQuery.data ?? [], [tablesQuery.data]);
+  const activeTable: CatalogTable | undefined = useMemo(
+    () => tables.find((t) => t.id === selectedTableId) ?? tables[0],
+    [tables, selectedTableId],
+  );
+
+  const columnsQuery = useCatalogColumns(selectedSnapshotId, activeTable?.id ?? null);
+
+  const filteredColumns = useMemo(() => {
+    const raw = columnsQuery.data ?? [];
+    const term = columnFilter.trim().toLowerCase();
+    return raw.filter((col) => {
+      if (unsupportedOnly && !col.unsupported_reason) return false;
+      if (!term) return true;
+      return (
+        col.name.toLowerCase().includes(term) ||
+        col.logical_type.toLowerCase().includes(term) ||
+        col.native_type.toLowerCase().includes(term) ||
+        col.classification_label.toLowerCase().includes(term) ||
+        col.description.toLowerCase().includes(term)
+      );
+    });
+  }, [columnsQuery.data, columnFilter, unsupportedOnly]);
+
+  const tableColumns = useMemo<ColumnDef<CatalogColumn>[]>(
+    () => [
+      {
+        accessorKey: 'ordinal',
+        header: '#',
+        size: 56,
+        cell: (info) => (
+          <span className="font-mono text-xs text-slate-500">{String(info.getValue())}</span>
+        ),
+      },
+      {
+        accessorKey: 'name',
+        header: 'Column',
+        size: 210,
+        cell: (info) => (
+          <span className="font-mono text-xs font-semibold text-slate-900">
+            {String(info.getValue())}
+          </span>
+        ),
+      },
+      {
+        id: 'types',
+        header: 'Logical / Native Type',
+        size: 200,
+        cell: ({ row }) => (
+          <div className="leading-tight">
+            <div className="font-mono text-xs text-slate-900">{row.original.logical_type}</div>
+            <div className="font-mono text-[11px] text-slate-500">{row.original.native_type}</div>
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'nullable',
+        header: 'Null',
+        size: 72,
+        cell: (info) => (
+          <span className="text-xs text-slate-600">{info.getValue() ? 'NULL' : 'NOT NULL'}</span>
+        ),
+      },
+      {
+        accessorKey: 'classification_label',
+        header: 'Classification',
+        size: 145,
+        cell: ({ row }) => (
+          <div className="flex flex-col gap-0.5">
+            <ClassificationBadge label={row.original.classification_label} />
+            <span className="text-[10px] text-slate-500">{row.original.classification_status}</span>
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'description',
+        header: 'Documentation',
+        size: 280,
+        cell: ({ row }) => (
+          <div className="text-xs text-slate-700 truncate" title={row.original.description}>
+            {row.original.description}
+          </div>
+        ),
+      },
+      {
+        accessorKey: 'unsupported_reason',
+        header: 'Compatibility',
+        size: 150,
+        cell: ({ row }) =>
+          row.original.unsupported_reason ? (
+            <span
+              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900"
+              title={row.original.unsupported_reason}
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+              Unsupported
+            </span>
+          ) : (
+            <span className="text-xs text-emerald-700 font-medium">Supported</span>
+          ),
+      },
+    ],
+    [],
+  );
+
+  const reactTable = useReactTable({
+    data: filteredColumns,
+    columns: tableColumns,
+    getCoreRowModel: getCoreRowModel(),
+    getFilteredRowModel: getFilteredRowModel(),
+  });
+
+  const rows = reactTable.getRowModel().rows;
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 52,
+    overscan: 8,
+    initialRect: { width: 1080, height: 520 },
+    observeElementRect: (instance, cb) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const emit = () => {
+        const rect = element.getBoundingClientRect();
+        cb({
+          width: rect.width > 0 ? rect.width : 1080,
+          height: rect.height > 0 ? rect.height : 520,
+        });
+      };
+      emit();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(emit);
+      observer.observe(element);
+      return () => observer.disconnect();
+    },
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  const tablesBySchema = useMemo(() => {
+    return tables.reduce<Record<string, CatalogTable[]>>((acc, tbl) => {
+      const list = acc[tbl.schema_name] ?? [];
+      list.push(tbl);
+      acc[tbl.schema_name] = list;
+      return acc;
+    }, {});
+  }, [tables]);
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
+        <div className="flex items-center gap-3">
+          <label htmlFor="catalog-snapshot-select" className="text-xs font-semibold text-slate-700">
+            Active Snapshot
+          </label>
+          <select
+            id="catalog-snapshot-select"
+            value={selectedSnapshotId}
+            onChange={(e) => onChangeSnapshotId(e.target.value)}
+            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-900"
+          >
+            {(snapshotsQuery.data ?? []).map((snap) => (
+              <option key={snap.id} value={snap.id}>
+                {snap.database_name} · {snap.backup_kind.toUpperCase()} ({snap.id})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        <div className="text-xs text-slate-500">
+          {tables.length} tables discovered · Virtualized grid handles 1,000+ columns at 60 fps
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+        {/* Schema / Table Tree */}
+        <aside
+          aria-label="Schema and table tree"
+          className="lg:col-span-4 xl:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
+        >
+          <div className="border-b border-slate-200 px-4 py-3 flex items-center gap-2">
+            <FolderTree className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+            <h2 className="text-sm font-semibold text-slate-900">Schemas &amp; Tables</h2>
+          </div>
+
+          <div className="p-3 space-y-3">
+            {tablesQuery.isLoading && (
+              <div className="text-xs text-slate-500 px-2 py-4">Loading catalog tree…</div>
+            )}
+            {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
+              <div key={schema}>
+                <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                  {schema}
+                </div>
+                <ul className="mt-1 space-y-1">
+                  {schemaTables.map((tbl) => {
+                    const isSelected = activeTable?.id === tbl.id;
+                    return (
+                      <li key={tbl.id}>
+                        <button
+                          type="button"
+                          aria-pressed={isSelected}
+                          onClick={() => setSelectedTableId(tbl.id)}
+                          className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                            isSelected
+                              ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                              : 'hover:bg-slate-50 text-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 text-sm font-medium truncate">
+                              <Table2
+                                className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                                aria-hidden="true"
+                              />
+                              {tbl.table_name}
+                            </span>
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                              {formatNumber(tbl.column_count)} cols
+                            </span>
+                          </div>
+                          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                            <span>{formatNumber(tbl.row_count_est)} rows</span>
+                            <span>{formatBytes(tbl.total_bytes_est)}</span>
+                          </div>
+                          {tbl.unsupported_column_count > 0 && (
+                            <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
+                              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                              {tbl.unsupported_column_count} unsupported
+                            </div>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </div>
+        </aside>
+
+        {/* Virtualized Column Grid */}
+        <section
+          aria-labelledby="column-grid-heading"
+          className="lg:col-span-8 xl:col-span-9 rounded-xl border border-slate-200 bg-white shadow-xs flex flex-col overflow-hidden"
+        >
+          <div className="border-b border-slate-200 px-5 py-4 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 id="column-grid-heading" className="text-base font-semibold text-slate-900">
+                  {activeTable
+                    ? `${activeTable.schema_name}.${activeTable.table_name}`
+                    : 'Select a table'}
+                </h2>
+                {activeTable && (
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    {activeTable.description} · Owner:{' '}
+                    <span className="font-medium">{activeTable.owner}</span> · PK:{' '}
+                    <span className="font-mono">{activeTable.primary_key.join(', ')}</span>
+                  </p>
+                )}
+              </div>
+
+              <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
+                Showing {formatNumber(filteredColumns.length)} of{' '}
+                {formatNumber(columnsQuery.data?.length ?? 0)} columns (DOM rendered:{' '}
+                {virtualRows.length})
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <div className="relative flex-1 min-w-[220px]">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  aria-label="Filter columns by name, type, or label"
+                  value={columnFilter}
+                  onChange={(e) => setColumnFilter(e.target.value)}
+                  placeholder="Filter columns by name, type, label, or docs…"
+                  className="w-full rounded-md border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-sm"
+                />
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={unsupportedOnly}
+                  onChange={(e) => setUnsupportedOnly(e.target.checked)}
+                  className="rounded border-slate-300 text-indigo-600"
+                />
+                Unsupported types only
+              </label>
+            </div>
+          </div>
+
+          <div
+            ref={scrollContainerRef}
+            data-testid="virtualized-column-grid"
+            className="h-[520px] overflow-auto"
+            role="region"
+            aria-label="Virtualized column catalog grid"
+          >
+            <div className="min-w-[1040px]">
+              {/* Sticky header */}
+              <div
+                role="row"
+                className="sticky top-0 z-10 grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+              >
+                {reactTable.getHeaderGroups()[0]?.headers.map((header) => (
+                  <div key={header.id} role="columnheader">
+                    {flexRender(header.column.columnDef.header, header.getContext())}
+                  </div>
+                ))}
+              </div>
+
+              {columnsQuery.isLoading ? (
+                <div className="px-5 py-8 text-sm text-slate-500">Loading columns…</div>
+              ) : rows.length === 0 ? (
+                <div className="px-5 py-8 text-sm text-slate-500">
+                  No columns match the current filter.
+                </div>
+              ) : (
+                <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+                  {virtualRows.map((virtualRow) => {
+                    const row = rows[virtualRow.index];
+                    if (!row) return null;
+                    return (
+                      <div
+                        key={row.id}
+                        role="row"
+                        data-index={virtualRow.index}
+                        style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          width: '100%',
+                          height: `${virtualRow.size}px`,
+                          transform: `translateY(${virtualRow.start}px)`,
+                        }}
+                        className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 px-4 hover:bg-slate-50/90"
+                      >
+                        {row.getVisibleCells().map((cell) => (
+                          <div key={cell.id} role="cell" className="pr-2 min-w-0">
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}

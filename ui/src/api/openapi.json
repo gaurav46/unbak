@@ -1,0 +1,1318 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "unbak Control Plane API",
+    "version": "1.0.0",
+    "description": "Governance, catalog, classification, de-identification policy, four-eyes approval, and pipeline execution API for unbak."
+  },
+  "paths": {
+    "/api/v1/auth/me": {
+      "get": {
+        "operationId": "getCurrentUser",
+        "responses": {
+          "200": {
+            "description": "Current authenticated user session",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/SessionUser" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/connections": {
+      "get": {
+        "operationId": "listConnections",
+        "responses": {
+          "200": {
+            "description": "List of registered backup source connections",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Connection" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createConnection",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateConnectionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created backup source connection",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Connection" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/sinks": {
+      "get": {
+        "operationId": "listSinks",
+        "responses": {
+          "200": {
+            "description": "List of registered target sinks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Sink" }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createSink",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateSinkRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Created target sink",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Sink" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots": {
+      "get": {
+        "operationId": "listSnapshots",
+        "responses": {
+          "200": {
+            "description": "Discovered backup snapshots and full+diff chains",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/BackupSnapshot" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{snapshotId}/catalog/tables": {
+      "get": {
+        "operationId": "listCatalogTables",
+        "parameters": [
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Catalog tables in the snapshot",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/CatalogTable" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/snapshots/{snapshotId}/catalog/tables/{tableId}/columns": {
+      "get": {
+        "operationId": "listCatalogColumns",
+        "parameters": [
+          {
+            "name": "snapshotId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "tableId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Catalog columns for a table",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/CatalogColumn" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/classifications/suggestions": {
+      "get": {
+        "operationId": "listClassificationSuggestions",
+        "responses": {
+          "200": {
+            "description": "Classification review queue with masked sample peeks",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/ClassificationSuggestion" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/classifications/suggestions/bulk-review": {
+      "post": {
+        "operationId": "bulkReviewSuggestions",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/BulkReviewRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated classification suggestions",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/BulkReviewResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/classifications/suggestions/{suggestionId}/unmask": {
+      "post": {
+        "operationId": "unmaskSampleValues",
+        "parameters": [
+          {
+            "name": "suggestionId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UnmaskSampleRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Server-audited unmasked sample values (Approver role only)",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/UnmaskSampleResponse" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — requires Approver role",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies": {
+      "get": {
+        "operationId": "listPolicies",
+        "responses": {
+          "200": {
+            "description": "List of governance policies",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/PolicySummary" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{policyId}/versions/{versionId}": {
+      "get": {
+        "operationId": "getPolicyVersion",
+        "parameters": [
+          {
+            "name": "policyId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "versionId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Policy version detail with server validation results",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PolicyVersion" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "updatePolicyVersion",
+        "parameters": [
+          {
+            "name": "policyId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "versionId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/UpdatePolicyVersionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated and server-validated policy version",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PolicyVersion" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{policyId}/versions/{versionId}/submit": {
+      "post": {
+        "operationId": "submitPolicyForApproval",
+        "parameters": [
+          {
+            "name": "policyId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "versionId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Policy version moved to in_review",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PolicyVersion" }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed on server",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{policyId}/versions/{versionId}/preview": {
+      "post": {
+        "operationId": "previewPolicyMasked",
+        "parameters": [
+          {
+            "name": "policyId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "versionId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/MaskedPreviewRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Masked preview rows generated by a worker",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/MaskedPreviewResponse" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/approvals": {
+      "get": {
+        "operationId": "listApprovals",
+        "responses": {
+          "200": {
+            "description": "Pending and completed policy approvals with version diffs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/ApprovalItem" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/policies/{policyId}/versions/{versionId}/decisions": {
+      "post": {
+        "operationId": "submitApprovalDecision",
+        "parameters": [
+          {
+            "name": "policyId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          },
+          {
+            "name": "versionId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ApprovalDecisionRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Recorded approval decision",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApprovalItem" }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden — four-eyes violation or insufficient role",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ApiError" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines": {
+      "get": {
+        "operationId": "listPipelines",
+        "responses": {
+          "200": {
+            "description": "Configured pipelines",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/Pipeline" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipelineId}/dry-run": {
+      "post": {
+        "operationId": "dryRunPipeline",
+        "parameters": [
+          {
+            "name": "pipelineId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Read plan and cost estimate for dry run",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/DryRunPlan" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/pipelines/{pipelineId}/runs": {
+      "post": {
+        "operationId": "triggerPipelineRun",
+        "parameters": [
+          {
+            "name": "pipelineId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Started pipeline run",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PipelineRun" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runs": {
+      "get": {
+        "operationId": "listRuns",
+        "responses": {
+          "200": {
+            "description": "Active and historical pipeline runs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": { "$ref": "#/components/schemas/PipelineRun" }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/runs/{runId}/compliance-report": {
+      "get": {
+        "operationId": "getComplianceReport",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Immutable per-run compliance report",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ComplianceReport" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Role": {
+        "type": "string",
+        "enum": ["Viewer", "DataSteward", "Approver", "Operator", "Admin"]
+      },
+      "SessionUser": {
+        "type": "object",
+        "required": ["id", "username", "display_name", "role"],
+        "properties": {
+          "id": { "type": "string" },
+          "username": { "type": "string" },
+          "display_name": { "type": "string" },
+          "role": { "$ref": "#/components/schemas/Role" }
+        }
+      },
+      "ApiError": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "message": { "type": "string" }
+        }
+      },
+      "StorageKind": {
+        "type": "string",
+        "enum": ["s3", "azure_blob", "gcs", "local_fs"]
+      },
+      "Connection": {
+        "type": "object",
+        "required": ["id", "name", "kind", "uri", "status", "secret_ref", "created_at", "snapshot_count"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "kind": { "$ref": "#/components/schemas/StorageKind" },
+          "uri": { "type": "string" },
+          "region": { "type": "string" },
+          "status": { "type": "string", "enum": ["healthy", "degraded", "unreachable"] },
+          "secret_ref": { "type": "string" },
+          "created_at": { "type": "string" },
+          "snapshot_count": { "type": "integer" }
+        }
+      },
+      "CreateConnectionRequest": {
+        "type": "object",
+        "required": ["name", "kind", "uri"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "$ref": "#/components/schemas/StorageKind" },
+          "uri": { "type": "string" },
+          "region": { "type": "string" },
+          "secret_ref": { "type": "string" }
+        }
+      },
+      "SinkKind": {
+        "type": "string",
+        "enum": ["clickhouse", "iceberg"]
+      },
+      "Sink": {
+        "type": "object",
+        "required": ["id", "name", "kind", "endpoint", "default_namespace", "status", "created_at"],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "kind": { "$ref": "#/components/schemas/SinkKind" },
+          "endpoint": { "type": "string" },
+          "default_namespace": { "type": "string" },
+          "status": { "type": "string", "enum": ["healthy", "degraded", "unreachable"] },
+          "created_at": { "type": "string" }
+        }
+      },
+      "CreateSinkRequest": {
+        "type": "object",
+        "required": ["name", "kind", "endpoint", "default_namespace"],
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "$ref": "#/components/schemas/SinkKind" },
+          "endpoint": { "type": "string" },
+          "default_namespace": { "type": "string" }
+        }
+      },
+      "BackupSnapshot": {
+        "type": "object",
+        "required": [
+          "id",
+          "connection_id",
+          "connection_name",
+          "database_name",
+          "backup_kind",
+          "lsn_first",
+          "lsn_last",
+          "captured_at",
+          "size_bytes",
+          "sha256",
+          "stripe_count",
+          "table_count",
+          "column_count",
+          "status"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "connection_id": { "type": "string" },
+          "connection_name": { "type": "string" },
+          "database_name": { "type": "string" },
+          "backup_kind": { "type": "string", "enum": ["full", "diff"] },
+          "base_snapshot_id": { "type": ["string", "null"] },
+          "lsn_first": { "type": "string" },
+          "lsn_last": { "type": "string" },
+          "captured_at": { "type": "string" },
+          "size_bytes": { "type": "integer" },
+          "sha256": { "type": "string" },
+          "stripe_count": { "type": "integer" },
+          "table_count": { "type": "integer" },
+          "column_count": { "type": "integer" },
+          "status": { "type": "string", "enum": ["discovered", "scanning", "ready", "error"] }
+        }
+      },
+      "ClassificationLabel": {
+        "type": "string",
+        "enum": ["phi.direct", "phi.quasi", "pii", "secret", "confidential", "public", "unclassified"]
+      },
+      "CatalogTable": {
+        "type": "object",
+        "required": [
+          "id",
+          "schema_name",
+          "table_name",
+          "row_count_est",
+          "total_bytes_est",
+          "column_count",
+          "classified_count",
+          "unsupported_column_count",
+          "primary_key",
+          "description",
+          "owner"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "schema_name": { "type": "string" },
+          "table_name": { "type": "string" },
+          "row_count_est": { "type": "integer" },
+          "total_bytes_est": { "type": "integer" },
+          "column_count": { "type": "integer" },
+          "classified_count": { "type": "integer" },
+          "unsupported_column_count": { "type": "integer" },
+          "primary_key": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "description": { "type": "string" },
+          "owner": { "type": "string" }
+        }
+      },
+      "CatalogColumn": {
+        "type": "object",
+        "required": [
+          "id",
+          "ordinal",
+          "name",
+          "native_type",
+          "logical_type",
+          "nullable",
+          "max_length_bytes",
+          "classification_label",
+          "classification_status",
+          "description",
+          "unsupported_reason"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "ordinal": { "type": "integer" },
+          "name": { "type": "string" },
+          "native_type": { "type": "string" },
+          "logical_type": { "type": "string" },
+          "nullable": { "type": "boolean" },
+          "max_length_bytes": { "type": ["integer", "null"] },
+          "classification_label": { "$ref": "#/components/schemas/ClassificationLabel" },
+          "classification_status": { "type": "string", "enum": ["approved", "suggested", "unreviewed"] },
+          "description": { "type": "string" },
+          "unsupported_reason": { "type": ["string", "null"] }
+        }
+      },
+      "ClassificationSuggestion": {
+        "type": "object",
+        "required": [
+          "id",
+          "snapshot_id",
+          "schema_name",
+          "table_name",
+          "column_name",
+          "logical_type",
+          "suggested_label",
+          "detector_name",
+          "confidence",
+          "match_rate",
+          "sample_row_count",
+          "status",
+          "masked_samples"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "schema_name": { "type": "string" },
+          "table_name": { "type": "string" },
+          "column_name": { "type": "string" },
+          "logical_type": { "type": "string" },
+          "suggested_label": { "$ref": "#/components/schemas/ClassificationLabel" },
+          "detector_name": { "type": "string" },
+          "confidence": { "type": "number" },
+          "match_rate": { "type": "number" },
+          "sample_row_count": { "type": "integer" },
+          "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+          "masked_samples": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "reviewed_by": { "type": ["string", "null"] },
+          "reviewed_at": { "type": ["string", "null"] }
+        }
+      },
+      "BulkReviewRequest": {
+        "type": "object",
+        "required": ["suggestion_ids", "decision"],
+        "properties": {
+          "suggestion_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "decision": { "type": "string", "enum": ["accept", "reject"] },
+          "override_label": { "$ref": "#/components/schemas/ClassificationLabel" },
+          "comment": { "type": "string" }
+        }
+      },
+      "BulkReviewResponse": {
+        "type": "object",
+        "required": ["updated_count", "suggestions"],
+        "properties": {
+          "updated_count": { "type": "integer" },
+          "suggestions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ClassificationSuggestion" }
+          }
+        }
+      },
+      "UnmaskSampleRequest": {
+        "type": "object",
+        "required": ["reason"],
+        "properties": {
+          "reason": { "type": "string" }
+        }
+      },
+      "UnmaskSampleResponse": {
+        "type": "object",
+        "required": ["suggestion_id", "audit_event_id", "unmasked_samples", "expires_at", "audited_by"],
+        "properties": {
+          "suggestion_id": { "type": "string" },
+          "audit_event_id": { "type": "string" },
+          "unmasked_samples": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "expires_at": { "type": "string" },
+          "audited_by": { "type": "string" }
+        }
+      },
+      "EnvironmentTag": {
+        "type": "string",
+        "enum": ["prod-analytics", "lower-env"]
+      },
+      "PolicyState": {
+        "type": "string",
+        "enum": ["draft", "in_review", "approved", "retired"]
+      },
+      "ColumnRuleKind": {
+        "type": "string",
+        "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"]
+      },
+      "EntityType": {
+        "type": "string",
+        "enum": ["patient", "member"]
+      },
+      "PolicySummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "latest_version_id",
+          "latest_version_number",
+          "state",
+          "environment_tag",
+          "author",
+          "updated_at"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "latest_version_id": { "type": "string" },
+          "latest_version_number": { "type": "integer" },
+          "state": { "$ref": "#/components/schemas/PolicyState" },
+          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
+          "author": { "type": "string" },
+          "updated_at": { "type": "string" }
+        }
+      },
+      "EntityBinding": {
+        "type": "object",
+        "required": ["entity_type", "key_column", "is_primary"],
+        "properties": {
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "key_column": { "type": "string" },
+          "is_primary": { "type": "boolean" }
+        }
+      },
+      "PolicyColumnRule": {
+        "type": "object",
+        "required": ["column_name", "logical_type", "classification_label", "included", "rule"],
+        "properties": {
+          "column_name": { "type": "string" },
+          "logical_type": { "type": "string" },
+          "classification_label": { "$ref": "#/components/schemas/ClassificationLabel" },
+          "included": { "type": "boolean" },
+          "rule": { "$ref": "#/components/schemas/ColumnRuleKind" },
+          "entity_type": { "$ref": "#/components/schemas/EntityType" },
+          "key_ref": { "type": "string" }
+        }
+      },
+      "PolicyRowRule": {
+        "type": "object",
+        "required": ["id", "kind", "expression"],
+        "properties": {
+          "id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["exclude_when", "conditional_column"] },
+          "expression": { "type": "string" },
+          "target_column": { "type": "string" },
+          "column_rule": { "$ref": "#/components/schemas/ColumnRuleKind" }
+        }
+      },
+      "PolicyTableConfig": {
+        "type": "object",
+        "required": ["schema_name", "table_name", "included", "entity_bindings", "columns", "row_rules"],
+        "properties": {
+          "schema_name": { "type": "string" },
+          "table_name": { "type": "string" },
+          "included": { "type": "boolean" },
+          "entity_bindings": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/EntityBinding" }
+          },
+          "columns": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyColumnRule" }
+          },
+          "row_rules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyRowRule" }
+          }
+        }
+      },
+      "PolicyValidationError": {
+        "type": "object",
+        "required": ["code", "table", "column", "message"],
+        "properties": {
+          "code": { "type": "string" },
+          "table": { "type": "string" },
+          "column": { "type": ["string", "null"] },
+          "message": { "type": "string" }
+        }
+      },
+      "PolicyVersion": {
+        "type": "object",
+        "required": [
+          "id",
+          "policy_id",
+          "policy_name",
+          "version_number",
+          "state",
+          "environment_tag",
+          "target_sink_id",
+          "target_namespace",
+          "target_type_mode",
+          "author",
+          "created_at",
+          "tables",
+          "validation_errors"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "policy_id": { "type": "string" },
+          "policy_name": { "type": "string" },
+          "version_number": { "type": "integer" },
+          "state": { "$ref": "#/components/schemas/PolicyState" },
+          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
+          "target_sink_id": { "type": "string" },
+          "target_namespace": { "type": "string" },
+          "target_type_mode": { "type": "string", "enum": ["RAW", "LAKE"] },
+          "author": { "type": "string" },
+          "created_at": { "type": "string" },
+          "tables": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyTableConfig" }
+          },
+          "validation_errors": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyValidationError" }
+          }
+        }
+      },
+      "UpdatePolicyVersionRequest": {
+        "type": "object",
+        "required": ["environment_tag", "target_type_mode", "tables"],
+        "properties": {
+          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
+          "target_type_mode": { "type": "string", "enum": ["RAW", "LAKE"] },
+          "tables": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyTableConfig" }
+          }
+        }
+      },
+      "MaskedPreviewRequest": {
+        "type": "object",
+        "required": ["table_name", "limit"],
+        "properties": {
+          "table_name": { "type": "string" },
+          "limit": { "type": "integer" }
+        }
+      },
+      "MaskedPreviewResponse": {
+        "type": "object",
+        "required": ["table_name", "columns", "rows", "row_rules_excluded_count", "masked", "worker_id"],
+        "properties": {
+          "table_name": { "type": "string" },
+          "columns": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": { "type": "string" }
+            }
+          },
+          "row_rules_excluded_count": { "type": "integer" },
+          "masked": { "type": "boolean" },
+          "worker_id": { "type": "string" }
+        }
+      },
+      "PolicyDiffEntry": {
+        "type": "object",
+        "required": ["change_type", "table", "target", "before", "after"],
+        "properties": {
+          "change_type": { "type": "string", "enum": ["added", "removed", "changed"] },
+          "table": { "type": "string" },
+          "target": { "type": "string" },
+          "before": { "type": ["string", "null"] },
+          "after": { "type": ["string", "null"] }
+        }
+      },
+      "ApprovalDecision": {
+        "type": "object",
+        "required": ["id", "reviewer", "decision", "comment", "decided_at"],
+        "properties": {
+          "id": { "type": "string" },
+          "reviewer": { "type": "string" },
+          "decision": { "type": "string", "enum": ["approve", "reject"] },
+          "comment": { "type": "string" },
+          "decided_at": { "type": "string" }
+        }
+      },
+      "ApprovalItem": {
+        "type": "object",
+        "required": [
+          "policy_id",
+          "policy_name",
+          "version_id",
+          "version_number",
+          "previous_version_number",
+          "state",
+          "environment_tag",
+          "author",
+          "submitted_at",
+          "can_approve",
+          "four_eyes_block_reason",
+          "decisions",
+          "diff"
+        ],
+        "properties": {
+          "policy_id": { "type": "string" },
+          "policy_name": { "type": "string" },
+          "version_id": { "type": "string" },
+          "version_number": { "type": "integer" },
+          "previous_version_number": { "type": ["integer", "null"] },
+          "state": { "$ref": "#/components/schemas/PolicyState" },
+          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
+          "author": { "type": "string" },
+          "submitted_at": { "type": "string" },
+          "can_approve": { "type": "boolean" },
+          "four_eyes_block_reason": { "type": ["string", "null"] },
+          "decisions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ApprovalDecision" }
+          },
+          "diff": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/PolicyDiffEntry" }
+          }
+        }
+      },
+      "ApprovalDecisionRequest": {
+        "type": "object",
+        "required": ["decision", "comment"],
+        "properties": {
+          "decision": { "type": "string", "enum": ["approve", "reject"] },
+          "comment": { "type": "string" }
+        }
+      },
+      "ReadMode": {
+        "type": "string",
+        "enum": ["Selective", "Streaming"]
+      },
+      "Pipeline": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "snapshot_id",
+          "policy_id",
+          "policy_version_label",
+          "sink_name",
+          "target_mode",
+          "environment_tag",
+          "schedule"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "name": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "policy_id": { "type": "string" },
+          "policy_version_label": { "type": "string" },
+          "sink_name": { "type": "string" },
+          "target_mode": { "type": "string", "enum": ["RAW", "LAKE"] },
+          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
+          "schedule": { "type": "string" }
+        }
+      },
+      "DryRunPlan": {
+        "type": "object",
+        "required": [
+          "pipeline_id",
+          "read_mode",
+          "estimated_bytes_to_read",
+          "total_backup_bytes",
+          "partition_count",
+          "estimated_duration_secs",
+          "tables_planned",
+          "columns_projected",
+          "warnings"
+        ],
+        "properties": {
+          "pipeline_id": { "type": "string" },
+          "read_mode": { "$ref": "#/components/schemas/ReadMode" },
+          "estimated_bytes_to_read": { "type": "integer" },
+          "total_backup_bytes": { "type": "integer" },
+          "partition_count": { "type": "integer" },
+          "estimated_duration_secs": { "type": "integer" },
+          "tables_planned": { "type": "integer" },
+          "columns_projected": { "type": "integer" },
+          "warnings": {
+            "type": "array",
+            "items": { "type": "string" }
+          }
+        }
+      },
+      "RunProgress": {
+        "type": "object",
+        "required": [
+          "byte_budget_used_bytes",
+          "byte_budget_limit_bytes",
+          "leased_partitions",
+          "completed_partitions",
+          "total_partitions",
+          "rows_per_sec",
+          "rows_read",
+          "rows_emitted",
+          "active_workers"
+        ],
+        "properties": {
+          "byte_budget_used_bytes": { "type": "integer" },
+          "byte_budget_limit_bytes": { "type": "integer" },
+          "leased_partitions": { "type": "integer" },
+          "completed_partitions": { "type": "integer" },
+          "total_partitions": { "type": "integer" },
+          "rows_per_sec": { "type": "integer" },
+          "rows_read": { "type": "integer" },
+          "rows_emitted": { "type": "integer" },
+          "active_workers": { "type": "integer" }
+        }
+      },
+      "PipelineRun": {
+        "type": "object",
+        "required": [
+          "id",
+          "pipeline_id",
+          "pipeline_name",
+          "policy_version_label",
+          "status",
+          "started_at",
+          "completed_at",
+          "read_mode",
+          "progress",
+          "compliance_report_id"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "pipeline_id": { "type": "string" },
+          "pipeline_name": { "type": "string" },
+          "policy_version_label": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["queued", "planning", "running", "committing", "succeeded", "failed"]
+          },
+          "started_at": { "type": "string" },
+          "completed_at": { "type": ["string", "null"] },
+          "read_mode": { "$ref": "#/components/schemas/ReadMode" },
+          "progress": { "$ref": "#/components/schemas/RunProgress" },
+          "compliance_report_id": { "type": ["string", "null"] }
+        }
+      },
+      "KeyVersionRef": {
+        "type": "object",
+        "required": ["key_id", "purpose", "version"],
+        "properties": {
+          "key_id": { "type": "string" },
+          "purpose": { "type": "string", "enum": ["tokenize", "date_shift", "fake_seed"] },
+          "version": { "type": "integer" }
+        }
+      },
+      "ComplianceColumnRule": {
+        "type": "object",
+        "required": ["table", "column", "classification_label", "applied_rule"],
+        "properties": {
+          "table": { "type": "string" },
+          "column": { "type": "string" },
+          "classification_label": { "$ref": "#/components/schemas/ClassificationLabel" },
+          "applied_rule": { "$ref": "#/components/schemas/ColumnRuleKind" }
+        }
+      },
+      "RowRuleHit": {
+        "type": "object",
+        "required": ["table", "expression", "action", "rows_matched"],
+        "properties": {
+          "table": { "type": "string" },
+          "expression": { "type": "string" },
+          "action": { "type": "string" },
+          "rows_matched": { "type": "integer" }
+        }
+      },
+      "CanaryLeakScan": {
+        "type": "object",
+        "required": ["canaries_planted", "hits_found", "passed"],
+        "properties": {
+          "canaries_planted": { "type": "integer" },
+          "hits_found": { "type": "integer" },
+          "passed": { "type": "boolean" }
+        }
+      },
+      "FuzzyPageReport": {
+        "type": "object",
+        "required": ["pages_scanned", "fuzzy_pages_detected", "resolution"],
+        "properties": {
+          "pages_scanned": { "type": "integer" },
+          "fuzzy_pages_detected": { "type": "integer" },
+          "resolution": { "type": "string" }
+        }
+      },
+      "ComplianceReport": {
+        "type": "object",
+        "required": [
+          "id",
+          "run_id",
+          "generated_at",
+          "immutable_sha256",
+          "snapshot_id",
+          "snapshot_sha256",
+          "policy_id",
+          "policy_name",
+          "policy_version_number",
+          "environment_tag",
+          "author",
+          "approvers",
+          "key_versions",
+          "column_rules",
+          "row_rule_hits",
+          "canary_leak_scan",
+          "fuzzy_page_report",
+          "rows_in",
+          "rows_out"
+        ],
+        "properties": {
+          "id": { "type": "string" },
+          "run_id": { "type": "string" },
+          "generated_at": { "type": "string" },
+          "immutable_sha256": { "type": "string" },
+          "snapshot_id": { "type": "string" },
+          "snapshot_sha256": { "type": "string" },
+          "policy_id": { "type": "string" },
+          "policy_name": { "type": "string" },
+          "policy_version_number": { "type": "integer" },
+          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
+          "author": { "type": "string" },
+          "approvers": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "key_versions": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/KeyVersionRef" }
+          },
+          "column_rules": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ComplianceColumnRule" }
+          },
+          "row_rule_hits": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/RowRuleHit" }
+          },
+          "canary_leak_scan": { "$ref": "#/components/schemas/CanaryLeakScan" },
+          "fuzzy_page_report": { "$ref": "#/components/schemas/FuzzyPageReport" },
+          "rows_in": { "type": "integer" },
+          "rows_out": { "type": "integer" }
+        }
+      }
+    }
+  }
+}
