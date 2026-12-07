@@ -5,6 +5,7 @@
  */
 import type {
   ApprovalRecord,
+  AuditEntry,
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
@@ -12,17 +13,30 @@ import type {
   ComplianceReport,
   Connection,
   LineageEdge,
+  Permission,
+  PermissionInfo,
+  PermissionOverride,
   Pipeline,
   Policy,
   PolicyDefinition,
   PolicyEnvironment,
   PolicyVersion,
-  Role,
+  PqcKeySummary,
+  PqcPublicKeysResponse,
+  RoleRecord,
   Run,
   SinkRecord,
   SourceSnapshot,
   UserProfile,
 } from '../api/types';
+import {
+  generateMlDsa65Keypair,
+  generateMlKem768Keypair,
+  PQC_KEM_ALGORITHM,
+  PQC_SIG_ALGORITHM,
+  sha256Hex,
+  signAuditEntryHash,
+} from '../lib/pqc';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
 export function mockId(kind: number, n: number): string {
@@ -53,22 +67,288 @@ const ID = {
   lineage: 15,
   audit: 16,
   classification: 17,
+  role: 18,
 } as const;
 export { ID as MOCK_ID_KIND };
 
 /** Synthetic mock-only password shared by every demo account. Never used by the real server. */
 export const MOCK_PASSWORD = 'demo-password';
 
-interface MockUser extends UserProfile {
+export const GENESIS_AUDIT_HASH = '0'.repeat(64);
+
+export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
+  {
+    permission: 'catalog:read',
+    category: 'Catalog & Sources',
+    label: 'Read Catalog',
+    description:
+      'Browse connections, sinks, snapshots, catalog tables/columns, policies, pipelines, runs, and lineage.',
+    high_risk: false,
+  },
+  {
+    permission: 'connections:manage',
+    category: 'Catalog & Sources',
+    label: 'Manage Connections & Sinks',
+    description: 'Register and configure source connections and target sinks.',
+    high_risk: false,
+  },
+  {
+    permission: 'docs:write',
+    category: 'Catalog & Sources',
+    label: 'Edit Documentation',
+    description: 'Create and edit table, column, and glossary documentation.',
+    high_risk: false,
+  },
+  {
+    permission: 'classifications:review',
+    category: 'Classification & Samples',
+    label: 'Review Classifications',
+    description: 'Accept, reject, or override automated PHI/PII classification suggestions.',
+    high_risk: false,
+  },
+  {
+    permission: 'samples:view_masked',
+    category: 'Classification & Samples',
+    label: 'View Masked Samples',
+    description: 'Inspect masked value previews while reviewing column classifications.',
+    high_risk: false,
+  },
+  {
+    permission: 'samples:unmask',
+    category: 'Classification & Samples',
+    label: 'Unmask Sensitive Samples',
+    description:
+      'Unmask sensitive sample values with mandatory business justification and PQC-signed audit trail.',
+    high_risk: true,
+  },
+  {
+    permission: 'policies:author',
+    category: 'Governance & Policies',
+    label: 'Author Policies',
+    description:
+      'Create governance policies, author draft versions, and submit for four-eyes review.',
+    high_risk: false,
+  },
+  {
+    permission: 'policies:approve',
+    category: 'Governance & Policies',
+    label: 'Approve Policies',
+    description:
+      'Approve or reject policy versions (four-eyes separation unconditionally enforced).',
+    high_risk: true,
+  },
+  {
+    permission: 'pipelines:manage',
+    category: 'Pipelines & Execution',
+    label: 'Manage Pipelines',
+    description: 'Create and configure pipelines linked to approved policy versions.',
+    high_risk: false,
+  },
+  {
+    permission: 'pipelines:dry_run',
+    category: 'Pipelines & Execution',
+    label: 'Dry-Run Pipelines',
+    description: 'Compute deterministic read plans, partition counts, and cost estimates.',
+    high_risk: false,
+  },
+  {
+    permission: 'runs:execute',
+    category: 'Pipelines & Execution',
+    label: 'Execute Runs & Workers',
+    description: 'Start, commit, and abort runs and lease/heartbeat/complete worker partitions.',
+    high_risk: false,
+  },
+  {
+    permission: 'keys:read',
+    category: 'Keys & Audit',
+    label: 'Inspect Key Metadata',
+    description: 'Inspect envelope-encrypted secret references (never plaintext).',
+    high_risk: false,
+  },
+  {
+    permission: 'keys:manage',
+    category: 'Keys & Audit',
+    label: 'Manage & Rotate Keys',
+    description:
+      'Create or rotate envelope-encrypted secrets and NIST ML-KEM-768 / ML-DSA-65 keys.',
+    high_risk: true,
+  },
+  {
+    permission: 'audit:read',
+    category: 'Keys & Audit',
+    label: 'Read & Verify Audit Log',
+    description:
+      'Read the append-only audit log and verify SHA-256 hash chain + ML-DSA-65 signatures.',
+    high_risk: false,
+  },
+  {
+    permission: 'users:manage',
+    category: 'Administration',
+    label: 'Manage Users & Sessions',
+    description:
+      'Create, edit, activate/deactivate, and delete users, reset passwords, and revoke active sessions.',
+    high_risk: true,
+  },
+  {
+    permission: 'roles:manage',
+    category: 'Administration',
+    label: 'Manage Roles & Permissions',
+    description:
+      'Create, edit, and delete custom roles and customize granular permission matrices.',
+    high_risk: true,
+  },
+];
+
+const PERMISSION_ORDER = new Map<Permission, number>(
+  PERMISSION_CATALOG.map((info, idx) => [info.permission, idx]),
+);
+
+export function createInitialRoles(): RoleRecord[] {
+  const created = '2026-11-01T09:00:00Z';
+  return [
+    {
+      id: '00000000-0000-0000-0000-000000000105',
+      name: 'admin',
+      display_name: 'Administrator',
+      description:
+        'Manage users, custom roles, granular permissions, encryption and PQC keys, and governance operations.',
+      built_in: true,
+      permissions: [
+        'catalog:read',
+        'connections:manage',
+        'docs:write',
+        'classifications:review',
+        'samples:view_masked',
+        'policies:author',
+        'pipelines:manage',
+        'pipelines:dry_run',
+        'runs:execute',
+        'keys:read',
+        'keys:manage',
+        'audit:read',
+        'users:manage',
+        'roles:manage',
+      ],
+      user_count: 1,
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000103',
+      name: 'approver',
+      display_name: 'Approver',
+      description:
+        'Approve or reject policy versions (four-eyes), review classifications, view unmasked samples (audited), and inspect keys and audit logs.',
+      built_in: true,
+      permissions: [
+        'catalog:read',
+        'classifications:review',
+        'samples:view_masked',
+        'samples:unmask',
+        'policies:approve',
+        'keys:read',
+        'audit:read',
+      ],
+      user_count: 2,
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000102',
+      name: 'data_steward',
+      display_name: 'Data Steward',
+      description:
+        'Classify columns, author docs, draft policies, inspect masked samples, and run dry-runs.',
+      built_in: true,
+      permissions: [
+        'catalog:read',
+        'docs:write',
+        'classifications:review',
+        'samples:view_masked',
+        'policies:author',
+        'pipelines:dry_run',
+      ],
+      user_count: 1,
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000104',
+      name: 'operator',
+      display_name: 'Operator',
+      description:
+        'Configure connections and sinks, manage and dry-run pipelines, and execute runs and workers.',
+      built_in: true,
+      permissions: [
+        'catalog:read',
+        'connections:manage',
+        'pipelines:manage',
+        'pipelines:dry_run',
+        'runs:execute',
+      ],
+      user_count: 1,
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000101',
+      name: 'viewer',
+      display_name: 'Viewer',
+      description: 'Browse catalog, docs, policies, runs, and lineage. Cannot view sample values.',
+      built_in: true,
+      permissions: ['catalog:read'],
+      user_count: 1,
+      created_at: created,
+      updated_at: created,
+    },
+  ];
+}
+
+export function resolveEffectivePermissions(
+  roleNames: readonly string[],
+  overrides: readonly PermissionOverride[],
+  roles: readonly RoleRecord[],
+): Permission[] {
+  const allowed = new Set<Permission>();
+  for (const name of roleNames) {
+    const found = roles.find((r) => r.name === name);
+    if (found) {
+      for (const perm of found.permissions) allowed.add(perm);
+    }
+  }
+  for (const ov of overrides) {
+    if (ov.effect === 'grant') allowed.add(ov.permission);
+  }
+  for (const ov of overrides) {
+    if (ov.effect === 'deny') allowed.delete(ov.permission);
+  }
+  return [...allowed].sort(
+    (a, b) => (PERMISSION_ORDER.get(a) ?? 99) - (PERMISSION_ORDER.get(b) ?? 99),
+  );
+}
+
+export function hasFullAdminPermissions(permissions: readonly Permission[]): boolean {
+  return permissions.includes('users:manage') && permissions.includes('roles:manage');
+}
+
+export interface MockUser {
+  id: string;
+  username: string;
+  display_name: string;
+  roles: string[];
+  permission_overrides: PermissionOverride[];
+  active: boolean;
+  created_at: string;
   password: string;
 }
 
-function user(n: number, username: string, displayName: string, roles: Role[]): MockUser {
+function seedUser(n: number, username: string, displayName: string, roles: string[]): MockUser {
   return {
     id: mockId(ID.user, n),
     username,
     display_name: displayName,
     roles,
+    permission_overrides: [],
     active: true,
     created_at: '2026-11-01T09:00:00Z',
     password: MOCK_PASSWORD,
@@ -76,12 +356,12 @@ function user(n: number, username: string, displayName: string, roles: Role[]): 
 }
 
 export const MOCK_USERS: readonly MockUser[] = [
-  user(1, 'pat.viewer', 'Pat Rivera', ['viewer']),
-  user(2, 'alex.steward', 'Alex Chen', ['data_steward']),
-  user(3, 'morgan.approver', 'Morgan Patel', ['approver']),
-  user(4, 'jordan.approver', 'Jordan Ellis', ['approver']),
-  user(5, 'riley.operator', 'Riley Brooks', ['operator']),
-  user(6, 'casey.admin', 'Casey Morales', ['admin']),
+  seedUser(1, 'pat.viewer', 'Pat Rivera', ['viewer']),
+  seedUser(2, 'alex.steward', 'Alex Chen', ['data_steward']),
+  seedUser(3, 'morgan.approver', 'Morgan Patel', ['approver']),
+  seedUser(4, 'jordan.approver', 'Jordan Ellis', ['approver']),
+  seedUser(5, 'riley.operator', 'Riley Brooks', ['operator']),
+  seedUser(6, 'casey.admin', 'Casey Morales', ['admin']),
 ];
 
 export function mockUserByUsername(username: string): MockUser {
@@ -90,15 +370,223 @@ export function mockUserByUsername(username: string): MockUser {
   return found;
 }
 
-export function toProfile(u: MockUser): UserProfile {
+const DEFAULT_ROLES = createInitialRoles();
+
+export function toProfile(u: MockUser, state?: MockState): UserProfile {
+  const roles = state ? state.roles : DEFAULT_ROLES;
+  let activeSessions = 0;
+  if (state) {
+    for (const ownerId of state.tokens.values()) {
+      if (ownerId === u.id) activeSessions += 1;
+    }
+  }
   return {
     id: u.id,
     username: u.username,
     display_name: u.display_name,
     roles: [...u.roles],
+    permissions: resolveEffectivePermissions(u.roles, u.permission_overrides, roles),
+    permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
+    active_sessions: activeSessions,
     created_at: u.created_at,
   };
+}
+
+export interface MockPqcKeyRuntime {
+  kemVersion: number;
+  sigVersion: number;
+  kemKeyId: string;
+  kemSecretKey: Uint8Array;
+  kemSummary: PqcKeySummary;
+  auditKeyId: string;
+  auditSecretKey: Uint8Array;
+  auditSummary: PqcKeySummary;
+  tokenKeyId: string;
+  tokenSecretKey: Uint8Array;
+  tokenSummary: PqcKeySummary;
+  retiredSigningKeys: PqcKeySummary[];
+}
+
+interface InitialPqcKeysCache {
+  kem: Awaited<ReturnType<typeof generateMlKem768Keypair>>;
+  audit: Awaited<ReturnType<typeof generateMlDsa65Keypair>>;
+  token: Awaited<ReturnType<typeof generateMlDsa65Keypair>>;
+}
+
+let cachedInitialPqcPromise: Promise<InitialPqcKeysCache> | null = null;
+
+function getInitialPqcKeys(): Promise<InitialPqcKeysCache> {
+  if (!cachedInitialPqcPromise) {
+    const kemSeed = new Uint8Array(64).fill(0x51);
+    const auditSeed = new Uint8Array(32).fill(0x62);
+    const tokenSeed = new Uint8Array(32).fill(0x73);
+    cachedInitialPqcPromise = Promise.all([
+      generateMlKem768Keypair(kemSeed),
+      generateMlDsa65Keypair(auditSeed),
+      generateMlDsa65Keypair(tokenSeed),
+    ]).then(([kem, audit, token]) => ({ kem, audit, token }));
+  }
+  return cachedInitialPqcPromise;
+}
+
+export function ensureMockPqc(state: MockState): Promise<MockPqcKeyRuntime> {
+  if (state.pqc) return Promise.resolve(state.pqc);
+  if (state.pqcInit) return state.pqcInit;
+
+  state.pqcInit = (async () => {
+    const { kem, audit, token } = await getInitialPqcKeys();
+    const created = '2026-11-01T09:00:00Z';
+    const runtime: MockPqcKeyRuntime = {
+      kemVersion: 1,
+      sigVersion: 1,
+      kemKeyId: 'pqc-kem-v1',
+      kemSecretKey: kem.secretKey,
+      kemSummary: {
+        key_id: 'pqc-kem-v1',
+        purpose: 'credential_kem',
+        algorithm: PQC_KEM_ALGORITHM,
+        standard: 'NIST FIPS 203',
+        public_key_b64: kem.publicKeyB64,
+        fingerprint_sha256: kem.fingerprintSha256,
+        active: true,
+        created_at: created,
+        rotated_at: null,
+      },
+      auditKeyId: 'pqc-audit-v1',
+      auditSecretKey: audit.secretKey,
+      auditSummary: {
+        key_id: 'pqc-audit-v1',
+        purpose: 'audit_signing',
+        algorithm: PQC_SIG_ALGORITHM,
+        standard: 'NIST FIPS 204',
+        public_key_b64: audit.publicKeyB64,
+        fingerprint_sha256: audit.fingerprintSha256,
+        active: true,
+        created_at: created,
+        rotated_at: null,
+      },
+      tokenKeyId: 'pqc-token-v1',
+      tokenSecretKey: token.secretKey,
+      tokenSummary: {
+        key_id: 'pqc-token-v1',
+        purpose: 'token_signing',
+        algorithm: PQC_SIG_ALGORITHM,
+        standard: 'NIST FIPS 204',
+        public_key_b64: token.publicKeyB64,
+        fingerprint_sha256: token.fingerprintSha256,
+        active: true,
+        created_at: created,
+        rotated_at: null,
+      },
+      retiredSigningKeys: [],
+    };
+
+    if (state.auditEntries.length === 0) {
+      await appendMockAuditEntryWithPqc(state, runtime, {
+        actor_id: mockUserByUsername('casey.admin').id,
+        actor_role: 'admin',
+        action: 'system.pqc.bootstrap',
+        resource_kind: 'pqc_key',
+        resource_id: runtime.auditKeyId,
+        metadata: {
+          credential_kem: runtime.kemKeyId,
+          audit_signing: runtime.auditKeyId,
+          token_signing: runtime.tokenKeyId,
+        },
+      });
+      await appendMockAuditEntryWithPqc(state, runtime, {
+        actor_id: mockUserByUsername('morgan.approver').id,
+        actor_role: 'approver',
+        action: 'policy.version.approve',
+        resource_kind: 'policy_version',
+        resource_id: mockId(ID.policyVersion, 2),
+        metadata: {
+          policy_name: 'Lower-Env Clinical De-ID',
+          version: 2,
+        },
+      });
+    }
+
+    state.pqc = runtime;
+    return runtime;
+  })();
+
+  return state.pqcInit;
+}
+
+export function pqcPublicKeysDto(pqc: MockPqcKeyRuntime): PqcPublicKeysResponse {
+  return {
+    credential_kem: { ...pqc.kemSummary },
+    audit_signing: { ...pqc.auditSummary },
+    token_signing: { ...pqc.tokenSummary },
+    retired_signing_keys: pqc.retiredSigningKeys.map((k) => ({ ...k })),
+  };
+}
+
+async function appendMockAuditEntryWithPqc(
+  state: MockState,
+  pqc: MockPqcKeyRuntime,
+  event: {
+    actor_id: string | null;
+    actor_role: string;
+    action: string;
+    resource_kind: string;
+    resource_id: string;
+    metadata: Record<string, unknown>;
+  },
+): Promise<AuditEntry> {
+  const seq = state.auditEntries.length + 1;
+  const id = nextAuditId(state);
+  const occurred_at = new Date().toISOString();
+  const prev_hash = state.auditEntries.at(-1)?.entry_hash ?? GENESIS_AUDIT_HASH;
+  const canonicalPayload = JSON.stringify({
+    seq,
+    id,
+    occurred_at,
+    actor_id: event.actor_id,
+    actor_role: event.actor_role,
+    action: event.action,
+    resource_kind: event.resource_kind,
+    resource_id: event.resource_id,
+    metadata: event.metadata,
+    prev_hash,
+  });
+  const entry_hash = await sha256Hex(new TextEncoder().encode(canonicalPayload));
+  const pqc_signature_b64 = signAuditEntryHash(pqc.auditSecretKey, entry_hash);
+  const entry: AuditEntry = {
+    seq,
+    id,
+    occurred_at,
+    actor_id: event.actor_id,
+    actor_role: event.actor_role,
+    action: event.action,
+    resource_kind: event.resource_kind,
+    resource_id: event.resource_id,
+    metadata: event.metadata,
+    prev_hash,
+    entry_hash,
+    pqc_key_id: pqc.auditKeyId,
+    pqc_algorithm: PQC_SIG_ALGORITHM,
+    pqc_signature_b64,
+  };
+  state.auditEntries.push(entry);
+  return entry;
+}
+
+export async function appendMockAuditEntry(
+  state: MockState,
+  event: {
+    actor_id: string | null;
+    actor_role: string;
+    action: string;
+    resource_kind: string;
+    resource_id: string;
+    metadata: Record<string, unknown>;
+  },
+): Promise<AuditEntry> {
+  const pqc = await ensureMockPqc(state);
+  return appendMockAuditEntryWithPqc(state, pqc, event);
 }
 
 const STEWARD = mockUserByUsername('alex.steward').id;
@@ -447,8 +935,12 @@ const CLINICAL_SUGGESTIONS: SuggestionSeed[] = [
 ];
 
 export interface MockState {
-  users: readonly MockUser[];
+  users: MockUser[];
+  roles: RoleRecord[];
   tokens: Map<string, string>;
+  pqc: MockPqcKeyRuntime | null;
+  pqcInit: Promise<MockPqcKeyRuntime> | null;
+  auditEntries: AuditEntry[];
   connections: Connection[];
   sinks: SinkRecord[];
   snapshots: SourceSnapshot[];
@@ -886,8 +1378,16 @@ export function createInitialMockState(): MockState {
   ];
 
   return {
-    users: MOCK_USERS,
+    users: MOCK_USERS.map((u) => ({
+      ...u,
+      roles: [...u.roles],
+      permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
+    })),
+    roles: createInitialRoles(),
     tokens: new Map(),
+    pqc: null,
+    pqcInit: null,
+    auditEntries: [],
     connections: initialConnections(),
     sinks: initialSinks(),
     snapshots,

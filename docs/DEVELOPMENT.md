@@ -64,16 +64,16 @@ rustc --version   # rustc 1.100.0
 | Path | What it is |
 |---|---|
 | `crates/unbak-core`, `crates/unbak-types` | Trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), `ByteBudget`, `Sensitive<T>`, logical types |
-| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`) and envelope encryption |
+| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`), v1/v2 hybrid envelope encryption, and NIST FIPS 203/204 (`ML-KEM-768`, `ML-DSA-65`) primitives |
 | `crates/unbak-policy`, `crates/unbak-deid`, `crates/unbak-classify` | Policy compiler, de-identification transforms, classification |
 | `crates/source-mssql-bak`, `crates/source-postgres` | Source connectors (`.bak` decoder, Postgres COPY binary) |
 | `crates/sink-clickhouse`, `crates/sink-iceberg` | Sink connectors |
-| `crates/unbak-server` | Axum control-plane API (`unbak-server` binary) |
+| `crates/unbak-server` | Axum control-plane API (`unbak-server` binary), granular RBAC, user/role management & PQC auth/audit |
 | `crates/unbak-worker` | Partition worker (`unbak-worker` binary) |
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Metadata DB schema (Postgres) |
+| `migrations/` | Reversible Postgres schema (`0001` core governance + `0002` granular RBAC & PQC keys/audit) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -146,11 +146,16 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 ```bash
+curl -fsS http://127.0.0.1:8080/api/crypto/pqc-keys | jq '{kem: .credential_kem.key_id, audit: .audit_signing.key_id, token: .token_signing.key_id}'
+```
+
+```bash
 curl -fsS http://127.0.0.1:8080/api/openapi.json | head -c 300
 ```
 
-Log in to get a bearer token (the password is read from the file, so it never appears in your
-shell history):
+Log in to get an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`; the UI encapsulates passwords
+client-side with `ML-KEM-768`, while local CLI scripts can send JSON over TLS, reading the password
+from the file so it never appears in shell history):
 
 ```bash
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
@@ -161,8 +166,8 @@ Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user`,
 
 ### 5.3 A worker
 
-Workers lease partitions from the server with a bearer token of a user holding the `Operator` or
-`Admin` role. Locally, use the bootstrap admin's token (it expires; log in again when it does):
+Workers lease partitions from the server with a bearer token of a user holding the `runs:execute`
+permission (`Operator` or `Admin` role). Locally, use the bootstrap admin's token (it expires; log in again when it does):
 
 ```bash
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
@@ -197,11 +202,11 @@ proxies `/api` to `VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
 ```
 
-If you change the server's API, regenerate the OpenAPI file and the UI types (never edit
+If you change the server's API, regenerate both OpenAPI copies and the UI types (never edit
 `ui/src/api/generated/schema.ts` by hand):
 
 ```bash
-cargo run -p unbak-cli -- openapi --output ui/src/api/openapi.json && (cd ui && npm run gen:api)
+cargo run -p unbak-cli -- openapi --output docs/api/openapi.json && cp docs/api/openapi.json ui/src/api/openapi.json && (cd ui && npm run gen:api)
 ```
 
 ### 5.5 Local infrastructure (Docker Compose)

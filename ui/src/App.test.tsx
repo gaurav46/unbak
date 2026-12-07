@@ -48,13 +48,13 @@ describe('sign-in', () => {
 });
 
 describe('navigation and Connections screen', () => {
-  it('renders all six screens against the server API', async () => {
+  it('renders all seven screens against the server API', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward');
 
     expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-    expect(within(nav).getAllByRole('button')).toHaveLength(6);
+    expect(within(nav).getAllByRole('button')).toHaveLength(7);
 
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
     expect(screen.getByText('clickhouse-lower-env')).toBeInTheDocument();
@@ -74,6 +74,9 @@ describe('navigation and Connections screen', () => {
 
     await user.click(within(nav).getByRole('button', { name: /pipelines & runs/i }));
     expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole('button', { name: /users & access/i }));
+    expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
   });
 
   it('lets an operator register a source connection and a sink', async () => {

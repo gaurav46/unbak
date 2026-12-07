@@ -11,9 +11,9 @@
 - **Direct clean-room `.bak` decoding (no SQL Server required):** Decodes MTF 1.0 & `MSSQLBAK` v2 containers, `[MS-XCA]` XPRESS, SQL Server 2025 ZSTD (`ruzstd`), Differential DCM overlays, AES-256 / TDE decryption, `ROW` & `PAGE` compression, row-overflow/LOB chains, and Columnstore segments directly into Apache Arrow batches at **313 MB/s E2E per core** (**2,540 / 2,540 cells byte-exact** vs SQL Server 2022 restore oracles).
 - **Selective I/O:** Reads only the pages and compressed chunks needed for selected tables (`IAM`/`PFS` + seek index — measured **1.7% of compressed chunks** on factory backups, vs ≤ 10% target) with mandatory projection pushdown so unselected columns and LOBs are never decoded.
 - **Flat, bounded memory:** Every worker enforces a single FIFO-fair `ByteBudget` (`--memory-limit`) across decompression, decryption, record decoding, Arrow builders, and sink writes, scaling horizontally across stateless workers to sustain **10 TB in ≤ 2 hours** ([ADR 0010](docs/adr/0010-distributed-runs.md)).
-- **Deny-by-default governance & HIPAA-style de-identification:** Built-in HIPAA-18 and Secrets classifiers, masked steward review, **four-eyes policy approval**, lower-environment guards forbidding `keep` on `phi.direct` / `secret`, envelope-encrypted keys (`AES-256-GCM`), deterministic HMAC/FPE tokenization preserving cross-table FK joins, per-entity date shifting, realistic fakes, Safe Harbor ZIP3 generalization, and immutable per-run compliance reports with column lineage.
+- **Deny-by-default governance, granular RBAC & NIST Post-Quantum Cryptography:** Built-in HIPAA-18 and Secrets classifiers, masked steward review, **four-eyes policy approval**, lower-environment guards forbidding `keep` on `phi.direct` / `secret`, **16 granular permissions** with custom roles & `deny`-wins per-user overrides, **end-to-end NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`)** credential transport, signed bearer tokens, browser-verifiable audit logs, and v1/v2 hybrid envelope-encrypted keys ([ADR 0012](docs/adr/0012-rbac-permissions-and-pqc.md)), deterministic HMAC/FPE tokenization preserving cross-table FK joins, per-entity date shifting, realistic fakes, Safe Harbor ZIP3 generalization, and immutable per-run compliance reports with column lineage.
 - **Modular sources & sinks (Goal G5):** Adding a new source or sink is a single crate implementing frozen v0 traits ([ADR 0011](docs/adr/0011-trait-contracts-v0.md)) with zero edits to `unbak-core` or `unbak-types` — proven by `crates/source-postgres`.
-- **Memory-safe & clean-room:** `#![forbid(unsafe_code)]` across all 14 Rust workspace crates, pure-Rust crypto & compression (zero `openssl`, zero GPL/AGPL dependencies — [ADR 0007](docs/adr/0007-clean-room-licensing.md)), and **7 `cargo-fuzz` targets** running in CI.
+- **Memory-safe & clean-room:** `#![forbid(unsafe_code)]` across all 14 Rust workspace crates, pure-Rust classical & post-quantum crypto + compression (zero `openssl`, zero GPL/AGPL dependencies — [ADR 0007](docs/adr/0007-clean-room-licensing.md)), and **7 `cargo-fuzz` targets** running in CI.
 
 ---
 
@@ -72,8 +72,9 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
 
 ### Key Design Guarantees
 - **Data/control-plane isolation:** Raw row data never streams through `unbak-server`; workers open zero inbound ports and pull leases over outbound HTTPS.
-- **RBAC & four-eyes:** Five roles (`Viewer`, `Data Steward`, `Approver`, `Operator`, `Admin`). Policy authors cannot approve their own policy versions, and every unmask & approval is written to an append-only, SHA-256 hash-chained audit log.
-- **Key management ([ADR 0008](docs/adr/0008-keys-in-metadata-db.md)):** Tokenization, fake-seed, and date-shift DEKs are stored envelope-encrypted (`AES-256-GCM`) in the metadata DB, wrapped by an external KEK mounted read-only (`UNBAK_KEK_FILE`) from an isolated secret store.
+- **Granular RBAC, custom roles & four-eyes ([ADR 0012](docs/adr/0012-rbac-permissions-and-pqc.md)):** 16 colon-namespaced permissions, 5 seeded built-in roles (`viewer`, `data_steward`, `approver`, `operator`, `admin`), admin-managed custom roles, per-user `grant`/`deny` overrides (`deny` always wins), self-lockout / last-admin / instant session-revocation guardrails, and unconditional four-eyes enforcement (`author_id != approver_id`).
+- **End-to-end NIST Post-Quantum Cryptography ([ADR 0012](docs/adr/0012-rbac-permissions-and-pqc.md)):** Browser-to-server `FIPS 203 ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` credential encapsulation (zero plaintext passwords leave the browser), `FIPS 204 ML-DSA-65` signed bearer tokens (`unbak_pqt_...`) with SHA-256 revocation checks, and `SHA-256` hash-chained + `ML-DSA-65` signed audit logs verifiable independently in the browser.
+- **Key management ([ADR 0008](docs/adr/0008-keys-in-metadata-db.md)):** Tokenization, fake-seed, and date-shift DEKs are stored envelope-encrypted (`AES-256-GCM` v1 or hybrid `ML-KEM-768+AES-256-GCM` v2) in the metadata DB, wrapped by an external KEK mounted read-only (`UNBAK_KEK_FILE`) from an isolated secret store.
 - **Deterministic, idempotent loads:** Partition boundaries depend only on source data; 4 concurrent workers produce byte-identical output to 1 worker. ClickHouse uses deduplication tokens + atomic `EXCHANGE TABLES`; Iceberg uses run-scoped immutable Parquet files + compare-and-swap SQL catalog commits + DuckDB `iceberg_scan` views.
 
 ---
@@ -89,15 +90,15 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
 | [crates/sink-clickhouse](crates/sink-clickhouse/README.md) | Pure-Rust ClickHouse `FORMAT Native` encoder, RAW & LAKE DDL, least-privilege insert vs commit credentials, dedup tokens, atomic `EXCHANGE TABLES` |
 | [crates/sink-iceberg](crates/sink-iceberg/README.md) | Apache Iceberg v2 sink with streaming Parquet 2.0 + ZSTD writes, run-scoped immutable snapshots, CAS Postgres SQL catalog, and DuckDB `iceberg_scan` views |
 | [crates/unbak-classify](crates/unbak-classify/README.md) | HIPAA-18 & Secrets rule packs, bounded value profilers (SSN, Luhn, NPI, DOB, entropy, JWT/PEM, free-text), and `SampleMasker` |
-| [crates/unbak-keys](crates/unbak-keys/README.md) | `AES-256-GCM` envelope encryption, `FileKekProvider` (`0o600`/`0o440`), DEK wrap/unwrap & key rotation |
+| [crates/unbak-keys](crates/unbak-keys/README.md) | v1 (`AES-256-GCM`) & hybrid v2 (`ML-KEM-768+AES-256-GCM`) envelope encryption, `FileKekProvider` (`0o600`/`0o440`), pure-Rust NIST FIPS 203 `ML-KEM-768` & FIPS 204 `ML-DSA-65` |
 | [crates/unbak-policy](crates/unbak-policy/README.md) | Deny-by-default policy compiler, bounded `RowPredicate` parser/evaluator, lower-env guard rejecting `keep` on `phi.direct`/`secret` |
 | [crates/unbak-deid](crates/unbak-deid/README.md) | Arrow-native de-identification: domain-separated HMAC & mixed-radix Feistel FPE tokenization, consistent fakes, per-entity date shifting, Safe Harbor ZIP3 generalization, redaction |
-| [crates/unbak-server](crates/unbak-server/README.md) | Axum REST API + OpenAPI 3.1 (`docs/api/openapi.json`), Argon2id RBAC, four-eyes approvals, partition lease queue, hash-chained audit log |
+| [crates/unbak-server](crates/unbak-server/README.md) | Axum REST API + OpenAPI 3.1 (`docs/api/openapi.json`), granular 16-permission RBAC, user/role management, `ML-KEM-768` auth, `ML-DSA-65` tokens & audit log, four-eyes approvals, partition lease queue |
 | [crates/unbak-worker](crates/unbak-worker/README.md) | Bounded `WorkerRunner`, partition lease loop, multi-worker determinism & full vertical-slice E2E suite |
 | [crates/unbak-cli](crates/unbak-cli/README.md) | `unbak` CLI (`catalog`, `plan`, `run`, `verify`, `lake views`, `openapi`) with stable `--json` v1 contract |
 | [crates/unbak-testkit](crates/unbak-testkit/README.md) | Synthetic backup factory driver, Arrow IPC oracle diffing, and fail-closed `CanaryScanner` |
-| [ui/](ui/README.md) | React 19 + strict TypeScript + Vite 6 + Tailwind v4 Governance Console |
-| [migrations/](migrations/0001_initial_schema.up.sql) | Reversible 25-table Postgres schema (metadata, leases, append-only audit trigger, `iceberg` SQL catalog) |
+| [ui/](ui/README.md) | React 19 + strict TypeScript + Vite 8 + Tailwind v4 Governance Console (7 screens incl. `Users & Access`, browser `ML-KEM-768` & `ML-DSA-65`) |
+| [migrations/](migrations/0001_initial_schema.up.sql) | Reversible Postgres schema (`0001` core metadata, leases, append-only audit, Iceberg catalog; `0002` granular RBAC, custom roles, PQC keys & signatures) |
 | [deploy/](deploy/README.md) | Docker Compose dev stack + hardened production Kubernetes Helm chart ([deploy/helm/unbak/](deploy/helm/unbak/Chart.yaml)) |
 | [testdata/factory/](testdata/README.md) | Ephemeral `--network none` SQL Server 2022 Docker synthetic `.bak` generator & canonical oracles |
 | [fuzz/](fuzz/Cargo.toml) | 7 `cargo-fuzz` targets covering `.bak` container, XPRESS, pages/records, `ROW`/`PAGE` compression, columnstore, and `PGCOPY` |
@@ -131,7 +132,7 @@ cargo run -p unbak-cli -- --json run --workers 2 --partitions 4
 cd ui && npm ci && npm run dev
 ```
 
-Open `http://localhost:5173` and sign in with any synthetic mock account (`pat.viewer`, `alex.steward`, `morgan.approver`, `jordan.approver`, `riley.operator`, or `casey.admin`) using password `demo-password`.
+Open `http://localhost:5173` and sign in with any synthetic mock account (`pat.viewer`, `alex.steward`, `morgan.approver`, `jordan.approver`, `riley.operator`, or `casey.admin`) using password `demo-password`. Sign in as `casey.admin` to explore the **Users & Access** screen (custom roles, granular permissions, `ML-KEM-768` user provisioning, PQC key rotation, and client-side `ML-DSA-65` audit verification).
 
 ### 4. Run the Full Local Stack (Docker Compose)
 
@@ -161,8 +162,8 @@ See [deploy/README.md](deploy/README.md) for the hardened Helm chart ([deploy/he
 | **Single-core throughput** | **312.4 MB/s** XPRESS decompression · **312.8 MB/s** full E2E (`--release`) → ~30 cores for 1.4 GB/s (10 TB / 2 h) |
 | **Selective read ratio** | **1.7%** of compressed chunks read (`1 / 59` on factory `p0_xpress.bak`; target ≤ 10%) |
 | **Canary leak scan** | **0 / 25** planted PHI canaries survive across `.bak → de-id → live ClickHouse 24.8` and `Postgres → de-id` |
-| **Rust test coverage** | **95.4% lines** (`31,736 / 33,279` across all 14 crates; every crate ≥ 93.2%) · **93.4% regions** |
-| **UI test coverage** | **99.75% lines** · **98.79% statements** · **99.73% functions** · **91.79% branches** (88 Vitest tests + Playwright E2E) |
+| **Rust test suite & coverage** | **398 passed, 0 failed** (+ 3 Docker `smoke_*`) across 14 crates · **95.4% lines** baseline (`≥ 93.2%` per crate) · byte-for-byte cross-language FIPS 203/204 PQC vectors verified |
+| **UI test suite & E2E** | **105 Vitest tests** (18 files) + **19 Playwright E2E tests** (full governance flows, ML-KEM-768/ML-DSA-65 admin console, 7 screens × 7 Apple device viewports with 0 px overflow) |
 | **Fuzzing & supply chain** | **7 `cargo-fuzz` targets × 60 s** green in CI · `cargo deny check` green (zero `openssl`, zero GPL/AGPL) |
 
 ---
@@ -172,7 +173,7 @@ See [deploy/README.md](deploy/README.md) for the hardened Helm chart ([deploy/he
 - **Getting Started & Dev Guide:** [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)
 - **Project Plan & Gate Records:** [docs/plan/README.md](docs/plan/README.md) · [Goals](docs/plan/01-goals.md) · [Architecture](docs/plan/02-architecture.md) · [Governance & De-ID](docs/plan/03-governance-deid.md) · [Phases](docs/plan/04-phases.md) · [Testing](docs/plan/06-testing.md) · [Security](docs/plan/07-security.md) · [Status & Benchmarks](docs/plan/status.md)
 - **Clean-Room Binary Format Specs:** [docs/formats/README.md](docs/formats/README.md) (`MTF`/`MSSQLBAK` v2, XPRESS, Pages/Records, `ROW`, `PAGE`, Columnstore)
-- **Architecture Decision Records:** [docs/adr/](docs/adr/) (`0001`–`0011`)
+- **Architecture Decision Records:** [docs/adr/](docs/adr/) (`0001`–`0012`)
 - **Deployment & Sizing:** [deploy/README.md](deploy/README.md)
 - **UI Console & API Contract:** [ui/README.md](ui/README.md) · [docs/api/openapi.json](docs/api/openapi.json)
 - **Contributing, Guidelines & CI:** [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/CODING_GUIDELINES.md](docs/CODING_GUIDELINES.md) · [docs/ci.md](docs/ci.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)

@@ -115,6 +115,15 @@ pub enum KeyError {
     #[error("key store lock poisoned")]
     LockPoisoned,
 
+    /// Post-quantum cryptography operation (ML-KEM-768 or ML-DSA-65) failed.
+    #[error("post-quantum crypto failed during {stage}: {reason}")]
+    PqcCrypto {
+        /// Static operation stage (`"ml-kem-encap"`, `"ml-kem-decap"`, `"ml-dsa-sign"`, `"ml-dsa-verify"`, `"hkdf"`).
+        stage: &'static str,
+        /// Value-free error detail.
+        reason: String,
+    },
+
     /// Standard filesystem I/O failure.
     #[error("i/o error during {context}: {source}")]
     Io {

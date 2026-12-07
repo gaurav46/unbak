@@ -12,6 +12,14 @@ pub const MIGRATION_0001_UP: &str = include_str!("../../../migrations/0001_initi
 pub const MIGRATION_0001_DOWN: &str =
     include_str!("../../../migrations/0001_initial_schema.down.sql");
 
+/// Embedded SQL for `migrations/0002_rbac_permissions_pqc.up.sql`.
+pub const MIGRATION_0002_UP: &str =
+    include_str!("../../../migrations/0002_rbac_permissions_pqc.up.sql");
+
+/// Embedded SQL for `migrations/0002_rbac_permissions_pqc.down.sql`.
+pub const MIGRATION_0002_DOWN: &str =
+    include_str!("../../../migrations/0002_rbac_permissions_pqc.down.sql");
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -109,22 +117,67 @@ WHERE id = $1
 RETURNING *;
 "#;
 
-/// Append an entry to the hash-chained `audit_log` table.
+/// Append an entry with optional NIST FIPS 204 `ML-DSA-65` detached signature to `audit_log`.
 pub const APPEND_AUDIT_LOG_SQL: &str = r#"
 INSERT INTO audit_log (
     id, occurred_at, actor_id, actor_role, action,
-    resource_kind, resource_id, metadata, prev_hash, entry_hash
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+    resource_kind, resource_id, metadata, prev_hash, entry_hash,
+    pqc_key_id, pqc_algorithm, pqc_signature_b64
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 RETURNING seq, id, occurred_at, actor_id, actor_role, action,
-          resource_kind, resource_id, metadata, prev_hash, entry_hash;
+          resource_kind, resource_id, metadata, prev_hash, entry_hash,
+          pqc_key_id, pqc_algorithm, pqc_signature_b64;
+"#;
+
+/// Resolve effective permissions for a user in PostgreSQL (`(role_permissions U grants) \ denies`).
+pub const RESOLVE_USER_PERMISSIONS_SQL: &str = r#"
+WITH role_perms AS (
+    SELECT DISTINCT rp.permission
+    FROM role_bindings rb
+    JOIN roles r ON r.name = rb.role
+    JOIN role_permissions rp ON rp.role_id = r.id
+    WHERE rb.user_id = $1
+),
+grants AS (
+    SELECT permission FROM user_permission_overrides
+    WHERE user_id = $1 AND effect = 'grant'
+),
+denies AS (
+    SELECT permission FROM user_permission_overrides
+    WHERE user_id = $1 AND effect = 'deny'
+)
+SELECT permission FROM (
+    SELECT permission FROM role_perms
+    UNION
+    SELECT permission FROM grants
+) allowed
+WHERE permission NOT IN (SELECT permission FROM denies)
+ORDER BY permission ASC;
+"#;
+
+/// Revoke all active bearer tokens for a given user immediately.
+pub const REVOKE_USER_TOKENS_SQL: &str = r#"
+UPDATE api_tokens
+SET revoked_at = now()
+WHERE user_id = $1
+  AND revoked_at IS NULL
+RETURNING id;
+"#;
+
+/// Register a public Post-Quantum Cryptography key metadata row (`ML-KEM-768` or `ML-DSA-65`).
+pub const INSERT_PQC_KEY_SQL: &str = r#"
+INSERT INTO pqc_keys (
+    key_id, purpose, algorithm, public_key_b64, fingerprint_sha256, active, created_by
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING key_id, purpose, algorithm, public_key_b64, fingerprint_sha256, active, created_at, rotated_at;
 "#;
 
 /// Insert an envelope-encrypted secret row (never plaintext, ADR 0008).
 pub const INSERT_SECRET_SQL: &str = r#"
 INSERT INTO secrets (
     id, name, purpose, ciphertext, nonce, wrapped_dek, dek_nonce,
-    kek_id, algorithm, version, created_by
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+    kek_id, algorithm, version, kem_ciphertext, pqc_key_id, created_by
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 RETURNING id, name, purpose, kek_id, algorithm, version, created_by, created_at, rotated_at;
 "#;
 
@@ -184,5 +237,31 @@ mod tests {
         assert!(MIGRATION_0001_DOWN.contains("DROP TRIGGER IF EXISTS trg_audit_log_append_only"));
         // Lease SQL uses FOR UPDATE SKIP LOCKED.
         assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE SKIP LOCKED"));
+
+        // Migration 0002: granular RBAC + NIST PQC metadata and clean rollback.
+        let m2_tables = [
+            "roles",
+            "role_permissions",
+            "user_permission_overrides",
+            "pqc_keys",
+        ];
+        for table in m2_tables {
+            assert!(
+                MIGRATION_0002_UP.contains(&format!("CREATE TABLE {table} ")),
+                "migration 0002 up missing table `{table}`"
+            );
+            assert!(
+                MIGRATION_0002_DOWN.contains(&format!("DROP TABLE IF EXISTS {table};")),
+                "migration 0002 down missing drop for `{table}`"
+            );
+        }
+        assert!(MIGRATION_0002_UP.contains("'users:manage'"));
+        assert!(MIGRATION_0002_UP.contains("'roles:manage'"));
+        assert!(MIGRATION_0002_UP.contains("pqc_signature_b64"));
+        assert!(MIGRATION_0002_UP.contains("kem_ciphertext"));
+        assert!(MIGRATION_0002_DOWN.contains("fk_role_bindings_role"));
+        assert!(RESOLVE_USER_PERMISSIONS_SQL.contains("effect = 'deny'"));
+        assert!(REVOKE_USER_TOKENS_SQL.contains("revoked_at = now()"));
+        assert!(INSERT_PQC_KEY_SQL.contains("pqc_keys"));
     }
 }

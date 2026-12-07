@@ -1,6 +1,7 @@
-//! Local Argon2id password authentication, SHA-256 hashed bearer tokens, per-endpoint RBAC,
-//! and four-eyes approval enforcement.
+//! Local Argon2id password authentication, SHA-256 hashed & NIST FIPS 204 `ML-DSA-65` signed
+//! bearer tokens, granular deny-by-default RBAC permissions, and four-eyes approval enforcement.
 
+use std::collections::BTreeSet;
 use std::sync::OnceLock;
 
 use argon2::password_hash::phc::PasswordHash;
@@ -9,14 +10,21 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use unbak_core::{Sensitive, Zeroizing};
+use unbak_keys::{MlDsa65Keypair, PQC_SIG_ALGORITHM, PQC_TOKEN_SIG_CONTEXT, verify_ml_dsa_65_b64};
 use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::error::{Result, ServerError};
-use crate::models::{Role, UserProfile};
+use crate::models::{
+    Permission, PermissionEffect, PermissionOverride, PqcKeySummary, Role, UserProfile,
+};
 
 /// Redacted, automatically zeroized string buffer for passwords, bearer tokens, and secret hashes.
 pub type ZeroizingSecret = Sensitive<Zeroizing<String>>;
@@ -26,13 +34,38 @@ pub fn secret_string(value: impl Into<String>) -> ZeroizingSecret {
     Sensitive::new(Zeroizing::new(value.into()))
 }
 
-/// Token prefix for unbak bearer tokens so static scanners can identify leaked tokens.
+/// Legacy opaque bearer token prefix so static scanners can identify leaked tokens.
 pub const TOKEN_PREFIX: &str = "unbak_tok_";
+
+/// Post-quantum (`ML-DSA-65` signed) bearer token prefix.
+pub const PQC_TOKEN_PREFIX: &str = "unbak_pqt_";
+
+/// Compute effective permissions under deny-by-default resolution (`(role_perms U grants) \ denies`).
+///
+/// Explicit `deny` overrides unconditionally win over role permissions and `grant` overrides
+/// (ADR 0006 & ADR 0012).
+pub fn resolve_effective_permissions(
+    role_permissions: impl IntoIterator<Item = Permission>,
+    overrides: &[PermissionOverride],
+) -> Vec<Permission> {
+    let mut allowed: BTreeSet<Permission> = role_permissions.into_iter().collect();
+    for ov in overrides {
+        if ov.effect == PermissionEffect::Grant {
+            allowed.insert(ov.permission);
+        }
+    }
+    for ov in overrides {
+        if ov.effect == PermissionEffect::Deny {
+            allowed.remove(&ov.permission);
+        }
+    }
+    allowed.into_iter().collect()
+}
 
 /// Authenticated caller extracted from `Authorization: Bearer <token>`.
 #[derive(Debug, Clone)]
 pub struct AuthUser {
-    /// Authenticated user profile including all assigned roles.
+    /// Authenticated user profile including all assigned roles and resolved effective permissions.
     pub profile: UserProfile,
 }
 
@@ -42,18 +75,33 @@ impl AuthUser {
         self.profile.id
     }
 
-    /// Returns `true` if the user holds `role`.
+    /// Returns `true` if the user holds the built-in `role`.
     pub fn has_role(&self, role: Role) -> bool {
-        self.profile.roles.contains(&role)
+        self.has_role_name(role.as_str())
     }
 
-    /// Returns `true` if the user holds at least one role in `allowed`.
+    /// Returns `true` if the user holds the role slug `role_name`.
+    pub fn has_role_name(&self, role_name: &str) -> bool {
+        self.profile.roles.iter().any(|r| r == role_name)
+    }
+
+    /// Returns `true` if the user holds at least one built-in role in `allowed`.
     pub fn has_any_role(&self, allowed: &[Role]) -> bool {
         allowed.iter().any(|r| self.has_role(*r))
     }
 
-    /// Primary role label for audit logging (prefers highest-privilege assigned role).
-    pub fn primary_role_label(&self) -> &'static str {
+    /// Returns `true` if the user's resolved effective permission set includes `perm`.
+    pub fn has_permission(&self, perm: Permission) -> bool {
+        self.profile.permissions.contains(&perm)
+    }
+
+    /// Returns `true` if the user holds at least one permission in `allowed`.
+    pub fn has_any_permission(&self, allowed: &[Permission]) -> bool {
+        allowed.iter().any(|p| self.has_permission(*p))
+    }
+
+    /// Primary role label for audit logging (prefers highest-privilege built-in role, then custom).
+    pub fn primary_role_label(&self) -> String {
         for role in [
             Role::Admin,
             Role::Approver,
@@ -62,13 +110,48 @@ impl AuthUser {
             Role::Viewer,
         ] {
             if self.has_role(role) {
-                return role.as_str();
+                return role.as_str().to_owned();
             }
         }
-        "viewer"
+        self.profile
+            .roles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "viewer".to_owned())
     }
 
-    /// Enforce that the caller holds at least one role in `allowed`.
+    /// Enforce that the caller holds `perm`.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Forbidden`] naming the missing permission.
+    pub fn require_permission(&self, perm: Permission) -> Result<()> {
+        if self.has_permission(perm) {
+            Ok(())
+        } else {
+            Err(ServerError::Forbidden(format!(
+                "endpoint requires permission `{}`",
+                perm.as_str()
+            )))
+        }
+    }
+
+    /// Enforce that the caller holds at least one permission in `allowed`.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Forbidden`] if none of `allowed` are present.
+    pub fn require_any_permission(&self, allowed: &[Permission]) -> Result<()> {
+        if self.has_any_permission(allowed) {
+            Ok(())
+        } else {
+            let names: Vec<&'static str> = allowed.iter().map(|p| p.as_str()).collect();
+            Err(ServerError::Forbidden(format!(
+                "endpoint requires one of permissions [{}]",
+                names.join(", ")
+            )))
+        }
+    }
+
+    /// Enforce that the caller holds at least one built-in role in `allowed`.
     ///
     /// # Errors
     /// Returns [`ServerError::Forbidden`] if none of `allowed` are assigned.
@@ -106,6 +189,9 @@ impl FromRequestParts<AppState> for AuthUser {
         }
 
         let token = secret_string(raw_token);
+        if raw_token.starts_with(PQC_TOKEN_PREFIX) {
+            state.store.verify_pqc_token(&token).await?;
+        }
         let token_hash = hash_bearer_token(&token);
         let profile = state.store.authenticate_token(&token_hash).await?;
         if !profile.active {
@@ -197,7 +283,7 @@ pub fn dummy_password_hash() -> Result<ZeroizingSecret> {
     Ok(secret_string(stored.as_str()))
 }
 
-/// Generate a cryptographically random bearer token (`unbak_tok_<64 hex chars>`) wrapped in
+/// Generate a cryptographically random opaque bearer token (`unbak_tok_<64 hex chars>`) wrapped in
 /// [`ZeroizingSecret`].
 ///
 /// # Errors
@@ -208,6 +294,113 @@ pub fn generate_bearer_token() -> Result<ZeroizingSecret> {
         .map_err(|e| ServerError::Crypto(format!("OS CSPRNG failed while minting token: {e}")))?;
     let encoded = format!("{TOKEN_PREFIX}{}", hex::encode(*raw));
     Ok(secret_string(encoded))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PqcTokenClaims {
+    v: u8,
+    uid: Uuid,
+    exp: i64,
+    kid: String,
+    alg: String,
+    nonce: String,
+}
+
+/// Mint a NIST FIPS 204 `ML-DSA-65` signed bearer token (`unbak_pqt_<payload>.<sig>`).
+///
+/// The token carries a 256-bit CSPRNG nonce so every session produces a unique SHA-256 digest in
+/// `api_tokens`, enabling both stateless post-quantum signature verification and immediate server
+/// revocation.
+///
+/// # Errors
+/// Returns [`ServerError::Crypto`] if OS CSPRNG or `ML-DSA-65` signing fails.
+pub fn mint_pqc_bearer_token(
+    signing_key: &MlDsa65Keypair,
+    user_id: Uuid,
+    expires_at: Timestamp,
+) -> Result<(ZeroizingSecret, String)> {
+    let mut nonce = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *nonce).map_err(|e| {
+        ServerError::Crypto(format!("OS CSPRNG failed while minting PQC token: {e}"))
+    })?;
+
+    let claims = PqcTokenClaims {
+        v: 1,
+        uid: user_id,
+        exp: expires_at.as_second(),
+        kid: signing_key.key_id().to_owned(),
+        alg: PQC_SIG_ALGORITHM.to_owned(),
+        nonce: hex::encode(*nonce),
+    };
+    let payload_json = serde_json::to_vec(&claims)
+        .map_err(|e| ServerError::Internal(format!("serialize PQC token claims: {e}")))?;
+    let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
+
+    let sig_std_b64 = signing_key
+        .sign_with_context(PQC_TOKEN_SIG_CONTEXT, payload_b64.as_bytes())
+        .map_err(|e| ServerError::Crypto(format!("ML-DSA-65 token sign failed: {e}")))?;
+    let sig_bytes = STANDARD
+        .decode(&sig_std_b64)
+        .map_err(|e| ServerError::Crypto(format!("decode signature bytes: {e}")))?;
+    let sig_b64url = URL_SAFE_NO_PAD.encode(&sig_bytes);
+
+    let encoded = format!("{PQC_TOKEN_PREFIX}{payload_b64}.{sig_b64url}");
+    Ok((secret_string(encoded), sig_std_b64))
+}
+
+/// Verify the `ML-DSA-65` signature and expiration of a `unbak_pqt_...` bearer token against the
+/// set of active and retired token-signing verifying keys.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token format, signature, key ID, or expiry is invalid.
+pub fn verify_pqc_bearer_token(
+    token: &ZeroizingSecret,
+    verifying_keys: &[PqcKeySummary],
+) -> Result<Uuid> {
+    let raw = token.expose_secret().as_str();
+    let body = raw
+        .strip_prefix(PQC_TOKEN_PREFIX)
+        .ok_or_else(|| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+    let (payload_b64, sig_b64url) = body
+        .split_once('.')
+        .ok_or_else(|| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    let payload_bytes = URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+    let claims: PqcTokenClaims = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    if claims.v != 1 || claims.alg != PQC_SIG_ALGORITHM {
+        return Err(ServerError::Unauthorized(
+            "invalid or expired bearer token".to_owned(),
+        ));
+    }
+    if claims.exp <= Timestamp::now().as_second() {
+        return Err(ServerError::Unauthorized(
+            "invalid or expired bearer token".to_owned(),
+        ));
+    }
+
+    let key = verifying_keys
+        .iter()
+        .find(|k| k.key_id == claims.kid)
+        .ok_or_else(|| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64url)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+    let sig_std_b64 = STANDARD.encode(&sig_bytes);
+
+    verify_ml_dsa_65_b64(
+        &key.public_key_b64,
+        PQC_TOKEN_SIG_CONTEXT,
+        payload_b64.as_bytes(),
+        &sig_std_b64,
+    )
+    .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    Ok(claims.uid)
 }
 
 /// Hash a bearer token with SHA-256 so only token digests are persisted or compared in the store.
@@ -228,7 +421,10 @@ pub fn token_hashes_equal(a: &[u8; 32], b: &[u8; 32]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use jiff::SignedDuration;
+
     use super::*;
+    use crate::models::PqcKeyPurpose;
 
     #[tokio::test]
     async fn argon2_hash_and_verify_async_round_trip() {
@@ -250,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn bearer_token_generation_and_hashing() {
+    fn bearer_token_generation_pqc_signing_and_hashing() {
         let t1 = generate_bearer_token().expect("token 1");
         let t2 = generate_bearer_token().expect("token 2");
         assert!(t1.expose_secret().starts_with(TOKEN_PREFIX));
@@ -260,6 +456,64 @@ mod tests {
         let h2 = hash_bearer_token(&t2);
         assert!(token_hashes_equal(&h1, &h1));
         assert!(!token_hashes_equal(&h1, &h2));
+
+        let kp = MlDsa65Keypair::generate("pqc-tok-test-1").expect("ml-dsa key");
+        let summary = PqcKeySummary {
+            key_id: kp.key_id().to_owned(),
+            purpose: PqcKeyPurpose::TokenSigning,
+            algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            standard: "NIST FIPS 204".to_owned(),
+            public_key_b64: kp.verifying_key_b64(),
+            fingerprint_sha256: kp.fingerprint_sha256().to_owned(),
+            active: true,
+            created_at: Timestamp::now(),
+            rotated_at: None,
+        };
+        let uid = Uuid::new_v4();
+        let exp = Timestamp::now() + SignedDuration::from_hours(1);
+        let (pqc_tok, sig) = mint_pqc_bearer_token(&kp, uid, exp).expect("mint pqc token");
+        assert!(pqc_tok.expose_secret().starts_with(PQC_TOKEN_PREFIX));
+        assert!(!sig.is_empty());
+
+        let verified_uid =
+            verify_pqc_bearer_token(&pqc_tok, std::slice::from_ref(&summary)).expect("verify");
+        assert_eq!(verified_uid, uid);
+
+        // Tampering with the token payload or signature fails verification.
+        let mut tampered = pqc_tok.expose_secret().as_str().to_owned();
+        let last = tampered.pop().expect("non-empty");
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        assert!(
+            verify_pqc_bearer_token(&secret_string(tampered), std::slice::from_ref(&summary))
+                .is_err()
+        );
+
+        // Expired token is rejected.
+        let expired_at = Timestamp::now() - SignedDuration::from_secs(10);
+        let (exp_tok, _) = mint_pqc_bearer_token(&kp, uid, expired_at).expect("mint expired");
+        assert!(verify_pqc_bearer_token(&exp_tok, &[summary]).is_err());
+    }
+
+    #[test]
+    fn effective_permission_resolution_enforces_deny_over_grant() {
+        let effective = resolve_effective_permissions(
+            [Permission::CatalogRead, Permission::PoliciesAuthor],
+            &[
+                PermissionOverride {
+                    permission: Permission::AuditRead,
+                    effect: PermissionEffect::Grant,
+                    reason: "temp audit access".to_owned(),
+                },
+                PermissionOverride {
+                    permission: Permission::PoliciesAuthor,
+                    effect: PermissionEffect::Deny,
+                    reason: "frozen during review".to_owned(),
+                },
+            ],
+        );
+        assert!(effective.contains(&Permission::CatalogRead));
+        assert!(effective.contains(&Permission::AuditRead));
+        assert!(!effective.contains(&Permission::PoliciesAuthor));
     }
 
     #[test]
@@ -274,18 +528,34 @@ mod tests {
     }
 
     #[test]
-    fn primary_role_fallback_malformed_hash_and_dummy_hash_cache() {
+    fn primary_role_fallback_permissions_malformed_hash_and_dummy_hash_cache() {
         let user = AuthUser {
             profile: UserProfile {
                 id: Uuid::new_v4(),
                 username: "empty_roles".to_owned(),
                 display_name: "Empty".to_owned(),
                 roles: vec![],
+                permissions: vec![Permission::CatalogRead],
+                permission_overrides: vec![],
                 active: true,
-                created_at: jiff::Timestamp::now(),
+                active_sessions: 0,
+                created_at: Timestamp::now(),
             },
         };
         assert_eq!(user.primary_role_label(), "viewer");
+        assert!(user.require_permission(Permission::CatalogRead).is_ok());
+        assert!(matches!(
+            user.require_permission(Permission::UsersManage),
+            Err(ServerError::Forbidden(_))
+        ));
+        assert!(
+            user.require_any_permission(&[Permission::UsersManage, Permission::CatalogRead])
+                .is_ok()
+        );
+        assert!(matches!(
+            user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage]),
+            Err(ServerError::Forbidden(_))
+        ));
 
         let err = verify_password(&secret_string("pw"), "not-a-valid-phc-hash")
             .expect_err("malformed PHC hash must fail");

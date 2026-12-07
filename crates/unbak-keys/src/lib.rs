@@ -19,15 +19,23 @@
 pub mod envelope;
 pub mod error;
 pub mod kek;
+pub mod pqc;
 pub mod provider;
 
 pub use envelope::{
-    DEK_LEN, ENVELOPE_ALGORITHM_AES_256_GCM, ENVELOPE_VERSION_V1, EnvelopeCipher, NONCE_LEN,
-    WrappedSecret,
+    DEK_LEN, ENVELOPE_ALGORITHM_AES_256_GCM, ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM,
+    ENVELOPE_VERSION_V1, ENVELOPE_VERSION_V2, EnvelopeCipher, NONCE_LEN, WrappedSecret,
 };
 pub use error::{KeyError, Result};
 pub use kek::{
     DEFAULT_KEK_ID, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, MAX_KEK_FILE_BYTES,
     UNBAK_KEK_FILE_ENV,
+};
+pub use pqc::{
+    ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN, MlDsa65Keypair,
+    MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+    PQC_CREDENTIAL_INFO_PREFIX, PQC_HYBRID_KEK_INFO_PREFIX, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM,
+    PQC_TOKEN_SIG_CONTEXT, PqcEncryptedEnvelope, decapsulate_open, derive_hybrid_kek,
+    encapsulate_seal, encapsulate_seal_deterministic, verify_ml_dsa_65, verify_ml_dsa_65_b64,
 };
 pub use provider::EnvelopeKeyProvider;

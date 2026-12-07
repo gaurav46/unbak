@@ -113,7 +113,7 @@ interface ApprovalCardProps {
 }
 
 function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
-  const { hasAnyRole } = useSession();
+  const { hasPermission } = useSession();
   const decision = usePolicyDecision();
   const [comment, setComment] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -122,7 +122,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
   const version = current.version;
   const diff = diffPolicyDefinitions(previous?.version.definition, version.definition);
   const inReview = version.state === 'in_review';
-  const isApprover = hasAnyRole('approver');
+  const isApprover = hasPermission('policies:approve');
   const selfAuthored = version.author_id === currentUserId;
   // UI hint mirroring the server's checks; the server makes the decision.
   const blockReason = !inReview

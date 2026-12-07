@@ -47,10 +47,10 @@ export function ClassificationQueueScreen({
   selection,
   onChangeSelection,
 }: ClassificationQueueScreenProps) {
-  const { hasAnyRole } = useSession();
+  const { hasPermission } = useSession();
   // UI hints only; the server enforces both rules.
-  const canReview = hasAnyRole('data_steward', 'approver', 'admin');
-  const canUnmask = hasAnyRole('approver');
+  const canReview = hasPermission('classifications:review');
+  const canUnmask = hasPermission('samples:unmask');
 
   const suggestionsQuery = useClassifications(selection.snapshotId);
   const review = useReviewClassifications(selection.snapshotId);

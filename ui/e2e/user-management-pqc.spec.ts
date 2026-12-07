@@ -1,0 +1,135 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const PASSWORD = 'demo-password';
+
+async function signIn(page: Page, username: string, password = PASSWORD) {
+  await page.goto('/');
+  await expect(page.getByText(/ml-kem-768 \+ ml-dsa-65 active/i)).toBeVisible();
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(password);
+  await page.getByRole('button', { name: /^sign in$/i }).click();
+  await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(username);
+}
+
+test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC', () => {
+  test('Admin creates custom role, provisions user via ML-KEM-768, verifies permissions end-to-end, rotates PQC keys, and verifies ML-DSA-65 audit signatures client-side', async ({
+    page,
+  }) => {
+    // Capture login & user-creation HTTP request payloads to verify ZERO plaintext passwords leave the browser!
+    const interceptedBodies: { url: string; body: Record<string, unknown> }[] = [];
+    page.on('request', (req) => {
+      const url = req.url();
+      if (
+        req.method() === 'POST' &&
+        (url.endsWith('/api/auth/login') ||
+          url.endsWith('/api/users') ||
+          url.endsWith('/reset-password'))
+      ) {
+        const raw = req.postData();
+        if (raw) {
+          try {
+            interceptedBodies.push({ url, body: JSON.parse(raw) as Record<string, unknown> });
+          } catch {
+            // ignore non-JSON
+          }
+        }
+      }
+    });
+
+    await signIn(page, 'casey.admin');
+
+    // Confirm login request sent an ML-KEM-768+AES-256-GCM envelope with zero plaintext password.
+    const loginCall = interceptedBodies.find((c) => c.url.endsWith('/api/auth/login'));
+    expect(loginCall).toBeDefined();
+    expect(loginCall!.body.password).toBeUndefined();
+    expect(
+      (loginCall!.body.pqc_encrypted_password as { algorithm?: string } | undefined)?.algorithm,
+    ).toBe('ML-KEM-768+AES-256-GCM');
+
+    // Open Users & Access screen.
+    await page.getByRole('button', { name: /users & access/i }).click();
+    await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
+    await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
+
+    // 1. Create custom role `compliance_auditor` in Roles & Permissions tab.
+    await page.getByRole('tab', { name: /roles & permissions/i }).click();
+    await page.getByRole('button', { name: /new custom role/i }).click();
+    const roleForm = page.getByRole('form', { name: /create custom role/i });
+    await roleForm.getByLabel(/role slug/i).fill('compliance_auditor');
+    await roleForm.getByLabel(/display name/i).fill('Compliance Auditor');
+    await roleForm
+      .getByLabel(/description/i)
+      .fill('Read-only governance auditor with PQC audit log verification');
+    await roleForm.getByLabel(/read & verify audit log/i).check();
+    await roleForm.getByRole('button', { name: /^create role$/i }).click();
+    await expect(page.getByText(/created custom role "compliance auditor"/i)).toBeVisible();
+
+    // 2. Create user `taylor.auditor` via ML-KEM-768 assigned to `compliance_auditor` + explicit override.
+    await page.getByRole('tab', { name: /^users$/i }).click();
+    await page.getByRole('button', { name: /new user/i }).click();
+    const userForm = page.getByRole('form', { name: /create user/i });
+    await userForm.getByLabel(/^username$/i).fill('taylor.auditor');
+    await userForm.getByLabel(/display name/i).fill('Taylor Auditor');
+    await userForm.getByLabel(/initial password/i).fill('synthetic-e2e-pqc-99');
+
+    // Uncheck Viewer, assign custom Compliance Auditor role.
+    await userForm.getByLabel(/^viewer$/i).uncheck();
+    await userForm.getByLabel(/compliance auditor/i).check();
+    await userForm.getByRole('button', { name: /create user \(ml-kem-768\)/i }).click();
+    await expect(
+      page.getByText(/created user taylor\.auditor with ml-kem-768 protected credentials/i),
+    ).toBeVisible();
+
+    // Verify zero plaintext password in POST /api/users payload!
+    const createCall = interceptedBodies.find((c) => c.url.endsWith('/api/users'));
+    expect(createCall).toBeDefined();
+    expect(createCall!.body.password).toBeUndefined();
+    expect(
+      (createCall!.body.pqc_encrypted_password as { algorithm?: string } | undefined)?.algorithm,
+    ).toBe('ML-KEM-768+AES-256-GCM');
+
+    // 3. Rotate ML-KEM-768 & ML-DSA-65 keys and verify all audit signatures client-side!
+    await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
+    const activeKeys = page.getByRole('region', { name: /active post-quantum keys/i });
+    await expect(activeKeys.getByText('pqc-kem-v1', { exact: true })).toBeVisible();
+
+    const rotateForm = page.getByRole('form', { name: /rotate post-quantum keys/i });
+    await rotateForm.getByLabel(/rotation justification/i).fill('E2E post-quantum rotation test');
+    await rotateForm.getByRole('button', { name: /rotate pqc keys/i }).click();
+    await expect(page.getByText(/rotated pqc keys cleanly/i)).toBeVisible();
+    await expect(activeKeys.getByText('pqc-kem-v2', { exact: true })).toBeVisible();
+    await expect(activeKeys.getByText('pqc-audit-v2', { exact: true })).toBeVisible();
+
+    await page
+      .getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i })
+      .click();
+    await expect(page.getByText(/audit signatures verified locally in browser/i)).toBeVisible();
+
+    // 4. Sign out and sign in as the newly provisioned custom-role user `taylor.auditor` (using rotated ML-KEM-768 v2!).
+    await page.getByRole('button', { name: /sign out/i }).click();
+    await expect(page.getByText('pqc-kem-v2')).toBeVisible();
+    await page.getByLabel('Username').fill('taylor.auditor');
+    await page.getByLabel('Password').fill('synthetic-e2e-pqc-99');
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'taylor.auditor',
+    );
+    await expect(page.getByRole('list', { name: 'Roles' })).toContainText('Compliance Auditor');
+
+    // Verify `taylor.auditor` sees Post-Quantum Security & Audit (audit:read), NOT Users/Roles admin tabs.
+    await page.getByRole('button', { name: /users & access/i }).click();
+    await expect(page.getByRole('tab', { name: /post-quantum security & audit/i })).toBeVisible();
+    await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
+    await expect(page.getByRole('tab', { name: /roles & permissions/i })).toHaveCount(0);
+  });
+
+  test('Non-admin Viewer cannot access Users & Access admin mutations', async ({ page }) => {
+    await signIn(page, 'pat.viewer');
+    await page.getByRole('button', { name: /users & access/i }).click();
+    await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(page.getByRole('list', { name: /your effective permissions/i })).toContainText(
+      'catalog:read',
+    );
+    await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
+  });
+});

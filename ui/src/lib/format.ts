@@ -28,3 +28,9 @@ export function formatDuration(seconds: number): string {
 export function formatShortHash(hash: string): string {
   return hash.length > 16 ? `${hash.slice(0, 12)}…${hash.slice(-4)}` : hash;
 }
+
+export function formatTimestamp(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+}

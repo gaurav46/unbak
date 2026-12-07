@@ -8,13 +8,14 @@ import {
   PlayCircle,
   Shield,
   SlidersHorizontal,
+  UserCog,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { ThemeSwitcher } from './ThemeSwitcher';
-import { ROLE_LABELS, useCurrentUser, useSession } from '../context/SessionContext';
+import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 
 export type ScreenId =
-  'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines';
+  'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines' | 'users';
 
 export interface NavItem {
   id: ScreenId;
@@ -67,6 +68,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
     shortLabel: 'Pipelines',
     description: 'Dry-run plan, run progress, compliance reports, and lineage',
     icon: PlayCircle,
+  },
+  {
+    id: 'users',
+    label: 'Users & Access',
+    shortLabel: 'Access',
+    description: 'Users, custom roles, granular permissions, and post-quantum security',
+    icon: UserCog,
   },
 ] as const;
 
@@ -183,7 +191,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
                       key={role}
                       className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
                     >
-                      {ROLE_LABELS[role]}
+                      {formatRoleLabel(role)}
                     </li>
                   ))}
                 </ul>

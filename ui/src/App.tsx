@@ -11,6 +11,7 @@ import { ConnectionsSnapshotsScreen } from './screens/ConnectionsSnapshotsScreen
 import { LoginScreen } from './screens/LoginScreen';
 import { PipelinesRunsScreen } from './screens/PipelinesRunsScreen';
 import { PolicyEditorScreen } from './screens/PolicyEditorScreen';
+import { UserManagementScreen } from './screens/UserManagementScreen';
 
 export interface AppProps {
   initialScreen?: ScreenId;
@@ -81,6 +82,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       {activeScreen === 'policies' && <PolicyEditorScreen />}
       {activeScreen === 'approvals' && <ApprovalsScreen />}
       {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
+      {activeScreen === 'users' && <UserManagementScreen />}
     </AppShell>
   );
 }

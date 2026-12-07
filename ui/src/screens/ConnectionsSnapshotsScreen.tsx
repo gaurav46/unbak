@@ -62,9 +62,9 @@ function configSummary(config: unknown): string {
 }
 
 export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
-  const { hasAnyRole } = useSession();
-  // Mirrors the server's RBAC for POST /connections and POST /sinks.
-  const canRegister = hasAnyRole('operator', 'admin');
+  const { hasPermission } = useSession();
+  // Mirrors the server's granular RBAC for POST /connections and POST /sinks.
+  const canRegister = hasPermission('connections:manage');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();

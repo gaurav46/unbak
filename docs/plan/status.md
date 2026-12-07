@@ -106,17 +106,29 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 
 ---
 
-## Final Verified Workspace Snapshot (`main`, 2026-12-06)
+## Post-P4 Milestone · Admin User/Role Management & End-to-End NIST PQC — **COMPLETE** (2026-12-07)
+
+### Deliverables ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md))
+
+| Scope | Files / Crates | Highlights |
+|---|---|---|
+| **PQC primitives & v2 hybrid envelopes** | `crates/unbak-keys` (`pqc.rs`, `envelope.rs`, `tests/pqc_props.rs`) | Pure-Rust `#![forbid(unsafe_code)]` RustCrypto **NIST FIPS 203 `ML-KEM-768`** + `HKDF-SHA256` + `AES-256-GCM` credential encapsulation, **NIST FIPS 204 `ML-DSA-65`** domain-separated signing/verification, and hybrid v2 `ML-KEM-768+AES-256-GCM` DEK wrapping (`wrap_secret_pqc`, `unwrap_secret_pqc`, `rewrap_dek_pqc`). Deterministic cross-language FIPS 203/204 vectors verified byte-for-byte against `@noble/post-quantum`. |
+| **Granular RBAC, guardrails & PQC control plane** | `migrations/0002_rbac_permissions_pqc.{up,down}.sql`, `crates/unbak-server`, `docs/api/openapi.json` | 16 colon-namespaced permissions, 5 seeded built-in roles preserving separation-of-duties defaults (`admin` excludes `samples:unmask` & `policies:approve`), custom roles CRUD, per-user `grant`/`deny` overrides (`deny` always wins), 5 server-enforced guardrails (last-admin protection, self-lockout protection, instant session revocation, high-risk auditing, unconditional four-eyes `author_id != approver_id`), `ML-KEM-768` encrypted login/user creation/password reset, `ML-DSA-65` signed bearer tokens (`unbak_pqt_...`) with SHA-256 revocation checks, `ML-DSA-65` signed audit log, and PQC key rotation with archived retired verifying keys (`GET/POST /api/crypto/pqc-keys*`, `/api/permissions`, `/api/users*`, `/api/roles*`, `/api/audit/verify`). |
+| **Users & Access UI + Browser PQC** | `ui/src/lib/pqc.ts`, `ui/src/screens/UserManagementScreen.tsx`, `ui/src/mocks/`, `ui/e2e/user-management-pqc.spec.ts`, `ui/e2e/responsive.spec.ts` | Screen 7 (**Users & Access**) with Users, Roles & Permissions matrix, and Post-Quantum Security & Audit tabs; zero plaintext passwords leave the browser (`@noble/post-quantum` `ML-KEM-768`); independent client-side `ML-DSA-65` audit signature verification directly in the browser; MSW mock server parity running real PQC primitives; Playwright E2E verifying wire payloads, PQC key rotation, and 0 px horizontal overflow across all 7 screens × 7 Apple device viewports (`375×667` iPhone SE → `3840×2160` Apple TV 4K). |
+
+---
+
+## Final Verified Workspace Snapshot (`feat/user-management-pqc`, 2026-12-07)
 
 | Verification Gate | Result | Details |
 |---|---|---|
 | Rust workspace crates | **14 crates** | `unbak-types`, `unbak-core`, `unbak-classify`, `unbak-keys`, `unbak-policy`, `unbak-deid`, `unbak-testkit`, `source-mssql-bak`, `source-postgres`, `sink-clickhouse`, `sink-iceberg`, `unbak-server`, `unbak-worker`, `unbak-cli` (`#![forbid(unsafe_code)]`, `edition = "2024"`, Rust `1.100.0`) |
-| Rust test suite (`--all-features --locked`) | **PASS** | **273 passed, 0 failed** (plus **3 live Docker `smoke_*` tests** verified green in CI: SQL Server 2022 factory, ClickHouse 24.8 round-trip, and P1 `.bak → de-id → ClickHouse 24.8` E2E) |
+| Rust test suite (`--all-features --locked`) | **PASS** | **398 passed, 0 failed** across 63 suites (plus **3 live Docker `smoke_*` tests** in CI) |
 | Formatting, linting & docs | **PASS** | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked` |
-| Supply chain & clean-room (ADR 0007 / 0009) | **PASS** | `cargo deny --all-features --locked check` (`advisories ok, bans ok, licenses ok, sources ok`), zero `openssl`, zero GPL/AGPL, zero internal names or host paths |
+| Supply chain & clean-room (ADR 0007 / 0009) | **PASS** | `cargo deny --all-features --locked check` (`advisories ok, bans ok, licenses ok, sources ok`), pure-Rust PQC (`ml-kem`, `ml-dsa`, `hkdf`), zero `openssl`, zero GPL/AGPL, zero internal names or host paths |
 | Fuzzing (`cargo-fuzz`, 60 s per target in CI) | **PASS** | **7 fuzz targets** (`mssql_type_mapping`, `mssql_xpress`, `mssql_container`, `mssql_page_record`, `mssql_cd_record`, `mssql_page_compression`, `postgres_copy_binary`) |
-| Governance UI (`ui/`) | **PASS** | ESLint, TypeScript `strict` typecheck, 13 Vitest tests, Playwright smoke spec, Vite production build (MSW tree-shaken out of prod bundle) |
-| Documentation & links | **PASS** | `lychee --offline` (`97 OK, 0 Errors`), presentation deck in sync |
+| Governance UI (`ui/`) | **PASS** | Prettier `format:check`, ESLint, TypeScript `strict` typecheck, **105 Vitest tests** (18 files), Vite production build, **19 Playwright E2E tests** (smoke, governance flows, PQC admin console, 7 screens × 7 responsive viewports) |
+| Documentation & links | **PASS** | `lychee --offline` (`0 Errors`), ADR `0001`–`0012` current, presentation deck in sync |
 
 ### Optional Future Ecosystem Extensions (Post-P4)
 

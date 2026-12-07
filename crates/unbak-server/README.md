@@ -1,7 +1,6 @@
 # unbak-server
 
-Axum control-plane REST API, RBAC enforcement, four-eyes policy approval workflow,
-hash-chained audit log, partition lease queue, and OpenAPI 3.1 specification publisher for unbak.
+Axum control-plane REST API, granular permission RBAC & custom role management, end-to-end NIST post-quantum cryptography (FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65`), four-eyes policy approval workflow, tamper-evident audit log, partition lease queue, and OpenAPI 3.1 specification publisher for unbak ([ADR 0012](../../docs/adr/0012-rbac-permissions-and-pqc.md)).
 
 ## Owner
 
@@ -11,17 +10,39 @@ hash-chained audit log, partition lease queue, and OpenAPI 3.1 specification pub
 
 - `#![forbid(unsafe_code)]`.
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
-  `Approver` role, a non-empty business justification, and writes both `sample_access` and
-  `audit_log`.
-- **Per-endpoint RBAC** covering all five roles (`Viewer`, `DataSteward`, `Approver`, `Operator`,
-  `Admin`).
-- **Four-eyes enforcement:** a policy version author (`author_id`) can never approve their own
-  policy version (`author_id != approver_id`), even if they also hold the `Approver` role.
+  `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
+  and `audit_log`.
+- **Granular 16-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+  specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
+  `classifications:review`, `samples:view_masked`, `samples:unmask`, `policies:author`,
+  `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `keys:read`,
+  `keys:manage`, `audit:read`, `users:manage`, `roles:manage`). Five built-in roles (`viewer`,
+  `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults, while
+  `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
+  overrides (`deny` always wins).
+- **Admin safety guardrails:**
+  - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
+    both `users:manage` and `roles:manage`.
+  - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own
+    `users:manage` / `roles:manage` permissions.
+  - **Immediate session revocation:** deactivating a user, resetting a password, removing a role,
+    shrinking a role's permissions, or adding a `deny` override immediately revokes affected tokens.
+  - **Four-eyes enforcement:** a policy version author (`author_id`) can never approve their own
+    policy version (`author_id != approver_id`), even if a custom role or override grants both
+    `policies:author` and `policies:approve`.
+- **End-to-end NIST Post-Quantum Cryptography:**
+  - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
+    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
+  - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` decapsulate
+    `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
+  - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
+    the signature and SHA-256 revocation state in `api_tokens`.
 - **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
   as `phi.direct` (rejected as a validation error).
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
-- **Append-only hash-chained audit log:** every mutating endpoint appends a SHA-256 hash-chained
-  entry verifiable via [`audit::verify_chain`].
+- **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
+  hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
+  [`audit::verify_chain_with_pqc`] and `POST /api/audit/verify`.
 - **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
   returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres

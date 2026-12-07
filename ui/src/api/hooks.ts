@@ -6,16 +6,22 @@ import type {
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
+  CreateRoleRequest,
   CreateSinkRequest,
+  CreateUserRequest,
   Policy,
   PolicyDefinition,
   PolicyExport,
+  ResetPasswordRequest,
   ReviewClassificationRequest,
+  RotatePqcKeysRequest,
   Run,
   RunStatus,
   SourceSnapshot,
   StartRunRequest,
   UnmaskSampleRequest,
+  UpdateRoleRequest,
+  UpdateUserRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
@@ -353,5 +359,164 @@ export function useRunLineage(runId: string | null, enabled: boolean) {
     enabled: Boolean(runId) && enabled,
     queryFn: ({ signal }) =>
       apiCall('get', '/runs/{id}/lineage', { path: { id: runId ?? '' }, signal }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Post-Quantum Cryptography, Users, Roles, Permissions & Audit Log
+// ---------------------------------------------------------------------------------------------
+
+export function usePqcKeys() {
+  return useQuery({
+    queryKey: ['crypto', 'pqc-keys'],
+    queryFn: ({ signal }) => apiCall('get', '/crypto/pqc-keys', { signal }),
+    staleTime: 60_000,
+  });
+}
+
+export function useRotatePqcKeys() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: RotatePqcKeysRequest) =>
+      apiCall('post', '/crypto/pqc-keys/rotate', { body }),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['crypto', 'pqc-keys'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function usePermissions(enabled = true) {
+  return useQuery({
+    queryKey: ['permissions'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/permissions', { signal }),
+    staleTime: 5 * 60_000,
+  });
+}
+
+export function useUsers(enabled = true) {
+  return useQuery({
+    queryKey: ['users'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/users', { signal }),
+  });
+}
+
+export function useCreateUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateUserRequest) => apiCall('post', '/users', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ userId, body }: { userId: string; body: UpdateUserRequest }) =>
+      apiCall('patch', '/users/{id}', { path: { id: userId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useResetUserPassword() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ userId, body }: { userId: string; body: ResetPasswordRequest }) =>
+      apiCall('post', '/users/{id}/reset-password', { path: { id: userId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeUserSessions() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (userId: string) =>
+      apiCall('post', '/users/{id}/revoke-sessions', { path: { id: userId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteUser() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (userId: string) => apiCall('delete', '/users/{id}', { path: { id: userId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRoles(enabled = true) {
+  return useQuery({
+    queryKey: ['roles'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/roles', { signal }),
+  });
+}
+
+export function useCreateRole() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateRoleRequest) => apiCall('post', '/roles', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateRole() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ roleId, body }: { roleId: string; body: UpdateRoleRequest }) =>
+      apiCall('patch', '/roles/{id}', { path: { id: roleId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteRole() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (roleId: string) => apiCall('delete', '/roles/{id}', { path: { id: roleId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useAuditLog(enabled = true) {
+  return useQuery({
+    queryKey: ['audit'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/audit', { signal }),
+  });
+}
+
+export function useVerifyAuditLog() {
+  return useMutation({
+    mutationFn: () => apiCall('get', '/audit/verify'),
   });
 }

@@ -1,15 +1,19 @@
 # unbak Governance UI (`ui/`)
 
-React + TypeScript + Vite single-page console for `unbak` governance, de-identification, four-eyes approvals, and pipeline runs (ADR 0005).
+React + TypeScript + Vite single-page console for `unbak` governance, de-identification, four-eyes approvals, pipeline runs, granular RBAC administration, and end-to-end NIST post-quantum cryptography (ADR 0005, [ADR 0012](../docs/adr/0012-rbac-permissions-and-pqc.md)).
 
 ## Screens
 
 1. **Connections & Snapshots**: register source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks; list the snapshots discovered for each source.
 2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
-3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, and Approver-only audited unmask.
+3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, and `samples:unmask`-gated audited unmask.
 4. **Policy Editor**: deny-by-default table/column allow-list built from the source's latest catalog, per-column action and classification, entity binding, row rules. Saving creates a new draft version (versions are immutable); the server validates it.
 5. **Approvals (Four-Eyes)**: in-review versions with a diff against the previous version; approve / reject.
 6. **Pipelines & Runs**: create pipelines, dry-run plan, start runs, follow a run's partitions to commit, abort, compliance report and column lineage.
+7. **Users & Access**: three-tab administration & security console:
+   - **Users** (`users:manage`): search/filter users, provision accounts with **ML-KEM-768** encrypted credentials, assign built-in or custom roles, configure per-user `grant` / `deny` permission overrides with live effective-permissions preview, reset passwords via ML-KEM-768, revoke sessions, deactivate/reactivate, and delete accounts (with self-lockout, last-admin, and high-risk confirmation guardrails).
+   - **Roles & Permissions** (`roles:manage`): create, customize, and delete custom roles across the grouped 16-permission matrix with high-risk and session-revocation warnings.
+   - **Post-Quantum Security & Audit** (`audit:read` / `keys:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`) alongside server-side chain verification (`POST /api/audit/verify`).
 
 ## Theme
 
@@ -26,18 +30,21 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
 - `src/api/openapi.json` is the server's spec. Regenerate it, and the TypeScript types, whenever the server's API changes:
 
   ```bash
-  cargo run -p unbak-cli -- openapi --output ui/src/api/openapi.json
+  cargo run -p unbak-cli -- openapi --output docs/api/openapi.json
+  cp docs/api/openapi.json ui/src/api/openapi.json
   (cd ui && npm run gen:api)
   ```
 
   Never edit `src/api/generated/schema.ts` by hand. `src/api/contract.test.ts` fails if `src/api/openapi.json` differs from `docs/api/openapi.json`.
 - `API_BASE` in `src/api/client.ts` is the only place the `/api` prefix appears (a test enforces it).
-- Every call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way.
+- Every call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way and execute real `@noble/post-quantum` ML-KEM-768 decapsulation and ML-DSA-65 signing in mock mode.
 - Where the server has no endpoint for a view, the UI composes existing ones: snapshots per connection, the approval queue from `GET /api/policies` plus `GET /api/policies/{id}/export?version=N`, bulk review as one review call per suggestion, and runs started in the current session (there is no runs list).
 
-## Sign-in
+## Sign-in & Post-Quantum Transport
 
-The server authenticates with `Authorization: Bearer <token>` from `POST /api/auth/login`; roles come from the server's user profile. The token is kept in memory only, so a reload signs the user out, and a 401 returns to the login screen.
+Before transmitting any password (`POST /api/auth/login`, `POST /api/users`, or `POST /api/users/{id}/reset-password`), `src/lib/pqc.ts` fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys` and encapsulates the credential using `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` bound to operation and principal AAD. Zero plaintext passwords leave the browser.
+
+The server responds with an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`) plus the user's effective `permissions` list. The token is kept in memory only, so a reload signs the user out, and a 401 returns to the login screen.
 
 With the mock API, sign in as `pat.viewer`, `alex.steward`, `morgan.approver`, `jordan.approver`, `riley.operator` or `casey.admin` with password `demo-password` (synthetic, mock-only accounts).
 
@@ -47,11 +54,12 @@ With the mock API, sign in as `pat.viewer`, `alex.steward`, `morgan.approver`, `
 npm ci               # Install locked dependencies
 npm run gen:api      # Regenerate src/api/generated/schema.ts from src/api/openapi.json
 npm run dev          # Vite dev server with MSW mocks
+npm run format:check # Prettier formatting check
 npm run lint         # ESLint (typescript-eslint, react-hooks, jsx-a11y)
 npm run typecheck    # TypeScript strict + noUncheckedIndexedAccess check
 npm test             # Vitest + Testing Library + MSW single run
 npm run build        # Production bundle in ui/dist/
-npm run test:e2e     # Playwright smoke test (ui/e2e/smoke.spec.ts)
+npm run test:e2e     # Playwright E2E suites (smoke, governance-flows, user-management-pqc, 7-device responsive matrix)
 ```
 
 Against a running server instead of the mocks (Vite proxies `/api`):
@@ -64,7 +72,7 @@ The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile
 
 ## Security & Governance Invariants
 
-- Unmasked sample values are never rendered unless the user holds the `approver` role and explicitly calls the audited unmask endpoint with a reason. Revealed values are dropped after two minutes, on "Re-mask", and whenever the signed-in user changes.
+- Unmasked sample values are never rendered unless the user holds `samples:unmask` and explicitly calls the audited unmask endpoint with a reason. Revealed values are dropped after two minutes, on "Re-mask", and whenever the signed-in user changes.
 - Viewers receive no sample values at all (the server omits them).
-- Four-eyes approval, RBAC and lower-env validation are enforced by the server; the UI only reflects them and shows the server's error.
+- Granular permissions, custom roles, admin lockout guardrails, four-eyes approval, and lower-env validation are enforced server-side; the UI reflects them and displays server errors verbatim.
 - All mock data is synthetic.
