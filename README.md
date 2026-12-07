@@ -23,18 +23,19 @@ Watch the full end-to-end walkthrough of the React + TypeScript + Vite Governanc
 
 [![Watch the unbak 1080p User Guide Walkthrough](docs/video/user-guide-thumbnail.png)](docs/video/unbak-user-guide.mp4)
 
-**[▶ Watch / Download `docs/video/unbak-user-guide.mp4` (1080p H.264 MP4 · 1m 35s · 7.0 MB)](docs/video/unbak-user-guide.mp4)**
+**[▶ Watch / Download `docs/video/unbak-user-guide.mp4` (1080p H.264 MP4 · 1m 50s · 6.5 MB)](docs/video/unbak-user-guide.mp4)**
 
 | Timestamp | Screen / Workflow | What's Shown |
 |---|---|---|
 | `0:00` | **Intro** | Direct `.bak` & PostgreSQL extraction without SQL Server |
-| `0:08` | **Connections & Snapshots** | Registering `mssql-bak` / `postgres` sources, ClickHouse / Iceberg sinks, and full + differential `.bak` snapshots |
-| `0:18` | **Catalog Explorer** | Virtualized 1,040-column grid (`WideClinicalRegistry`, 18 DOM rows rendered) with live filtering & unsupported type flags |
-| `0:28` | **Classification Queue** | HIPAA-18 & Secrets detector scores, server-masked samples (`***-**-4821`), Approver-only audited unmask, steward accept |
-| `0:37` | **Policy Editor** | Deny-by-default table/column allow-list, `patient`/`member` entity bindings, `tokenize`/`date_shift`/`null` transforms, row rules |
-| `0:47` | **Approvals (Four-Eyes)** | Server-enforced dual control blocking self-approval, V2 → V3 policy diff table, peer sign-off with audit comment |
-| `1:06` | **Pipelines, Runs & Compliance** | Selective-mode dry-run plan, 4-partition distributed run to atomic commit, immutable Compliance Report (`Canary leak scan: passed`) & Column Lineage |
-| `1:30` | **Quickstart** | Clone, test, and run commands |
+| `0:11` | **Connections & Snapshots** | Registered `mssql-bak` / `postgres` sources, ClickHouse / Iceberg sinks, and full + differential `.bak` snapshots |
+| `0:18` | **Catalog Explorer** | Virtualized 1,040-column grid (`WideClinicalRegistry`) with live column filtering & unsupported type flags |
+| `0:27` | **Classification Queue** | HIPAA-18 & Secrets detector scores, server-masked samples (`***-**-4821`), steward accept |
+| `0:35` | **Policy Editor** | Deny-by-default table/column allow-list, `patient`/`member` entity bindings, `tokenize`/`date_shift`/`null` transforms, row rules |
+| `0:43` | **Light, Dark & System Themes** | Material 3 light (default) and dark themes, switchable from the header |
+| `0:56` | **Approvals (Four-Eyes)** | Server-enforced dual control blocking self-approval, V2 → V3 policy diff, peer sign-off with audit comment |
+| `1:19` | **Pipelines, Runs & Compliance** | Selective-mode dry-run plan, 4-partition distributed run to atomic commit, immutable Compliance Report (`Canary leak scan: passed`) & Column Lineage |
+| `1:43` | **Quickstart** | Clone, test, and run commands |
 
 <details>
 <summary>Light, Dark and System Themes</summary>
