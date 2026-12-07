@@ -1,0 +1,870 @@
+//! Injection-safe PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query generator.
+//!
+//! Enforces both **projection pushdown** (ADR 0006) and **predicate pushdown** at the SQL layer:
+//! - Every schema, table, and column identifier is strictly quoted with `"..."` (doubling internal
+//!   quotes and rejecting empty identifiers or embedded NUL bytes).
+//! - Every row predicate is parsed into a bounded [`unbak_policy::PredicateExpr`] AST, validated
+//!   against the discovered [`unbak_core::TableMeta`], and rendered cleanly into PostgreSQL SQL
+//!   (supporting both direct predicates and [`unbak_policy::PolicyCompiler`] `NOT COALESCE((...),
+//!   FALSE)` exclusion conjunctions).
+
+use std::collections::BTreeSet;
+
+use arrow_array::builder::BooleanBuilder;
+use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array, RecordBatch};
+use arrow_schema::DataType;
+use unbak_core::{Error as CoreError, Selection, TableId, TableMeta};
+use unbak_policy::{CompareOp, Literal, PredicateExpr, RowPredicate};
+
+use crate::error::{PgResult, PgSourceError};
+
+/// Strictly quote a PostgreSQL SQL identifier (`"..."`, doubling internal double quotes).
+///
+/// Rejects empty identifiers and ASCII control characters (`< 0x20` or `0x7F`, including `\0`,
+/// `\r`, `\n`, `\t`).
+///
+/// # Errors
+/// Returns [`PgSourceError::InvalidIdentifier`] if `ident` is empty or contains ASCII control
+/// characters.
+pub fn quote_ident(ident: &str) -> PgResult<String> {
+    if ident.is_empty() {
+        return Err(PgSourceError::InvalidIdentifier {
+            reason: "identifier must not be empty",
+        });
+    }
+    if ident.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(PgSourceError::InvalidIdentifier {
+            reason: "identifier must not contain ASCII control characters",
+        });
+    }
+
+    let mut out = String::with_capacity(ident.len() + 2);
+    out.push('"');
+    for ch in ident.chars() {
+        if ch == '"' {
+            out.push('"');
+            out.push('"');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// Strictly quote a PostgreSQL string literal safely under both `standard_conforming_strings = on`
+/// and `standard_conforming_strings = off`.
+///
+/// - Strings without backslashes are emitted as `'...'` with internal `'` doubled.
+/// - Strings containing `\` are emitted as PostgreSQL escape strings (`E'...'`) with `\` doubled
+///   (`\\`) and `'` doubled (`''`), preventing backslash quote-escape injection even on legacy
+///   PostgreSQL configurations.
+/// - Embedded NUL (`\0`) bytes are rejected.
+///
+/// # Errors
+/// Returns [`PgSourceError::InvalidPredicate`] if `value` contains a NUL byte.
+pub fn quote_literal(table: &str, value: &str) -> PgResult<String> {
+    if value.as_bytes().contains(&0) {
+        return Err(PgSourceError::InvalidPredicate {
+            table: table.to_owned(),
+            reason: "string literal must not contain NUL bytes".to_owned(),
+        });
+    }
+    if value.contains('\\') {
+        let mut out = String::with_capacity(value.len() + 4);
+        out.push_str("E'");
+        for ch in value.chars() {
+            match ch {
+                '\'' => out.push_str("''"),
+                '\\' => out.push_str("\\\\"),
+                _ => out.push(ch),
+            }
+        }
+        out.push('\'');
+        return Ok(out);
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str("''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+/// Deterministic half-open `[start_inclusive, end_exclusive)` key-range predicate applied to a
+/// single integer partition key column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyRangeFilter {
+    /// Partition key column name.
+    pub column: String,
+    /// Inclusive lower bound (`"column" >= start_inclusive`).
+    pub start_inclusive: i64,
+    /// Optional exclusive upper bound (`"column" < end_exclusive`).
+    pub end_exclusive: Option<i64>,
+}
+
+impl KeyRangeFilter {
+    /// Construct and validate a half-open key-range filter `[start_inclusive, end_exclusive)`.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPartition`] if `column` is invalid or
+    /// `end_exclusive <= Some(start_inclusive)`.
+    pub fn new(
+        column: impl Into<String>,
+        start_inclusive: i64,
+        end_exclusive: Option<i64>,
+    ) -> PgResult<Self> {
+        let column = column.into();
+        let _ = quote_ident(&column)?;
+        if let Some(end) = end_exclusive
+            && end <= start_inclusive
+        {
+            return Err(PgSourceError::InvalidPartition {
+                reason: "key-range partition end_exclusive must be strictly greater than start_inclusive"
+                    .to_owned(),
+            });
+        }
+        Ok(Self {
+            column,
+            start_inclusive,
+            end_exclusive,
+        })
+    }
+
+    /// Render this key-range filter as a safe PostgreSQL `WHERE` clause fragment.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidIdentifier`] if the column name is invalid.
+    pub fn to_postgres_sql(&self) -> PgResult<String> {
+        let col = quote_ident(&self.column)?;
+        match self.end_exclusive {
+            Some(end) => Ok(format!(
+                "({col} >= {} AND {col} < {end})",
+                self.start_inclusive
+            )),
+            None => Ok(format!("({col} >= {})", self.start_inclusive)),
+        }
+    }
+
+    /// Evaluate this key-range filter over an Arrow [`RecordBatch`] containing `self.column`.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPartition`] if the key column is missing or not an integer
+    /// Arrow array (`Int16`, `Int32`, `Int64`).
+    pub fn evaluate_mask(&self, batch: &RecordBatch) -> PgResult<BooleanArray> {
+        let col_idx =
+            batch
+                .schema()
+                .index_of(&self.column)
+                .map_err(|_| PgSourceError::InvalidPartition {
+                    reason: format!("partition key column `{}` missing from batch", self.column),
+                })?;
+        let arr = batch.column(col_idx);
+        let n = batch.num_rows();
+        let mut builder = BooleanBuilder::with_capacity(n);
+
+        let check = |val: i64| -> bool {
+            val >= self.start_inclusive && self.end_exclusive.is_none_or(|end| val < end)
+        };
+
+        match arr.data_type() {
+            DataType::Int16 => {
+                let typed = arr.as_any().downcast_ref::<Int16Array>().ok_or_else(|| {
+                    PgSourceError::InvalidPartition {
+                        reason: "failed to downcast Int16 partition key array".to_owned(),
+                    }
+                })?;
+                for i in 0..n {
+                    builder.append_value(!typed.is_null(i) && check(i64::from(typed.value(i))));
+                }
+            }
+            DataType::Int32 => {
+                let typed = arr.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
+                    PgSourceError::InvalidPartition {
+                        reason: "failed to downcast Int32 partition key array".to_owned(),
+                    }
+                })?;
+                for i in 0..n {
+                    builder.append_value(!typed.is_null(i) && check(i64::from(typed.value(i))));
+                }
+            }
+            DataType::Int64 => {
+                let typed = arr.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
+                    PgSourceError::InvalidPartition {
+                        reason: "failed to downcast Int64 partition key array".to_owned(),
+                    }
+                })?;
+                for i in 0..n {
+                    builder.append_value(!typed.is_null(i) && check(typed.value(i)));
+                }
+            }
+            other => {
+                return Err(PgSourceError::InvalidPartition {
+                    reason: format!(
+                        "partition key column `{}` has non-integer Arrow type `{other:?}`",
+                        self.column
+                    ),
+                });
+            }
+        }
+
+        Ok(builder.finish())
+    }
+}
+
+/// Safely parsed and schema-validated row predicate ready for PostgreSQL SQL pushdown and
+/// equivalent in-memory Arrow evaluation.
+#[derive(Debug, Clone)]
+pub enum ParsedPredicate {
+    /// Direct inclusion predicate parsed with [`RowPredicate::parse`].
+    Include(RowPredicate),
+    /// Conjunction of `NOT COALESCE((<exclude_pred>), FALSE)` clauses emitted by
+    /// [`unbak_policy::PolicyCompiler`].
+    ExcludeConjunction(Vec<RowPredicate>),
+}
+
+impl ParsedPredicate {
+    /// Parse `raw` as either a direct [`RowPredicate`] or a [`unbak_policy::PolicyCompiler`]
+    /// `NOT COALESCE((...), FALSE)` exclusion conjunction, validating that every referenced column
+    /// exists in `table`.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPredicate`] on syntax errors, injection attempts, or
+    /// unknown columns.
+    pub fn parse(raw: &str, table: &TableMeta) -> PgResult<Self> {
+        let table_name = table.id.to_string();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(PgSourceError::InvalidPredicate {
+                table: table_name,
+                reason: "row predicate must not be empty".to_owned(),
+            });
+        }
+
+        let valid_cols: BTreeSet<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
+
+        let parsed = if let Some(clauses) = try_parse_exclude_conjunction(trimmed, &table_name)? {
+            Self::ExcludeConjunction(clauses)
+        } else {
+            let pred =
+                RowPredicate::parse(trimmed).map_err(|_| PgSourceError::InvalidPredicate {
+                    table: table_name.clone(),
+                    reason: "row predicate failed safe AST parser validation".to_owned(),
+                })?;
+            Self::Include(pred)
+        };
+
+        for col in parsed.referenced_columns() {
+            if !valid_cols.contains(col.as_str()) {
+                return Err(PgSourceError::InvalidPredicate {
+                    table: table_name,
+                    reason: format!("predicate references unknown column `{col}`"),
+                });
+            }
+        }
+
+        Ok(parsed)
+    }
+
+    /// Collect all column names referenced by this predicate.
+    #[must_use]
+    pub fn referenced_columns(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        match self {
+            Self::Include(p) => out.extend(p.referenced_columns()),
+            Self::ExcludeConjunction(list) => {
+                for p in list {
+                    out.extend(p.referenced_columns());
+                }
+            }
+        }
+        out
+    }
+
+    /// Render this validated predicate into an injection-safe PostgreSQL `WHERE` expression.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPredicate`] or [`PgSourceError::InvalidIdentifier`] if any
+    /// AST node contains a non-renderable literal (for example `NaN` or embedded NUL).
+    pub fn to_postgres_sql(&self, table: &TableId) -> PgResult<String> {
+        let table_name = table.to_string();
+        match self {
+            Self::Include(pred) => render_expr_sql(pred.expr(), &table_name),
+            Self::ExcludeConjunction(preds) => {
+                let mut rendered = Vec::with_capacity(preds.len());
+                for pred in preds {
+                    let inner = render_expr_sql(pred.expr(), &table_name)?;
+                    rendered.push(format!("NOT COALESCE(({inner}), FALSE)"));
+                }
+                Ok(rendered.join(" AND "))
+            }
+        }
+    }
+
+    /// Evaluate this predicate over `batch`, returning a non-null [`BooleanArray`] keep mask.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidPredicate`] if evaluation fails on `batch`.
+    pub fn evaluate_mask(&self, batch: &RecordBatch, table: &TableId) -> PgResult<BooleanArray> {
+        let table_name = table.to_string();
+        match self {
+            Self::Include(pred) => {
+                pred.evaluate_mask(batch)
+                    .map_err(|_| PgSourceError::InvalidPredicate {
+                        table: table_name,
+                        reason: "predicate evaluation failed on Arrow batch".to_owned(),
+                    })
+            }
+            Self::ExcludeConjunction(preds) => {
+                let n = batch.num_rows();
+                let mut keep = vec![true; n];
+                for pred in preds {
+                    let excluded =
+                        pred.evaluate_mask(batch)
+                            .map_err(|_| PgSourceError::InvalidPredicate {
+                                table: table_name.clone(),
+                                reason: "exclude predicate evaluation failed on Arrow batch"
+                                    .to_owned(),
+                            })?;
+                    for (slot, i) in keep.iter_mut().zip(0..n) {
+                        if excluded.value(i) {
+                            *slot = false;
+                        }
+                    }
+                }
+                Ok(BooleanArray::from(keep))
+            }
+        }
+    }
+}
+
+/// Generated `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyQuery {
+    table: TableId,
+    projected_columns: Vec<String>,
+    sql: String,
+}
+
+impl CopyQuery {
+    /// Complete PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` SQL statement.
+    #[must_use]
+    pub fn sql(&self) -> &str {
+        &self.sql
+    }
+
+    /// Ordered projected columns selected by this query (matching `Selection::projection`).
+    #[must_use]
+    pub fn projected_columns(&self) -> &[String] {
+        &self.projected_columns
+    }
+
+    /// Target schema-qualified table identifier.
+    #[must_use]
+    pub fn table(&self) -> &TableId {
+        &self.table
+    }
+}
+
+/// Build an injection-safe PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query
+/// enforcing both projection pushdown and predicate pushdown.
+///
+/// # Errors
+/// Returns [`PgSourceError`] if any identifier, projected column, key-range column, `order_by`
+/// column, or row predicate is invalid or unknown.
+pub fn build_copy_query(
+    table: &TableMeta,
+    selection: &Selection,
+    key_range: Option<&KeyRangeFilter>,
+    order_by: Option<&str>,
+    limit: Option<usize>,
+) -> PgResult<(CopyQuery, Option<ParsedPredicate>)> {
+    let schema_q = quote_ident(&table.id.schema)?;
+    let table_q = quote_ident(&table.id.name)?;
+
+    // Validate every projected column against discovered catalog metadata (ADR 0006).
+    let mut select_items = Vec::with_capacity(selection.projection.len());
+    for col_name in selection.projection.columns() {
+        if !table.columns.iter().any(|c| c.name == *col_name) {
+            return Err(PgSourceError::Core(CoreError::UnknownColumn {
+                table: table.id.to_string(),
+                column: col_name.clone(),
+            }));
+        }
+        select_items.push(quote_ident(col_name)?);
+    }
+
+    let mut where_clauses = Vec::new();
+    if let Some(kr) = key_range {
+        if !table.columns.iter().any(|c| c.name == kr.column) {
+            return Err(PgSourceError::Core(CoreError::UnknownColumn {
+                table: table.id.to_string(),
+                column: kr.column.clone(),
+            }));
+        }
+        where_clauses.push(kr.to_postgres_sql()?);
+    }
+
+    let parsed_predicate = if let Some(ref raw_pred) = selection.row_predicate {
+        let parsed = ParsedPredicate::parse(raw_pred, table)?;
+        let rendered = parsed.to_postgres_sql(&table.id)?;
+        where_clauses.push(format!("({rendered})"));
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let mut inner = format!(
+        "SELECT {} FROM {schema_q}.{table_q}",
+        select_items.join(", ")
+    );
+
+    if !where_clauses.is_empty() {
+        inner.push_str(" WHERE ");
+        inner.push_str(&where_clauses.join(" AND "));
+    }
+
+    if let Some(order_col) = order_by {
+        if !table.columns.iter().any(|c| c.name == order_col) {
+            return Err(PgSourceError::Core(CoreError::UnknownColumn {
+                table: table.id.to_string(),
+                column: order_col.to_owned(),
+            }));
+        }
+        let order_q = quote_ident(order_col)?;
+        inner.push_str(" ORDER BY ");
+        inner.push_str(&order_q);
+        inner.push_str(" ASC");
+    }
+
+    if let Some(max_rows) = limit {
+        inner.push_str(" LIMIT ");
+        inner.push_str(&max_rows.to_string());
+    }
+
+    let sql = format!("COPY ({inner}) TO STDOUT (FORMAT binary)");
+    let query = CopyQuery {
+        table: table.id.clone(),
+        projected_columns: selection.projection.columns().to_vec(),
+        sql,
+    };
+
+    Ok((query, parsed_predicate))
+}
+
+fn try_parse_exclude_conjunction(
+    trimmed: &str,
+    table_name: &str,
+) -> PgResult<Option<Vec<RowPredicate>>> {
+    if !starts_with_ignore_ascii_case(trimmed, "NOT COALESCE(") {
+        return Ok(None);
+    }
+
+    let parts = split_top_level_and(trimmed);
+    let mut parsed = Vec::with_capacity(parts.len());
+
+    for part in parts {
+        let clause = part.trim();
+        let inner =
+            unwrap_not_coalesce_false(clause).ok_or_else(|| PgSourceError::InvalidPredicate {
+                table: table_name.to_owned(),
+                reason: "malformed NOT COALESCE((...), FALSE) exclusion predicate".to_owned(),
+            })?;
+        let pred = RowPredicate::parse(inner).map_err(|_| PgSourceError::InvalidPredicate {
+            table: table_name.to_owned(),
+            reason: "inner exclusion predicate failed safe AST parser validation".to_owned(),
+        })?;
+        parsed.push(pred);
+    }
+
+    Ok(Some(parsed))
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn unwrap_not_coalesce_false(clause: &str) -> Option<&str> {
+    let prefix = "NOT COALESCE(";
+    if !starts_with_ignore_ascii_case(clause, prefix) {
+        return None;
+    }
+    let after_prefix = clause.get(prefix.len()..)?.trim();
+    let without_outer_close = after_prefix.strip_suffix(')')?.trim();
+    // Expect `(<inner>), FALSE` at the top level.
+    let comma_idx = find_top_level_comma(without_outer_close)?;
+    let left = without_outer_close.get(..comma_idx)?.trim();
+    let right = without_outer_close.get(comma_idx + 1..)?.trim();
+    if !right.eq_ignore_ascii_case("FALSE") {
+        return None;
+    }
+    let inner = left.strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.is_empty() {
+        return None;
+    }
+    Some(inner)
+}
+
+fn find_top_level_comma(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_string = true,
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => return Some(i),
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_and(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_string = true;
+                i += 1;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 && matches_keyword_and(s, i) => {
+                out.push(&s[start..i]);
+                i += 3;
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push(&s[start..]);
+    out
+}
+
+fn matches_keyword_and(s: &str, idx: usize) -> bool {
+    let Some(slice) = s.get(idx..idx + 3) else {
+        return false;
+    };
+    if !slice.eq_ignore_ascii_case("AND") {
+        return false;
+    }
+    let before_ok = idx == 0
+        || s.as_bytes()
+            .get(idx - 1)
+            .is_some_and(u8::is_ascii_whitespace);
+    let after_ok = s
+        .as_bytes()
+        .get(idx + 3)
+        .is_some_and(u8::is_ascii_whitespace);
+    before_ok && after_ok
+}
+
+fn render_expr_sql(expr: &PredicateExpr, table_name: &str) -> PgResult<String> {
+    match expr {
+        PredicateExpr::Or(lhs, rhs) => {
+            let l = render_expr_sql(lhs, table_name)?;
+            let r = render_expr_sql(rhs, table_name)?;
+            Ok(format!("({l} OR {r})"))
+        }
+        PredicateExpr::And(lhs, rhs) => {
+            let l = render_expr_sql(lhs, table_name)?;
+            let r = render_expr_sql(rhs, table_name)?;
+            Ok(format!("({l} AND {r})"))
+        }
+        PredicateExpr::Not(inner) => {
+            let i = render_expr_sql(inner, table_name)?;
+            Ok(format!("(NOT {i})"))
+        }
+        PredicateExpr::IsNull { column, negated } => {
+            let col = quote_ident(column)?;
+            if *negated {
+                Ok(format!("{col} IS NOT NULL"))
+            } else {
+                Ok(format!("{col} IS NULL"))
+            }
+        }
+        PredicateExpr::Compare {
+            column,
+            op,
+            literal,
+        } => {
+            let col = quote_ident(column)?;
+            let op_sql = match op {
+                CompareOp::Eq => "=",
+                CompareOp::Ne => "<>",
+                CompareOp::Lt => "<",
+                CompareOp::Le => "<=",
+                CompareOp::Gt => ">",
+                CompareOp::Ge => ">=",
+            };
+            let lit = render_literal_sql(literal, table_name)?;
+            Ok(format!("{col} {op_sql} {lit}"))
+        }
+        PredicateExpr::InList {
+            column,
+            values,
+            negated,
+        } => {
+            if values.is_empty() {
+                return Err(PgSourceError::InvalidPredicate {
+                    table: table_name.to_owned(),
+                    reason: "IN / NOT IN predicate list must not be empty".to_owned(),
+                });
+            }
+            let col = quote_ident(column)?;
+            let mut rendered = Vec::with_capacity(values.len());
+            for val in values {
+                rendered.push(render_literal_sql(val, table_name)?);
+            }
+            let kw = if *negated { "NOT IN" } else { "IN" };
+            Ok(format!("{col} {kw} ({})", rendered.join(", ")))
+        }
+        PredicateExpr::Rlike { column, regex } => {
+            let col = quote_ident(column)?;
+            let pat = quote_literal(table_name, regex.pattern())?;
+            Ok(format!("{col} ~ {pat}"))
+        }
+    }
+}
+
+fn render_literal_sql(lit: &Literal, table_name: &str) -> PgResult<String> {
+    match lit {
+        Literal::String(s) => quote_literal(table_name, s),
+        Literal::Int(i) => Ok(i.to_string()),
+        Literal::Float(f) => {
+            if !f.is_finite() {
+                return Err(PgSourceError::InvalidPredicate {
+                    table: table_name.to_owned(),
+                    reason: "non-finite floating-point literal is not permitted in SQL pushdown"
+                        .to_owned(),
+                });
+            }
+            Ok(format!("{f}"))
+        }
+        Literal::Bool(b) => Ok(if *b {
+            "TRUE".to_owned()
+        } else {
+            "FALSE".to_owned()
+        }),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use unbak_core::{ColumnMeta, Projection};
+    use unbak_types::{LogicalType, NativeType};
+
+    use super::*;
+
+    fn sample_table() -> TableMeta {
+        TableMeta {
+            id: TableId::new("public", "patients"),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("int4"),
+                    logical_type: LogicalType::Int32,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "zip_code".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("text"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "ssn".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("text"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "notes".to_owned(),
+                    ordinal: 3,
+                    native_type: NativeType::new("text"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(50),
+            estimated_bytes: None,
+        }
+    }
+
+    #[test]
+    fn identifier_quoting_doubles_internal_quotes_and_rejects_bad_idents() {
+        assert_eq!(quote_ident("patients").expect("simple"), "\"patients\"");
+        assert_eq!(
+            quote_ident("weird\"col").expect("embedded quote"),
+            "\"weird\"\"col\""
+        );
+        assert!(quote_ident("").is_err());
+        assert!(quote_ident("bad\0ident").is_err());
+    }
+
+    #[test]
+    fn copy_query_enforces_projection_key_range_and_predicate_pushdown() {
+        let table = sample_table();
+        let proj =
+            Projection::new(vec!["zip_code".to_owned(), "patient_id".to_owned()]).expect("proj");
+        let sel = Selection::new(table.id.clone(), proj)
+            .with_row_predicate("zip_code IS NOT NULL AND notes RLIKE '^OK'");
+        let kr = KeyRangeFilter::new("patient_id", 1, Some(26)).expect("kr");
+
+        let (query, parsed) =
+            build_copy_query(&table, &sel, Some(&kr), Some("patient_id"), None).expect("query");
+        assert!(parsed.is_some());
+        assert_eq!(query.projected_columns(), &["zip_code", "patient_id"]);
+        assert_eq!(
+            query.sql(),
+            "COPY (SELECT \"zip_code\", \"patient_id\" FROM \"public\".\"patients\" WHERE (\"patient_id\" >= 1 AND \"patient_id\" < 26) AND ((\"zip_code\" IS NOT NULL AND \"notes\" ~ '^OK')) ORDER BY \"patient_id\" ASC) TO STDOUT (FORMAT binary)"
+        );
+        // Unselected column `ssn` never appears in generated SQL!
+        assert!(!query.sql().contains("\"ssn\""));
+    }
+
+    #[test]
+    fn copy_query_supports_policy_compiler_exclude_when_conjunctions() {
+        let table = sample_table();
+        let proj = Projection::new(vec!["patient_id".to_owned()]).expect("proj");
+        let sel = Selection::new(table.id.clone(), proj).with_row_predicate(
+            "NOT COALESCE((patient_id <= 5), FALSE) AND NOT COALESCE((notes RLIKE '^VIP'), FALSE)",
+        );
+
+        let (query, parsed) = build_copy_query(&table, &sel, None, None, None).expect("query");
+        assert!(matches!(
+            parsed,
+            Some(ParsedPredicate::ExcludeConjunction(ref list)) if list.len() == 2
+        ));
+        assert_eq!(
+            query.sql(),
+            "COPY (SELECT \"patient_id\" FROM \"public\".\"patients\" WHERE (NOT COALESCE((\"patient_id\" <= 5), FALSE) AND NOT COALESCE((\"notes\" ~ '^VIP'), FALSE))) TO STDOUT (FORMAT binary)"
+        );
+    }
+
+    #[test]
+    fn sql_injection_attempts_in_predicates_are_rejected() {
+        let table = sample_table();
+        let proj = Projection::new(vec!["patient_id".to_owned()]).expect("proj");
+
+        for hostile in [
+            "1 = 1; DROP TABLE patients;--",
+            "patient_id = 1 UNION SELECT * FROM pg_shadow",
+            "unknown_col = 42",
+            "NOT COALESCE((patient_id = 1); DROP TABLE x, FALSE)",
+            "",
+        ] {
+            let sel = Selection::new(table.id.clone(), proj.clone()).with_row_predicate(hostile);
+            assert!(
+                build_copy_query(&table, &sel, None, None, None).is_err(),
+                "hostile predicate must be rejected: {hostile}"
+            );
+        }
+    }
+
+    #[test]
+    fn quote_ident_rejects_all_ascii_control_characters() {
+        for bad in [
+            "bad\0ident",
+            "line\nbreak",
+            "carriage\rreturn",
+            "tab\tcol",
+            "esc\x1bcol",
+            "del\x7fcol",
+        ] {
+            assert!(
+                matches!(
+                    quote_ident(bad),
+                    Err(PgSourceError::InvalidIdentifier { .. })
+                ),
+                "control character in `{bad:?}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn quote_literal_escapes_backslashes_with_pg_escape_string_syntax() {
+        assert_eq!(quote_literal("t", "plain").expect("plain"), "'plain'");
+        assert_eq!(quote_literal("t", "o'reilly").expect("apos"), "'o''reilly'");
+        assert_eq!(quote_literal("t", r"a\b").expect("backslash"), r"E'a\\b'");
+        // Classic `standard_conforming_strings = off` injection payload neutralized!
+        assert_eq!(
+            quote_literal("t", r"foo\' OR 1=1--").expect("escaped quote"),
+            r"E'foo\\'' OR 1=1--'"
+        );
+        assert_eq!(
+            quote_literal("t", r"^\d{3}-\d{2}-\d{4}$").expect("regex"),
+            r"E'^\\d{3}-\\d{2}-\\d{4}$'"
+        );
+        assert!(quote_literal("t", "bad\0lit").is_err());
+    }
+
+    #[test]
+    fn render_expr_sql_rejects_empty_in_list() {
+        let expr = PredicateExpr::InList {
+            column: "patient_id".to_owned(),
+            values: vec![],
+            negated: false,
+        };
+        assert!(matches!(
+            render_expr_sql(&expr, "public.patients"),
+            Err(PgSourceError::InvalidPredicate { .. })
+        ));
+    }
+}

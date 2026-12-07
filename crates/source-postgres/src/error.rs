@@ -1,0 +1,139 @@
+//! Typed errors for `source-postgres`.
+//!
+//! All error variants report structural metadata only (byte offsets, row/field indices, table or
+//! column identifiers, and static reasons) — never raw cell values or secret material (ADR 0009).
+
+use thiserror::Error;
+use unbak_core::Error as CoreError;
+use unbak_types::TypeError;
+
+/// Convenience result alias for `source-postgres`.
+pub type PgResult<T> = std::result::Result<T, PgSourceError>;
+
+/// Errors produced while mapping PostgreSQL types, generating `COPY` SQL, decoding/encoding
+/// `PGCOPY` binary streams, or executing backend operations.
+#[derive(Debug, Error)]
+pub enum PgSourceError {
+    /// Core runtime error (budget exhaustion, cancellation, unknown column, etc.).
+    #[error(transparent)]
+    Core(#[from] CoreError),
+
+    /// Canonical type-system or mapper validation error.
+    #[error(transparent)]
+    Type(#[from] TypeError),
+
+    /// Requested table does not exist in the discovered PostgreSQL catalog.
+    #[error("table `{table}` not found in PostgreSQL catalog")]
+    UnknownTable {
+        /// Schema-qualified table identifier.
+        table: String,
+    },
+
+    /// Invalid SQL identifier (empty or contains an embedded NUL byte).
+    #[error("invalid PostgreSQL identifier: {reason}")]
+    InvalidIdentifier {
+        /// Static explanation of why the identifier was rejected.
+        reason: &'static str,
+    },
+
+    /// Row predicate failed strict AST parsing, column validation, or SQL rendering.
+    #[error("invalid row predicate for table `{table}`: {reason}")]
+    InvalidPredicate {
+        /// Schema-qualified table identifier.
+        table: String,
+        /// Safe, value-free validation reason.
+        reason: String,
+    },
+
+    /// Invalid partition specification or key-range bounds.
+    #[error("invalid partition specification: {reason}")]
+    InvalidPartition {
+        /// Safe, value-free explanation.
+        reason: String,
+    },
+
+    /// `PGCOPY` binary header failed signature, critical-flags, or extension-length validation.
+    #[error("invalid PGCOPY header at byte offset {offset}: {reason}")]
+    InvalidCopyHeader {
+        /// Byte offset within the `PGCOPY` stream.
+        offset: usize,
+        /// Static explanation of the header error.
+        reason: &'static str,
+    },
+
+    /// `PGCOPY` stream terminated prematurely before a complete header, tuple, field, or trailer.
+    #[error("unexpected EOF in PGCOPY stream at byte offset {offset}: {reason}")]
+    UnexpectedEof {
+        /// Byte offset where truncation was detected.
+        offset: usize,
+        /// Static description of what was expected.
+        reason: &'static str,
+    },
+
+    /// Malformed tuple framing (unexpected field count, invalid negative count, trailing garbage).
+    #[error("malformed PGCOPY tuple at row {row_index}, byte offset {offset}: {reason}")]
+    MalformedTuple {
+        /// Zero-based row index within the stream.
+        row_index: usize,
+        /// Byte offset within the stream.
+        offset: usize,
+        /// Safe, value-free explanation.
+        reason: String,
+    },
+
+    /// Malformed field framing or payload (invalid length, invalid UTF-8, invalid numeric digits,
+    /// epoch overflow, unexpected `NULL` in a non-nullable column, etc.).
+    #[error(
+        "malformed PGCOPY field at row {row_index}, column {col_index} (`{column}`), byte offset {offset}: {reason}"
+    )]
+    MalformedField {
+        /// Zero-based row index within the stream.
+        row_index: usize,
+        /// Zero-based column index within the tuple.
+        col_index: usize,
+        /// Column name from the projected schema.
+        column: String,
+        /// Byte offset within the stream.
+        offset: usize,
+        /// Safe, value-free explanation.
+        reason: String,
+    },
+
+    /// A field length or row count exceeded configured bomb-protection caps.
+    #[error("PGCOPY resource limit exceeded at byte offset {offset}: {reason}")]
+    LimitExceeded {
+        /// Byte offset within the stream.
+        offset: usize,
+        /// Safe, value-free limit description.
+        reason: String,
+    },
+
+    /// Attempted to encode or decode an Arrow type unsupported by the `PGCOPY` binary codec.
+    #[error("unsupported Arrow data type for PGCOPY column `{column}`: {arrow_type}")]
+    UnsupportedArrowType {
+        /// Column name.
+        column: String,
+        /// Formatted Arrow `DataType` name.
+        arrow_type: String,
+    },
+
+    /// Retryable transient backend or transport failure (network timeout, connection reset, etc.).
+    #[error("transient PostgreSQL backend failure in {context}: {detail}")]
+    BackendTransient {
+        /// Static operation name.
+        context: &'static str,
+        /// Safe, value-free operational detail.
+        detail: String,
+    },
+}
+
+impl From<PgSourceError> for CoreError {
+    fn from(err: PgSourceError) -> Self {
+        match err {
+            PgSourceError::Core(core) => core,
+            PgSourceError::Type(ty) => Self::Type(ty),
+            PgSourceError::BackendTransient { context, detail } => Self::transient(context, detail),
+            other => Self::data("source_postgres", other.to_string()),
+        }
+    }
+}

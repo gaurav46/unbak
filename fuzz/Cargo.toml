@@ -10,8 +10,11 @@ cargo-fuzz = true
 [workspace]
 
 [dependencies]
+arrow-schema = { version = "60.2.0", default-features = false }
 libfuzzer-sys = "0.4.13"
 source-mssql-bak = { path = "../crates/source-mssql-bak" }
+source-postgres = { path = "../crates/source-postgres" }
+tokio-util = { version = "0.7.20", default-features = false }
 unbak-types = { path = "../crates/unbak-types" }
 
 [[bin]]
@@ -45,6 +48,13 @@ bench = false
 [[bin]]
 name = "mssql_cd_record"
 path = "fuzz_targets/mssql_cd_record.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "postgres_copy_binary"
+path = "fuzz_targets/postgres_copy_binary.rs"
 test = false
 doc = false
 bench = false
