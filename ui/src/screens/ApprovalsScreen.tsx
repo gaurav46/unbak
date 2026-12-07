@@ -158,8 +158,8 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
       aria-label={`Approval review for ${policy.name} version ${version.version}`}
       className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
     >
-      <div className="border-b border-slate-200 px-5 py-4 flex flex-wrap items-start justify-between gap-4">
-        <div>
+      <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-base font-semibold text-slate-900">
               {policy.name} <span className="font-mono text-indigo-700">v{version.version}</span>
@@ -171,7 +171,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
           </div>
           <div className="mt-1 text-xs text-slate-600">
             Author: <strong>{shortId(version.author_id, currentUserId)}</strong> · Hash{' '}
-            <span className="font-mono">{version.definition_hash}</span>
+            <span className="font-mono break-all">{version.definition_hash}</span>
           </div>
         </div>
 

@@ -92,20 +92,20 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
 
       {/* Material 3 navigation rail (a scrolling bar on narrow screens). */}
       <aside className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200">
-        <div className="flex lg:flex-col items-center gap-2 lg:gap-6 px-2 py-2 lg:px-0 lg:py-5 lg:sticky lg:top-0 lg:h-screen">
+        <div className="flex lg:flex-col items-center gap-2 lg:gap-6 px-3 py-2 lg:px-0 lg:py-5 lg:sticky lg:top-0 lg:h-screen">
           <div
-            className="flex shrink-0 flex-col items-center gap-1 px-2"
+            className="flex shrink-0 flex-col items-center gap-1 px-1 lg:px-2"
             title="unbak governance console"
           >
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
-              <Shield className="h-6 w-6" aria-hidden="true" />
+            <div className="flex h-10 w-10 lg:h-12 lg:w-12 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
+              <Shield className="h-5 w-5 lg:h-6 lg:w-6" aria-hidden="true" />
             </div>
             <div className="hidden lg:block text-xs font-bold tracking-tight">unbak</div>
           </div>
 
           <nav
             aria-label="Primary navigation"
-            className="flex lg:flex-col gap-1 lg:gap-3 overflow-x-auto"
+            className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-3 overflow-x-auto overscroll-x-contain"
           >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
@@ -118,7 +118,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
                   aria-label={item.label}
                   title={item.label}
                   onClick={() => onSelectScreen(item.id)}
-                  className={`group flex w-20 shrink-0 flex-col items-center gap-1 rounded-xl py-0.5 text-center text-[11px] leading-tight transition-colors ${
+                  className={`group flex w-[76px] sm:w-20 shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
                     isActive
                       ? 'font-bold text-on-surface'
                       : 'font-medium text-on-surface-variant hover:text-on-surface'
@@ -150,16 +150,18 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
       </aside>
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-6 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <h1 className="text-[22px] leading-7 font-medium text-on-surface">
+        <header className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
+            <div className="min-w-0">
+              <h1 className="text-lg sm:text-[22px] leading-6 sm:leading-7 font-medium text-on-surface">
                 {activeNav.label}
               </h1>
-              <p className="text-sm text-on-surface-variant">{activeNav.description}</p>
+              <p className="hidden sm:block text-sm text-on-surface-variant">
+                {activeNav.description}
+              </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
               <ThemeSwitcher />
               <div
                 role="region"
@@ -188,7 +190,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
                 <button
                   type="button"
                   onClick={logout}
-                  className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50"
+                  className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
                 >
                   <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
                   Sign out
@@ -198,7 +200,10 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
           </div>
         </header>
 
-        <main id="main-content" className="flex-1 p-6 max-w-7xl w-full mx-auto">
+        <main
+          id="main-content"
+          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto"
+        >
           {children}
         </main>
       </div>

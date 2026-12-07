@@ -100,7 +100,7 @@ export function PipelinesRunsScreen() {
             type="button"
             disabled={!canCreate}
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             New Pipeline
@@ -127,10 +127,12 @@ export function PipelinesRunsScreen() {
           {(pipelinesQuery.data ?? []).map((pipe) => (
             <div
               key={pipe.id}
-              className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
+              className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
             >
               <div>
-                <h3 className="font-mono text-sm font-bold text-slate-900">{pipe.name}</h3>
+                <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                  {pipe.name}
+                </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
                   {nameOf(connections, pipe.connection_id)} → policy{' '}
                   <strong>
@@ -172,7 +174,7 @@ export function PipelinesRunsScreen() {
       {plan && (
         <section
           aria-label="Dry-run execution plan"
-          className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-5 space-y-2"
+          className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 sm:p-5 space-y-2"
         >
           <h3 className="text-sm font-semibold text-indigo-950">
             Dry-run plan · {nameOf(pipelinesQuery.data ?? [], plan.pipeline_id)}
@@ -191,7 +193,7 @@ export function PipelinesRunsScreen() {
               Estimated bytes: <strong>{formatBytes(plan.estimated_bytes)}</strong>
             </span>
           </div>
-          <div className="text-[11px] font-mono text-slate-600">
+          <div className="text-[11px] font-mono text-slate-600 break-all sm:break-normal">
             {plan.partition_ids.join(' · ')}
           </div>
           {plan.warnings.map((w) => (
@@ -208,24 +210,24 @@ export function PipelinesRunsScreen() {
             Runs
           </h2>
           <form
-            className="flex items-center gap-2"
+            className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
             onSubmit={(e: FormEvent<HTMLFormElement>) => {
               e.preventDefault();
               if (lookupId.trim()) setSelectedRunId(lookupId.trim());
             }}
           >
-            <label htmlFor="run-lookup" className="text-xs text-slate-700">
+            <label htmlFor="run-lookup" className="text-xs text-slate-700 whitespace-nowrap">
               Open run by ID
             </label>
             <input
               id="run-lookup"
               value={lookupId}
               onChange={(e) => setLookupId(e.target.value)}
-              className="w-72 rounded-md border border-slate-300 px-2 py-1 font-mono text-xs"
+              className="min-w-0 flex-1 sm:w-72 sm:flex-none rounded-md border border-slate-300 px-2.5 py-1.5 sm:py-1 font-mono text-xs"
             />
             <button
               type="submit"
-              className="rounded-full border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold"
+              className="rounded-full border border-slate-300 bg-white px-3 py-1.5 sm:py-1 text-xs font-semibold shrink-0"
             >
               Open
             </button>
@@ -406,12 +408,14 @@ function RunDetail({ runId }: { runId: string }) {
     <div className="space-y-4">
       <article
         aria-label={`Run ${run.id}`}
-        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4"
+        className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Activity className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <span className="font-mono text-sm font-semibold">{run.id}</span>
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <Activity className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
+            <span className="font-mono text-sm font-semibold break-all sm:break-normal">
+              {run.id}
+            </span>
             <RunStatusBadge status={run.status} />
           </div>
           <span className="text-xs text-slate-600">
@@ -426,7 +430,7 @@ function RunDetail({ runId }: { runId: string }) {
         </div>
 
         <div>
-          <div className="flex justify-between text-xs text-slate-600 mb-1">
+          <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
             <span>
               Partitions {done} / {total}
             </span>
@@ -496,7 +500,7 @@ function RunDetail({ runId }: { runId: string }) {
               id="abort-reason"
               value={abortReason}
               onChange={(e) => setAbortReason(e.target.value)}
-              className="flex-1 min-w-[200px] rounded-md border border-slate-300 px-2 py-1"
+              className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md border border-slate-300 px-2 py-1"
             />
             <button
               type="button"
@@ -523,7 +527,7 @@ function RunDetail({ runId }: { runId: string }) {
       {committed && report && (
         <section
           aria-labelledby="compliance-heading"
-          className="rounded-xl border border-emerald-200 bg-white p-5 shadow-xs space-y-3"
+          className="rounded-xl border border-emerald-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
         >
           <h3
             id="compliance-heading"
@@ -564,48 +568,50 @@ function RunDetail({ runId }: { runId: string }) {
               </div>
             )}
           </div>
-          <table className="min-w-full text-left text-xs">
-            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-              <tr>
-                <th scope="col" className="px-3 py-1.5">
-                  Table
-                </th>
-                <th scope="col" className="px-3 py-1.5">
-                  Column
-                </th>
-                <th scope="col" className="px-3 py-1.5">
-                  Classification
-                </th>
-                <th scope="col" className="px-3 py-1.5">
-                  Rule
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {report.column_summary.map((c) => (
-                <tr key={`${c.table}.${c.column}`}>
-                  <td className="px-3 py-1 font-mono">{c.table}</td>
-                  <td className="px-3 py-1 font-mono">{c.column}</td>
-                  <td className="px-3 py-1">{c.classification}</td>
-                  <td className="px-3 py-1 font-mono">{c.rule}</td>
+          <div className="overflow-x-auto rounded-lg border border-slate-200">
+            <table className="min-w-full text-left text-xs">
+              <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                <tr>
+                  <th scope="col" className="px-3 py-1.5">
+                    Table
+                  </th>
+                  <th scope="col" className="px-3 py-1.5">
+                    Column
+                  </th>
+                  <th scope="col" className="px-3 py-1.5">
+                    Classification
+                  </th>
+                  <th scope="col" className="px-3 py-1.5">
+                    Rule
+                  </th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {report.column_summary.map((c) => (
+                  <tr key={`${c.table}.${c.column}`}>
+                    <td className="px-3 py-1 font-mono">{c.table}</td>
+                    <td className="px-3 py-1 font-mono">{c.column}</td>
+                    <td className="px-3 py-1">{c.classification}</td>
+                    <td className="px-3 py-1 font-mono">{c.rule}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </section>
       )}
 
       {committed && (lineageQuery.data?.length ?? 0) > 0 && (
         <section
           aria-labelledby="lineage-heading"
-          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+          className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs"
         >
           <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900 mb-2">
             Column lineage
           </h3>
           <ul className="space-y-1 text-xs font-mono text-slate-700">
             {lineageQuery.data?.map((e) => (
-              <li key={e.id}>
+              <li key={e.id} className="break-all sm:break-normal">
                 {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
               </li>
             ))}

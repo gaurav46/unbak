@@ -308,7 +308,7 @@ export function CatalogExplorerScreen({
             </div>
 
             <div className="flex flex-wrap items-center gap-3">
-              <div className="relative flex-1 min-w-[220px]">
+              <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px]">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
                   aria-hidden="true"
@@ -338,7 +338,7 @@ export function CatalogExplorerScreen({
           <div
             ref={scrollContainerRef}
             data-testid="virtualized-column-grid"
-            className="h-[520px] overflow-auto"
+            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto"
             role="region"
             aria-label="Virtualized column catalog grid"
           >

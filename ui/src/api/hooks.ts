@@ -263,7 +263,11 @@ export function usePolicyDecision() {
         ? apiCall('post', '/policies/{id}/versions/{v}/approve', { path, body })
         : apiCall('post', '/policies/{id}/versions/{v}/reject', { path, body });
     },
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+    onSuccess: () => {
+      // Do not return the refetch promise: per-call `onSuccess` must record the decided version
+      // before the invalidated queue refetches and filters out non-review cards.
+      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+    },
   });
 }
 
