@@ -7,7 +7,7 @@ import { server } from '../mocks/server';
 configure({ asyncUtilTimeout: 5000 });
 
 beforeAll(() => {
-  server.listen({ onUnhandledRequest: 'error' });
+  server.listen({ onUnhandledFrame: 'error' });
 });
 
 afterEach(() => {

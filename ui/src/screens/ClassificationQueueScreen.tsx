@@ -41,6 +41,8 @@ interface ClassificationQueueScreenProps {
   onChangeSelection: (next: SnapshotSelection) => void;
 }
 
+const EMPTY_SELECTED_IDS = new Set<string>();
+
 export function ClassificationQueueScreen({
   selection,
   onChangeSelection,
@@ -54,13 +56,19 @@ export function ClassificationQueueScreen({
   const review = useReviewClassifications(selection.snapshotId);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [reviewMessage, setReviewMessage] = useState<string | null>(null);
+  const [queueState, setQueueState] = useState<{
+    snapshotId: string | null;
+    selectedIds: Set<string>;
+    reviewMessage: string | null;
+  }>({
+    snapshotId: selection.snapshotId,
+    selectedIds: EMPTY_SELECTED_IDS,
+    reviewMessage: null,
+  });
 
-  useEffect(() => {
-    setSelectedIds(new Set());
-    setReviewMessage(null);
-  }, [selection.snapshotId]);
+  const isCurrentSnapshot = queueState.snapshotId === selection.snapshotId;
+  const selectedIds = isCurrentSnapshot ? queueState.selectedIds : EMPTY_SELECTED_IDS;
+  const reviewMessage = isCurrentSnapshot ? queueState.reviewMessage : null;
 
   const suggestions = useMemo(() => {
     const all = suggestionsQuery.data ?? [];
@@ -68,17 +76,27 @@ export function ClassificationQueueScreen({
   }, [suggestionsQuery.data, statusFilter]);
 
   const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
+    setQueueState((prev) => {
+      const baseIds =
+        prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS;
+      const next = new Set(baseIds);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      return next;
+      return {
+        snapshotId: selection.snapshotId,
+        selectedIds: next,
+        reviewMessage: prev.snapshotId === selection.snapshotId ? prev.reviewMessage : null,
+      };
     });
   };
 
   const toggleSelectAllVisible = () => {
     const allSelected = suggestions.length > 0 && suggestions.every((s) => selectedIds.has(s.id));
-    setSelectedIds(allSelected ? new Set() : new Set(suggestions.map((s) => s.id)));
+    setQueueState((prev) => ({
+      snapshotId: selection.snapshotId,
+      selectedIds: allSelected ? EMPTY_SELECTED_IDS : new Set(suggestions.map((s) => s.id)),
+      reviewMessage: prev.snapshotId === selection.snapshotId ? prev.reviewMessage : null,
+    }));
   };
 
   const runReviews = (
@@ -86,7 +104,11 @@ export function ClassificationQueueScreen({
     decision: ReviewDecision,
     label?: ClassificationLabel,
   ) => {
-    setReviewMessage(null);
+    setQueueState((prev) => ({
+      snapshotId: selection.snapshotId,
+      selectedIds: prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
+      reviewMessage: null,
+    }));
     review.mutate(
       ids.map((suggestionId) => ({
         suggestionId,
@@ -94,12 +116,14 @@ export function ClassificationQueueScreen({
       })),
       {
         onSuccess: ({ reviewed, failures }) => {
-          setSelectedIds(new Set());
-          if (failures.length > 0) {
-            setReviewMessage(
-              `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
-            );
-          }
+          setQueueState({
+            snapshotId: selection.snapshotId,
+            selectedIds: EMPTY_SELECTED_IDS,
+            reviewMessage:
+              failures.length > 0
+                ? `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`
+                : null,
+          });
         },
       },
     );
