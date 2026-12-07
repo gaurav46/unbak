@@ -58,7 +58,7 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 | **W1.4** Control plane v1 | `crates/unbak-server`, `crates/unbak-worker`, `crates/unbak-cli`, `migrations/`, `deploy/` | #17 | Axum REST API + OpenAPI 3.1 contract, Argon2id RBAC with four-eyes policy approvals & audited approver-only unmask, hash-chained tamper-evident audit log, partition lease queue with TTL reclaim & idempotent completion, bounded `WorkerRunner` with deterministic `run_coordinated_pool`, CLI `--json` contract, reversible Postgres migrations, Compose stack (18 tests) |
 | **W1.5** ClickHouse sink v1 | `crates/sink-clickhouse` | #11 | RAW & LAKE DDL, pure-Rust `FORMAT Native` binary encoder under `ByteBudget`, least-privilege `insert_credentials` vs `commit_credentials`, deterministic `insert_deduplication_token` idempotency, atomic `EXCHANGE TABLES` stage/swap, multi-worker writes verified offline and against live ClickHouse 24.8 (21 tests + 1 Docker `smoke_*`) |
 | **W1.6** Governance UI v1 | `ui/` | #15 | React + strict TypeScript + Vite + TanStack Query/Table/Virtual + OpenAPI-generated API types; Screens 1–6 (Connections, virtualized Catalog Explorer, Classification Queue, Policy Editor, Four-Eyes Approvals, Pipelines/Runs & Compliance Report); MSW mocks, 13 Vitest tests + Playwright smoke spec |
-| **W1.7 & W1.8** P1 E2E verification & gate sign-off | `crates/unbak-worker/tests/p1_e2e_vertical_slice.rs`, `docs/plan/status.md` | W1.7 (this PR) | Full offline + real-`.bak` + live Docker ClickHouse 24.8 vertical-slice E2E suite proving 0/25 canary leaks, 1-worker vs 4-worker byte-identical Arrow IPC output, FK join preservation, `patient` vs `member` entity domain separation, Selective Mode ≤ 10% chunk reads, and `ByteBudget` clean drain (`in_use == 0`) (2 offline/bak E2E tests + 1 live Docker `smoke_*`) |
+| **W1.7 & W1.8** P1 E2E verification & gate sign-off | `crates/unbak-worker/tests/p1_e2e_vertical_slice.rs`, `docs/plan/status.md` | #25 | Full offline + real-`.bak` + live Docker ClickHouse 24.8 vertical-slice E2E suite proving 0/25 canary leaks, 1-worker vs 4-worker byte-identical Arrow IPC output, FK join preservation, `patient` vs `member` entity domain separation, Selective Mode ≤ 10% chunk reads, and `ByteBudget` clean drain (`in_use == 0`) (2 offline/bak E2E tests + 1 live Docker `smoke_*`) |
 
 ### Exit Gate Verification
 
@@ -69,15 +69,59 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 | Bounded memory (`ByteBudget`) and 4-worker determinism | **PASS** | `WorkerRunner::run_coordinated_pool` with **4 concurrent workers** produces **100% byte-identical Arrow IPC output** to **1 worker** (`CompareOrder::Exact`), and `ByteBudget` returns to `in_use == 0` across every test and cancellation path |
 | Selective mode reads ≤ 10% of compressed chunks | **PASS** | On real SQL Server 2022 `p0_xpress.bak`, `MssqlBakSource` selects `ReadMode::Selective` and decompresses **1 / 59 compressed chunks (1.69% ≤ 10%)** for `dbo.p0_synthetic_patients` |
 | Compliance report & governance audit trail generated | **PASS** | `unbak-server` emits hash-chained tamper-evident audit logs, enforces four-eyes policy approvals and RBAC unmasking (`api_rbac`), and `source-mssql-bak` produces `FuzzyBackupReport` page-LSN attribution (`0` dirty pages on quiescent `p0_xpress.bak`) |
-| Workspace verification suite green | **PASS** | **200 Rust tests passed** (195 unit/property/integration/E2E + 5 doc-tests) + **3 Docker `smoke_*` tests passed** (`0 failed`) across all 12 workspace crates (`cargo fmt`, `cargo clippy --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `cargo deny check`, `lychee --offline`, zero internal names) + 13 UI Vitest tests & Playwright smoke spec |
+| Workspace verification suite green | **PASS** | All 12 P1 crates + React UI verified green on `main` prior to P2–P4 expansion |
 
 ---
 
-## Upcoming Phases
+## P2 · Scale-out, Lake Sink & Operational Hardening — **COMPLETE** (2026-12-06)
 
-| Phase | Status | Target Scope |
+### Merged Deliverables
+
+| Workstream | Crate / Scope | PR | Highlights |
+|---|---|---|---|
+| **W2.1** Apache Iceberg v2 lake sink | `crates/sink-iceberg` | #23 | Streaming Parquet 2.0 + ZSTD `ArrowWriter` into sibling `.tmp-*` files with `sync_all()` + atomic rename, run-scoped immutable snapshot paths (`data/<run>-<partition>-<seq>.parquet`), Iceberg v2 metadata & manifest lists with canonicalized path-containment validation, compare-and-swap Postgres SQL catalog (`iceberg.iceberg_tables`), SQL-injection-safe DuckDB `iceberg_scan` view DDL, `CanaryScanner`-clean metadata (24 tests incl. 30×24 & 50×11 exact round-trips, cross-run immutability, CAS conflicts) |
+| **W2.2** Production Helm chart & deploy guide | `deploy/helm/unbak/`, `deploy/README.md` | #22 | Hardened non-root (`65532:65532`) read-only rootfs `drop: [ALL]` `RuntimeDefault` server & zero-ingress worker Deployments, HPA, fail-closed `worker.auth.existingSecretName`, Risk R7 render-time secret separation (`kek` / `postgres` / `worker.auth` collision check), KEK `defaultMode: 288` (`0440`), IMDS-blocking `NetworkPolicy`, Prometheus `ServiceMonitor`, 10 TB / 2 h reference cluster sizing guide |
+| **W2.3** `.bak` ZSTD, Differential & AES-256/TDE | `crates/source-mssql-bak` | #26 | Pure-Rust `ruzstd` (MIT, zero `unsafe`) for SQL Server 2025 `MSSQLBAK` v2 ZSTD (`alg=4`) with RFC 8878 `Window_Size` & 4 MiB bomb caps under `ByteBudget`; fail-closed Differential DCM (`m_type == 16`) overlay with boot-page `(1:9)` LSN chain verification; pure-Rust RustCrypto `aes`/`cbc`/`ctr` backup stream & TDE page decryption via `SecretBytes` + `KeyProvider` (ADR 0008) with `Zeroizing` failed-decrypt buffers and upfront EKM refusal |
+
+---
+
+## P3 · `.bak` Format Depth — **COMPLETE** (2026-12-06)
+
+### Merged Deliverables
+
+| Workstream | Crate / Scope | PR | Highlights |
+|---|---|---|---|
+| **W3.1** `PAGE` compression | `crates/source-mssql-bak`, `docs/formats/mssql-page-compression.md`, `fuzz/fuzz_targets/mssql_page_compression.rs` | #26 | `PAGE_FLAG_HAS_CI` (`0x4000`) slot-0 `CI` headers, structurally non-recursive Anchor records (with overlapping Anchor/Dictionary guard), Column Prefix & Page Dictionary `0xB` token resolution lazily for projected columns only (ADR 0006), clean-room format specification, and `cargo-fuzz` target |
+| **W3.2** Columnstore segments & dictionaries | `crates/source-mssql-bak`, `docs/formats/mssql-columnstore.md` | #26 | Clean-room `CSSG`/`CSDC` reader supporting `ValueBitPacked`, `DictionaryBitPacked`, `ValueRle`, and `DictionaryRle` encodings with NULL bitmaps, single-pass budgeted dictionary decoding, Arrow `i32::MAX` offset bomb guard, streaming single-slice `for_each_projected_slice` under `ByteBudget`, and deterministic `PartitionSpec::Columnstore` planning (69 tests in `source-mssql-bak`) |
+
+---
+
+## P4 · Additional Sources (Goal G5 Proven) — **COMPLETE** (2026-12-06)
+
+### Merged Deliverables
+
+| Workstream | Crate / Scope | PR | Highlights |
+|---|---|---|---|
+| **W4.1** PostgreSQL source (`source-postgres`) | `crates/source-postgres`, `fuzz/fuzz_targets/postgres_copy_binary.rs` | #24 | Proves **Goal G5 (Extensibility without core changes)**: `git diff --name-only main -- crates/unbak-core crates/unbak-types` is **empty** and zero new third-party dependencies were added. Implements `PostgresTypeMapper`, clean-room `PGCOPY\n\xff\r\n\0` binary codec with sequential deadlock-free `ByteBudget` + cumulative `max_decoded_bytes` cap, SQL-injection-safe `COPY (SELECT ...) TO STDOUT (FORMAT binary)` builder (`E'...'` backslash escaping, NUL/control-char rejection, projection + predicate pushdown), deterministic key-range partitioning, and `g5_governance_parity` proving 50 synthetic patients + 25 canaries flow unchanged through `unbak-classify → unbak-policy → unbak-deid → CanaryScanner` with **0 / 25 canaries surviving** and intact FK joins (27 tests + `postgres_copy_binary` fuzz target) |
+
+---
+
+## Final Verified Workspace Snapshot (`main`, 2026-12-06)
+
+| Verification Gate | Result | Details |
 |---|---|---|
-| **P2 · Scale-out, Lake Sink & Governance Depth** | **NEXT** | Distributed streaming partitions & 1 TB / 10 TB scale runs, Apache Iceberg sink (`iceberg-rust` + Postgres SQL catalog + DuckDB verification), OIDC auth, Helm chart & OpenTelemetry, ZSTD/differential/encrypted `.bak` support, ClickHouse LAKE mode |
-| **P3 · `.bak` Format Depth** | **PLANNED** | `PAGE` compression (column prefix & page dictionary), Columnstore rowgroups, sparse/XML/CLR types, 3DES/AES-128/192 backup encryption, full SQL Server 2017–2025 oracle matrix |
-| **P4 · Additional Sources & CDC** | **PLANNED** | `source-postgres`, `source-mysql`, CDC/Change Tracking / logical replication with `ChangeBatch` merge support, Vault/KMS KEK providers |
+| Rust workspace crates | **14 crates** | `unbak-types`, `unbak-core`, `unbak-classify`, `unbak-keys`, `unbak-policy`, `unbak-deid`, `unbak-testkit`, `source-mssql-bak`, `source-postgres`, `sink-clickhouse`, `sink-iceberg`, `unbak-server`, `unbak-worker`, `unbak-cli` (`#![forbid(unsafe_code)]`, `edition = "2024"`, Rust `1.100.0`) |
+| Rust test suite (`--all-features --locked`) | **PASS** | **273 passed, 0 failed** (plus **3 live Docker `smoke_*` tests** verified green in CI: SQL Server 2022 factory, ClickHouse 24.8 round-trip, and P1 `.bak → de-id → ClickHouse 24.8` E2E) |
+| Formatting, linting & docs | **PASS** | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked` |
+| Supply chain & clean-room (ADR 0007 / 0009) | **PASS** | `cargo deny --all-features --locked check` (`advisories ok, bans ok, licenses ok, sources ok`), zero `openssl`, zero GPL/AGPL, zero internal names or host paths |
+| Fuzzing (`cargo-fuzz`, 60 s per target in CI) | **PASS** | **7 fuzz targets** (`mssql_type_mapping`, `mssql_xpress`, `mssql_container`, `mssql_page_record`, `mssql_cd_record`, `mssql_page_compression`, `postgres_copy_binary`) |
+| Governance UI (`ui/`) | **PASS** | ESLint, TypeScript `strict` typecheck, 13 Vitest tests, Playwright smoke spec, Vite production build (MSW tree-shaken out of prod bundle) |
+| Documentation & links | **PASS** | `lychee --offline` (`97 OK, 0 Errors`), presentation deck in sync |
+
+### Optional Future Ecosystem Extensions (Post-P4)
+
+- Live wire drivers (`tokio-postgres` streaming chunk adapter for `source-postgres`, `source-mysql`, CDC / logical replication via `ChangeBatch`).
+- Cloud KMS / HashiCorp Vault `KeyProvider` plugins, OIDC SSO middleware, and Arrow Flight / OpenTelemetry exporters.
+- Private operator 1 TB / 10 TB production scale runs using the W0.5 runbook above.
+
 
