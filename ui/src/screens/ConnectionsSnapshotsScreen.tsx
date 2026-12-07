@@ -149,10 +149,10 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           aria-labelledby="connections-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
         >
-          <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-4">
-            <div className="flex items-center gap-2.5">
-              <Cloud className="h-5 w-5 text-indigo-600" aria-hidden="true" />
-              <div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Cloud className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
                 <h2 id="connections-heading" className="text-base font-semibold text-slate-900">
                   Source Connections
                 </h2>
@@ -163,7 +163,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
               type="button"
               disabled={!canRegister}
               onClick={() => setShowConnForm((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               Add Source
@@ -295,10 +295,10 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           aria-labelledby="sinks-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
         >
-          <div className="flex items-center justify-between gap-4 border-b border-slate-200 px-5 py-4">
-            <div className="flex items-center gap-2.5">
-              <Server className="h-5 w-5 text-indigo-600" aria-hidden="true" />
-              <div>
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <Server className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
                 <h2 id="sinks-heading" className="text-base font-semibold text-slate-900">
                   Target Sinks
                 </h2>
@@ -309,7 +309,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
               type="button"
               disabled={!canRegister}
               onClick={() => setShowSinkForm((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
             >
               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
               Add Sink
@@ -440,8 +440,8 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
         aria-labelledby="snapshots-heading"
         className="rounded-xl border border-slate-200 bg-white shadow-xs"
       >
-        <div className="border-b border-slate-200 px-5 py-4 flex items-center gap-2.5">
-          <GitBranch className="h-5 w-5 text-indigo-600" aria-hidden="true" />
+        <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex items-center gap-2.5">
+          <GitBranch className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
           <div>
             <h2 id="snapshots-heading" className="text-base font-semibold text-slate-900">
               Discovered Snapshots
@@ -449,7 +449,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
             <p className="text-xs text-slate-500">Backup sets and database snapshots per source</p>
           </div>
         </div>
-        <div className="p-5 space-y-4">
+        <div className="p-4 sm:p-5 space-y-4">
           {(connectionsQuery.data ?? []).map((conn) => (
             <ConnectionSnapshots key={conn.id} connection={conn} onInspect={onInspectSnapshot} />
           ))}
@@ -474,7 +474,7 @@ function ConnectionSnapshots({
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
       <div className="flex items-center gap-2 mb-3">
-        <Database className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+        <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
         <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
         <span className="text-xs text-slate-500">
           ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
@@ -493,7 +493,7 @@ function ConnectionSnapshots({
             className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
           >
             <div className="space-y-1 min-w-0">
-              <div className="font-mono text-sm font-semibold text-slate-900">
+              <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
                 {snap.snapshot_key}
               </div>
               <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
@@ -515,7 +515,7 @@ function ConnectionSnapshots({
               type="button"
               onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
               aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
             >
               Inspect Catalog
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />

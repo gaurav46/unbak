@@ -222,6 +222,10 @@
 }
 
 @layer base {
+  html {
+    -webkit-text-size-adjust: 100%;
+  }
+
   :focus-visible {
     outline: 2px solid var(--md-primary);
     outline-offset: 2px;
@@ -231,6 +235,9 @@
     background-color: var(--md-surface);
     color: var(--md-on-surface);
     font-family: var(--font-sans);
+    padding-left: env(safe-area-inset-left);
+    padding-right: env(safe-area-inset-right);
+    padding-bottom: env(safe-area-inset-bottom);
   }
 
   input,
@@ -243,5 +250,19 @@
   input[type='checkbox'],
   input[type='radio'] {
     accent-color: var(--md-primary);
+  }
+}
+
+/* 10-foot and 4K display ergonomics (Apple TV, large studio displays). */
+@media (min-width: 1920px) {
+  :focus-visible {
+    outline-width: 3px;
+    outline-offset: 3px;
+  }
+}
+
+@media (min-width: 2200px) {
+  html {
+    font-size: 18px;
   }
 }

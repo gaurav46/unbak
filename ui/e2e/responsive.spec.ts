@@ -1,0 +1,165 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const PASSWORD = 'demo-password';
+
+interface DeviceProfile {
+  name: string;
+  width: number;
+  height: number;
+  expectVerticalRail: boolean;
+  expectStickyHeader: boolean;
+  expect4kScale?: boolean;
+}
+
+const DEVICES: readonly DeviceProfile[] = [
+  {
+    name: 'iPhone SE (375x667)',
+    width: 375,
+    height: 667,
+    expectVerticalRail: false,
+    expectStickyHeader: false,
+  },
+  {
+    name: 'iPhone 15 Pro (390x844)',
+    width: 390,
+    height: 844,
+    expectVerticalRail: false,
+    expectStickyHeader: false,
+  },
+  {
+    name: 'iPad Portrait (768x1024)',
+    width: 768,
+    height: 1024,
+    expectVerticalRail: false,
+    expectStickyHeader: true,
+  },
+  {
+    name: 'iPad Landscape (1024x768)',
+    width: 1024,
+    height: 768,
+    expectVerticalRail: true,
+    expectStickyHeader: true,
+  },
+  {
+    name: 'MacBook (1440x900)',
+    width: 1440,
+    height: 900,
+    expectVerticalRail: true,
+    expectStickyHeader: true,
+  },
+  {
+    name: 'Apple TV 1080p (1920x1080)',
+    width: 1920,
+    height: 1080,
+    expectVerticalRail: true,
+    expectStickyHeader: true,
+  },
+  {
+    name: 'Apple TV 4K / Studio Display (3840x2160)',
+    width: 3840,
+    height: 2160,
+    expectVerticalRail: true,
+    expectStickyHeader: true,
+    expect4kScale: true,
+  },
+];
+
+const SCREENS: readonly { navLabel: RegExp; heading: string }[] = [
+  { navLabel: /connections & snapshots/i, heading: 'Connections & Snapshots' },
+  { navLabel: /catalog explorer/i, heading: 'Catalog Explorer' },
+  { navLabel: /classification queue/i, heading: 'Classification Queue' },
+  { navLabel: /policy editor/i, heading: 'Policy Editor' },
+  { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
+  { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
+];
+
+async function assertNoHorizontalOverflow(page: Page, context: string) {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(
+    metrics.scrollWidth,
+    `Horizontal overflow on ${context}: scrollWidth=${metrics.scrollWidth} > innerWidth=${metrics.innerWidth}`,
+  ).toBeLessThanOrEqual(metrics.innerWidth);
+}
+
+test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', () => {
+  for (const device of DEVICES) {
+    test(`${device.name}: zero overflow across login and all 6 screens`, async ({ page }) => {
+      await page.setViewportSize({ width: device.width, height: device.height });
+      await page.goto('/');
+
+      await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+      await assertNoHorizontalOverflow(page, `${device.name} Login`);
+
+      // Sign in as admin/approver-capable user or operator so primary controls are rendered.
+      await page.getByLabel('Username').fill('casey.admin');
+      await page.getByLabel('Password').fill(PASSWORD);
+      await page.getByRole('button', { name: /^sign in$/i }).click();
+      await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+        'casey.admin',
+      );
+
+      // Verify nav rail orientation matches breakpoint (< 1024px horizontal bar, >= 1024px left rail).
+      const navButtons = page.locator('nav[aria-label="Primary navigation"] button');
+      const firstBox = await navButtons.first().boundingBox();
+      const lastBox = await navButtons.last().boundingBox();
+      expect(firstBox).not.toBeNull();
+      expect(lastBox).not.toBeNull();
+      if (device.expectVerticalRail) {
+        expect(lastBox!.y).toBeGreaterThan(firstBox!.y + 40);
+      } else {
+        expect(Math.abs(lastBox!.y - firstBox!.y)).toBeLessThan(8);
+      }
+
+      // Verify sticky header only on sm:+ (>= 640px) so mobile reclaims full scroll height.
+      const headerPosition = await page
+        .locator('header')
+        .evaluate((el) => getComputedStyle(el).position);
+      expect(headerPosition).toBe(device.expectStickyHeader ? 'sticky' : 'static');
+
+      // Verify 4K/TV root scaling and wide main container on 3840x2160.
+      if (device.expect4kScale) {
+        const rootFontSize = await page.evaluate(() =>
+          Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
+        );
+        expect(rootFontSize).toBeGreaterThanOrEqual(18);
+        const mainWidth = await page
+          .locator('#main-content')
+          .evaluate((el) => el.getBoundingClientRect().width);
+        expect(mainWidth).toBeGreaterThan(1500);
+      }
+
+      // Traverse every screen and verify zero horizontal page overflow.
+      for (const screen of SCREENS) {
+        await page.getByRole('button', { name: screen.navLabel }).click();
+        await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
+        // Wait for initial screen content to settle.
+        await page.waitForLoadState('networkidle');
+        await assertNoHorizontalOverflow(page, `${device.name} -> ${screen.heading}`);
+      }
+    });
+  }
+
+  test('iPhone (390x844) in Dark theme has zero overflow even with active run compliance report', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto('/');
+
+    await page.getByRole('group', { name: 'Theme' }).getByRole('button', { name: 'Dark' }).click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+    await page.getByLabel('Username').fill('riley.operator');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+
+    await page.getByRole('button', { name: /pipelines & runs/i }).click();
+    await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
+    await expect(page.getByText('Committed', { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole('heading', { name: /compliance report/i })).toBeVisible();
+
+    await assertNoHorizontalOverflow(page, 'iPhone 390x844 Dark Committed Run');
+  });
+});

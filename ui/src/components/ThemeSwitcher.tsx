@@ -22,7 +22,7 @@ export function ThemeSwitcher() {
             aria-pressed={selected}
             title={`${label} theme`}
             onClick={() => setPreference(value)}
-            className={`inline-flex h-8 items-center gap-1.5 border border-outline px-3 text-xs font-semibold transition-colors ${
+            className={`inline-flex h-10 sm:h-8 items-center gap-1.5 border border-outline px-2.5 sm:px-3 text-xs font-semibold whitespace-nowrap transition-colors ${
               index === 0 ? 'rounded-l-full' : '-ml-px'
             } ${index === OPTIONS.length - 1 ? 'rounded-r-full' : ''} ${
               selected

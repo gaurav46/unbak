@@ -82,13 +82,13 @@ export function PolicyEditorScreen() {
         aria-label="Policies"
         className="lg:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden self-start"
       >
-        <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between">
+        <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
           <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
           <button
             type="button"
             disabled={!canAuthor}
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             New Policy
@@ -588,14 +588,14 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
           <h3 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
             Column allow-list ({rule.columns.length} of {rows.length} allowed)
           </h3>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <input
               type="search"
               aria-label="Filter columns"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder="Filter columns…"
-              className="rounded-md border border-slate-300 px-2 py-1 text-xs"
+              className="min-w-0 rounded-md border border-slate-300 px-2 py-1 text-xs"
             />
             <label className="inline-flex items-center gap-1 text-xs">
               <input
@@ -738,7 +738,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
             return (
               <li
                 key={`${idx}-${text}`}
-                className="flex items-center justify-between rounded-md border border-slate-200 px-3 py-1.5 text-xs font-mono"
+                className="flex items-center justify-between gap-2 rounded-md border border-slate-200 px-3 py-1.5 text-xs font-mono break-all sm:break-normal"
               >
                 {text}
                 <button
@@ -748,7 +748,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                   onClick={() =>
                     onChange({ ...rule, rows: (rule.rows ?? []).filter((_, i) => i !== idx) })
                   }
-                  className="text-rose-700 disabled:opacity-40"
+                  className="text-rose-700 shrink-0 disabled:opacity-40"
                 >
                   <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -772,7 +772,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
               value={ruleExpr}
               onChange={(e) => setRuleExpr(e.target.value)}
               placeholder="facility_code = 'BH01'"
-              className="flex-1 min-w-[180px] rounded-md border border-slate-300 px-2 py-1 font-mono"
+              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] rounded-md border border-slate-300 px-2 py-1 font-mono"
             />
             {ruleKind === 'when' && (
               <>

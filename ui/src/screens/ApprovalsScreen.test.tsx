@@ -62,4 +62,18 @@ describe('ApprovalsScreen', () => {
     renderAppAs('morgan.approver', 'approvals');
     expect(await screen.findByRole('alert')).toHaveTextContent(/approvals backend down/i);
   });
+
+  it('keeps a newly approved card visible in the default in-review view after refetch', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    await user.type(within(peer).getByLabelText(/review comment/i), 'Verified four-eyes sign-off.');
+    await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+
+    expect(await within(peer).findByText('Approved')).toBeInTheDocument();
+    expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
+  });
 });

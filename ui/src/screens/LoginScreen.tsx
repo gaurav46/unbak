@@ -26,7 +26,7 @@ export function LoginScreen() {
   };
 
   return (
-    <main className="relative min-h-screen bg-surface flex items-center justify-center px-4">
+    <main className="relative min-h-screen bg-surface flex items-center justify-center px-4 py-16">
       <div className="absolute right-4 top-4">
         <ThemeSwitcher />
       </div>
