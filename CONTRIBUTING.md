@@ -22,25 +22,20 @@ Read [docs/CODING_GUIDELINES.md](docs/CODING_GUIDELINES.md) for how to write it.
 - Changes to the core trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`),
   the metadata schema, the policy model or the security model need an **ADR** in `docs/adr/`
   (copy the shape of an existing one) and go in their own PR.
-- New connectors: follow the connector guide (coming in `docs/connectors.md`). A connector is one crate
-  that implements the traits, plus oracle tests. It must not change any other crate.
+- New connectors: a connector is one crate that implements the traits, plus oracle or round-trip
+  tests. It must not change any other crate. See "Adding a crate" in the
+  [coding guidelines](docs/CODING_GUIDELINES.md).
 
 ## Development setup
 
-You need:
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) walks through checking out, installing the tools, building,
+running the CLI, server, worker and UI, and running every kind of test. In short, you need:
 
-- Rust (stable; `rust-toolchain.toml` pins the components), with `cargo-deny` (`cargo install cargo-deny`)
+- Git with SHA-256 repository support (2.42 or newer recommended)
+- Rust via `rustup` (`rust-toolchain.toml` pins `1.100.0` and its components), plus `cargo-deny`
 - Node.js 22 or newer, for `ui/`
-- Docker, for the test containers (SQL Server, ClickHouse, Postgres, MinIO)
-- Python 3.10 or newer, only to rebuild the deck in `docs/deck/`
-
-The workspace is being bootstrapped (phase P0 in [docs/plan/04-phases.md](docs/plan/04-phases.md)).
-Once it lands:
-
-```bash
-make dev        # start Postgres, ClickHouse and MinIO with docker compose
-make check      # fmt + clippy + tests + cargo-deny + UI lint/tests
-```
+- Docker, for the local stack (Postgres, ClickHouse, an S3-compatible object store), the backup factory and `smoke_*` tests
+- Python 3.10 or newer, for the backup factory and the deck in `docs/deck/`
 
 ## Making a change
 
@@ -51,8 +46,8 @@ make check      # fmt + clippy + tests + cargo-deny + UI lint/tests
 
    ```bash
    cargo fmt --all --check
-   cargo clippy --workspace --all-targets --all-features -- -D warnings
-   cargo test --workspace --all-features
+   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+   cargo test --workspace --all-features --locked
    cargo deny check
    (cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
    python3 docs/deck/build.py                                   # if docs/deck/source/ changed

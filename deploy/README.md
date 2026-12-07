@@ -15,10 +15,11 @@ This guide covers local development with Docker Compose, production Kubernetes d
 
 ## 1. Local Development Stack (Docker Compose)
 
-For local development and synthetic backup testing, use `deploy/docker-compose.yml` (runs Postgres, ClickHouse, MinIO, `unbak-server`, `unbak-worker`, and the UI dev server):
+For local development and synthetic backup testing, use `deploy/docker-compose.yml`. With no profile it runs the infrastructure only (Postgres, ClickHouse, and an S3-compatible object store: RustFS, service name `minio`). The `app` profile adds `unbak-server` and `unbak-worker`, and the `ui` profile adds the UI dev server wired to that server (so it needs the `app` profile too).
+
+**1. Create the dev-only secrets** in `.dev-secrets/` (git-ignored). Never reuse these values in staging or production, and never put a real key here. First the KEK keyring:
 
 ```bash
-# 1. Generate a local development KEK keyring (never reuse this key in staging or production)
 mkdir -p .dev-secrets
 DEV_KEK_B64="$(openssl rand -base64 32)"
 cat > .dev-secrets/kek.json <<EOF
@@ -30,13 +31,53 @@ cat > .dev-secrets/kek.json <<EOF
 }
 EOF
 chmod 0400 .dev-secrets/kek.json
+```
 
-# 2. Start the full dev stack
-docker compose -f deploy/docker-compose.yml up
+Then the bootstrap admin's password (the server creates user `admin` with it on every start):
 
-# 3. Verify control-plane health
+```bash
+openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password
+```
+
+**2. Start the full dev stack:**
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up
+```
+
+The first start takes a few minutes while the server and worker compile. The services start in this order:
+
+1. `unbak-build` (one-shot) runs `cargo build --locked -p unbak-server -p unbak-worker` with the toolchain pinned in `rust-toolchain.toml`. The source tree is mounted read-only and the build goes to the `cargo_target` volume, so it never touches a native `target/` on your machine.
+2. `unbak-server` runs the built binary on `127.0.0.1:8080`, with the KEK and the admin password as Compose secrets (`/run/secrets/unbak_kek` and `/run/secrets/admin_password`). It keeps its state in memory for now, so users and sessions are lost when it restarts.
+3. `worker-secrets` (one-shot) logs in as `admin` (`POST /api/auth/login`), because the worker needs the bearer token of an Operator or Admin user. It writes the token, and a copy of the KEK, into the `worker_secrets` volume with mode `0400`, owned by the worker's uid. (The worker cannot read the bind-mounted `.dev-secrets/` files directly: they keep your host owner, and the worker has no capabilities.) The helper is [`dev/stage_worker_secrets.py`](dev/stage_worker_secrets.py). It never prints the password, the token or the key.
+4. `unbak-worker` runs the built binary in a sandbox: non-root (`65532`), read-only root filesystem, every capability dropped, `no-new-privileges`, a 64 MiB `/tmp`, a 512 MiB memory limit and no inbound ports. It reads `--token-file /run/unbak-worker/token` and `UNBAK_KEK_FILE=/run/unbak-worker/kek.json`. It has no source tree and no writable toolchain, so it never builds anything itself.
+5. `ui` serves the console on <http://localhost:5173> with the MSW mocks off (`VITE_USE_MOCKS=false`) and proxies `/api` to the server (`VITE_API_PROXY_TARGET=http://unbak-server:8080`). Its `node_modules` lives in a volume, so it never replaces a native `ui/node_modules`.
+
+**3. Verify control-plane health:**
+
+```bash
 curl -fsS http://127.0.0.1:8080/healthz
 ```
+
+**After changing Rust code,** rebuild and restart the app services. This also mints a fresh worker token:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
+```
+
+Run the same command if the worker has exited. It exits when the server goes away, and its token dies with the server's in-memory sessions (or after 12 hours).
+
+Stop the stack (add `-v` to also delete its volumes: databases, build cache and the staged worker secrets):
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui down
+```
+
+Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` image; the upstream MinIO images are no longer published on Docker Hub):
+
+- S3 API: `http://127.0.0.1:9002` (path-style addressing; any region, for example `us-east-1`)
+- Web console: `http://127.0.0.1:9001/rustfs/console/`
+- Credentials: `UNBAK_MINIO_USER` / `UNBAK_MINIO_PASSWORD` (dev-only defaults in the compose file; override them in `.env`)
 
 > **Note:** The Docker Compose stack is intended exclusively for local development with factory-generated synthetic `.bak` files. Never mount production backups, real PHI/PII, or production KEKs into the Compose stack.
 

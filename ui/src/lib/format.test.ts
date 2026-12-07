@@ -1,0 +1,81 @@
+import { describe, expect, it } from 'vitest';
+import {
+  formatBytes,
+  formatDuration,
+  formatNumber,
+  formatPercent,
+  formatShortHash,
+} from './format';
+
+describe('format utilities', () => {
+  describe('formatBytes', () => {
+    it('formats zero and sub-kilobyte byte counts without decimals', () => {
+      expect(formatBytes(0)).toBe('0 B');
+      expect(formatBytes(1)).toBe('1 B');
+      expect(formatBytes(512)).toBe('512 B');
+      expect(formatBytes(1023)).toBe('1023 B');
+    });
+
+    it('formats KB, MB, GB, TB, and PB ranges with precision scaling', () => {
+      expect(formatBytes(1024)).toBe('1.0 KB');
+      expect(formatBytes(1536)).toBe('1.5 KB');
+      expect(formatBytes(100 * 1024)).toBe('100 KB');
+      expect(formatBytes(5 * 1024 ** 2)).toBe('5.0 MB');
+      expect(formatBytes(250 * 1024 ** 2)).toBe('250 MB');
+      expect(formatBytes(12.5 * 1024 ** 3)).toBe('12.5 GB');
+      expect(formatBytes(2.5 * 1024 ** 4)).toBe('2.5 TB');
+      expect(formatBytes(3 * 1024 ** 5)).toBe('3.0 PB');
+      expect(formatBytes(2048 * 1024 ** 5)).toBe('2048 PB');
+    });
+  });
+
+  describe('formatNumber', () => {
+    it('formats integers using US thousands separators', () => {
+      expect(formatNumber(0)).toBe('0');
+      expect(formatNumber(42)).toBe('42');
+      expect(formatNumber(1040)).toBe('1,040');
+      expect(formatNumber(48_900_000)).toBe('48,900,000');
+    });
+  });
+
+  describe('formatPercent', () => {
+    it('formats ratios as one-decimal percentages', () => {
+      expect(formatPercent(0)).toBe('0.0%');
+      expect(formatPercent(0.5)).toBe('50.0%');
+      expect(formatPercent(0.9876)).toBe('98.8%');
+      expect(formatPercent(1)).toBe('100.0%');
+    });
+  });
+
+  describe('formatDuration', () => {
+    it('formats seconds under one minute', () => {
+      expect(formatDuration(0)).toBe('0s');
+      expect(formatDuration(45)).toBe('45s');
+      expect(formatDuration(59)).toBe('59s');
+    });
+
+    it('formats minutes with and without remaining seconds', () => {
+      expect(formatDuration(60)).toBe('1m');
+      expect(formatDuration(120)).toBe('2m');
+      expect(formatDuration(125)).toBe('2m 5s');
+      expect(formatDuration(3599)).toBe('59m 59s');
+    });
+
+    it('formats hours with and without remaining minutes', () => {
+      expect(formatDuration(3600)).toBe('1h');
+      expect(formatDuration(7200)).toBe('2h');
+      expect(formatDuration(3660)).toBe('1h 1m');
+      expect(formatDuration(7500)).toBe('2h 5m');
+    });
+  });
+
+  describe('formatShortHash', () => {
+    it('returns short hashes unchanged and truncates hashes longer than 16 characters', () => {
+      expect(formatShortHash('abcd1234')).toBe('abcd1234');
+      expect(formatShortHash('0123456789abcdef')).toBe('0123456789abcdef');
+      expect(
+        formatShortHash('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'),
+      ).toBe('e3b0c44298fc…b855');
+    });
+  });
+});

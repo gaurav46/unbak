@@ -35,9 +35,10 @@ All four layers you selected are in scope.
 
 - **ClickHouse:** Testcontainers ClickHouse at the supported versions. Insert, swap, read back and
   compare with the oracle. Retry and kill-mid-insert tests prove there are no duplicates (dedup tokens).
-- **Iceberg:** MinIO plus a REST catalog container. Commit, then read with **DuckDB**
-  (`iceberg_scan`) and one more engine, and compare row counts, checksums and the schema. Test
-  concurrent commits and schema evolution on a new snapshot.
+- **Iceberg:** an S3-compatible object store (RustFS, as in the Compose stack) plus a REST catalog
+  container. Commit, then read with **DuckDB** (`iceberg_scan`) and one more engine, and compare
+  row counts, checksums and the schema. Test concurrent commits and schema evolution on a new
+  snapshot.
 
 ## 6.4 UI E2E and leak scans
 

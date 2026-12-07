@@ -1,0 +1,392 @@
+# Developer guide: check out, set up and run unbak
+
+This page gets you from a fresh machine to a working build, a running server, the UI, and a green
+local check. For *how to write* code read [CODING_GUIDELINES.md](CODING_GUIDELINES.md), and for *how to
+propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+> **Data safety first.** Everything below uses synthetic data only. Never point a local stack, a
+> test or a benchmark at a real backup, a real database or a production key. See ADR
+> [0009](adr/0009-open-source.md) and the [non-negotiables in CLAUDE.md](../CLAUDE.md).
+
+## 1. Prerequisites
+
+| Tool | Version | Needed for |
+|---|---|---|
+| Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
+| [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.0`, edition 2024, with `rustfmt` and `clippy`) |
+| `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
+| Node.js | 22 or newer (with npm) | `ui/` |
+| Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
+| Python | 3.10 or newer (standard library only) | The backup factory (`testdata/factory/generate.py`) and the deck build |
+| `curl`, `jq`, `openssl` | any | The local run examples below (health checks, login, generating dev secrets) |
+| Rust nightly + `cargo-fuzz` | optional | Running fuzz targets locally |
+| `lychee` | optional | Checking Markdown links like CI does |
+
+On Linux and in cloud agent sessions, [`.agents/install.sh`](../.agents/install.sh) installs
+`cargo-deny` and `lychee` (checksum-verified), fetches Cargo dependencies and runs `npm ci` in `ui/`.
+It is idempotent, so it is safe to re-run:
+
+```bash
+bash .agents/install.sh
+```
+
+Elsewhere, install the tools by hand:
+
+```bash
+cargo install --locked cargo-deny
+```
+
+```bash
+rustup toolchain install nightly && cargo install cargo-fuzz   # optional, for fuzzing
+```
+
+## 2. Check out
+
+```bash
+git clone https://github.com/gaurav46/unbak.git
+```
+
+```bash
+cd unbak
+```
+
+If you plan to contribute, fork first and clone your fork instead, then add this repository as
+`upstream`. Branch from `main` (`feat/…`, `fix/…`, `docs/…`); see [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+The first `cargo` command inside the checkout downloads the pinned toolchain automatically. Confirm it:
+
+```bash
+rustc --version   # rustc 1.100.0
+```
+
+## 3. Repository tour
+
+| Path | What it is |
+|---|---|
+| `crates/unbak-core`, `crates/unbak-types` | Trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), `ByteBudget`, `Sensitive<T>`, logical types |
+| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`) and envelope encryption |
+| `crates/unbak-policy`, `crates/unbak-deid`, `crates/unbak-classify` | Policy compiler, de-identification transforms, classification |
+| `crates/source-mssql-bak`, `crates/source-postgres` | Source connectors (`.bak` decoder, Postgres COPY binary) |
+| `crates/sink-clickhouse`, `crates/sink-iceberg` | Sink connectors |
+| `crates/unbak-server` | Axum control-plane API (`unbak-server` binary) |
+| `crates/unbak-worker` | Partition worker (`unbak-worker` binary) |
+| `crates/unbak-cli` | The `unbak` CLI |
+| `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
+| `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
+| `migrations/` | Metadata DB schema (Postgres) |
+| `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
+| `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
+| `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
+| `docs/` | Plan, ADRs, format notes, CI notes, deck |
+
+Each crate has a `README.md` with its purpose, invariants and owning agent role.
+
+## 4. Build
+
+```bash
+cargo build --workspace --locked
+```
+
+Build only the three binaries (faster):
+
+```bash
+cargo build --locked -p unbak-cli -p unbak-server -p unbak-worker
+```
+
+The binaries land in `target/debug/`: `unbak`, `unbak-server` and `unbak-worker`. Add `--release`
+for benchmarks or realistic throughput.
+
+## 5. Run
+
+### 5.1 The CLI
+
+The CLI works without any services. Every command accepts `--json` for the stable machine-readable
+envelope (`schema_version = "1"`).
+
+```bash
+cargo run -p unbak-cli -- --help
+```
+
+```bash
+cargo run -p unbak-cli -- plan --table dbo.patients --columns patient_id,status --partitions 4
+```
+
+```bash
+cargo run -p unbak-cli -- --json run --workers 2 --partitions 4
+```
+
+```bash
+cargo run -p unbak-cli -- openapi --output /tmp/openapi.json
+```
+
+Other subcommands: `catalog`, `verify --policy-file <file>` / `verify --audit-file <file>`, and
+`lake views`. Run any of them with `--help` for its options.
+
+### 5.2 The control-plane server
+
+The server currently keeps its state **in memory** (`InMemoryStore`); the Postgres-backed store is
+still to come, so data is lost on restart and no database is needed to run it.
+
+Create a throwaway bootstrap admin password in a file (never pass passwords on the command line):
+
+```bash
+mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password
+```
+
+`.dev-secrets/` is git-ignored. Start the server:
+
+```bash
+RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --cors-origin http://localhost:5173
+```
+
+Check it from another terminal:
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+```bash
+curl -fsS http://127.0.0.1:8080/api/openapi.json | head -c 300
+```
+
+Log in to get a bearer token (the password is read from the file, so it never appears in your
+shell history):
+
+```bash
+jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
+```
+
+Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user`,
+`--bootstrap-admin-password-file`. Logging is controlled by `RUST_LOG`.
+
+### 5.3 A worker
+
+Workers lease partitions from the server with a bearer token of a user holding the `Operator` or
+`Admin` role. Locally, use the bootstrap admin's token (it expires; log in again when it does):
+
+```bash
+jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
+```
+
+```bash
+RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
+```
+
+It logs `starting lease loop` and polls until you press Ctrl-C. `--memory-limit-bytes` is the
+worker's `ByteBudget`, and `--poll-interval-ms` (default 500) sets how often an idle worker polls.
+Workers never open an inbound port. The standalone binary's partition handler is still a no-op
+(it acknowledges leased partitions without writing data); the real decode → de-id → sink path is
+exercised by the end-to-end tests in `crates/unbak-worker/tests/`.
+
+### 5.4 The UI
+
+```bash
+cd ui && npm ci
+```
+
+By default the dev server uses **MSW mocks**, so no backend is needed:
+
+```bash
+npm run dev
+```
+
+Open <http://localhost:5173>. To use a running `unbak-server` instead, turn the mocks off. Vite
+proxies `/api` to `VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
+
+```bash
+VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev
+```
+
+If you change the server's API, regenerate the OpenAPI file and the UI types (never edit
+`ui/src/api/generated/schema.ts` by hand):
+
+```bash
+cargo run -p unbak-cli -- openapi --output ui/src/api/openapi.json && (cd ui && npm run gen:api)
+```
+
+### 5.5 Local infrastructure (Docker Compose)
+
+Postgres 16, ClickHouse 24.8 and an S3-compatible object store (RustFS), bound to `127.0.0.1` with **dev-only** credentials:
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d
+```
+
+| Service | Address | Default user / password (override in a `.env`) |
+|---|---|---|
+| Postgres | `127.0.0.1:5432`, db `unbak` (migrations applied on first start) | `unbak_dev` / `dev_only_change_me` |
+| ClickHouse | HTTP `127.0.0.1:8123`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
+| Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
+
+Stop the stack, and add `-v` to also delete its volumes:
+
+```bash
+docker compose -f deploy/docker-compose.yml down
+```
+
+#### The whole stack in containers
+
+Instead of running the server, worker and UI natively (§5.2 to §5.4), you can run them in Compose
+as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
+adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
+
+They need two **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6) and the
+bootstrap admin password `admin-password` (the same file as in §5.2). Create both as shown in
+[deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up
+```
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
+container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` user
+from `admin-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
+worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
+runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
+is on <http://localhost:5173>.
+
+The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
+changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
+also mints a fresh token:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
+```
+
+Pass the same `--profile` flags to `down`, or the app and UI containers keep running:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui down
+```
+
+### 5.6 Keys (KEK) for local work
+
+Code that touches secrets loads the KEK from the file named by `UNBAK_KEK_FILE`. Make a
+**development-only** keyring as shown in [deploy/README.md §1](../deploy/README.md), keep it under
+`.dev-secrets/` and never reuse it anywhere else. The loader rejects files that are group-writable or have
+any world permission, so keep the mode at `0400` or `0600`.
+
+## 6. Test
+
+### 6.1 The everyday loop
+
+The same commands CI runs (see [ci.md](ci.md)):
+
+```bash
+cargo fmt --all
+```
+
+```bash
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+```
+
+```bash
+cargo test --workspace --all-features --locked
+```
+
+```bash
+cargo deny check
+```
+
+For one crate or one test while you iterate:
+
+```bash
+cargo test -p unbak-policy
+```
+
+```bash
+cargo test -p source-mssql-bak --test v1_features -- some_test_name
+```
+
+UI:
+
+```bash
+cd ui && npm run lint && npm run typecheck && npm test
+```
+
+### 6.2 Synthetic backups (the factory)
+
+Decoder and end-to-end tests read synthetic `.bak` files from a local cache
+(`$UNBAK_TESTDATA_CACHE/p0`, default `~/.cache/unbak-testdata/p0`). They are not committed.
+Generate them once with Docker (this pulls a SQL Server image and runs it with no network):
+
+```bash
+python3 testdata/factory/generate.py
+```
+
+Tests that need the cache skip or report clearly when it is missing. Details and the dataset
+specification are in [testdata/README.md](../testdata/README.md).
+
+### 6.3 Docker-backed integration tests
+
+These are `#[ignore]` tests. The fast ones are named `smoke_*` and run on every PR; the nightly
+workflow runs all of them. They start their own containers with the `docker` CLI:
+
+```bash
+cargo test --workspace --all-features --locked -- --ignored smoke_
+```
+
+```bash
+cargo test --workspace --all-features --locked -- --ignored   # everything, like nightly
+```
+
+### 6.4 Fuzzing (optional)
+
+`fuzz/` is its own workspace and needs nightly:
+
+```bash
+cd fuzz && cargo +nightly fuzz list
+```
+
+```bash
+cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpress -- -max_total_time=60
+```
+
+### 6.5 Benchmarks (optional)
+
+```bash
+cargo bench -p source-mssql-bak --bench decode_throughput
+```
+
+### 6.6 UI end-to-end (optional)
+
+```bash
+cd ui && npx playwright install chromium && npm run test:e2e
+```
+
+### 6.7 Docs and the deck
+
+If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI checks it is current):
+
+```bash
+python3 docs/deck/build.py
+```
+
+Check relative Markdown links the way CI does:
+
+```bash
+lychee --offline --no-progress './**/*.md'
+```
+
+## 7. Before you open a PR
+
+Run the full set from section 6.1 (plus the UI checks if `ui/` changed and the deck build if the deck
+changed), sign off every commit with `git commit -s`, and use a Conventional Commits PR title. The
+full process, review rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## 8. Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `couldn't find remote ref` or odd errors when cloning or fetching | Your Git is too old for SHA-256 repositories. Upgrade Git (2.42+). |
+| `error: the lock file needs to be updated` with `--locked` | You changed a `Cargo.toml`. Run `cargo build` once without `--locked`, review the `Cargo.lock` diff and commit it. |
+| A clippy warning about `std::env::var` (`disallowed_methods`) | Library code must not read environment variables ad hoc. Take the value as configuration from the binary instead; see the coding guidelines. |
+| Decoder or E2E tests say the factory cache is missing | Run `python3 testdata/factory/generate.py` (needs Docker), or set `UNBAK_TESTDATA_CACHE` to where your cache lives. |
+| `smoke_*` tests fail to start a container | Make sure Docker is running and your user can run `docker` without `sudo`. |
+| Port 5432, 8123, 9000, 9001, 9002 or 8080 is already in use | Stop the other service, or change the host port in a compose override file. |
+| The UI shows mock data while the server is running | Start it with `VITE_USE_MOCKS=false`. |
+| The KEK file is rejected | The mode must not allow group write or any world access: `chmod 0400` it. |
