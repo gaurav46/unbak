@@ -130,3 +130,41 @@ impl fmt::Debug for Ctx {
             .finish()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctx_child_propagation_debug_and_missing_key_provider() {
+        let run_id = RunId::new("run-synthetic-42");
+        assert_eq!(run_id.as_str(), "run-synthetic-42");
+        assert_eq!(run_id.to_string(), "run-synthetic-42");
+
+        let budget = Arc::new(ByteBudget::new(1024).expect("budget"));
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(run_id, Arc::clone(&budget), cancel);
+
+        assert!(matches!(
+            ctx.key_provider(),
+            Err(Error::KeyProviderUnavailable)
+        ));
+        let dbg = format!("{ctx:?}");
+        assert!(dbg.contains("run-synthetic-42"));
+        assert!(dbg.contains("has_key_provider: false"));
+
+        let child = ctx.child();
+        assert_eq!(child.run_id().as_str(), "run-synthetic-42");
+        assert!(!child.is_cancelled());
+
+        // Cancelling child does not cancel parent.
+        child.cancel().cancel();
+        assert!(child.is_cancelled());
+        assert!(!ctx.is_cancelled());
+
+        // Cancelling parent propagates to a fresh child.
+        let child2 = ctx.child();
+        ctx.cancel().cancel();
+        assert!(child2.is_cancelled());
+    }
+}

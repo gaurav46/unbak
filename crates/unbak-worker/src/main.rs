@@ -41,13 +41,11 @@ struct WorkerArgs {
     poll_interval_ms: u64,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
-    let args = WorkerArgs::parse();
+async fn run_worker(
+    args: WorkerArgs,
+    cancel: CancellationToken,
+    max_idle_polls: Option<usize>,
+) -> anyhow::Result<usize> {
     let raw_token = std::fs::read_to_string(&args.token_file)
         .with_context(|| format!("failed to read token file `{}`", args.token_file.display()))?;
     let token = Sensitive::new(Zeroizing::new(raw_token.trim().to_owned()));
@@ -58,17 +56,9 @@ async fn main() -> anyhow::Result<()> {
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     let runner = WorkerRunner::new(cfg)?;
 
-    let cancel = CancellationToken::new();
-    let cancel_signal = cancel.clone();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("worker received shutdown signal");
-        cancel_signal.cancel();
-    });
-
     tracing::info!(worker_id = %args.worker_id, "unbak-worker starting lease loop");
     let completed = runner
-        .run_lease_loop(&client, None, &cancel, None, |part| async move {
+        .run_lease_loop(&client, None, &cancel, max_idle_polls, |part| async move {
             tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
             let manifest = PartitionWriteManifest {
                 partition_id: part.partition_id.clone(),
@@ -85,5 +75,142 @@ async fn main() -> anyhow::Result<()> {
         completed_partitions = completed,
         "unbak-worker stopped cleanly"
     );
+    Ok(completed)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+
+    let args = WorkerArgs::parse();
+    let cancel = CancellationToken::new();
+    let cancel_signal = cancel.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("worker received shutdown signal");
+        cancel_signal.cancel();
+    });
+
+    let _ = run_worker(args, cancel, None).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use unbak_server::models::{LeasePartitionResponse, PartitionStatus, RunPartition};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn http_json(body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[tokio::test]
+    async fn run_worker_loads_token_executes_leased_partition_and_handles_missing_token_file() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-main-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let missing = tmp_dir.join("missing.tok");
+
+        let bad_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            missing.to_str().expect("str"),
+        ])
+        .expect("parse args");
+        assert!(
+            run_worker(bad_args, CancellationToken::new(), Some(1))
+                .await
+                .is_err()
+        );
+
+        let token_path = tmp_dir.join("worker.tok");
+        std::fs::write(&token_path, "unbak_tok_synthetic_main\n").expect("write token");
+
+        let row_id = Uuid::new_v4();
+        let part = RunPartition {
+            id: row_id,
+            run_id: Uuid::new_v4(),
+            partition_id: "part-main-1".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Leased,
+            lease_owner: Some("w-main".to_owned()),
+            lease_expires_at: None,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+        };
+        let mut done_part = part.clone();
+        done_part.status = PartitionStatus::Completed;
+
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            http_json(
+                &serde_json::to_string(&LeasePartitionResponse {
+                    partition: Some(part.clone()),
+                })
+                .expect("json"),
+            ),
+            http_json(&serde_json::to_string(&part).expect("json")),
+            http_json(&serde_json::to_string(&done_part).expect("json")),
+            http_json(
+                &serde_json::to_string(&LeasePartitionResponse { partition: None }).expect("json"),
+            ),
+        ])));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            loop {
+                let next = responses.lock().expect("lock").pop_front();
+                let Some(resp) = next else {
+                    break;
+                };
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--server-url",
+            &format!("http://{addr}"),
+            "--worker-id",
+            "w-main",
+            "--token-file",
+            token_path.to_str().expect("str"),
+            "--memory-limit-bytes",
+            "1048576",
+            "--poll-interval-ms",
+            "5",
+        ])
+        .expect("parse args");
+
+        let completed = run_worker(args, CancellationToken::new(), Some(1))
+            .await
+            .expect("run_worker");
+        assert_eq!(completed, 1);
+        server_task.await.expect("server join");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

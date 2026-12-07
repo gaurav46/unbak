@@ -272,4 +272,27 @@ mod tests {
         ));
         enforce_four_eyes(alice, bob).expect("distinct approver allowed");
     }
+
+    #[test]
+    fn primary_role_fallback_malformed_hash_and_dummy_hash_cache() {
+        let user = AuthUser {
+            profile: UserProfile {
+                id: Uuid::new_v4(),
+                username: "empty_roles".to_owned(),
+                display_name: "Empty".to_owned(),
+                roles: vec![],
+                active: true,
+                created_at: jiff::Timestamp::now(),
+            },
+        };
+        assert_eq!(user.primary_role_label(), "viewer");
+
+        let err = verify_password(&secret_string("pw"), "not-a-valid-phc-hash")
+            .expect_err("malformed PHC hash must fail");
+        assert!(matches!(err, ServerError::Unauthorized(_)));
+
+        let d1 = dummy_password_hash().expect("dummy 1");
+        let d2 = dummy_password_hash().expect("dummy 2 cached");
+        assert_eq!(d1.expose_secret().as_str(), d2.expose_secret().as_str());
+    }
 }

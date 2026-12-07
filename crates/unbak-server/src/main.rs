@@ -38,20 +38,14 @@ struct ServerArgs {
     bootstrap_admin_password_file: Option<std::path::PathBuf>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
-        .init();
-
-    let args = ServerArgs::parse();
+async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
     let store = Arc::new(InMemoryStore::new());
 
     if let (Some(username), Some(pw_path)) = (
-        args.bootstrap_admin_user,
-        args.bootstrap_admin_password_file,
+        args.bootstrap_admin_user.as_ref(),
+        args.bootstrap_admin_password_file.as_ref(),
     ) {
-        let raw_pw = std::fs::read_to_string(&pw_path).with_context(|| {
+        let raw_pw = std::fs::read_to_string(pw_path).with_context(|| {
             format!(
                 "failed to read bootstrap password file `{}`",
                 pw_path.display()
@@ -70,20 +64,94 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!(username = %username, "bootstrapped local admin user");
     }
 
-    let app = build_router(AppState::new(store).with_allowed_origins(args.cors_origins));
-    let listener = tokio::net::TcpListener::bind(args.bind)
+    Ok(build_router(
+        AppState::new(store).with_allowed_origins(args.cors_origins.clone()),
+    ))
+}
+
+async fn serve_app<F>(bind: SocketAddr, app: axum::Router, shutdown: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(bind)
         .await
-        .with_context(|| format!("failed to bind unbak-server on {}", args.bind))?;
-    tracing::info!(addr = %args.bind, "unbak-server listening");
+        .with_context(|| format!("failed to bind unbak-server on {bind}"))?;
+    tracing::info!(addr = %bind, "unbak-server listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown)
         .await
         .context("unbak-server exited with error")?;
     Ok(())
 }
 
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::from_default_env())
+        .init();
+
+    let args = ServerArgs::parse();
+    let app = build_app(&args).await?;
+    serve_app(args.bind, app, shutdown_signal()).await
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("received shutdown signal, draining unbak-server");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn build_app_bootstraps_admin_rejects_missing_password_file_and_serves_gracefully() {
+        let tmp = std::env::temp_dir().join(format!("unbak-server-main-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // Missing password file errors cleanly.
+        let missing_pw = tmp.join("missing.pw");
+        let bad_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--bootstrap-admin-user",
+            "bootadmin",
+            "--bootstrap-admin-password-file",
+            missing_pw.to_str().expect("str"),
+        ])
+        .expect("parse args");
+        assert!(build_app(&bad_args).await.is_err());
+
+        // Valid bootstrap password file + CORS origin builds router and serves until shutdown.
+        let pw_path = tmp.join("admin.pw");
+        std::fs::write(&pw_path, "synthetic-bootstrap-pass-1\n").expect("write pw");
+        let args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--cors-origin",
+            "http://127.0.0.1:5173",
+            "--bootstrap-admin-user",
+            "bootadmin",
+            "--bootstrap-admin-password-file",
+            pw_path.to_str().expect("str"),
+        ])
+        .expect("parse args");
+        let app = build_app(&args).await.expect("build_app");
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(serve_app(args.bind, app, async move {
+            let _ = rx.await;
+        }));
+        tokio::task::yield_now().await;
+        let _ = tx.send(());
+        handle
+            .await
+            .expect("join serve task")
+            .expect("serve exited cleanly");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

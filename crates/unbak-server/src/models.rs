@@ -1211,3 +1211,88 @@ pub struct EntityType {
     /// Whether this is a built-in entity type.
     pub built_in: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_display_classification_labels_redacted_debug_and_serde_defaults() {
+        for (role, expected) in [
+            (Role::Viewer, "viewer"),
+            (Role::DataSteward, "data_steward"),
+            (Role::Approver, "approver"),
+            (Role::Operator, "operator"),
+            (Role::Admin, "admin"),
+        ] {
+            assert_eq!(role.to_string(), expected);
+        }
+
+        for (label, expected) in [
+            (ClassificationLabel::PhiDirect, "phi.direct"),
+            (ClassificationLabel::PhiQuasi, "phi.quasi"),
+            (ClassificationLabel::Pii, "pii"),
+            (ClassificationLabel::Secret, "secret"),
+            (ClassificationLabel::Confidential, "confidential"),
+            (ClassificationLabel::Public, "public"),
+            (
+                ClassificationLabel::FreeTextPossiblePhi,
+                "free_text_possible_phi",
+            ),
+        ] {
+            assert_eq!(label.as_str(), expected);
+        }
+
+        let login_req = LoginRequest {
+            username: "op".to_owned(),
+            password: "CANARY_PASSWORD_123".to_owned(),
+        };
+        let req_dbg = format!("{login_req:?}");
+        assert!(req_dbg.contains("<redacted>"));
+        assert!(!req_dbg.contains("CANARY_PASSWORD_123"));
+
+        let now = Timestamp::now();
+        let login_resp = LoginResponse {
+            access_token: "unbak_tok_CANARY_999".to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_at: now,
+            user: UserProfile {
+                id: Uuid::new_v4(),
+                username: "op".to_owned(),
+                display_name: "Op".to_owned(),
+                roles: vec![Role::Operator],
+                active: true,
+                created_at: now,
+            },
+        };
+        let resp_dbg = format!("{login_resp:?}");
+        assert!(resp_dbg.contains("<redacted>"));
+        assert!(!resp_dbg.contains("unbak_tok_CANARY_999"));
+
+        let secret_req = CreateSecretRequest {
+            name: "k1".to_owned(),
+            purpose: "tokenization".to_owned(),
+            kek_id: "kek-1".to_owned(),
+            ciphertext_hex: Some("deadbeef".to_owned()),
+            wrapped_dek_hex: Some("cafebabe".to_owned()),
+        };
+        let sec_dbg = format!("{secret_req:?}");
+        assert!(sec_dbg.contains("<redacted>"));
+        assert!(!sec_dbg.contains("deadbeef"));
+        assert!(!sec_dbg.contains("cafebabe"));
+
+        let unmask = UnmaskSampleResponse {
+            sample_id: Uuid::new_v4(),
+            audit_entry_id: Uuid::new_v4(),
+            unmasked_samples: vec!["900-00-0001".to_owned()],
+            accessed_at: now,
+        };
+        let unmask_dbg = format!("{unmask:?}");
+        assert!(unmask_dbg.contains("<redacted>"));
+        assert!(!unmask_dbg.contains("900-00-0001"));
+
+        let commit_req: CommitRunRequest =
+            serde_json::from_str(r#"{"commit_id":"c1"}"#).expect("commit req");
+        assert!(commit_req.leak_scan_passed);
+    }
+}

@@ -547,4 +547,59 @@ mod tests {
         assert!(matches!(budget.acquire(1).await, Err(Error::BudgetClosed)));
         assert!(matches!(budget.try_acquire(1), Err(Error::BudgetClosed)));
     }
+
+    #[tokio::test]
+    async fn capacity_bounds_zero_bytes_split_errors_try_acquire_and_close_while_waiting() {
+        // Capacity exceeding MAX_BUDGET_CAPACITY fails fast.
+        if let Some(too_big) = MAX_BUDGET_CAPACITY.checked_add(1) {
+            let err = ByteBudget::new(too_big).expect_err("oversized capacity must fail");
+            assert_eq!(err.kind(), ErrorKind::Data);
+        }
+
+        let budget = ByteBudget::new(100).expect("budget");
+        assert_eq!(budget.capacity(), 100);
+        assert!(format!("{budget:?}").contains("ByteBudget"));
+
+        // Zero-byte acquire & release maintains accounting cleanly.
+        let zero = budget.acquire(0).await.expect("zero permit");
+        assert_eq!(zero.bytes(), 0);
+        assert!(format!("{zero:?}").contains("BudgetPermit"));
+        drop(zero);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // Pre-cancelled acquire_cancellable immediately returns Cancelled and increments rejections.
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let err = budget
+            .acquire_cancellable(10, &pre_cancel)
+            .await
+            .expect_err("pre-cancelled must fail");
+        assert!(matches!(err, Error::Cancelled));
+        assert_eq!(budget.stats().rejections, 1);
+
+        // try_acquire returns Ok(None) when exhausted and increments rejections.
+        let mut p = budget.try_acquire(100).expect("try").expect("permit");
+        assert!(budget.try_acquire(1).expect("try none").is_none());
+        assert_eq!(budget.stats().rejections, 2);
+
+        // split and release reject requests exceeding held bytes.
+        assert!(matches!(p.split(101), Err(Error::InvalidInput { .. })));
+        assert!(matches!(p.release(101), Err(Error::InvalidInput { .. })));
+
+        // Closing the budget wakes a parked waiter with BudgetClosed.
+        let b_wait = budget.clone();
+        let waiter = tokio::spawn(async move { b_wait.acquire(10).await });
+        while budget.stats().waits < 1 {
+            tokio::task::yield_now().await;
+        }
+        budget.close();
+        let wait_err = waiter
+            .await
+            .expect("join")
+            .expect_err("closed budget must fail waiter");
+        assert!(matches!(wait_err, Error::BudgetClosed));
+
+        drop(p);
+        assert_eq!(budget.stats().in_use, 0);
+    }
 }

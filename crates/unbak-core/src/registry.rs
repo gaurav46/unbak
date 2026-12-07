@@ -145,13 +145,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn register_source_rejects_source_without_projection_pushdown() {
+    #[tokio::test]
+    async fn register_source_rejects_source_without_projection_pushdown() {
         let mut reg = ConnectorRegistry::new();
-        let Err(err) = reg.register_source(Arc::new(NoPushdownSource)) else {
-            panic!("source without projection_pushdown must be rejected");
+        let src = Arc::new(NoPushdownSource);
+        let Err(err) = reg.register_source(Arc::clone(&src) as Arc<dyn Source>) else {
+            unreachable!("source without projection_pushdown must be rejected");
         };
         assert_eq!(err.kind(), ErrorKind::Data);
         assert!(reg.source("no-pushdown").is_err());
+        assert!(matches!(
+            reg.sink("missing-sink"),
+            Err(Error::ConnectorNotFound { role: "sink", .. })
+        ));
+        assert_eq!(reg.source_kinds().count(), 0);
+        assert_eq!(reg.sink_kinds().count(), 0);
+        assert!(format!("{reg:?}").contains("ConnectorRegistry"));
+
+        // Exercise stub trait methods on NoPushdownSource to verify contract behavior.
+        let budget = Arc::new(crate::budget::ByteBudget::new(1024).expect("budget"));
+        let ctx = Ctx::new(
+            crate::ctx::RunId::new("run-stub"),
+            budget,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        assert!(
+            src.discover(&ctx)
+                .await
+                .expect("discover")
+                .tables
+                .is_empty()
+        );
+        let table = crate::catalog::TableId::new("dbo", "t");
+        let proj = crate::plan::Projection::new(vec!["id".to_owned()]).expect("proj");
+        let sel = Selection::new(table.clone(), proj.clone());
+        let _ = src
+            .sample(&ctx, SampleRequest::new(table, proj, 1).expect("sample"))
+            .await
+            .expect("sample");
+        let plan = src.plan(&ctx, &sel).await.expect("plan");
+        assert!(plan.partitions.is_empty());
+        let part = Partition::new(
+            "no-pushdown",
+            sel,
+            crate::plan::PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 1,
+            },
+            None,
+        );
+        let _ = src.read(&ctx, &part).await.expect("read");
     }
 }

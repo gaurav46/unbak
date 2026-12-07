@@ -1501,4 +1501,319 @@ mod tests {
         assert!(!err.to_string().contains(secret_bad_decimal));
         assert!(!format!("{err:?}").contains(secret_bad_decimal));
     }
+
+    #[test]
+    fn oracle_loader_sql_parser_ipc_and_cell_error_paths_are_comprehensive() {
+        // 1. into_batch + file Io + JSON parse + CountMismatch + zero columns + unsupported SQL type.
+        let t = load_p0_synthetic_patients().expect("patients");
+        let owned_batch = t.into_batch();
+        assert_eq!(owned_batch.num_rows(), 50);
+
+        assert!(matches!(
+            load_oracle_file(std::env::temp_dir().join("nonexistent-oracle.json")),
+            Err(TestkitError::Io { .. })
+        ));
+        assert!(matches!(
+            load_oracle_json("{not valid json"),
+            Err(TestkitError::Json { .. })
+        ));
+        assert!(matches!(
+            load_oracle_json(
+                r#"{"format_version":1,"database":"d","source_backup":"b","schema":"dbo","table":"t","order_by":[],"row_count":2,"columns":[{"name":"id","sql_type":"INT","nullable":false,"encoding":"int32"}],"rows":[]}"#
+            ),
+            Err(TestkitError::CountMismatch { .. })
+        ));
+        assert!(matches!(
+            load_oracle_json(
+                r#"{"format_version":1,"database":"d","source_backup":"b","schema":"dbo","table":"t","order_by":[],"row_count":0,"columns":[],"rows":[]}"#
+            ),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+        assert!(matches!(
+            load_oracle_json(
+                r#"{"format_version":1,"database":"d","source_backup":"b","schema":"dbo","table":"t","order_by":[],"row_count":0,"columns":[{"name":"x","sql_type":"XML","nullable":true,"encoding":"str"}],"rows":[]}"#
+            ),
+            Err(TestkitError::TypeMapping { .. })
+        ));
+
+        // 2. parse_mssql_native_type valid single-param & all malformed forms.
+        let dec1 = parse_mssql_native_type("DECIMAL(12)", false).expect("dec(12)");
+        assert_eq!(dec1.precision, Some(12));
+        let flt = parse_mssql_native_type("FLOAT(24)", true).expect("float(24)");
+        assert_eq!(flt.precision, Some(24));
+
+        for bad_sql in [
+            "",
+            "INT)",
+            "VARCHAR(10",
+            "(10)",
+            "VARCHAR()",
+            "DECIMAL(bad)",
+            "DECIMAL(bad, 2)",
+            "DECIMAL(10, bad)",
+            "DECIMAL(10, 2, 1)",
+            "VARCHAR(bad)",
+            "VARCHAR(10, 20)",
+            "TIME(bad)",
+            "TIME(1, 2)",
+            "FLOAT(bad)",
+            "FLOAT(24, 2)",
+            "INT(4)",
+        ] {
+            assert!(
+                matches!(
+                    parse_mssql_native_type(bad_sql, true),
+                    Err(TestkitError::InvalidFixture { .. })
+                ),
+                "expected InvalidFixture for `{bad_sql}`"
+            );
+        }
+
+        // 3. IPC error paths: invalid bytes, 0-batch schema-only stream/file, multi-batch rejection, schema mismatch.
+        assert!(batches_from_ipc_stream(b"bad-ipc").is_err());
+        assert!(batch_from_ipc_stream(b"bad-ipc").is_err());
+        assert!(batches_from_ipc_file(b"bad-ipc").is_err());
+        assert!(batch_from_ipc_file(b"bad-ipc").is_err());
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int32.to_arrow_field("id", false).expect("id"),
+        ]));
+        let zero_stream = batches_to_ipc_stream(&schema, &[]).expect("zero stream");
+        assert_eq!(
+            batch_from_ipc_stream(&zero_stream)
+                .expect("empty")
+                .num_rows(),
+            0
+        );
+        let zero_file = batches_to_ipc_file(&schema, &[]).expect("zero file");
+        assert_eq!(
+            batch_from_ipc_file(&zero_file).expect("empty").num_rows(),
+            0
+        );
+
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .expect("b1");
+        let two_stream = batches_to_ipc_stream(&schema, &[b1.clone(), b1.clone()]).expect("2s");
+        assert!(matches!(
+            batch_from_ipc_stream(&two_stream),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+        let two_file = batches_to_ipc_file(&schema, &[b1.clone(), b1.clone()]).expect("2f");
+        assert!(matches!(
+            batch_from_ipc_file(&two_file),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+
+        let wrong_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int32.to_arrow_field("id", false).expect("id"),
+            LogicalType::Utf8
+                .to_arrow_field("extra", false)
+                .expect("extra"),
+        ]));
+        let bad_stream =
+            batches_to_ipc_stream(&wrong_schema, std::slice::from_ref(&b1)).expect("write");
+        assert!(batches_from_ipc_stream(&bad_stream).is_err());
+        assert!(batch_from_ipc_stream(&bad_stream).is_err());
+        let bad_file =
+            batches_to_ipc_file(&wrong_schema, std::slice::from_ref(&b1)).expect("write");
+        assert!(batches_from_ipc_file(&bad_file).is_err());
+        assert!(batch_from_ipc_file(&bad_file).is_err());
+
+        // 4. build_column_array direct coverage for Int8, LargeUtf8, LargeBinary, TimestampNanosecond + all error branches.
+        let mk_col = |name: &str, nullable: bool| OracleColumnSpec {
+            name: name.to_owned(),
+            sql_type: "INT".to_owned(),
+            nullable,
+            encoding: "raw".to_owned(),
+        };
+        let row_of = |k: &str, v: Value| -> Vec<Map<String, Value>> {
+            let mut m = Map::new();
+            m.insert(k.to_owned(), v);
+            vec![m]
+        };
+
+        // Missing key & null in non-nullable column.
+        let empty_rows = vec![Map::new()];
+        assert!(matches!(
+            build_column_array(&mk_col("c", true), &LogicalType::Int32, &empty_rows),
+            Err(TestkitError::InvalidCell { .. })
+        ));
+        assert!(matches!(
+            build_column_array(
+                &mk_col("c", false),
+                &LogicalType::Int32,
+                &row_of("c", Value::Null)
+            ),
+            Err(TestkitError::InvalidCell { .. })
+        ));
+
+        // Int8 valid/null/errors.
+        let mut r_i8 = row_of("c", Value::from(-42));
+        r_i8.extend(row_of("c", Value::Null));
+        assert_eq!(
+            build_column_array(&mk_col("c", true), &LogicalType::Int8, &r_i8)
+                .expect("i8")
+                .len(),
+            2
+        );
+        assert!(
+            build_column_array(
+                &mk_col("c", true),
+                &LogicalType::Int8,
+                &row_of("c", Value::from(200))
+            )
+            .is_err()
+        );
+        assert!(
+            build_column_array(
+                &mk_col("c", true),
+                &LogicalType::Int8,
+                &row_of("c", Value::from(1.5))
+            )
+            .is_err()
+        );
+        assert!(
+            build_column_array(
+                &mk_col("c", true),
+                &LogicalType::Int8,
+                &row_of("c", Value::from("x"))
+            )
+            .is_err()
+        );
+
+        // LargeUtf8 valid/null/error.
+        let mut r_ls = row_of("c", Value::from("hello"));
+        r_ls.extend(row_of("c", Value::Null));
+        assert_eq!(
+            build_column_array(&mk_col("c", true), &LogicalType::LargeUtf8, &r_ls)
+                .expect("ls")
+                .len(),
+            2
+        );
+        assert!(
+            build_column_array(
+                &mk_col("c", true),
+                &LogicalType::LargeUtf8,
+                &row_of("c", Value::from(1))
+            )
+            .is_err()
+        );
+
+        // LargeBinary valid/null/error.
+        let mut r_lb = row_of("c", Value::from("0X0a1b"));
+        r_lb.extend(row_of("c", Value::Null));
+        assert_eq!(
+            build_column_array(&mk_col("c", true), &LogicalType::LargeBinary, &r_lb)
+                .expect("lb")
+                .len(),
+            2
+        );
+        assert!(
+            build_column_array(
+                &mk_col("c", true),
+                &LogicalType::LargeBinary,
+                &row_of("c", Value::from(1))
+            )
+            .is_err()
+        );
+
+        // TimestampNanosecond valid/null/error.
+        let mut r_ts = row_of("c", Value::from("1970-01-01 00:00:00.000000001"));
+        r_ts.extend(row_of("c", Value::Null));
+        assert_eq!(
+            build_column_array(&mk_col("c", true), &LogicalType::TimestampNanosecond, &r_ts)
+                .expect("ts_ns")
+                .len(),
+            2
+        );
+        assert!(
+            build_column_array(
+                &mk_col("c", true),
+                &LogicalType::TimestampNanosecond,
+                &row_of("c", Value::from(123))
+            )
+            .is_err()
+        );
+
+        // Wrong JSON types & range overflows across all remaining types.
+        let bad_cases: Vec<(LogicalType, Value)> = vec![
+            (LogicalType::Boolean, Value::from(1)),
+            (LogicalType::Int16, Value::from(1.5)),
+            (LogicalType::Int16, Value::from(40_000)),
+            (LogicalType::Int16, Value::from("x")),
+            (LogicalType::Int32, Value::from(1.5)),
+            (LogicalType::Int32, Value::from(3_000_000_000_i64)),
+            (LogicalType::Int32, Value::from("x")),
+            (LogicalType::Int64, Value::from(1.5)),
+            (LogicalType::Int64, Value::from("x")),
+            (LogicalType::UInt8, Value::from(-1)),
+            (LogicalType::UInt8, Value::from(300)),
+            (LogicalType::UInt8, Value::from("x")),
+            (LogicalType::Float32, Value::from(1e300_f64)),
+            (LogicalType::Float32, Value::from("x")),
+            (LogicalType::Float64, Value::from("x")),
+            (
+                LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+                Value::from(12),
+            ),
+            (LogicalType::Utf8, Value::from(12)),
+            (LogicalType::Binary, Value::from(12)),
+            (LogicalType::FixedSizeBinary(4), Value::from("0x0102")),
+            (LogicalType::FixedSizeBinary(4), Value::from(12)),
+            (LogicalType::Uuid, Value::from("not-a-uuid")),
+            (LogicalType::Uuid, Value::from(12)),
+            (LogicalType::Date32, Value::from("bad-date")),
+            (LogicalType::Date32, Value::from(12)),
+            (LogicalType::Time64Nanosecond, Value::from("bad-time")),
+            (LogicalType::Time64Nanosecond, Value::from(12)),
+            (LogicalType::TimestampMicrosecond, Value::from("bad-ts")),
+            (LogicalType::TimestampMicrosecond, Value::from(12)),
+        ];
+        for (logical, val) in bad_cases {
+            assert!(
+                build_column_array(&mk_col("c", true), &logical, &row_of("c", val.clone()))
+                    .is_err(),
+                "expected error for {logical:?} with {val:?}"
+            );
+        }
+
+        // 5. Helper parser edge & error branches.
+        assert_eq!(decode_hex_0x("0X0a1f").expect("0X"), vec![0x0a, 0x1f]);
+        assert!(decode_hex_0x("deadbeef").is_err());
+        assert!(decode_hex_raw("abc").is_err());
+        assert!(decode_hex_raw("zz").is_err());
+
+        assert!(parse_uuid_bytes("too-short").is_err());
+        assert!(parse_decimal_i128("", 10, 2).is_err());
+        assert_eq!(parse_decimal_i128("+1.5", 10, 4).expect("+1.5"), 15_000);
+        assert!(parse_decimal_i128("1.2.3", 10, 2).is_err());
+        assert!(parse_decimal_i128(".", 10, 2).is_err());
+        assert!(parse_decimal_i128("1.234", 10, 2).is_err());
+        assert!(parse_decimal_i128("99999", 4, 0).is_err());
+
+        assert!(days_from_civil(0, 1, 1).is_err());
+        assert!(days_from_civil(2024, 13, 1).is_err());
+        assert_eq!(days_in_month(2024, 13), 0);
+        assert!(parse_iso8601_date("2024/01/01").is_err());
+        assert!(parse_ascii_u32(b"").is_err());
+        assert!(parse_ascii_u32(b"1a").is_err());
+
+        assert!(parse_time_parts("12:00:00.").is_err());
+        assert!(parse_time_parts("12:00:00.1.2").is_err());
+        assert!(parse_time_parts("12:00").is_err());
+        assert!(parse_time_parts("24:00:00").is_err());
+        assert!(parse_fractional_scaled("1234567", 6).is_err());
+        assert!(parse_fractional_scaled("12a", 6).is_err());
+        assert!(parse_iso8601_timestamp_micros("2024-01-01").is_err());
+        assert_eq!(
+            parse_iso8601_timestamp_nanos("1970-01-01T00:00:00.000000001").expect("ns"),
+            1
+        );
+    }
 }

@@ -912,3 +912,775 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     assert!(!audit_serialized.contains("pw-admin-6"));
     assert!(!audit_serialized.contains(&h.approver_tok));
 }
+
+#[tokio::test]
+async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
+    // 1. InMemoryStore::default() & entity_types(), plus CORS allow-list filtering (`*` ignored).
+    let store = Arc::new(InMemoryStore::default());
+    let entities = store.entity_types().expect("entity types");
+    assert_eq!(entities.len(), 2);
+
+    let state = AppState::new(store.clone()).with_allowed_origins(vec![
+        "*".to_owned(),
+        "   ".to_owned(),
+        "javascript://evil".to_owned(),
+        "http://127.0.0.1:5173".to_owned(),
+        "https://app.unbak.invalid".to_owned(),
+    ]);
+    assert_eq!(state.allowed_origins.len(), 2);
+    let app = build_router(state);
+
+    // 2. Auth header error branches: non-Bearer scheme, empty token, invalid token.
+    for raw_header in [
+        "Basic dXNlcjpwYXNz",
+        "Bearer ",
+        "Bearer unbak_tok_nonexistent",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/auth/me")
+            .header(header::AUTHORIZATION, raw_header)
+            .body(Body::empty())
+            .expect("req");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // Create users + duplicate user conflict + store_token missing user 404.
+    let viewer_tok = create_and_login(&app, &store, "v_edge", "pw-v-1", vec![Role::Viewer]).await;
+    let steward_tok =
+        create_and_login(&app, &store, "s_edge", "pw-s-1", vec![Role::DataSteward]).await;
+    let approver_tok =
+        create_and_login(&app, &store, "ap_edge", "pw-ap-1", vec![Role::Approver]).await;
+    let op_tok = create_and_login(&app, &store, "op_edge", "pw-op-1", vec![Role::Operator]).await;
+    let admin_tok = create_and_login(&app, &store, "ad_edge", "pw-ad-1", vec![Role::Admin]).await;
+
+    assert!(
+        store
+            .store_token(Uuid::new_v4(), "missing", [0u8; 32], jiff::Timestamp::now())
+            .await
+            .is_err()
+    );
+
+    // 3. List endpoints + duplicate name conflicts for connections, sinks, secrets, policies, pipelines.
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&op_tok),
+        Some(json!({ "name": "dup-conn", "kind": "mssql-bak" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&op_tok),
+        Some(json!({ "name": "dup-conn", "kind": "mssql-bak" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, conns) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(conns.as_array().expect("conns").len(), 1);
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&op_tok),
+        Some(json!({ "name": "dup-sink", "kind": "iceberg", "object_store_url": "s3://lake/wh" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&op_tok),
+        Some(json!({ "name": "dup-sink", "kind": "iceberg" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, sinks) = send_json(&app, Method::GET, "/api/sinks", Some(&viewer_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sinks.as_array().expect("sinks").len(), 1);
+
+    // 4. Keys: GET /api/keys RBAC (Viewer/Operator 403; Admin/Approver 200), hex validation, duplicate conflict.
+    let (st, _) = send_json(&app, Method::GET, "/api/keys", Some(&viewer_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _) = send_json(&app, Method::GET, "/api/keys", Some(&op_tok), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "bad-hex-ct",
+            "purpose": "tokenization",
+            "kek_id": "kek-1",
+            "ciphertext_hex": "not-hex!"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "bad-hex-dek",
+            "purpose": "tokenization",
+            "kek_id": "kek-1",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "zz"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "valid-hex-key",
+            "purpose": "tokenization",
+            "kek_id": "kek-1",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(json!({ "name": "valid-hex-key", "purpose": "tokenization", "kek_id": "kek-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, keys) = send_json(&app, Method::GET, "/api/keys", Some(&approver_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(keys.as_array().expect("keys").len(), 1);
+
+    // 5. Docs update (preserving id) & classification sorting + reject/override + version bump.
+    let col_a = Uuid::new_v4();
+    let col_b = Uuid::new_v4();
+    let snap = store
+        .register_snapshot(
+            conn_id,
+            "snap-edge".to_owned(),
+            Some("SynthDb".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec!["id".to_owned()],
+                estimated_rows: Some(10),
+                estimated_bytes: Some(100),
+                description: None,
+                columns: vec![
+                    CatalogColumnDto {
+                        id: col_a,
+                        ordinal: 0,
+                        name: "zip".to_owned(),
+                        native_type: "varchar(10)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: col_b,
+                        ordinal: 1,
+                        name: "email".to_owned(),
+                        native_type: "varchar(64)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: None,
+                        description: None,
+                    },
+                ],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("snap");
+
+    // Upsert column doc twice (second call reuses existing doc id) and glossary doc.
+    let (st, d1) = send_json(
+        &app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&steward_tok),
+        Some(json!({ "object_kind": "column", "object_ref": "dbo.patients.zip", "description": "v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, d2) = send_json(
+        &app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&steward_tok),
+        Some(json!({ "object_kind": "column", "object_ref": "dbo.patients.zip", "description": "v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(d1["id"], d2["id"]);
+
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&steward_tok),
+        Some(json!({ "object_kind": "glossary", "object_ref": "phi", "description": "Protected health info" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let s1 = store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snap.id,
+            column_id: col_a,
+            table_ref: "dbo.patients".to_owned(),
+            column_name: "zip".to_owned(),
+            suggested_label: ClassificationLabel::PhiQuasi,
+            detector: "zip_rule".to_owned(),
+            score: 0.9,
+            match_rate: Some(0.9),
+            masked_samples: vec!["001**".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec!["00123".to_owned()])),
+        })
+        .await
+        .expect("s1");
+    let s2 = store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snap.id,
+            column_id: col_b,
+            table_ref: "dbo.patients".to_owned(),
+            column_name: "email".to_owned(),
+            suggested_label: ClassificationLabel::Pii,
+            detector: "email_rule".to_owned(),
+            score: 0.95,
+            match_rate: Some(0.95),
+            masked_samples: vec!["p***@synthetic.invalid".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec![
+                "p1@synthetic.invalid".to_owned(),
+            ])),
+        })
+        .await
+        .expect("s2");
+
+    // Listing >=2 suggestions sorts deterministically by (table_ref, column_name).
+    let (st, list_cls) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/classifications", snap.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(list_cls[0]["column_name"], "email");
+    assert_eq!(list_cls[1]["column_name"], "zip");
+
+    // Override without explicit label -> 422; override with label -> 200; second review -> version 2.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", s1.id),
+        Some(&steward_tok),
+        Some(json!({ "decision": "override" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, r1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", s1.id),
+        Some(&steward_tok),
+        Some(json!({ "decision": "override", "label": "phi.quasi" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r1["version"], 1);
+
+    let (st, r2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", s1.id),
+        Some(&steward_tok),
+        Some(json!({ "decision": "reject" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(r2["version"], 2);
+    let _ = s2;
+
+    // Hydrated catalog includes updated column doc and latest classification label.
+    let (st, cat) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{}/catalog", snap.id),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(cat["tables"][0]["columns"][0]["description"], "v2");
+    assert_eq!(
+        cat["tables"][0]["columns"][0]["classification_label"],
+        "public"
+    );
+
+    // 6. Policies & Pipelines: list endpoints, duplicate conflicts, streaming (>3 tables), all-drop table error,
+    //    run GET/abort, partition fail (retryable + terminal), and commit without snapshot_id.
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "edge-pol",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pol_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("pol id");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "edge-pol",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, pols) = send_json(&app, Method::GET, "/api/policies", Some(&viewer_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pols.as_array().expect("pols").len(), 1);
+
+    // Policy v1 with 4 tables triggers PlannedReadMode::Streaming, and an unclassified column.
+    let four_tables: Vec<Value> = (1..=4)
+        .map(|i| {
+            json!({
+                "schema_name": "dbo",
+                "table_name": format!("t{i}"),
+                "columns": [{ "column": "id", "action": "keep" }]
+            })
+        })
+        .collect();
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({ "definition": { "tables": four_tables } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions/1/submit"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "ok" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Policy v2 with all columns dropped succeeds on creation/approval, then fails dry-run validation.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "dropped_all",
+                    "columns": [{ "column": "secret_col", "action": "drop" }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions/2/submit"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions/2/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "retires v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create pipeline on v2 (all-dropped) -> dry-run returns 422 Validation.
+    let (st, drop_pipe) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&op_tok),
+        Some(json!({
+            "name": "drop-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": pol_id,
+            "policy_version": 2,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let drop_pipe_id: Uuid = serde_json::from_value(drop_pipe["id"].clone()).expect("id");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{drop_pipe_id}/dry-run"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Duplicate pipeline name -> 409.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&op_tok),
+        Some(json!({
+            "name": "drop-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": pol_id,
+            "policy_version": 2,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, pipes) = send_json(&app, Method::GET, "/api/pipelines", Some(&viewer_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(pipes.as_array().expect("pipes").len(), 1);
+
+    // Create v3 with 4 tables again so we can start runs & test Streaming, GET /runs/{id}, abort, fail, and commit without snapshot_id.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({ "definition": { "tables": four_tables } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions/3/submit"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_id}/versions/3/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "approved v3" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&op_tok),
+        Some(json!({
+            "name": "stream-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": pol_id,
+            "policy_version": 3,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("id");
+
+    // Run A: test GET /api/runs/{id}, POST /api/runs/{id}/abort (RBAC + validation + ok).
+    let (st, run_a) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&op_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(run_a["read_mode"], "streaming");
+    let run_a_id: Uuid = serde_json::from_value(run_a["id"].clone()).expect("run a id");
+
+    let (st, fetched_run) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/runs/{run_a_id}"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fetched_run["id"], run_a["id"]);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_a_id}/abort"),
+        Some(&viewer_tok),
+        Some(json!({ "reason": "viewer denied" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_a_id}/abort"),
+        Some(&op_tok),
+        Some(json!({ "reason": "  " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, aborted) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_a_id}/abort"),
+        Some(&op_tok),
+        Some(json!({ "reason": "operator cancelled run" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(aborted["status"], "aborted");
+
+    // Run B: test POST /api/worker/partitions/{id}/fail (RBAC, wrong owner, retryable -> pending, terminal -> failed).
+    let (st, run_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&op_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_b_id: Uuid = serde_json::from_value(run_b["id"].clone()).expect("run b id");
+
+    let (st, leased) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&op_tok),
+        Some(json!({ "worker_id": "w-fail", "run_id": run_b_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part_id: Uuid = serde_json::from_value(leased["partition"]["id"].clone()).expect("part id");
+
+    // Viewer cannot fail a partition (403).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_id}/fail"),
+        Some(&viewer_tok),
+        Some(json!({ "worker_id": "w-fail", "error_kind": "transient", "error_detail": "io", "retryable": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Wrong worker cannot fail (409).
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_id}/fail"),
+        Some(&op_tok),
+        Some(json!({ "worker_id": "wrong-worker", "error_kind": "transient", "error_detail": "io", "retryable": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Retryable failure returns partition to pending.
+    let (st, retry_part) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_id}/fail"),
+        Some(&op_tok),
+        Some(json!({ "worker_id": "w-fail", "error_kind": "transient", "error_detail": "net", "retryable": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(retry_part["status"], "pending");
+
+    // Re-lease and report non-retryable failure -> partition & run become failed.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&op_tok),
+        Some(json!({ "worker_id": "w-fail-2", "run_id": run_b_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, term_part) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_id}/fail"),
+        Some(&op_tok),
+        Some(json!({ "worker_id": "w-fail-2", "error_kind": "data", "error_detail": "corrupt", "retryable": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(term_part["status"], "failed");
+
+    let (st, failed_run) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/runs/{run_b_id}"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(failed_run["status"], "failed");
+
+    // Run C: commit without snapshot_id (falls back to definition_hash & "unclassified" in compliance report),
+    // then verify aborting an already-committed run returns 409 Conflict.
+    let (st, run_c) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&op_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_c_id: Uuid = serde_json::from_value(run_c["id"].clone()).expect("run c id");
+    for _ in 0..4 {
+        let (st, l) = send_json(
+            &app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&op_tok),
+            Some(json!({ "worker_id": "w-c", "run_id": run_c_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pid: Uuid = serde_json::from_value(l["partition"]["id"].clone()).expect("pid");
+        let phex = l["partition"]["partition_id"]
+            .as_str()
+            .expect("hex")
+            .to_owned();
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/worker/partitions/{pid}/complete"),
+            Some(&op_tok),
+            Some(json!({
+                "worker_id": "w-c",
+                "write_manifest": {
+                    "partition_id": phex,
+                    "rows_in": 1,
+                    "rows_out": 1,
+                    "bytes_written": 8,
+                    "artifact_ids": ["a"]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_c_id}/commit"),
+        Some(&op_tok),
+        Some(json!({ "commit_id": "c-nosnap" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_c_id}/abort"),
+        Some(&op_tok),
+        Some(json!({ "reason": "too late" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+}

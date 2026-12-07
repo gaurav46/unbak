@@ -393,4 +393,55 @@ mod tests {
             Err(TypeError::UnsupportedArrowType { .. })
         ));
     }
+
+    #[test]
+    fn unknown_logical_metadata_tag_is_rejected() {
+        let mut meta = HashMap::new();
+        meta.insert(
+            LOGICAL_TYPE_METADATA_KEY.to_owned(),
+            "unknown_tag".to_owned(),
+        );
+        let field = Field::new("col", DataType::Utf8, true).with_metadata(meta);
+        let err = LogicalType::from_arrow_field(&field)
+            .expect_err("unknown logical metadata tag must be rejected");
+        assert!(matches!(
+            err,
+            TypeError::InvalidLogicalMetadata { ref metadata, .. } if metadata == "unknown_tag"
+        ));
+        assert!(err.to_string().contains("unknown_tag"));
+    }
+
+    #[test]
+    fn display_formats_every_canonical_logical_type() {
+        let cases = [
+            (LogicalType::Boolean, "boolean"),
+            (LogicalType::Int8, "int8"),
+            (LogicalType::Int16, "int16"),
+            (LogicalType::Int32, "int32"),
+            (LogicalType::Int64, "int64"),
+            (LogicalType::UInt8, "uint8"),
+            (LogicalType::Float32, "float32"),
+            (LogicalType::Float64, "float64"),
+            (
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 4,
+                },
+                "decimal(18,4)",
+            ),
+            (LogicalType::Utf8, "utf8"),
+            (LogicalType::LargeUtf8, "large_utf8"),
+            (LogicalType::Binary, "binary"),
+            (LogicalType::LargeBinary, "large_binary"),
+            (LogicalType::FixedSizeBinary(16), "fixed_size_binary(16)"),
+            (LogicalType::Date32, "date32"),
+            (LogicalType::Time64Nanosecond, "time64_ns"),
+            (LogicalType::TimestampMicrosecond, "timestamp_us"),
+            (LogicalType::TimestampNanosecond, "timestamp_ns"),
+            (LogicalType::Uuid, "uuid"),
+        ];
+        for (logical, expected) in cases {
+            assert_eq!(logical.to_string(), expected);
+        }
+    }
 }

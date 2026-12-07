@@ -703,3 +703,80 @@ fn run_lake_views(args: LakeViewsArgs) -> anyhow::Result<CliOutput> {
         human_text: sql,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_table_id_handles_qualified_bare_and_invalid_inputs() {
+        assert_eq!(
+            parse_table_id("sales.orders").expect("qualified"),
+            TableId::new("sales", "orders")
+        );
+        assert_eq!(
+            parse_table_id("patients").expect("bare defaults to dbo"),
+            TableId::new("dbo", "patients")
+        );
+        assert!(parse_table_id("").is_err());
+        assert!(parse_table_id("   ").is_err());
+        assert!(parse_table_id(".patients").is_err());
+        assert!(parse_table_id("dbo.").is_err());
+    }
+
+    #[tokio::test]
+    async fn synthetic_source_and_memory_sink_implement_full_core_contracts() {
+        let src = CliSyntheticSource {
+            kind: "mssql-bak".to_owned(),
+            rows_per_partition: 4,
+            partition_count: 1,
+        };
+        assert_eq!(src.kind(), "cli-synthetic");
+        assert!(src.capabilities().projection_pushdown);
+
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("cli-unit"), budget, CancellationToken::new());
+
+        let cat = src.discover(&ctx).await.expect("discover");
+        assert_eq!(cat.tables.len(), 1);
+        assert_eq!(cat.tables[0].id, TableId::new("dbo", "patients"));
+
+        let table = TableId::new("dbo", "patients");
+        let proj = Projection::for_table(&table, vec!["patient_id".to_owned()]).expect("proj");
+        let sample_stream = src
+            .sample(
+                &ctx,
+                SampleRequest::new(table.clone(), proj.clone(), 5).expect("req"),
+            )
+            .await
+            .expect("sample");
+        assert_eq!(sample_stream.collect::<Vec<_>>().await.len(), 0);
+
+        let bad_part = Partition::new(
+            "mssql-bak",
+            Selection::new(table.clone(), proj),
+            PartitionSpec::Columnstore {
+                start_rowgroup: 0,
+                end_rowgroup: 1,
+            },
+            None,
+        );
+        assert!(src.read(&ctx, &bad_part).await.is_err());
+
+        let sink = CliMemorySink::new();
+        assert_eq!(sink.kind(), "cli-memory");
+        assert_eq!(sink.type_mapper().kind(), "cli-memory");
+        assert_eq!(
+            sink.type_mapper()
+                .to_sink_ddl(&LogicalType::Int64, false)
+                .expect("ddl"),
+            "Int64"
+        );
+        let stage = StageHandle {
+            stage_id: "s1".to_owned(),
+            target_table: table,
+            mode: WriteMode::Lake,
+        };
+        sink.abort(&ctx, stage).await.expect("abort");
+    }
+}
