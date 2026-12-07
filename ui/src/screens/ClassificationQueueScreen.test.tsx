@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -57,7 +57,9 @@ describe('ClassificationQueueScreen', () => {
     expect(toggleAll).toHaveTextContent('Toggle Select All (2)');
 
     await user.click(screen.getByRole('button', { name: /reject selected \(2\)/i }));
-    expect(await screen.findAllByRole('article')).toHaveLength(1);
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(1);
+    });
   });
 
   it('reports partial review failures and query load errors', async () => {

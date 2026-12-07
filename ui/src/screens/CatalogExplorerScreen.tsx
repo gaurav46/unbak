@@ -1,9 +1,9 @@
 import { useMemo, useRef, useState } from 'react';
 import {
+  columnSizingFeature,
   flexRender,
-  getCoreRowModel,
-  getFilteredRowModel,
-  useReactTable,
+  tableFeatures,
+  useTable,
   type ColumnDef,
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
@@ -14,6 +14,11 @@ import type { CatalogColumn, CatalogTable } from '../api/types';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { formatBytes, formatNumber } from '../lib/format';
+
+const CATALOG_TABLE_FEATURES = tableFeatures({
+  columnSizingFeature,
+});
+type CatalogTableFeatures = typeof CATALOG_TABLE_FEATURES;
 
 interface CatalogExplorerScreenProps {
   selection: SnapshotSelection;
@@ -54,7 +59,7 @@ export function CatalogExplorerScreen({
     });
   }, [activeColumns, columnFilter, unsupportedOnly]);
 
-  const tableColumns = useMemo<ColumnDef<CatalogColumn>[]>(
+  const tableColumns = useMemo<ColumnDef<CatalogTableFeatures, CatalogColumn>[]>(
     () => [
       {
         accessorKey: 'ordinal',
@@ -132,16 +137,16 @@ export function CatalogExplorerScreen({
     [],
   );
 
-  const reactTable = useReactTable({
+  const reactTable = useTable({
+    features: CATALOG_TABLE_FEATURES,
     data: filteredColumns,
     columns: tableColumns,
-    getCoreRowModel: getCoreRowModel(),
-    getFilteredRowModel: getFilteredRowModel(),
   });
 
   const rows = reactTable.getRowModel().rows;
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => scrollContainerRef.current,
@@ -381,7 +386,7 @@ export function CatalogExplorerScreen({
                         }}
                         className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 px-4 hover:bg-slate-50/90"
                       >
-                        {row.getVisibleCells().map((cell) => (
+                        {row.getAllCells().map((cell) => (
                           <div key={cell.id} role="cell" className="pr-2 min-w-0">
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
                           </div>

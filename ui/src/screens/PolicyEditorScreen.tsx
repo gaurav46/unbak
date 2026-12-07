@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { Plus, Save, Send, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -284,14 +284,19 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
   const catalogQuery = useCatalog(snapshot?.id ?? null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
 
-  const [draft, setDraft] = useState<PolicyDefinition>({ tables: [] });
-  const [dirty, setDirty] = useState(false);
+  const [editState, setEditState] = useState<{
+    baseVersionId: string | null;
+    draft: PolicyDefinition;
+  } | null>(null);
   const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const [selectedTable, setSelectedTable] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (latest) setDraft(structuredClone(latest.definition));
-  }, [latest]);
+  const baseVersionId = latest?.id ?? null;
+  const dirty = editState !== null && editState.baseVersionId === baseVersionId;
+  const draft: PolicyDefinition = useMemo(
+    () => (dirty ? editState.draft : (latest?.definition ?? { tables: [] })),
+    [dirty, editState, latest],
+  );
 
   const editable = canAuthor;
   const allTableKeys = useMemo(() => {
@@ -304,8 +309,13 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
     selectedTable ?? (firstIncluded ? tableKey(firstIncluded) : (allTableKeys[0] ?? null));
 
   const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
-    setDraft((prev) => ({ tables: mutator(prev.tables) }));
-    setDirty(true);
+    setEditState((prev) => {
+      const current =
+        prev && prev.baseVersionId === baseVersionId
+          ? prev.draft
+          : structuredClone(latest?.definition ?? { tables: [] });
+      return { baseVersionId, draft: { tables: mutator(current.tables) } };
+    });
     setMessage(null);
   };
 
@@ -323,7 +333,7 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
   const saveVersion = () => {
     createVersion.mutate(draft, {
       onSuccess: (created) => {
-        setDirty(false);
+        setEditState(null);
         setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
       },
       onError: (err) => setMessage({ tone: 'error', text: errorMessage(err) }),

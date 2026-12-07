@@ -34,7 +34,7 @@ describe('main.tsx bootstrap', () => {
     await vi.waitFor(() => {
       expect(renderMock).toHaveBeenCalledTimes(1);
     });
-    expect(workerStartMock).toHaveBeenCalledWith({ onUnhandledRequest: 'bypass' });
+    expect(workerStartMock).toHaveBeenCalledWith({ onUnhandledFrame: 'bypass' });
     expect(createRootMock).toHaveBeenCalledWith(document.getElementById('root'));
   });
 
