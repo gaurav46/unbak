@@ -3,13 +3,14 @@ import {
   Database,
   FileCheck2,
   FolderTree,
+  Lock,
   LogOut,
   PlayCircle,
   Shield,
   SlidersHorizontal,
-  UserCheck,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { ThemeSwitcher } from './ThemeSwitcher';
 import { ROLE_LABELS, useCurrentUser, useSession } from '../context/SessionContext';
 
 export type ScreenId =
@@ -18,6 +19,7 @@ export type ScreenId =
 export interface NavItem {
   id: ScreenId;
   label: string;
+  /** Shown under the icon in the navigation rail; must be contained in `label` (label-in-name). */
   shortLabel: string;
   description: string;
   icon: typeof Database;
@@ -41,14 +43,14 @@ export const NAV_ITEMS: readonly NavItem[] = [
   {
     id: 'classifications',
     label: 'Classification Queue',
-    shortLabel: 'Classifications',
+    shortLabel: 'Classification',
     description: 'Detector evidence, review decisions, and audited unmask',
     icon: CheckSquare,
   },
   {
     id: 'policies',
     label: 'Policy Editor',
-    shortLabel: 'Policies',
+    shortLabel: 'Policy',
     description: 'Deny-by-default allow-list, entity bindings, and row rules',
     icon: SlidersHorizontal,
   },
@@ -80,95 +82,118 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">
       <a
         href="#main-content"
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-md focus:bg-indigo-600 focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-white"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-primary"
       >
         Skip to main content
       </a>
 
-      <aside className="w-full lg:w-64 lg:shrink-0 bg-slate-950 text-slate-100 flex flex-col border-b lg:border-b-0 lg:border-r border-slate-800">
-        <div className="px-5 py-4 border-b border-slate-800 flex items-center gap-3">
-          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-indigo-500/20 text-indigo-300 ring-1 ring-indigo-400/30">
-            <Shield className="h-5 w-5" aria-hidden="true" />
+      {/* Material 3 navigation rail (a scrolling bar on narrow screens). */}
+      <aside className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200">
+        <div className="flex lg:flex-col items-center gap-2 lg:gap-6 px-2 py-2 lg:px-0 lg:py-5 lg:sticky lg:top-0 lg:h-screen">
+          <div
+            className="flex shrink-0 flex-col items-center gap-1 px-2"
+            title="unbak governance console"
+          >
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
+              <Shield className="h-6 w-6" aria-hidden="true" />
+            </div>
+            <div className="hidden lg:block text-xs font-bold tracking-tight">unbak</div>
           </div>
-          <div>
-            <div className="text-base font-bold tracking-tight text-white">unbak</div>
-            <div className="text-xs text-slate-400">Governance Console</div>
+
+          <nav
+            aria-label="Primary navigation"
+            className="flex lg:flex-col gap-1 lg:gap-3 overflow-x-auto"
+          >
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const isActive = item.id === activeScreen;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={isActive ? 'page' : undefined}
+                  aria-label={item.label}
+                  title={item.label}
+                  onClick={() => onSelectScreen(item.id)}
+                  className={`group flex w-20 shrink-0 flex-col items-center gap-1 rounded-xl py-0.5 text-center text-[11px] leading-tight transition-colors ${
+                    isActive
+                      ? 'font-bold text-on-surface'
+                      : 'font-medium text-on-surface-variant hover:text-on-surface'
+                  }`}
+                >
+                  <span
+                    className={`flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                      isActive
+                        ? 'bg-secondary-container text-on-secondary-container'
+                        : 'group-hover:bg-surface-container-high'
+                    }`}
+                  >
+                    <Icon className="h-5 w-5" aria-hidden="true" />
+                  </span>
+                  {item.shortLabel}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div
+            className="mt-auto hidden lg:flex flex-col items-center gap-1 px-2 text-center text-[10px] leading-tight text-on-surface-variant"
+            title="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
+          >
+            <Lock className="h-4 w-4" aria-hidden="true" />
+            Deny-by-default
           </div>
-        </div>
-
-        <nav
-          aria-label="Primary navigation"
-          className="flex lg:flex-col gap-1 overflow-x-auto px-3 py-3"
-        >
-          {NAV_ITEMS.map((item, index) => {
-            const Icon = item.icon;
-            const isActive = item.id === activeScreen;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                aria-current={isActive ? 'page' : undefined}
-                onClick={() => onSelectScreen(item.id)}
-                className={`flex items-center gap-3 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors whitespace-nowrap lg:whitespace-normal ${
-                  isActive
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-300 hover:bg-slate-800/80 hover:text-white'
-                }`}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="flex-1">
-                  <span className="mr-1.5 text-xs opacity-60">{index + 1}.</span>
-                  {item.label}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
-
-        <div className="mt-auto hidden lg:block border-t border-slate-800 px-4 py-3 text-xs text-slate-400">
-          <div className="font-medium text-slate-300">Deny-by-Default Active</div>
-          <div className="mt-0.5">Server-enforced RBAC &amp; four-eyes</div>
         </div>
       </aside>
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b border-slate-200 px-6 py-3">
+        <header className="sticky top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-6 py-3">
           <div className="flex flex-wrap items-center justify-between gap-4">
             <div>
-              <h1 className="text-lg font-semibold text-slate-900">{activeNav.label}</h1>
-              <p className="text-xs text-slate-500">{activeNav.description}</p>
+              <h1 className="text-[22px] leading-7 font-medium text-on-surface">
+                {activeNav.label}
+              </h1>
+              <p className="text-sm text-on-surface-variant">{activeNav.description}</p>
             </div>
 
-            <div
-              role="region"
-              aria-label="Signed-in user"
-              className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5"
-            >
-              <div className="flex items-center gap-1.5 text-xs text-slate-600">
-                <UserCheck className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
-                <span className="font-medium text-slate-800">{user.username}</span>
-              </div>
-              <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
-                {user.roles.map((role) => (
-                  <li
-                    key={role}
-                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700"
-                  >
-                    {ROLE_LABELS[role]}
-                  </li>
-                ))}
-              </ul>
-              <button
-                type="button"
-                onClick={logout}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
+            <div className="flex flex-wrap items-center gap-3">
+              <ThemeSwitcher />
+              <div
+                role="region"
+                aria-label="Signed-in user"
+                className="flex flex-wrap items-center gap-2"
               >
-                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                Sign out
-              </button>
+                <div className="flex items-center gap-2 text-sm text-on-surface">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                  >
+                    {initials(user.username)}
+                  </span>
+                  <span className="font-medium">{user.username}</span>
+                </div>
+                <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
+                  {user.roles.map((role) => (
+                    <li
+                      key={role}
+                      className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
+                    >
+                      {ROLE_LABELS[role]}
+                    </li>
+                  ))}
+                </ul>
+                <button
+                  type="button"
+                  onClick={logout}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50"
+                >
+                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  Sign out
+                </button>
+              </div>
             </div>
           </div>
         </header>
@@ -179,4 +204,13 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
       </div>
     </div>
   );
+}
+
+/** Up to two letters from a username such as `alex.steward` (display only). */
+function initials(username: string): string {
+  const parts = username.split(/[^A-Za-z0-9]+/).filter(Boolean);
+  return parts
+    .slice(0, 2)
+    .map((part) => part[0])
+    .join('');
 }

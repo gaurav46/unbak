@@ -1,19 +1,247 @@
+@import '@fontsource-variable/roboto-flex';
+@import '@fontsource-variable/roboto-mono';
 @import 'tailwindcss';
+
+/*
+ * Material 3 theme for the console, seeded from teal.
+ *
+ * The `--md-*` roles below are the single source of truth for colour. Light (the default) sits
+ * on a white surface; dark applies when `<html data-theme="dark">` (see `context/ThemeContext`).
+ *
+ * The Tailwind palette the screens use (slate, indigo, emerald, amber, rose, sky, white) is
+ * remapped onto these roles in `@theme inline`, so every screen follows the active theme without
+ * per-screen `dark:` variants:
+ *   slate   -> neutral surfaces, dividers, outlines and text
+ *   indigo  -> primary (teal)
+ *   emerald -> success, amber -> warning, rose -> error, sky -> tertiary (info)
+ *   white   -> the card surface. Strong fills (indigo-600, rose-600, slate-900, …) invert in dark,
+ *              so `text-white` on them stays readable in both themes.
+ * New code can use the semantic names (`bg-surface`, `text-on-surface-variant`, `bg-primary`, …).
+ */
+
+@custom-variant dark (&:where([data-theme='dark'], [data-theme='dark'] *));
+
+:root {
+  color-scheme: light;
+
+  --md-primary: #006a63;
+  --md-on-primary: #ffffff;
+  --md-primary-hover: #005550;
+  --md-primary-container: #9ef2e8;
+  --md-on-primary-container: #00201d;
+  --md-primary-tint: #e8f5f3;
+  --md-primary-tint-border: #a8dcd5;
+  --md-primary-text: #00504a;
+  --md-primary-strong-text: #003733;
+  --md-primary-soft: #4f9f97;
+  --md-secondary-container: #cce8e3;
+  --md-on-secondary-container: #051f1c;
+
+  --md-surface: #ffffff;
+  --md-surface-container-lowest: #ffffff;
+  --md-surface-container-low: #f4f8f7;
+  --md-surface-container: #edf2f1;
+  --md-surface-container-high: #e6eceb;
+  --md-surface-container-highest: #dfe6e4;
+  --md-on-surface: #161d1c;
+  --md-on-surface-variant: #3f4947;
+  --md-muted: #57625f;
+  --md-outline: #6f7977;
+  --md-outline-variant: #bec9c6;
+  --md-divider: #dde5e3;
+
+  --md-success-tint: #e6f5ec;
+  --md-success-container: #c8ebd5;
+  --md-success-border: #a9dcbc;
+  --md-success: #1b6c42;
+  --md-success-hover: #145633;
+  --md-on-success-container: #0f4a2b;
+
+  --md-warning-tint: #fff3e2;
+  --md-warning-container: #ffddb3;
+  --md-warning-border: #efcb95;
+  --md-warning: #b36b00;
+  --md-on-warning-container: #5c3a00;
+
+  --md-error-tint: #ffefec;
+  --md-error-container: #ffdad6;
+  --md-error-border: #f2b8b5;
+  --md-error-soft: #de3730;
+  --md-error: #ba1a1a;
+  --md-error-hover: #93000a;
+  --md-error-text: #93000a;
+  --md-on-error-container: #690005;
+
+  --md-tertiary-tint: #e8f2fd;
+  --md-tertiary-border: #b5d3f2;
+  --md-on-tertiary-container: #1f4562;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --md-primary: #82d5cc;
+  --md-on-primary: #003733;
+  --md-primary-hover: #9ef2e8;
+  --md-primary-container: #00504a;
+  --md-on-primary-container: #9ef2e8;
+  --md-primary-tint: #15302d;
+  --md-primary-tint-border: #275a54;
+  --md-primary-text: #9ef2e8;
+  --md-primary-strong-text: #cce8e3;
+  --md-primary-soft: #5fb5ab;
+  --md-secondary-container: #334b48;
+  --md-on-secondary-container: #cce8e3;
+
+  --md-surface: #0e1514;
+  --md-surface-container-lowest: #161d1c;
+  --md-surface-container-low: #1a2120;
+  --md-surface-container: #1f2625;
+  --md-surface-container-high: #252b2a;
+  --md-surface-container-highest: #303635;
+  --md-on-surface: #dde4e2;
+  --md-on-surface-variant: #bec9c6;
+  --md-muted: #a6b1ae;
+  --md-outline: #899390;
+  --md-outline-variant: #3f4947;
+  --md-divider: #2c3433;
+
+  --md-success-tint: #12291f;
+  --md-success-container: #1a3a2b;
+  --md-success-border: #2a5a42;
+  --md-success: #8bd8ae;
+  --md-success-hover: #a6e8c2;
+  --md-on-success-container: #b5efcd;
+
+  --md-warning-tint: #2a2112;
+  --md-warning-container: #3d2f12;
+  --md-warning-border: #5c4518;
+  --md-warning: #ffb95c;
+  --md-on-warning-container: #ffddb3;
+
+  --md-error-tint: #2d1514;
+  --md-error-container: #4a1b1a;
+  --md-error-border: #6e2422;
+  --md-error-soft: #ff897d;
+  --md-error: #ffb4ab;
+  --md-error-hover: #ffdad6;
+  --md-error-text: #ffb4ab;
+  --md-on-error-container: #ffdad6;
+
+  --md-tertiary-tint: #142231;
+  --md-tertiary-border: #2d4960;
+  --md-on-tertiary-container: #cce5ff;
+}
+
+@theme inline {
+  --font-sans:
+    'Roboto Flex Variable', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto,
+    sans-serif;
+  --font-mono: 'Roboto Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* Material 3 outlined surfaces carry no drop shadow. */
+  --shadow-xs: none;
+  --shadow-sm: none;
+
+  /* Semantic roles. */
+  --color-primary: var(--md-primary);
+  --color-on-primary: var(--md-on-primary);
+  --color-primary-container: var(--md-primary-container);
+  --color-on-primary-container: var(--md-on-primary-container);
+  --color-secondary-container: var(--md-secondary-container);
+  --color-on-secondary-container: var(--md-on-secondary-container);
+  --color-surface: var(--md-surface);
+  --color-surface-container-low: var(--md-surface-container-low);
+  --color-surface-container: var(--md-surface-container);
+  --color-surface-container-high: var(--md-surface-container-high);
+  --color-on-surface: var(--md-on-surface);
+  --color-on-surface-variant: var(--md-on-surface-variant);
+  --color-outline: var(--md-outline);
+  --color-outline-variant: var(--md-outline-variant);
+
+  /* Palette remap (see the comment at the top). */
+  --color-white: var(--md-surface-container-lowest);
+
+  --color-slate-50: var(--md-surface-container-low);
+  --color-slate-100: var(--md-surface-container);
+  --color-slate-200: var(--md-divider);
+  --color-slate-300: var(--md-outline-variant);
+  --color-slate-400: var(--md-outline);
+  --color-slate-500: var(--md-muted);
+  --color-slate-600: var(--md-on-surface-variant);
+  --color-slate-700: var(--md-on-surface-variant);
+  --color-slate-800: var(--md-on-surface);
+  --color-slate-900: var(--md-on-surface);
+  --color-slate-950: var(--md-on-surface);
+
+  --color-indigo-50: var(--md-primary-tint);
+  --color-indigo-100: var(--md-secondary-container);
+  --color-indigo-200: var(--md-primary-tint-border);
+  --color-indigo-300: var(--md-primary-soft);
+  --color-indigo-400: var(--md-primary-soft);
+  --color-indigo-500: var(--md-primary);
+  --color-indigo-600: var(--md-primary);
+  --color-indigo-700: var(--md-primary-hover);
+  --color-indigo-800: var(--md-primary-text);
+  --color-indigo-900: var(--md-primary-strong-text);
+  --color-indigo-950: var(--md-primary-strong-text);
+
+  --color-emerald-50: var(--md-success-tint);
+  --color-emerald-100: var(--md-success-container);
+  --color-emerald-200: var(--md-success-border);
+  --color-emerald-300: var(--md-success-border);
+  --color-emerald-500: var(--md-success);
+  --color-emerald-600: var(--md-success);
+  --color-emerald-700: var(--md-success-hover);
+  --color-emerald-800: var(--md-on-success-container);
+  --color-emerald-900: var(--md-on-success-container);
+
+  --color-amber-50: var(--md-warning-tint);
+  --color-amber-100: var(--md-warning-container);
+  --color-amber-200: var(--md-warning-border);
+  --color-amber-300: var(--md-warning-border);
+  --color-amber-500: var(--md-warning);
+  --color-amber-600: var(--md-warning);
+  --color-amber-700: var(--md-on-warning-container);
+  --color-amber-800: var(--md-on-warning-container);
+  --color-amber-900: var(--md-on-warning-container);
+
+  --color-rose-50: var(--md-error-tint);
+  --color-rose-100: var(--md-error-container);
+  --color-rose-200: var(--md-error-border);
+  --color-rose-300: var(--md-error-border);
+  --color-rose-500: var(--md-error-soft);
+  --color-rose-600: var(--md-error);
+  --color-rose-700: var(--md-error-text);
+  --color-rose-800: var(--md-on-error-container);
+  --color-rose-900: var(--md-on-error-container);
+
+  --color-sky-50: var(--md-tertiary-tint);
+  --color-sky-200: var(--md-tertiary-border);
+  --color-sky-800: var(--md-on-tertiary-container);
+}
 
 @layer base {
   :focus-visible {
-    outline: 2px solid #4f46e5;
+    outline: 2px solid var(--md-primary);
     outline-offset: 2px;
   }
 
   body {
-    font-family:
-      'Inter',
-      system-ui,
-      -apple-system,
-      BlinkMacSystemFont,
-      'Segoe UI',
-      Roboto,
-      sans-serif;
+    background-color: var(--md-surface);
+    color: var(--md-on-surface);
+    font-family: var(--font-sans);
+  }
+
+  input,
+  select,
+  textarea {
+    background-color: var(--md-surface-container-lowest);
+    color: var(--md-on-surface);
+  }
+
+  input[type='checkbox'],
+  input[type='radio'] {
+    accent-color: var(--md-primary);
   }
 }

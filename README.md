@@ -58,6 +58,15 @@ Dry-run execution plans (read mode, partition count, byte/row estimates), follow
 
 </details>
 
+<details>
+<summary>Light, Dark and System Themes</summary>
+
+The console uses a Material 3 theme seeded from teal. It opens in light mode; the Light / Dark / System switch in the header (and on the sign-in screen) changes it, and the choice is remembered in the browser.
+
+![Classification Queue in the dark theme](docs/screenshots/08-dark-theme.png)
+
+</details>
+
 ---
 
 ## Architecture

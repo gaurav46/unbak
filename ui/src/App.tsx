@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AppShell, type ScreenId } from './components/AppShell';
 import type { SnapshotSelection } from './components/SnapshotPicker';
+import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
 import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import { CatalogExplorerScreen } from './screens/CatalogExplorerScreen';
@@ -32,11 +33,13 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
   );
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <SessionProvider initialSession={initialSession}>
-        <AuthenticatedApp initialScreen={initialScreen} />
-      </SessionProvider>
-    </QueryClientProvider>
+    <ThemeProvider>
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={initialSession}>
+          <AuthenticatedApp initialScreen={initialScreen} />
+        </SessionProvider>
+      </QueryClientProvider>
+    </ThemeProvider>
   );
 }
 

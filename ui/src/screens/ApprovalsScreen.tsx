@@ -305,7 +305,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
                 type="button"
                 disabled={!canDecide || decision.isPending}
                 onClick={() => submit('approve')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Approve Policy v{version.version}
@@ -314,7 +314,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
                 type="button"
                 disabled={!canDecide || decision.isPending}
                 onClick={() => submit('reject')}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                 Reject Policy v{version.version}
