@@ -867,4 +867,182 @@ mod tests {
             Err(PgSourceError::InvalidPredicate { .. })
         ));
     }
+
+    #[test]
+    fn key_range_filter_covers_open_ended_sql_and_all_integer_and_error_cases() {
+        use std::sync::Arc;
+
+        use arrow_array::StringArray;
+        use arrow_schema::{Field, Schema};
+
+        // Invalid bounds: end <= start.
+        assert!(matches!(
+            KeyRangeFilter::new("id", 10, Some(10)),
+            Err(PgSourceError::InvalidPartition { .. })
+        ));
+        assert!(matches!(
+            KeyRangeFilter::new("id", 10, Some(5)),
+            Err(PgSourceError::InvalidPartition { .. })
+        ));
+
+        // Open-ended range SQL (`end_exclusive == None`).
+        let open = KeyRangeFilter::new("id", 5, None).expect("open");
+        assert_eq!(open.to_postgres_sql().expect("sql"), "(\"id\" >= 5)");
+
+        // Evaluate mask on Int16, Int32, Int64, missing column, and non-integer column.
+        let i16_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int16, true)]));
+        let i16_batch = RecordBatch::try_new(
+            i16_schema,
+            vec![Arc::new(Int16Array::from(vec![
+                Some(4),
+                Some(5),
+                None,
+                Some(10),
+            ]))],
+        )
+        .expect("i16 batch");
+        let bounded = KeyRangeFilter::new("id", 5, Some(10)).expect("bounded");
+        let mask16 = bounded.evaluate_mask(&i16_batch).expect("mask16");
+        assert_eq!(mask16, BooleanArray::from(vec![false, true, false, false]));
+
+        let i64_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let i64_batch = RecordBatch::try_new(
+            i64_schema,
+            vec![Arc::new(Int64Array::from(vec![
+                Some(5),
+                Some(9),
+                Some(10),
+                None,
+            ]))],
+        )
+        .expect("i64 batch");
+        let mask64 = bounded.evaluate_mask(&i64_batch).expect("mask64");
+        assert_eq!(mask64, BooleanArray::from(vec![true, true, false, false]));
+
+        let missing_kr = KeyRangeFilter::new("missing", 0, Some(10)).expect("missing");
+        assert!(matches!(
+            missing_kr.evaluate_mask(&i64_batch),
+            Err(PgSourceError::InvalidPartition { .. })
+        ));
+
+        let str_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Utf8, false)]));
+        let str_batch =
+            RecordBatch::try_new(str_schema, vec![Arc::new(StringArray::from(vec!["a"]))])
+                .expect("str batch");
+        assert!(matches!(
+            bounded.evaluate_mask(&str_batch),
+            Err(PgSourceError::InvalidPartition { .. })
+        ));
+    }
+
+    #[test]
+    fn query_builder_ast_rendering_and_predicate_evaluation_cover_all_operators_and_errors() {
+        use std::sync::Arc;
+
+        use arrow_schema::{Field, Schema};
+
+        let table = sample_table();
+        let proj = Projection::new(vec!["patient_id".to_owned()]).expect("proj");
+
+        // Unknown projected column, unknown key_range column, unknown order_by column.
+        let bad_proj = Selection::new(
+            table.id.clone(),
+            Projection::new(vec!["nonexistent".to_owned()]).expect("proj"),
+        );
+        assert!(matches!(
+            build_copy_query(&table, &bad_proj, None, None, None),
+            Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
+        ));
+
+        let good_sel = Selection::new(table.id.clone(), proj.clone());
+        let bad_kr = KeyRangeFilter::new("nonexistent", 1, Some(10)).expect("kr");
+        assert!(matches!(
+            build_copy_query(&table, &good_sel, Some(&bad_kr), None, None),
+            Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
+        ));
+        assert!(matches!(
+            build_copy_query(&table, &good_sel, None, Some("nonexistent"), None),
+            Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
+        ));
+
+        // CopyQuery::table() accessor + all CompareOp, OR, NOT, IS NULL, IN, NOT IN, Bool/Float/String literals.
+        let complex_pred = "(patient_id = 1 OR patient_id != 2 OR patient_id < 3 OR patient_id > 4 OR patient_id >= 5) AND NOT (zip_code IS NULL) AND zip_code IN ('10001', '10002') AND notes NOT IN ('a', 'b')";
+        let complex_sel =
+            Selection::new(table.id.clone(), proj.clone()).with_row_predicate(complex_pred);
+        let (query, parsed) =
+            build_copy_query(&table, &complex_sel, None, None, Some(10)).expect("complex query");
+        assert_eq!(query.table(), &table.id);
+        assert!(query.sql().contains("\"patient_id\" = 1"));
+        assert!(query.sql().contains("\"patient_id\" <> 2"));
+        assert!(query.sql().contains("\"patient_id\" < 3"));
+        assert!(query.sql().contains("\"patient_id\" > 4"));
+        assert!(query.sql().contains("\"patient_id\" >= 5"));
+        assert!(query.sql().contains("OR"));
+        assert!(query.sql().contains("(NOT "));
+        assert!(query.sql().contains("\"zip_code\" IS NULL"));
+        assert!(query.sql().contains("\"zip_code\" IN ('10001', '10002')"));
+        assert!(query.sql().contains("\"notes\" NOT IN ('a', 'b')"));
+
+        // Direct Literal rendering for Float (finite + NaN/Inf error) and Bool (TRUE/FALSE).
+        assert_eq!(
+            render_literal_sql(&Literal::Float(3.5), "t").expect("float"),
+            "3.5"
+        );
+        assert!(render_literal_sql(&Literal::Float(f64::NAN), "t").is_err());
+        assert!(render_literal_sql(&Literal::Float(f64::INFINITY), "t").is_err());
+        assert_eq!(
+            render_literal_sql(&Literal::Bool(true), "t").expect("true"),
+            "TRUE"
+        );
+        assert_eq!(
+            render_literal_sql(&Literal::Bool(false), "t").expect("false"),
+            "FALSE"
+        );
+
+        // ParsedPredicate::evaluate_mask errors when referenced column is missing from batch.
+        let empty_cols_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "other",
+                DataType::Int32,
+                false,
+            )])),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .expect("other batch");
+        assert!(
+            parsed
+                .expect("parsed")
+                .evaluate_mask(&empty_cols_batch, &table.id)
+                .is_err()
+        );
+
+        // ExcludeConjunction edge cases: escaped quotes inside strings, malformed wrappers, missing column eval.
+        let escaped_excl = ParsedPredicate::parse(
+            "NOT COALESCE((notes = 'o''brien'), FALSE) AND NOT COALESCE((zip_code = '1''2'), FALSE)",
+            &table,
+        )
+        .expect("escaped excl");
+        assert!(escaped_excl.to_postgres_sql(&table.id).is_ok());
+        assert!(
+            escaped_excl
+                .evaluate_mask(&empty_cols_batch, &table.id)
+                .is_err()
+        );
+
+        for bad_excl in [
+            "NOT COALESCE((patient_id = 1), FALSE) AND patient_id = 2",
+            "NOT COALESCE((patient_id = 1), TRUE)",
+            "NOT COALESCE((), FALSE)",
+            "NOT COALESCE((patient_id = 1))",
+            "NOT COALESCE((patient_id = ), FALSE)",
+        ] {
+            assert!(
+                ParsedPredicate::parse(bad_excl, &table).is_err(),
+                "expected malformed exclusion to fail: {bad_excl}"
+            );
+        }
+
+        // Direct check of matches_keyword_and near end of string.
+        assert!(!matches_keyword_and("AN", 0));
+    }
 }

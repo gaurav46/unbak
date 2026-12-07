@@ -587,4 +587,58 @@ mod tests {
         assert!(ddl_nk.contains("ORDER BY (`k`)"));
         assert!(ddl_nk.contains("SETTINGS allow_nullable_key = 1"));
     }
+
+    #[test]
+    fn sanitize_run_id_and_ddl_builder_reject_invalid_inputs() {
+        assert_eq!(
+            sanitize_run_id_segment("run-2026_01").expect("valid"),
+            "run_2026_01"
+        );
+        assert!(sanitize_run_id_segment("").is_err());
+        assert!(sanitize_run_id_segment(&"r".repeat(129)).is_err());
+        assert!(sanitize_run_id_segment("bad/run").is_err());
+        assert!(sanitize_run_id_segment("bad run").is_err());
+
+        // Empty schema rejected.
+        let empty = TargetSchema {
+            table: TableId::new("dbo", "empty"),
+            arrow_schema: Arc::new(Schema::empty()),
+            primary_key: vec![],
+        };
+        assert!(build_create_table_ddl("default", "empty", &empty, WriteMode::Raw).is_err());
+
+        // Duplicate column rejected.
+        let dup_col = TargetSchema {
+            table: TableId::new("dbo", "dup"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+                LogicalType::Int64.to_arrow_field("id", true).expect("id2"),
+            ])),
+            primary_key: vec![],
+        };
+        assert!(build_create_table_ddl("default", "dup", &dup_col, WriteMode::Raw).is_err());
+
+        // Unknown primary key column returns Error::UnknownColumn.
+        let unknown_pk = TargetSchema {
+            table: TableId::new("dbo", "t"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            ])),
+            primary_key: vec!["missing_pk".to_owned()],
+        };
+        assert!(matches!(
+            build_create_table_ddl("default", "t", &unknown_pk, WriteMode::Raw),
+            Err(Error::UnknownColumn { .. })
+        ));
+
+        // Duplicate primary key column rejected.
+        let dup_pk = TargetSchema {
+            table: TableId::new("dbo", "t"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            ])),
+            primary_key: vec!["id".to_owned(), "id".to_owned()],
+        };
+        assert!(build_create_table_ddl("default", "t", &dup_pk, WriteMode::Raw).is_err());
+    }
 }

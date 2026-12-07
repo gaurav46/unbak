@@ -953,5 +953,178 @@ mod tests {
         assert_eq!(name, "id");
         assert_eq!(ty, "Int32");
         assert!(rest.is_empty());
+        assert!(!encoded.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lake_mode_cancellation_max_block_bytes_nulls_and_overflow_checks() {
+        let budget = ByteBudget::new(1024 * 1024).unwrap();
+
+        // 1. Pre-cancelled token returns Error::Cancelled.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let simple_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("note", false).unwrap(),
+        ]));
+        let simple_batch = RecordBatch::try_new(
+            Arc::clone(&simple_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringArray::from(vec!["a", "b"])),
+            ],
+        )
+        .unwrap();
+        assert!(matches!(
+            encode_record_batch(&simple_batch, &budget, &cancelled).await,
+            Err(Error::Cancelled)
+        ));
+
+        let cancel = CancellationToken::new();
+
+        // 2. WriteMode::Lake keeps PK non-nullable and wraps non-PK column in Nullable(...).
+        let lake_encoded = encode_record_batch_with_options(
+            &simple_batch,
+            WriteMode::Lake,
+            &["id".to_owned()],
+            None,
+            &budget,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert!(!lake_encoded.is_empty());
+        let (_, rest) = read_leb128(lake_encoded.as_bytes());
+        let (_, rest) = read_leb128(rest);
+        let (c0_name, rest) = read_str(rest);
+        let (c0_ty, rest) = read_str(rest);
+        assert_eq!(c0_name, "id");
+        assert_eq!(c0_ty, "Int64");
+        // Skip 2 * 8 bytes of i64 payload to inspect second column header.
+        let (c1_name, rest) = read_str(&rest[16..]);
+        let (c1_ty, _) = read_str(rest);
+        assert_eq!(c1_name, "note");
+        assert_eq!(c1_ty, "Nullable(String)");
+        drop(lake_encoded);
+
+        // 3. max_block_bytes cap exceeded returns BudgetExceeded without reserving permits.
+        let err = encode_record_batch_with_options(
+            &simple_batch,
+            WriteMode::Raw,
+            &[],
+            Some(4),
+            &budget,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::BudgetExceeded { .. }));
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 4. Nullable LargeUtf8, LargeBinary, and Decimal64 with NULL values.
+        let null_schema = Arc::new(Schema::new(vec![
+            LogicalType::LargeUtf8
+                .to_arrow_field("c_lutf8", true)
+                .unwrap(),
+            LogicalType::LargeBinary
+                .to_arrow_field("c_lbin", true)
+                .unwrap(),
+            LogicalType::decimal(18, 2)
+                .unwrap()
+                .to_arrow_field("c_dec64", true)
+                .unwrap(),
+        ]));
+        let null_batch = RecordBatch::try_new(
+            null_schema,
+            vec![
+                Arc::new(LargeStringArray::from(vec![Some("hi"), None])),
+                Arc::new(LargeBinaryArray::from(vec![Some(b"xy".as_slice()), None])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(12345_i128), None])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let encoded_nulls = encode_record_batch(&null_batch, &budget, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(encoded_nulls.rows(), 2);
+        drop(encoded_nulls);
+
+        // 5. Decimal64 overflow (> i64::MAX) rejected cleanly.
+        let dec64_schema = Arc::new(Schema::new(vec![
+            LogicalType::decimal(18, 0)
+                .unwrap()
+                .to_arrow_field("d64", false)
+                .unwrap(),
+        ]));
+        let dec64_batch = RecordBatch::try_new(
+            dec64_schema,
+            vec![Arc::new(
+                Decimal128Array::from(vec![i128::from(i64::MAX) + 1])
+                    .with_precision_and_scale(18, 0)
+                    .unwrap(),
+            )],
+        )
+        .unwrap();
+        assert!(matches!(
+            encode_record_batch(&dec64_batch, &budget, &cancel).await,
+            Err(Error::InvalidInput { .. })
+        ));
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn internal_helpers_reject_overflow_downcast_and_width_mismatches() {
+        assert!(checked_add_bytes(usize::MAX, 1).is_err());
+        assert!(checked_mul_bytes(usize::MAX, 2).is_err());
+
+        let str_arr = StringArray::from(vec!["x"]);
+        let bad_downcast_plan = ColumnPlan {
+            name: "col_a",
+            logical: LogicalType::Int64,
+            target_nullable: false,
+            ch_type: "Int64".to_owned(),
+            array: &str_arr,
+        };
+        assert!(downcast_array::<Int64Array>(&bad_downcast_plan, "Int64Array").is_err());
+
+        let fsb4 =
+            FixedSizeBinaryArray::try_from_iter(vec![b"ABCD".as_slice()].into_iter()).unwrap();
+
+        // Non-positive FixedSizeBinary length in compute_column_payload_len and write_column_payload.
+        let neg_fsb_plan = ColumnPlan {
+            name: "fsb",
+            logical: LogicalType::FixedSizeBinary(-1),
+            target_nullable: false,
+            ch_type: "FixedString(0)".to_owned(),
+            array: &fsb4,
+        };
+        assert!(compute_column_payload_len(&neg_fsb_plan, 1).is_err());
+        let mut out = Vec::new();
+        assert!(write_column_payload(&neg_fsb_plan, 1, &mut out).is_err());
+
+        // Width mismatch between logical FixedSizeBinary(8) and 4-byte FixedSizeBinaryArray.
+        let mismatch_fsb_plan = ColumnPlan {
+            name: "fsb",
+            logical: LogicalType::FixedSizeBinary(8),
+            target_nullable: false,
+            ch_type: "FixedString(8)".to_owned(),
+            array: &fsb4,
+        };
+        assert!(compute_column_payload_len(&mismatch_fsb_plan, 1).is_err());
+        assert!(write_column_payload(&mismatch_fsb_plan, 1, &mut out).is_err());
+
+        // UUID column backed by a 4-byte FixedSizeBinaryArray fails 16-byte check.
+        let bad_uuid_plan = ColumnPlan {
+            name: "uid",
+            logical: LogicalType::Uuid,
+            target_nullable: false,
+            ch_type: "UUID".to_owned(),
+            array: &fsb4,
+        };
+        assert!(write_column_payload(&bad_uuid_plan, 1, &mut out).is_err());
     }
 }

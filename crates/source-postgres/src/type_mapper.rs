@@ -513,5 +513,62 @@ mod tests {
             m.to_logical(&NativeType::new("")),
             Err(TypeError::InvalidNativeType { .. })
         ));
+
+        // Additional parser syntax error cases.
+        for bad_syntax in [
+            "numeric(10",
+            "timestamp(6) (with time zone)",
+            "numeric(10, 2))",
+            "varchar()",
+            "numeric(abc)",
+            "int4)",
+            "numeric(10, 2, 1)",
+            "varchar(10, 20)",
+            "timestamp(3, 6)",
+            "timestamp(200)",
+            "time(-1)",
+        ] {
+            assert!(
+                matches!(
+                    m.to_logical(&NativeType::new(bad_syntax)),
+                    Err(TypeError::InvalidNativeType { .. })
+                ),
+                "expected InvalidNativeType for `{bad_syntax}`"
+            );
+        }
+
+        // Numeric inline precision/scale range overflow cases.
+        for bad_dec in [
+            "numeric(-1)",
+            "numeric(300)",
+            "numeric(-5, 2)",
+            "numeric(300, 2)",
+            "numeric(10, 200)",
+        ] {
+            assert!(
+                matches!(
+                    m.to_logical(&NativeType::new(bad_dec)),
+                    Err(TypeError::InvalidDecimal { .. })
+                ),
+                "expected InvalidDecimal for `{bad_dec}`"
+            );
+        }
+
+        // NativeType with precision set and scale omitted defaults scale to 0.
+        let mut prec_only = NativeType::new("numeric");
+        prec_only.precision = Some(14);
+        assert_eq!(
+            m.to_logical(&prec_only).expect("precision-only numeric"),
+            LogicalType::Decimal {
+                precision: 14,
+                scale: 0
+            }
+        );
+
+        // `name` system identifier type maps to Utf8.
+        assert_eq!(
+            m.to_logical(&NativeType::new("name")).expect("name"),
+            LogicalType::Utf8
+        );
     }
 }

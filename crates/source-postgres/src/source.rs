@@ -1092,4 +1092,305 @@ mod tests {
             assert_eq!(too_small_out_ctx.budget().stats().in_use, 0);
         }
     }
+
+    #[tokio::test]
+    async fn source_handles_debug_config_overrides_streaming_fallback_cancellation_and_errors() {
+        let (meta, batch) = sample_table_and_batch();
+        let mut backend = InMemoryPostgresBackend::new()
+            .with_database_name("pg_edges")
+            .with_snapshot_id("0/FF");
+
+        // add_table_pgcopy rejects non-PGCOPY bytes.
+        assert!(matches!(
+            backend.add_table_pgcopy(meta.clone(), vec![1, 2, 3]),
+            Err(PgSourceError::InvalidCopyHeader { .. })
+        ));
+
+        backend
+            .add_table_batches(meta.clone(), &[batch])
+            .expect("add items");
+
+        let mk_col = |ordinal, name: &str, pg: &str, lt, nullable, pk| ColumnMeta {
+            name: name.to_owned(),
+            ordinal,
+            native_type: NativeType::new(pg),
+            logical_type: lt,
+            nullable,
+            is_primary_key: pk,
+        };
+        let multi_meta = TableMeta {
+            id: TableId::new("public", "multi_keys"),
+            columns: vec![
+                mk_col(0, "k16", "int2", LogicalType::Int16, true, false),
+                mk_col(1, "k64", "int8", LogicalType::Int64, true, false),
+                mk_col(2, "tag", "text", LogicalType::Utf8, false, true),
+            ],
+            primary_key: vec!["tag".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(3),
+            estimated_bytes: Some(128),
+        };
+        let multi_batch = RecordBatch::try_new(
+            multi_meta.to_arrow_schema().expect("schema"),
+            vec![
+                Arc::new(Int16Array::from(vec![Some(-2), None, Some(5)])),
+                Arc::new(Int64Array::from(vec![Some(10), None, Some(30)])),
+                Arc::new(StringArray::from(vec!["a", "b", "c"])),
+            ],
+        )
+        .expect("multi batch");
+        backend
+            .add_table_batches(multi_meta.clone(), &[multi_batch])
+            .expect("add multi");
+
+        let backend = Arc::new(backend);
+        let ctx = test_ctx();
+
+        // 1. Debug & config accessor.
+        let source = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>);
+        assert_eq!(source.config().target_partitions, DEFAULT_TARGET_PARTITIONS);
+        let dbg = format!("{source:?}");
+        assert!(dbg.contains("PostgresSource"));
+
+        // 2. Non-integer PK table falls back to ReadMode::Streaming with warning and reads with
+        //    predicate pushdown (exercises `(None, Some(pred))` in apply_filters + Streaming spec).
+        let sel_multi = Selection::new(
+            multi_meta.id.clone(),
+            Projection::new(vec!["tag".to_owned(), "k64".to_owned()]).expect("proj"),
+        )
+        .with_row_predicate("tag = 'b'");
+        let plan_multi = source.plan(&ctx, &sel_multi).await.expect("plan multi");
+        assert_eq!(plan_multi.mode, ReadMode::Streaming);
+        assert_eq!(plan_multi.partitions.len(), 1);
+        assert_eq!(plan_multi.warnings.len(), 1);
+        let rows: Vec<RecordBatch> = source
+            .read(&ctx, &plan_multi.partitions[0])
+            .await
+            .expect("read streaming")
+            .try_collect()
+            .await
+            .expect("collect");
+        assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
+        // 3. partition_key_override: valid Int64 column plans Selective; Int16 with negative min
+        //    warns and falls back to Streaming; non-integer or unknown column fails cleanly.
+        let source_k64 = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>)
+            .with_config(PostgresConfig {
+                partition_key_override: Some("k64".to_owned()),
+                target_partitions: 2,
+                ..PostgresConfig::default()
+            });
+        let plan_k64 = source_k64.plan(&ctx, &sel_multi).await.expect("plan k64");
+        assert_eq!(plan_k64.mode, ReadMode::Selective);
+        assert_eq!(plan_k64.partitions.len(), 2);
+
+        let source_k16 = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>)
+            .with_config(PostgresConfig {
+                partition_key_override: Some("k16".to_owned()),
+                target_partitions: 2,
+                ..PostgresConfig::default()
+            });
+        let plan_k16 = source_k16.plan(&ctx, &sel_multi).await.expect("plan k16");
+        assert_eq!(plan_k16.mode, ReadMode::Streaming);
+        assert_eq!(plan_k16.warnings.len(), 1);
+
+        let source_bad_col = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>)
+            .with_config(PostgresConfig {
+                partition_key_override: Some("tag".to_owned()),
+                ..PostgresConfig::default()
+            });
+        assert!(source_bad_col.plan(&ctx, &sel_multi).await.is_err());
+
+        let source_unknown_col = PostgresSource::new(
+            Arc::clone(&backend) as Arc<dyn PostgresBackend>
+        )
+        .with_config(PostgresConfig {
+            partition_key_override: Some("no_such_col".to_owned()),
+            ..PostgresConfig::default()
+        });
+        assert!(source_unknown_col.plan(&ctx, &sel_multi).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn source_and_backend_handle_unknown_tables_columns_and_cancellation() {
+        let (meta, batch) = sample_table_and_batch();
+        let mut backend = InMemoryPostgresBackend::new();
+        backend
+            .add_table_batches(meta.clone(), &[batch])
+            .expect("add items");
+        let backend = Arc::new(backend);
+        let source = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>);
+        let ctx = test_ctx();
+        let sel_items = Selection::new(
+            meta.id.clone(),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+
+        let missing_sel = Selection::new(
+            TableId::new("public", "missing"),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        assert!(source.plan(&ctx, &missing_sel).await.is_err());
+        let missing_part = Partition::new(
+            "postgres",
+            missing_sel.clone(),
+            PartitionSpec::Streaming {
+                stripe: 0,
+                start_block: 0,
+                end_block: 1,
+            },
+            None,
+        );
+        assert!(source.read(&ctx, &missing_part).await.is_err());
+
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_ctx = Ctx::new(
+            RunId::new("cancelled"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            cancel,
+        );
+        assert!(matches!(
+            source.discover(&cancel_ctx).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            source.plan(&cancel_ctx, &sel_items).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            source.read(&cancel_ctx, &missing_part).await,
+            Err(CoreError::Cancelled)
+        ));
+        assert!(matches!(
+            backend.discover(&cancel_ctx).await,
+            Err(PgSourceError::Core(CoreError::Cancelled))
+        ));
+        assert!(matches!(
+            backend.key_bounds(&cancel_ctx, &meta.id, "id").await,
+            Err(PgSourceError::Core(CoreError::Cancelled))
+        ));
+    }
+
+    #[tokio::test]
+    async fn backend_key_bounds_and_copy_to_stdout_validate_tables_columns_and_cancel() {
+        let (meta, batch) = sample_table_and_batch();
+        let mut backend = InMemoryPostgresBackend::new();
+        backend
+            .add_table_batches(meta.clone(), &[batch])
+            .expect("add items");
+        let ctx = test_ctx();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancel_ctx = Ctx::new(
+            RunId::new("cancelled"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            cancel,
+        );
+
+        // Backend key_bounds & copy_to_stdout error branches directly.
+        assert!(matches!(
+            backend
+                .key_bounds(&ctx, &TableId::new("public", "nope"), "id")
+                .await,
+            Err(PgSourceError::UnknownTable { .. })
+        ));
+        assert!(matches!(
+            backend.key_bounds(&ctx, &meta.id, "missing_col").await,
+            Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
+        ));
+        assert!(matches!(
+            backend.key_bounds(&ctx, &meta.id, "label").await,
+            Err(PgSourceError::InvalidPartition { .. })
+        ));
+        let (dummy_query, _) = build_copy_query(
+            &meta,
+            &Selection::new(
+                meta.id.clone(),
+                Projection::new(vec!["id".to_owned()]).expect("proj"),
+            ),
+            None,
+            None,
+            None,
+        )
+        .expect("query");
+        let mk_req = |table: TableId, col: &str| CopyRequest {
+            query: dummy_query.clone(),
+            table,
+            projection: Projection::new(vec![col.to_owned()]).expect("p"),
+            key_range: None,
+            parsed_predicate: None,
+            limit: None,
+        };
+        assert!(matches!(
+            backend
+                .copy_to_stdout(&cancel_ctx, mk_req(meta.id.clone(), "id"))
+                .await,
+            Err(PgSourceError::Core(CoreError::Cancelled))
+        ));
+        assert!(matches!(
+            backend
+                .copy_to_stdout(&ctx, mk_req(TableId::new("public", "nope"), "id"))
+                .await,
+            Err(PgSourceError::UnknownTable { .. })
+        ));
+        assert!(matches!(
+            backend
+                .copy_to_stdout(&ctx, mk_req(meta.id.clone(), "missing"))
+                .await,
+            Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
+        ));
+    }
+
+    #[test]
+    fn partition_planning_and_resolve_key_range_reject_invalid_specs() {
+        let sel = Selection::new(
+            TableId::new("public", "t"),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+
+        assert!(plan_key_range_partitions("postgres", &sel, -1, 10, 2, None).is_err());
+        assert!(plan_key_range_partitions("postgres", &sel, 0, i64::MAX, 2, None).is_err());
+        assert!(plan_key_range_partitions("postgres", &sel, 10, 5, 2, None).is_err());
+
+        // Range without partition key column.
+        let range = PartitionSpec::Range {
+            ordinal: 0,
+            start_offset: 0,
+            end_offset: 10,
+        };
+        assert!(resolve_key_range(Some(&range), None).is_err());
+
+        // Range start/end exceeding i64::MAX.
+        let bad_start = PartitionSpec::Range {
+            ordinal: 0,
+            start_offset: u64::MAX,
+            end_offset: u64::MAX,
+        };
+        assert!(resolve_key_range(Some(&bad_start), Some("id")).is_err());
+        let bad_end = PartitionSpec::Range {
+            ordinal: 0,
+            start_offset: 0,
+            end_offset: u64::MAX,
+        };
+        assert!(resolve_key_range(Some(&bad_end), Some("id")).is_err());
+
+        // Valid single-block streaming spec vs unsupported multi-block streaming spec.
+        let ok_stream = PartitionSpec::Streaming {
+            stripe: 0,
+            start_block: 0,
+            end_block: 1,
+        };
+        assert!(
+            resolve_key_range(Some(&ok_stream), None)
+                .expect("ok")
+                .is_none()
+        );
+        let bad_stream = PartitionSpec::Streaming {
+            stripe: 1,
+            start_block: 0,
+            end_block: 2,
+        };
+        assert!(resolve_key_range(Some(&bad_stream), None).is_err());
+    }
 }

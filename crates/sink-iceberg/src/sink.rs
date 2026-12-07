@@ -790,4 +790,508 @@ mod tests {
         assert!(sink.table_location("dbo", "../../secret").is_err());
         assert!(sink.table_location("dbo/sub", "patients").is_err());
     }
+
+    #[test]
+    fn config_builders_getters_debug_and_new_validation_errors() {
+        let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+        let cfg = IcebergConfig::new("/tmp/unbak_wh", "default_ns")
+            .with_zstd_level(5)
+            .with_batch_budget_bytes(1024 * 1024);
+        let sink = IcebergSink::new(cfg.clone(), Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+            .expect("sink");
+        assert_eq!(sink.config(), &cfg);
+        assert_eq!(sink.catalog().catalog_name(), "unbak_lake");
+        let dbg = format!("{sink:?}");
+        assert!(dbg.contains("IcebergSink"));
+        assert!(dbg.contains("unbak_lake"));
+
+        // Empty table.schema falls back to default_namespace.
+        let (ns, tbl) = sink
+            .resolve_namespace_and_table(&TableId::new("", "events"))
+            .expect("fallback ns");
+        assert_eq!(ns, "default_ns");
+        assert_eq!(tbl, "events");
+
+        // Invalid warehouse_root, namespace, zstd_level, batch_budget_bytes.
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("", "dbo"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "bad;ns"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo").with_zstd_level(0),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo").with_zstd_level(23),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo").with_batch_budget_bytes(0),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo")
+                    .with_batch_budget_bytes(MAX_BUDGET_CAPACITY + 1),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = PathBuf::from(OsString::from_vec(vec![0xff, 0xfe]));
+            assert!(path_to_utf8(&non_utf8, "test").is_err());
+        }
+    }
+
+    #[test]
+    fn validate_batch_schema_detects_all_mismatch_kinds() {
+        use arrow_schema::Field;
+        use unbak_types::LogicalType;
+
+        let expected = Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Uuid.to_arrow_field("uid", true).expect("uid"),
+        ]);
+
+        // 1. Column count mismatch.
+        let wrong_count = Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]);
+        assert!(validate_batch_schema(&expected, &wrong_count).is_err());
+
+        // 2. Column name mismatch.
+        let wrong_name = Schema::new(vec![
+            LogicalType::Int64
+                .to_arrow_field("other_id", false)
+                .expect("id"),
+            LogicalType::Uuid.to_arrow_field("uid", true).expect("uid"),
+        ]);
+        assert!(validate_batch_schema(&expected, &wrong_name).is_err());
+
+        // 3. Data type mismatch.
+        let wrong_type = Schema::new(vec![
+            LogicalType::Int32.to_arrow_field("id", false).expect("id"),
+            LogicalType::Uuid.to_arrow_field("uid", true).expect("uid"),
+        ]);
+        assert!(validate_batch_schema(&expected, &wrong_type).is_err());
+
+        // 4. Nullability mismatch.
+        let wrong_null = Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", true).expect("id"),
+            LogicalType::Uuid.to_arrow_field("uid", true).expect("uid"),
+        ]);
+        assert!(validate_batch_schema(&expected, &wrong_null).is_err());
+
+        // 5. Logical type metadata mismatch (FixedSizeBinary(16) without UUID metadata).
+        let wrong_meta = Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            Field::new("uid", arrow_schema::DataType::FixedSizeBinary(16), true),
+        ]);
+        assert!(validate_batch_schema(&expected, &wrong_meta).is_err());
+    }
+
+    /// Mock catalog injecting concurrent-create race and backend error outcomes.
+    struct RaceCatalog {
+        mode: RaceMode,
+        winner_metadata_location: String,
+        load_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum RaceMode {
+        AlreadyExistsThenFound,
+        AlreadyExistsThenGone,
+        BackendErrorOnCreate,
+    }
+
+    #[async_trait]
+    impl LakeCatalog for RaceCatalog {
+        fn catalog_name(&self) -> &'static str {
+            "race_lake"
+        }
+
+        async fn load_table(
+            &self,
+            namespace: &str,
+            table: &str,
+        ) -> std::result::Result<Option<crate::catalog::CatalogTableEntry>, CatalogError> {
+            let n = self
+                .load_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match (self.mode, n) {
+                (RaceMode::AlreadyExistsThenFound, 1..) => {
+                    Ok(Some(crate::catalog::CatalogTableEntry {
+                        catalog_name: "race_lake".to_owned(),
+                        namespace: namespace.to_owned(),
+                        table_name: table.to_owned(),
+                        metadata_location: self.winner_metadata_location.clone(),
+                        previous_metadata_location: None,
+                    }))
+                }
+                _ => Ok(None),
+            }
+        }
+
+        async fn create_table(
+            &self,
+            namespace: &str,
+            table: &str,
+            _initial_metadata_location: &str,
+        ) -> std::result::Result<crate::catalog::CatalogTableEntry, CatalogError> {
+            match self.mode {
+                RaceMode::AlreadyExistsThenFound | RaceMode::AlreadyExistsThenGone => {
+                    Err(CatalogError::TableAlreadyExists {
+                        catalog: "race_lake".to_owned(),
+                        namespace: namespace.to_owned(),
+                        table: table.to_owned(),
+                    })
+                }
+                RaceMode::BackendErrorOnCreate => Err(CatalogError::Backend {
+                    detail: "injected backend create error".to_owned(),
+                }),
+            }
+        }
+
+        async fn commit_metadata_cas(
+            &self,
+            _namespace: &str,
+            _table: &str,
+            _expected_prev_location: &str,
+            _new_location: &str,
+        ) -> std::result::Result<crate::catalog::CatalogTableEntry, CatalogError> {
+            Err(CatalogError::Backend {
+                detail: "unused".to_owned(),
+            })
+        }
+
+        async fn list_tables(
+            &self,
+        ) -> std::result::Result<Vec<crate::catalog::CatalogTableEntry>, CatalogError> {
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn sink_handles_concurrent_create_race_unknown_handles_overflows_and_path_escape() {
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+        use unbak_types::LogicalType;
+
+        let dir =
+            std::env::temp_dir().join(format!("unbak-iceberg-sink-edges-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "race_tbl"),
+            arrow_schema: Arc::clone(&arrow_schema),
+            primary_key: vec!["id".to_owned()],
+        };
+        let iceberg_schema = IcebergTypeMapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+
+        // Pre-write a valid winner v0 metadata file so AlreadyExistsThenFound succeeds.
+        let table_loc = dir.join("dbo").join("race_tbl");
+        let meta_dir = table_loc.join("metadata");
+        std::fs::create_dir_all(&meta_dir).expect("mkdir meta");
+        let winner_v0 = TableMetadataV2::new_empty(
+            deterministic_table_uuid("race_lake", "dbo", "race_tbl"),
+            table_loc.to_str().expect("utf8"),
+            iceberg_schema,
+            1_700_000_000_000,
+        )
+        .expect("v0");
+        let winner_path = winner_v0.write_atomic(&meta_dir).expect("write winner v0");
+        let winner_str = winner_path.to_str().expect("utf8").to_owned();
+
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("race-run"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        // 1. Concurrent TableAlreadyExists -> falls back to winner metadata and cleans up unused v0.
+        let race_ok = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::new(RaceCatalog {
+                mode: RaceMode::AlreadyExistsThenFound,
+                winner_metadata_location: winner_str.clone(),
+                load_calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        )
+        .expect("sink");
+        let h_race = race_ok
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare recovers from concurrent create");
+        race_ok.abort(&ctx, h_race).await.expect("abort");
+
+        // 2. Concurrent TableAlreadyExists where table disappears -> transient error.
+        let race_gone = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::new(RaceCatalog {
+                mode: RaceMode::AlreadyExistsThenGone,
+                winner_metadata_location: winner_str.clone(),
+                load_calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        )
+        .expect("sink");
+        assert!(
+            race_gone
+                .prepare(&ctx, &target, WriteMode::Raw)
+                .await
+                .is_err()
+        );
+
+        // 3. Backend error on create_table cleans up temp v0 and propagates error.
+        let race_err = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::new(RaceCatalog {
+                mode: RaceMode::BackendErrorOnCreate,
+                winner_metadata_location: winner_str,
+                load_calls: std::sync::atomic::AtomicUsize::new(0),
+            }),
+        )
+        .expect("sink");
+        assert!(
+            race_err
+                .prepare(&ctx, &target, WriteMode::Raw)
+                .await
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sink_handles_unknown_handles_overflows_path_escape_and_missing_abort_files() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, PartitionSpec, Projection, RunId, Selection};
+        use unbak_types::LogicalType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-sink-handle-edges-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "edge_tbl"),
+            arrow_schema: Arc::clone(&arrow_schema),
+            primary_key: vec!["id".to_owned()],
+        };
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("edge-run"), budget, CancellationToken::new());
+
+        let catalog = Arc::new(InMemorySqlCatalog::new("edge_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+
+        let sel = Selection::new(
+            target.table.clone(),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        let p0 = Partition::new(
+            "test",
+            sel.clone(),
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 1,
+            },
+            None,
+        );
+        let p1 = Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: 1,
+                start_offset: 1,
+                end_offset: 2,
+            },
+            None,
+        );
+
+        // Unknown handle in write and commit.
+        let ghost = StageHandle {
+            stage_id: "nonexistent".to_owned(),
+            target_table: target.table.clone(),
+            mode: WriteMode::Raw,
+        };
+        assert!(
+            sink.write(&ctx, &ghost, &p0, Box::pin(stream::empty()))
+                .await
+                .is_err()
+        );
+        assert!(sink.commit(&ctx, ghost.clone(), vec![]).await.is_err());
+        // Abort on unknown handle is idempotent Ok(()).
+        sink.abort(&ctx, ghost).await.expect("abort unknown is ok");
+
+        // Mismatched target_table on write.
+        let wrong_tbl_handle = StageHandle {
+            stage_id: handle.stage_id.clone(),
+            target_table: TableId::new("dbo", "other_tbl"),
+            mode: WriteMode::Raw,
+        };
+        assert!(
+            sink.write(&ctx, &wrong_tbl_handle, &p0, Box::pin(stream::empty()))
+                .await
+                .is_err()
+        );
+
+        // Commit total_rows and total_bytes overflow checks.
+        let mk_pw = |partition_id, rows_written, bytes_written| PartitionWrite {
+            partition_id,
+            rows_written,
+            bytes_written,
+            artifact_ids: vec![],
+        };
+        let overflow_rows = vec![mk_pw(p0.id, u64::MAX, 10), mk_pw(p1.id, 1, 10)];
+        assert!(
+            sink.commit(&ctx, handle.clone(), overflow_rows)
+                .await
+                .is_err()
+        );
+        let overflow_bytes = vec![mk_pw(p0.id, 1, u64::MAX), mk_pw(p1.id, 1, 1)];
+        assert!(
+            sink.commit(&ctx, handle.clone(), overflow_bytes)
+                .await
+                .is_err()
+        );
+        sink.abort(&ctx, handle).await.expect("abort");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sink_rejects_escaping_artifacts_and_handles_missing_abort_files() {
+        use arrow_array::{Int64Array, RecordBatch};
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, PartitionSpec, Projection, RunId, Selection};
+        use unbak_types::LogicalType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-sink-escape-edges-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "escape_tbl"),
+            arrow_schema: Arc::clone(&arrow_schema),
+            primary_key: vec!["id".to_owned()],
+        };
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("escape-run"), budget, CancellationToken::new());
+        let catalog = Arc::new(InMemorySqlCatalog::new("escape_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            catalog as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let sel = Selection::new(
+            target.table.clone(),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        let p0 = Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 1,
+            },
+            None,
+        );
+
+        // Artifact path escaping `<table_location>/data/` rejected during distributed commit.
+        let outside_file = dir.join("outside.parquet");
+        std::fs::write(&outside_file, b"fake").expect("write outside");
+        let escape_writes = vec![PartitionWrite {
+            partition_id: p0.id,
+            rows_written: 1,
+            bytes_written: 4,
+            artifact_ids: vec![outside_file.to_str().expect("utf8").to_owned()],
+        }];
+        assert!(
+            sink.commit(&ctx, handle.clone(), escape_writes)
+                .await
+                .is_err()
+        );
+
+        // Record a real batch, delete the file on disk before abort -> abort ignores NotFound.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .expect("batch");
+        let w = sink
+            .write(&ctx, &handle, &p0, Box::pin(stream::iter(vec![Ok(batch)])))
+            .await
+            .expect("write");
+        std::fs::remove_file(&w.artifact_ids[0]).expect("pre-delete");
+        sink.abort(&ctx, handle)
+            .await
+            .expect("abort tolerates NotFound");
+
+        // Stage missing during record_partition_files returns InvalidInput.
+        assert!(
+            sink.record_partition_files("missing-stage", p0.id, vec![])
+                .is_err()
+        );
+
+        // ensure_path_within_dir directly checks escape.
+        let data_dir = dir.join("dbo").join("escape_tbl").join("data");
+        assert!(ensure_path_within_dir(&outside_file, &data_dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -202,5 +202,33 @@ CREATE OR REPLACE VIEW \"analytics_o_brien_patients\" AS SELECT * FROM iceberg_s
             DuckDbViewSpec::new("a_b", "c", "/lake/v2.metadata.json"),
         ];
         assert!(render_duckdb_views_sql(&dup_views).is_err());
+
+        // Empty list renders empty SQL script.
+        assert_eq!(render_duckdb_views_sql(&[]).expect("empty views"), "");
+
+        // Combined `<ns>_<table>` exceeding MAX_IDENT_LEN is rejected even if each part fits.
+        let overlong = vec![DuckDbViewSpec::new(
+            "a".repeat(200),
+            "b".repeat(60),
+            "/lake/v1.metadata.json",
+        )];
+        assert!(render_duckdb_views_sql(&overlong).is_err());
+
+        // Empty location and DEL (0x7f) control character rejected.
+        assert!(escape_sql_string_literal("").is_err());
+        assert!(escape_sql_string_literal("/lake/v1\x7f.json").is_err());
+
+        // Direct conversion from CatalogTableEntry.
+        let entry = CatalogTableEntry {
+            catalog_name: "lake".to_owned(),
+            namespace: "dbo".to_owned(),
+            table_name: "events".to_owned(),
+            metadata_location: "/lake/v1.metadata.json".to_owned(),
+            previous_metadata_location: None,
+        };
+        let spec = DuckDbViewSpec::from(&entry);
+        assert_eq!(spec.namespace, "dbo");
+        assert_eq!(spec.table, "events");
+        assert_eq!(spec.metadata_location, "/lake/v1.metadata.json");
     }
 }

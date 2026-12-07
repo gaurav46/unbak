@@ -137,3 +137,39 @@ impl From<PgSourceError> for CoreError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use unbak_core::ErrorKind;
+
+    use super::*;
+
+    #[test]
+    fn pg_source_error_maps_to_expected_core_error_kinds() {
+        let core_err: CoreError = PgSourceError::Core(CoreError::Cancelled).into();
+        assert!(matches!(core_err, CoreError::Cancelled));
+
+        let ty_err: CoreError = PgSourceError::Type(TypeError::Unsupported {
+            source_kind: "postgres",
+            native_type: "xml".to_owned(),
+            reason: "unsupported",
+        })
+        .into();
+        assert!(matches!(ty_err, CoreError::Type(_)));
+
+        let transient_err: CoreError = PgSourceError::BackendTransient {
+            context: "pg_copy",
+            detail: "connection reset".to_owned(),
+        }
+        .into();
+        assert_eq!(transient_err.kind(), ErrorKind::Transient);
+        assert!(transient_err.is_retryable());
+
+        let data_err: CoreError = PgSourceError::UnknownTable {
+            table: "public.missing".to_owned(),
+        }
+        .into();
+        assert_eq!(data_err.kind(), ErrorKind::Data);
+        assert!(!data_err.is_retryable());
+    }
+}

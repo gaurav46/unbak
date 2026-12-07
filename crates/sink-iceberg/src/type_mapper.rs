@@ -600,4 +600,166 @@ mod tests {
         assert!(validate_ident("a'b", "table").is_err());
         assert!(validate_ident(&"a".repeat(256), "table").is_err());
     }
+
+    #[test]
+    fn primitive_display_and_schema_helpers_cover_all_variants() {
+        let primitives = [
+            (IcebergPrimitiveType::Boolean, "boolean"),
+            (IcebergPrimitiveType::Int, "int"),
+            (IcebergPrimitiveType::Long, "long"),
+            (IcebergPrimitiveType::Float, "float"),
+            (IcebergPrimitiveType::Double, "double"),
+            (
+                IcebergPrimitiveType::Decimal {
+                    precision: 12,
+                    scale: 3,
+                },
+                "decimal(12,3)",
+            ),
+            (IcebergPrimitiveType::String, "string"),
+            (IcebergPrimitiveType::Binary, "binary"),
+            (IcebergPrimitiveType::Fixed(8), "fixed[8]"),
+            (IcebergPrimitiveType::Date, "date"),
+            (IcebergPrimitiveType::Time, "time"),
+            (IcebergPrimitiveType::Timestamp, "timestamp"),
+            (IcebergPrimitiveType::Timestamptz, "timestamptz"),
+            (IcebergPrimitiveType::Uuid, "uuid"),
+        ];
+        for (prim, expected) in primitives {
+            assert_eq!(prim.to_string(), expected);
+        }
+
+        let schema = IcebergSchema {
+            schema_type: "struct".to_owned(),
+            schema_id: 0,
+            identifier_field_ids: vec![],
+            fields: vec![
+                IcebergField {
+                    id: 1,
+                    name: "id".to_owned(),
+                    required: true,
+                    field_type: "long".to_owned(),
+                },
+                IcebergField {
+                    id: 2,
+                    name: "label".to_owned(),
+                    required: false,
+                    field_type: "string".to_owned(),
+                },
+            ],
+        };
+        assert_eq!(schema.field_id_by_name("id"), Some(1));
+        assert_eq!(schema.field_id_by_name("label"), Some(2));
+        assert_eq!(schema.field_id_by_name("missing"), None);
+        assert_eq!(schema.last_column_id(), 2);
+
+        let empty_schema = IcebergSchema {
+            schema_type: "struct".to_owned(),
+            schema_id: 0,
+            identifier_field_ids: vec![],
+            fields: vec![],
+        };
+        assert_eq!(empty_schema.last_column_id(), 0);
+    }
+
+    #[test]
+    fn build_schema_annotate_and_run_id_validation_reject_invalid_inputs() {
+        let mapper = IcebergTypeMapper;
+
+        // Empty schema rejected.
+        let empty = TargetSchema {
+            table: TableId::new("dbo", "empty"),
+            arrow_schema: Arc::new(Schema::empty()),
+            primary_key: vec![],
+        };
+        assert!(mapper.build_iceberg_schema(&empty, WriteMode::Raw).is_err());
+
+        // Duplicate column names rejected.
+        let dup_col = TargetSchema {
+            table: TableId::new("dbo", "dup"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+                LogicalType::Int64.to_arrow_field("id", true).expect("id2"),
+            ])),
+            primary_key: vec![],
+        };
+        assert!(
+            mapper
+                .build_iceberg_schema(&dup_col, WriteMode::Raw)
+                .is_err()
+        );
+
+        // Unknown primary key column rejected.
+        let unknown_pk = TargetSchema {
+            table: TableId::new("dbo", "t"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            ])),
+            primary_key: vec!["missing_pk".to_owned()],
+        };
+        assert!(
+            mapper
+                .build_iceberg_schema(&unknown_pk, WriteMode::Raw)
+                .is_err()
+        );
+
+        // Duplicate primary key column rejected.
+        let dup_pk = TargetSchema {
+            table: TableId::new("dbo", "t"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            ])),
+            primary_key: vec!["id".to_owned(), "id".to_owned()],
+        };
+        assert!(
+            mapper
+                .build_iceberg_schema(&dup_pk, WriteMode::Raw)
+                .is_err()
+        );
+
+        // Nullable primary key is permitted on the schema, but omitted from identifier-field-ids.
+        let nullable_pk = TargetSchema {
+            table: TableId::new("dbo", "t"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", true).expect("id"),
+            ])),
+            primary_key: vec!["id".to_owned()],
+        };
+        let built = mapper
+            .build_iceberg_schema(&nullable_pk, WriteMode::Lake)
+            .expect("nullable pk schema");
+        assert_eq!(built.identifier_field_ids, Vec::<i32>::new());
+        assert!(!built.fields[0].required);
+
+        // annotate_arrow_schema_with_field_ids rejects count and name mismatches.
+        let two_col_arrow = Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", true).expect("id"),
+            LogicalType::Utf8
+                .to_arrow_field("extra", true)
+                .expect("extra"),
+        ]);
+        assert!(
+            IcebergTypeMapper::annotate_arrow_schema_with_field_ids(&two_col_arrow, &built)
+                .is_err()
+        );
+
+        let wrong_name_arrow = Schema::new(vec![
+            LogicalType::Int64
+                .to_arrow_field("other", true)
+                .expect("other"),
+        ]);
+        assert!(
+            IcebergTypeMapper::annotate_arrow_schema_with_field_ids(&wrong_name_arrow, &built)
+                .is_err()
+        );
+
+        // sanitize_run_id_segment edge cases.
+        assert!(sanitize_run_id_segment("").is_err());
+        assert!(sanitize_run_id_segment(&"r".repeat(129)).is_err());
+        assert!(sanitize_run_id_segment("bad/run").is_err());
+        assert_eq!(
+            sanitize_run_id_segment("run_2026-01").expect("valid run"),
+            "run_2026-01"
+        );
+    }
 }

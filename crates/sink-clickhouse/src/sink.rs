@@ -805,4 +805,318 @@ mod tests {
             .unwrap();
         assert_eq!(stage, "__unbak_stage_run_2026_001_dbo_orders");
     }
+
+    #[test]
+    fn sink_config_builders_accessors_and_validation_edges() {
+        let cfg = ClickHouseConfig::new("https://ch.example.invalid:8443", "analytics")
+            .with_request_timeout(Duration::from_secs(15))
+            .with_deduplication_window(0)
+            .with_batch_budget_bytes(1024 * 1024);
+        let sink = ClickHouseSink::new(cfg).unwrap();
+        assert_eq!(sink.kind(), "clickhouse");
+        assert_eq!(sink.type_mapper().kind(), "clickhouse");
+        assert_eq!(sink.config().database, "analytics");
+        assert_eq!(sink.config().request_timeout, Duration::from_secs(15));
+        assert_eq!(sink.config().non_replicated_deduplication_window, 0);
+
+        // Invalid URL syntax and oversized batch budget rejected.
+        assert!(ClickHouseSink::new(ClickHouseConfig::new(":::not-a-url", "default")).is_err());
+        assert!(
+            ClickHouseSink::new(
+                ClickHouseConfig::new("http://127.0.0.1:8123", "default")
+                    .with_batch_budget_bytes(MAX_BUDGET_CAPACITY + 1)
+            )
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sink_handles_invalid_auth_headers_cancellation_overflows_and_http_transport_errors() {
+        use std::sync::Arc;
+
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::Schema;
+        use futures::stream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, ErrorKind, PartitionSpec, Projection, Selection};
+        use unbak_types::LogicalType;
+
+        let schema = TargetSchema {
+            table: TableId::new("default", "events"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            ])),
+            primary_key: vec!["id".to_owned()],
+        };
+        let budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
+        let ctx = Ctx::new(
+            RunId::new("run-edge"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        // 1. Invalid header bytes in username and password rejected before sending HTTP request.
+        let bad_user_sink = ClickHouseSink::new(
+            ClickHouseConfig::new("http://127.0.0.1:8123", "default")
+                .with_commit_credentials(ClickHouseCredentials::new("bad\nuser", "ok_pw")),
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_user_sink.prepare(&ctx, &schema, WriteMode::Raw).await,
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let bad_pw_sink = ClickHouseSink::new(
+            ClickHouseConfig::new("http://127.0.0.1:8123", "default")
+                .with_insert_credentials(ClickHouseCredentials::new("ok_user", "bad\r\npw")),
+        )
+        .unwrap();
+        assert!(matches!(
+            bad_pw_sink.prepare(&ctx, &schema, WriteMode::Raw).await,
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // 2. Pre-cancelled context short-circuits prepare, write, commit, execute_ddl, post_native_block.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_ctx = Ctx::new(RunId::new("run-cancel"), Arc::clone(&budget), cancelled);
+        let dummy_sink =
+            ClickHouseSink::new(ClickHouseConfig::new("http://127.0.0.1:9", "default")).unwrap();
+        assert!(matches!(
+            dummy_sink
+                .prepare(&cancel_ctx, &schema, WriteMode::Raw)
+                .await,
+            Err(Error::Cancelled)
+        ));
+        let sel = Selection::new(
+            schema.table.clone(),
+            Projection::new(vec!["id".to_owned()]).unwrap(),
+        );
+        let p0 = Partition::new(
+            "test",
+            sel.clone(),
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 1,
+            },
+            None,
+        );
+        let p1 = Partition::new(
+            "test",
+            sel,
+            PartitionSpec::Range {
+                ordinal: 1,
+                start_offset: 1,
+                end_offset: 2,
+            },
+            None,
+        );
+        let handle = StageHandle {
+            stage_id: "__unbak_stage_run_edge_events".to_owned(),
+            target_table: schema.table.clone(),
+            mode: WriteMode::Raw,
+        };
+        assert!(matches!(
+            dummy_sink
+                .write(&cancel_ctx, &handle, &p0, Box::pin(stream::empty()))
+                .await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            dummy_sink.commit(&cancel_ctx, handle.clone(), vec![]).await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            dummy_sink
+                .execute_ddl(
+                    &cancel_ctx,
+                    "SELECT 1".to_owned(),
+                    CredentialRole::Commit,
+                    "test",
+                    true,
+                )
+                .await,
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            dummy_sink
+                .post_native_block(
+                    &cancel_ctx,
+                    "__unbak_stage_run_edge_events",
+                    "tok-0",
+                    vec![]
+                )
+                .await,
+            Err(Error::Cancelled)
+        ));
+
+        // 3. Commit counter overflow checks (total_rows and total_bytes).
+        let overflow_rows = vec![
+            PartitionWrite {
+                partition_id: p0.id,
+                rows_written: u64::MAX,
+                bytes_written: 1,
+                artifact_ids: vec![],
+            },
+            PartitionWrite {
+                partition_id: p1.id,
+                rows_written: 1,
+                bytes_written: 1,
+                artifact_ids: vec![],
+            },
+        ];
+        assert!(matches!(
+            dummy_sink.commit(&ctx, handle.clone(), overflow_rows).await,
+            Err(Error::InvalidInput { .. })
+        ));
+        let overflow_bytes = vec![
+            PartitionWrite {
+                partition_id: p0.id,
+                rows_written: 1,
+                bytes_written: u64::MAX,
+                artifact_ids: vec![],
+            },
+            PartitionWrite {
+                partition_id: p1.id,
+                rows_written: 1,
+                bytes_written: 1,
+                artifact_ids: vec![],
+            },
+        ];
+        assert!(matches!(
+            dummy_sink
+                .commit(&ctx, handle.clone(), overflow_bytes)
+                .await,
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // 4. Connection refused -> classify_transport_error(is_connect) -> Transient.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = closed_listener.local_addr().unwrap();
+        drop(closed_listener);
+        let refused_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{closed_addr}"), "default")
+                .with_request_timeout(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let conn_err = refused_sink
+            .prepare(&ctx, &schema, WriteMode::Raw)
+            .await
+            .unwrap_err();
+        assert_eq!(conn_err.kind(), ErrorKind::Transient);
+        assert!(conn_err.to_string().contains("connection failed"));
+
+        // 5. Slow server -> classify_transport_error(is_timeout) -> Transient.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_task = tokio::spawn(async move {
+            if let Ok((_sock, _)) = slow_listener.accept().await {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        });
+        let timeout_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{slow_addr}"), "default")
+                .with_request_timeout(Duration::from_millis(50)),
+        )
+        .unwrap();
+        let timeout_err = timeout_sink
+            .post_native_block(&ctx, &handle.stage_id, "tok-0", vec![0, 0])
+            .await
+            .unwrap_err();
+        assert_eq!(timeout_err.kind(), ErrorKind::Transient);
+        assert!(timeout_err.to_string().contains("timed out"));
+        let _ = slow_task.await;
+
+        // 6. Server returning:
+        //    - 200 OK with non-empty body (exercises success body chunk drain loop)
+        //    - 429 Too Many Requests with non-numeric exception code header (Transient, code=unknown)
+        //    - Abrupt close (non-connect/non-timeout transport error -> "http transport error")
+        let scripted_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let scripted_addr = scripted_listener.local_addr().unwrap();
+        let scripted_task = tokio::spawn(async move {
+            // Request 1: 200 OK with a small body so chunk() yields Ok(Some(_)).
+            if let Ok((mut s, _)) = scripted_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOk.\n",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            }
+            // Request 2: 429 Too Many Requests with non-numeric header.
+            if let Ok((mut s, _)) = scripted_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 429 Too Many Requests\r\nX-ClickHouse-Exception-Code: bad\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = s.shutdown().await;
+            }
+            // Request 3: abrupt EOF before status line -> generic transport error.
+            if let Ok((s, _)) = scripted_listener.accept().await {
+                drop(s);
+            }
+        });
+
+        let scripted_sink = ClickHouseSink::new(
+            ClickHouseConfig::new(format!("http://{scripted_addr}"), "default")
+                .with_deduplication_window(0),
+        )
+        .unwrap();
+
+        // Write with an empty batch (skipped) + 1 non-empty batch (hits 200 OK body drain).
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema.arrow_schema));
+        let real_batch = RecordBatch::try_new(
+            Arc::clone(&schema.arrow_schema),
+            vec![Arc::new(Int64Array::from(vec![7]))],
+        )
+        .unwrap();
+        let pw = scripted_sink
+            .write(
+                &ctx,
+                &handle,
+                &p0,
+                Box::pin(stream::iter(vec![Ok(empty_batch), Ok(real_batch)])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pw.rows_written, 1);
+
+        // 429 -> Transient with exception_code=unknown.
+        let err429 = scripted_sink
+            .execute_ddl(
+                &ctx,
+                "SELECT 1".to_owned(),
+                CredentialRole::Commit,
+                "test",
+                true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err429.kind(), ErrorKind::Transient);
+        assert!(err429.to_string().contains("429"));
+        assert!(err429.to_string().contains("exception_code=unknown"));
+
+        // Abrupt close -> Transient ("http transport error").
+        let err_eof = scripted_sink
+            .execute_ddl(
+                &ctx,
+                "SELECT 1".to_owned(),
+                CredentialRole::Commit,
+                "test",
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_eof.kind(), ErrorKind::Transient);
+
+        let _ = scripted_task.await;
+    }
 }
