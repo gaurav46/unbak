@@ -1,0 +1,825 @@
+//! Comprehensive edge-case tests for `unbak-policy` model, serialization, compiler validation,
+//! and row-predicate lexer/parser/Arrow evaluator across all supported Arrow types and operators.
+
+#![forbid(unsafe_code)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use arrow_array::{
+    Array, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
+};
+use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
+use unbak_core::{ColumnMeta, TableId, TableMeta};
+use unbak_policy::{
+    ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
+    FakeKind, GeneralizeMode, MAX_PREDICATE_TOKENS, PolicyCompiler, PolicyError, PolicySpec,
+    PolicyState, PredicateExpr, RowPredicate, RowRule, TablePolicy,
+};
+use unbak_types::{LogicalType, NativeType};
+
+fn col(ordinal: u32, name: &str, logical_type: LogicalType, nullable: bool) -> ColumnMeta {
+    ColumnMeta {
+        name: name.to_owned(),
+        ordinal,
+        native_type: NativeType::new(logical_type.to_string()),
+        logical_type,
+        nullable,
+        is_primary_key: ordinal == 0,
+    }
+}
+
+fn rich_table_meta() -> TableMeta {
+    TableMeta {
+        id: TableId::new("dbo", "clinical"),
+        columns: vec![
+            col(0, "patient_id", LogicalType::Int32, false),
+            col(1, "member_id", LogicalType::Int32, false),
+            col(2, "name", LogicalType::Utf8, false),
+            col(3, "ssn", LogicalType::Utf8, true),
+            col(4, "dob", LogicalType::Date32, true),
+            col(5, "ts_us", LogicalType::TimestampMicrosecond, true),
+            col(6, "ts_ns", LogicalType::TimestampNanosecond, true),
+            col(7, "age", LogicalType::Int16, true),
+            col(8, "score", LogicalType::Float64, true),
+            col(9, "zip", LogicalType::Utf8, true),
+            col(10, "tag", LogicalType::Utf8, true),
+            col(11, "secret_val", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    }
+}
+
+fn rich_classifications() -> BTreeMap<String, ClassificationLabel> {
+    BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Pii),
+        ("member_id".to_owned(), ClassificationLabel::Pii),
+        ("name".to_owned(), ClassificationLabel::PhiDirect),
+        ("ssn".to_owned(), ClassificationLabel::PhiDirect),
+        ("dob".to_owned(), ClassificationLabel::PhiQuasi),
+        ("ts_us".to_owned(), ClassificationLabel::PhiQuasi),
+        ("ts_ns".to_owned(), ClassificationLabel::PhiQuasi),
+        ("age".to_owned(), ClassificationLabel::PhiQuasi),
+        ("score".to_owned(), ClassificationLabel::Public),
+        ("zip".to_owned(), ClassificationLabel::PhiQuasi),
+        ("tag".to_owned(), ClassificationLabel::Public),
+        ("secret_val".to_owned(), ClassificationLabel::Secret),
+    ])
+}
+
+#[test]
+fn model_labels_environments_entities_states_and_error_arrow() {
+    // ClassificationLabel methods & FromStr
+    let label_cases = [
+        ("phi.direct", ClassificationLabel::PhiDirect, true),
+        ("phi.quasi", ClassificationLabel::PhiQuasi, false),
+        ("pii", ClassificationLabel::Pii, false),
+        ("secret", ClassificationLabel::Secret, true),
+        ("confidential", ClassificationLabel::Confidential, false),
+        ("public", ClassificationLabel::Public, false),
+    ];
+    for (s, expected, forbidden) in label_cases {
+        assert_eq!(expected.as_str(), s);
+        assert_eq!(expected.to_string(), s);
+        assert_eq!(expected.is_forbidden_to_keep_in_lower_env(), forbidden);
+        assert_eq!(
+            ClassificationLabel::from_str(s).expect("parse label"),
+            expected
+        );
+    }
+    assert!(matches!(
+        ClassificationLabel::from_str("unknown.label"),
+        Err(PolicyError::Serialization {
+            format: "label",
+            ..
+        })
+    ));
+
+    // EnvironmentTag Display
+    assert_eq!(EnvironmentTag::ProdAnalytics.to_string(), "prod-analytics");
+    assert_eq!(EnvironmentTag::LowerEnv.to_string(), "lower-env");
+
+    // PolicyState Display
+    assert_eq!(PolicyState::Draft.to_string(), "draft");
+    assert_eq!(PolicyState::InReview.to_string(), "in_review");
+    assert_eq!(PolicyState::Approved.to_string(), "approved");
+    assert_eq!(PolicyState::Retired.to_string(), "retired");
+
+    // EntityType custom, validate, domain_tag, Display, serde errors
+    assert_eq!(EntityType::custom("patient").unwrap(), EntityType::Patient);
+    assert_eq!(EntityType::custom("member").unwrap(), EntityType::Member);
+    let custom = EntityType::custom("provider").unwrap();
+    assert_eq!(custom.domain_tag(), "provider");
+    assert_eq!(custom.to_string(), "provider");
+
+    assert!(matches!(
+        EntityType::custom("   "),
+        Err(PolicyError::InvalidEntityType { .. })
+    ));
+    assert!(matches!(
+        EntityType::custom("bad|entity"),
+        Err(PolicyError::InvalidEntityType { .. })
+    ));
+    assert!(matches!(
+        EntityType::custom("bad\0entity"),
+        Err(PolicyError::InvalidEntityType { .. })
+    ));
+    assert!(serde_json::from_str::<EntityType>(r#""bad|id""#).is_err());
+
+    // PolicyError::arrow scrubs raw Arrow error messages.
+    let arrow_err = ArrowError::InvalidArgumentError("sensitive-value-900-11-2222".to_owned());
+    let scrubbed = PolicyError::arrow("eval_pred", &arrow_err);
+    assert!(matches!(
+        scrubbed,
+        PolicyError::Arrow {
+            context: "eval_pred",
+            ..
+        }
+    ));
+    assert!(!scrubbed.to_string().contains("900-11-2222"));
+}
+
+#[test]
+fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
+    let all_types = vec![
+        LogicalType::Boolean,
+        LogicalType::Int8,
+        LogicalType::Int16,
+        LogicalType::Int32,
+        LogicalType::Int64,
+        LogicalType::UInt8,
+        LogicalType::Float32,
+        LogicalType::Float64,
+        LogicalType::decimal(18, 4).unwrap(),
+        LogicalType::Utf8,
+        LogicalType::LargeUtf8,
+        LogicalType::Binary,
+        LogicalType::LargeBinary,
+        LogicalType::fixed_size_binary(16).unwrap(),
+        LogicalType::Date32,
+        LogicalType::Time64Nanosecond,
+        LogicalType::TimestampMicrosecond,
+        LogicalType::TimestampNanosecond,
+        LogicalType::Uuid,
+    ];
+
+    let cols: Vec<ColumnPolicy> = all_types
+        .into_iter()
+        .enumerate()
+        .map(|(i, lt)| ColumnPolicy::new(format!("c{i}"), ColumnRule::Cast(lt)))
+        .collect();
+
+    let policy = PolicySpec {
+        id: "all-types-serde".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::ProdAnalytics,
+        tables: vec![TablePolicy {
+            table: TableId::new("dbo", "all_types"),
+            columns: cols,
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let json = policy.to_json().expect("to_json");
+    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), policy);
+
+    // `yaml_serde` rejects nested enum variants like `Cast(Decimal { .. })`, exercising `to_yaml` error path.
+    assert!(matches!(
+        policy.to_yaml(),
+        Err(PolicyError::Serialization { format: "yaml", .. })
+    ));
+
+    // Unit-variant `LogicalType`s round-trip cleanly through YAML as well.
+    let mut yaml_policy = policy.clone();
+    yaml_policy.tables[0].columns.retain(|c| {
+        !matches!(
+            c.rule,
+            ColumnRule::Cast(LogicalType::Decimal { .. } | LogicalType::FixedSizeBinary(_))
+        )
+    });
+    let yaml = yaml_policy.to_yaml().expect("to_yaml");
+    assert_eq!(
+        PolicySpec::from_yaml(&yaml).expect("from_yaml"),
+        yaml_policy
+    );
+
+    // TableId struct representation `{ "schema": "dbo", "name": "tbl" }` in JSON
+    let struct_table_json = r#"{
+        "id": "p1",
+        "version": 1,
+        "state": "approved",
+        "environment": "prod-analytics",
+        "tables": [{
+            "table": {"schema": "dbo", "name": "patients"},
+            "columns": [{"name": "id", "rule": "keep"}]
+        }]
+    }"#;
+    let parsed = PolicySpec::from_json(struct_table_json).expect("struct table_id");
+    assert_eq!(parsed.tables[0].table, TableId::new("dbo", "patients"));
+
+    // TableId deserialization errors: missing dot, empty schema/name in dotted and struct forms
+    for bad_table in [
+        r#""nodot""#,
+        r#"".noname""#,
+        r#""noschema.""#,
+        r#"{"schema": "", "name": "t"}"#,
+        r#"{"schema": "dbo", "name": ""}"#,
+    ] {
+        let j = format!(
+            r#"{{"id":"p","version":1,"state":"approved","environment":"prod-analytics","tables":[{{"table":{bad_table},"columns":[]}}]}}"#
+        );
+        assert!(matches!(
+            PolicySpec::from_json(&j),
+            Err(PolicyError::Serialization { format: "json", .. })
+        ));
+    }
+
+    // Invalid decimal & fixed_size_binary LogicalType in JSON
+    let bad_decimal = r#"{
+        "id":"p","version":1,"state":"approved","environment":"prod-analytics",
+        "tables":[{"table":"dbo.t","columns":[{"name":"c","rule":{"cast":{"decimal":{"precision":0,"scale":0}}}}]}]
+    }"#;
+    assert!(PolicySpec::from_json(bad_decimal).is_err());
+
+    let bad_fsb = r#"{
+        "id":"p","version":1,"state":"approved","environment":"prod-analytics",
+        "tables":[{"table":"dbo.t","columns":[{"name":"c","rule":{"cast":{"fixed_size_binary":0}}}]}]
+    }"#;
+    assert!(PolicySpec::from_json(bad_fsb).is_err());
+
+    // Invalid YAML
+    assert!(matches!(
+        PolicySpec::from_yaml(":::invalid: [yaml"),
+        Err(PolicyError::Serialization { format: "yaml", .. })
+    ));
+}
+
+#[test]
+fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes() {
+    let tbl = rich_table_meta();
+    let cls = rich_classifications();
+
+    let make_policy = |env: EnvironmentTag, tp: TablePolicy| PolicySpec {
+        id: "pol-val".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: env,
+        tables: vec![tp],
+    };
+
+    let base_tp = |columns: Vec<ColumnPolicy>| TablePolicy {
+        table: tbl.id.clone(),
+        columns,
+        row_rules: vec![],
+        entity_binding: Some(EntityBinding {
+            table: tbl.id.clone(),
+            primary_entity: EntityType::Patient,
+            key_column: "patient_id".to_owned(),
+            link_entity: Some(EntityType::Member),
+        }),
+        extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+    };
+
+    // 1. ProdAnalytics allows Keep on PhiDirect and Secret, plus Cast and all Generalize modes.
+    let prod_policy = make_policy(
+        EnvironmentTag::ProdAnalytics,
+        base_tp(vec![
+            ColumnPolicy::new("ssn", ColumnRule::Keep),
+            ColumnPolicy::new("secret_val", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "dob",
+                ColumnRule::Generalize {
+                    mode: GeneralizeMode::YearOnly,
+                },
+            ),
+            ColumnPolicy::new(
+                "ts_us",
+                ColumnRule::Generalize {
+                    mode: GeneralizeMode::YearOnly,
+                },
+            ),
+            ColumnPolicy::new(
+                "ts_ns",
+                ColumnRule::Generalize {
+                    mode: GeneralizeMode::YearOnly,
+                },
+            ),
+            ColumnPolicy::new(
+                "age",
+                ColumnRule::Generalize {
+                    mode: GeneralizeMode::Bucket(10),
+                },
+            ),
+            ColumnPolicy::new("score", ColumnRule::Cast(LogicalType::Float32)),
+        ]),
+    );
+    let plan = PolicyCompiler::compile(&prod_policy, &tbl, &cls).expect("prod compile");
+    assert_eq!(plan.output_columns.len(), 7);
+
+    // 2. DuplicateTable
+    let dup_table = PolicySpec {
+        id: "dup-tbl".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::ProdAnalytics,
+        tables: vec![
+            base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]),
+            base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]),
+        ],
+    };
+    assert!(matches!(
+        PolicyCompiler::compile(&dup_table, &tbl, &cls),
+        Err(PolicyError::DuplicateTable { .. })
+    ));
+
+    // 3. DuplicateColumn
+    let dup_col = make_policy(
+        EnvironmentTag::ProdAnalytics,
+        base_tp(vec![
+            ColumnPolicy::new("tag", ColumnRule::Keep),
+            ColumnPolicy::new("tag", ColumnRule::Keep),
+        ]),
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&dup_col, &tbl, &cls),
+        Err(PolicyError::DuplicateColumn { .. })
+    ));
+
+    // 4. UnknownColumn in columns, ExcludeWhen, ConditionalColumn when, entity_binding, extra_entity_keys
+    let unk_col = make_policy(
+        EnvironmentTag::ProdAnalytics,
+        base_tp(vec![ColumnPolicy::new("ghost", ColumnRule::Keep)]),
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&unk_col, &tbl, &cls),
+        Err(PolicyError::UnknownColumn { .. })
+    ));
+
+    let mut unk_excl = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    unk_excl.row_rules.push(RowRule::ExcludeWhen(
+        RowPredicate::parse("ghost = 1").unwrap(),
+    ));
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, unk_excl),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::UnknownColumn { .. })
+    ));
+
+    let mut unk_cond_when = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    unk_cond_when.row_rules.push(RowRule::ConditionalColumn {
+        when: RowPredicate::parse("ghost = 1").unwrap(),
+        column: "tag".to_owned(),
+        rule: ColumnRule::Null,
+    });
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, unk_cond_when),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::UnknownColumn { .. })
+    ));
+
+    let mut unk_eb = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    unk_eb.entity_binding.as_mut().unwrap().key_column = "missing_pk".to_owned();
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, unk_eb),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::UnknownColumn { .. })
+    ));
+
+    let mut unk_extra = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    unk_extra.extra_entity_keys.insert(
+        EntityType::custom("provider").unwrap(),
+        "missing_prov".to_owned(),
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, unk_extra),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::UnknownColumn { .. })
+    ));
+
+    // 5. EmptyOutput (all Drop)
+    let all_drop = make_policy(
+        EnvironmentTag::LowerEnv,
+        base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Drop)]),
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&all_drop, &tbl, &cls),
+        Err(PolicyError::EmptyOutput { .. })
+    ));
+
+    // 6. ConditionalColumn errors: non-output target, Drop rule, mismatched output type
+    let mut cond_non_out = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    cond_non_out.row_rules.push(RowRule::ConditionalColumn {
+        when: RowPredicate::parse("tag = 'x'").unwrap(),
+        column: "name".to_owned(),
+        rule: ColumnRule::Null,
+    });
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, cond_non_out),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::InvalidRule { .. })
+    ));
+
+    let mut cond_drop = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    cond_drop.row_rules.push(RowRule::ConditionalColumn {
+        when: RowPredicate::parse("tag = 'x'").unwrap(),
+        column: "tag".to_owned(),
+        rule: ColumnRule::Drop,
+    });
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, cond_drop),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::InvalidRule { .. })
+    ));
+
+    let mut cond_mismatch = base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]);
+    cond_mismatch.row_rules.push(RowRule::ConditionalColumn {
+        when: RowPredicate::parse("tag = 'x'").unwrap(),
+        column: "tag".to_owned(),
+        rule: ColumnRule::Cast(LogicalType::LargeUtf8),
+    });
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::ProdAnalytics, cond_mismatch),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::InvalidRule { .. })
+    ));
+
+    // ConditionalColumn adding a hidden entity key helper column (line 351!)
+    let mut cond_with_entity = base_tp(vec![ColumnPolicy::new("name", ColumnRule::Null)]);
+    cond_with_entity.row_rules.push(RowRule::ConditionalColumn {
+        when: RowPredicate::parse("tag = 'fake'").unwrap(),
+        column: "name".to_owned(),
+        rule: ColumnRule::Fake {
+            key_ref: "fake-k".to_owned(),
+            kind: FakeKind::FirstName,
+        },
+    });
+    let cond_plan = PolicyCompiler::compile(
+        &make_policy(EnvironmentTag::LowerEnv, cond_with_entity),
+        &tbl,
+        &cls,
+    )
+    .expect("cond entity compile");
+    assert!(cond_plan.hidden_columns.contains(&"patient_id".to_owned()));
+
+    // 7. MissingEntityBinding (no primary binding, or unbound entity override)
+    let no_binding = TablePolicy {
+        table: tbl.id.clone(),
+        columns: vec![ColumnPolicy::new(
+            "name",
+            ColumnRule::Fake {
+                key_ref: "fk".to_owned(),
+                kind: FakeKind::FirstName,
+            },
+        )],
+        row_rules: vec![],
+        entity_binding: None,
+        extra_entity_keys: BTreeMap::new(),
+    };
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::LowerEnv, no_binding),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::MissingEntityBinding { .. })
+    ));
+
+    let unbound_override = base_tp(vec![
+        ColumnPolicy::new(
+            "name",
+            ColumnRule::Fake {
+                key_ref: "fk".to_owned(),
+                kind: FakeKind::FirstName,
+            },
+        )
+        .with_entity(EntityType::custom("provider").unwrap()),
+    ]);
+    assert!(matches!(
+        PolicyCompiler::compile(
+            &make_policy(EnvironmentTag::LowerEnv, unbound_override),
+            &tbl,
+            &cls
+        ),
+        Err(PolicyError::MissingEntityBinding { .. })
+    ));
+
+    // 8. Rule-specific InvalidRule checks:
+    // - require_utf8 failure on Redact, FPE Tokenize, Fake
+    // - require_key_ref empty failure
+    // - DateShift max_days == 0 and non-date column
+    // - Generalize Zip3 on non-UTF8, YearOnly on non-date, Bucket <= 0, Bucket on Utf8
+    let invalid_col_rules = vec![
+        ColumnPolicy::new(
+            "age",
+            ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+        ),
+        ColumnPolicy::new(
+            "age",
+            ColumnRule::Tokenize {
+                key_ref: "k".to_owned(),
+                format_preserving: true,
+            },
+        ),
+        ColumnPolicy::new(
+            "ssn",
+            ColumnRule::Tokenize {
+                key_ref: "   ".to_owned(),
+                format_preserving: false,
+            },
+        ),
+        ColumnPolicy::new(
+            "age",
+            ColumnRule::Fake {
+                key_ref: "k".to_owned(),
+                kind: FakeKind::FirstName,
+            },
+        ),
+        ColumnPolicy::new(
+            "dob",
+            ColumnRule::DateShift {
+                key_ref: "k".to_owned(),
+                max_days: 0,
+                entity_type: None,
+                generalize_over_89: false,
+            },
+        ),
+        ColumnPolicy::new(
+            "name",
+            ColumnRule::DateShift {
+                key_ref: "k".to_owned(),
+                max_days: 30,
+                entity_type: None,
+                generalize_over_89: false,
+            },
+        ),
+        ColumnPolicy::new(
+            "age",
+            ColumnRule::Generalize {
+                mode: GeneralizeMode::Zip3SafeHarbor,
+            },
+        ),
+        ColumnPolicy::new(
+            "name",
+            ColumnRule::Generalize {
+                mode: GeneralizeMode::YearOnly,
+            },
+        ),
+        ColumnPolicy::new(
+            "age",
+            ColumnRule::Generalize {
+                mode: GeneralizeMode::Bucket(0),
+            },
+        ),
+        ColumnPolicy::new(
+            "name",
+            ColumnRule::Generalize {
+                mode: GeneralizeMode::Bucket(10),
+            },
+        ),
+    ];
+
+    for bad_col in invalid_col_rules {
+        let p = make_policy(EnvironmentTag::LowerEnv, base_tp(vec![bad_col]));
+        assert!(
+            matches!(
+                PolicyCompiler::compile(&p, &tbl, &cls),
+                Err(PolicyError::InvalidRule { .. })
+            ),
+            "expected InvalidRule"
+        );
+    }
+}
+
+#[test]
+fn predicate_lexer_parser_errors_and_ast_helpers() {
+    // Valid syntax edge cases: quoted identifier, escaped single quote, `<>`, `!=`, `<`, `>`,
+    // negative int, negative float, TRUE, Display, expr(), CompiledRegex::pattern().
+    let p = RowPredicate::parse(
+        r#""weird col" = 'it''s' OR (num <> -5 AND num != -1 AND score < 3.5 AND score > -1.25 AND flag = TRUE)"#,
+    )
+    .expect("parse complex predicate");
+    assert!(p.to_string().contains("weird col"));
+    assert!(matches!(p.expr(), PredicateExpr::Or(_, _)));
+    let cols = p.referenced_columns();
+    assert!(cols.contains("weird col"));
+    assert!(cols.contains("num"));
+    assert!(cols.contains("score"));
+    assert!(cols.contains("flag"));
+
+    let rlike = RowPredicate::parse("tag RLIKE '^abc$'").expect("rlike");
+    if let PredicateExpr::Rlike { regex, .. } = rlike.expr() {
+        assert_eq!(regex.pattern(), "^abc$");
+    } else {
+        panic!("expected Rlike expr");
+    }
+
+    // Syntax/lexer error matrix
+    let bad_preds = [
+        "",
+        "   ",
+        "a = 1 b = 2",                       // trailing tokens
+        "a ! 1",                             // bare `!`
+        "a @ 1",                             // unexpected char
+        "\"\" = 1",                          // empty quoted ident
+        "a = 'unterminated",                 // unterminated string
+        "\"unterminated = 1",                // unterminated quoted ident
+        "a = -abc",                          // `-` without digits
+        "a = 12.",                           // `.` without fractional digits
+        "a = 99999999999999999999999999999", // i64 overflow
+        "(a = 1",                            // missing `)`
+        "= 1",                               // expected column identifier
+        "a IS 1",                            // expected NULL after IS
+        "a NOT = 1",                         // expected IN after column NOT
+        "a RLIKE 123",                       // expected string literal after RLIKE
+        "a 123",                             // expected comparison operator
+        "a IN 123",                          // expected `(` after IN
+        "a IN (1 2)",                        // expected `,` or `)`
+        "a = )",                             // expected scalar literal
+    ];
+    for expr in bad_preds {
+        assert!(
+            matches!(
+                RowPredicate::parse(expr),
+                Err(PolicyError::InvalidPredicate { .. })
+            ),
+            "expected InvalidPredicate for `{expr}`"
+        );
+    }
+
+    // Exceeding MAX_PREDICATE_TOKENS rejected cleanly.
+    let too_many_tokens = std::iter::repeat_n("a = 1", MAX_PREDICATE_TOKENS / 3 + 5)
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    assert!(matches!(
+        RowPredicate::parse(too_many_tokens),
+        Err(PolicyError::InvalidPredicate { .. })
+    ));
+}
+
+#[test]
+fn predicate_evaluator_covers_all_arrow_types_3vl_and_errors() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("ls", DataType::LargeUtf8, true),
+        Field::new("b", DataType::Boolean, true),
+        Field::new("i8", DataType::Int8, true),
+        Field::new("i16", DataType::Int16, true),
+        Field::new("i32", DataType::Int32, true),
+        Field::new("i64", DataType::Int64, true),
+        Field::new("u8", DataType::UInt8, true),
+        Field::new("d32", DataType::Date32, true),
+        Field::new(
+            "ts_us",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new(
+            "ts_ns",
+            DataType::Timestamp(TimeUnit::Nanosecond, None),
+            true,
+        ),
+        Field::new("f32", DataType::Float32, true),
+        Field::new("f64", DataType::Float64, true),
+        Field::new("bin", DataType::Binary, true),
+    ]));
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec![Some("alpha"), Some("beta"), None])),
+            Arc::new(LargeStringArray::from(vec![
+                Some("alpha"),
+                Some("beta"),
+                None,
+            ])),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None])),
+            Arc::new(Int8Array::from(vec![Some(-10), Some(10), None])),
+            Arc::new(Int16Array::from(vec![Some(-100), Some(100), None])),
+            Arc::new(Int32Array::from(vec![Some(1), Some(2), None])),
+            Arc::new(Int64Array::from(vec![Some(1000), Some(2000), None])),
+            Arc::new(UInt8Array::from(vec![Some(5), Some(50), None])),
+            Arc::new(Date32Array::from(vec![Some(10), Some(20), None])),
+            Arc::new(TimestampMicrosecondArray::from(vec![
+                Some(100),
+                Some(200),
+                None,
+            ])),
+            Arc::new(TimestampNanosecondArray::from(vec![
+                Some(1000),
+                Some(2000),
+                None,
+            ])),
+            Arc::new(Float32Array::from(vec![Some(1.5), Some(2.5), None])),
+            Arc::new(Float64Array::from(vec![Some(1.5), Some(2.5), None])),
+            Arc::new(BinaryArray::from(vec![Some(b"x".as_slice()), None, None])),
+        ],
+    )
+    .expect("batch");
+
+    // 3VL evaluate() preserves NULL on OR/AND/NOT
+    let p_or = RowPredicate::parse("b = false OR s = 'missing'").unwrap();
+    let r_or = p_or.evaluate(&batch).unwrap();
+    assert!(!r_or.is_null(0) && !r_or.value(0));
+    assert!(!r_or.is_null(1) && r_or.value(1));
+    assert!(r_or.is_null(2)); // NULL OR NULL -> NULL
+
+    let p_and = RowPredicate::parse("b = true AND s = 'alpha'").unwrap();
+    let r_and = p_and.evaluate(&batch).unwrap();
+    assert!(r_and.value(0));
+    assert!(!r_and.is_null(1) && !r_and.value(1));
+    assert!(r_and.is_null(2)); // NULL AND NULL -> NULL
+
+    let p_not = RowPredicate::parse("NOT b = true").unwrap();
+    let r_not = p_not.evaluate(&batch).unwrap();
+    assert!(!r_not.value(0));
+    assert!(r_not.value(1));
+    assert!(r_not.is_null(2));
+
+    // LargeUtf8 compare & RLIKE
+    let ls_cmp = RowPredicate::parse("ls != 'alpha' AND ls RLIKE '^be'").unwrap();
+    let ls_res = ls_cmp.evaluate_mask(&batch).unwrap();
+    assert_eq!(
+        (0..3).map(|i| ls_res.value(i)).collect::<Vec<_>>(),
+        vec![false, true, false]
+    );
+
+    // All integer / date / timestamp types with int literal AND float literal
+    for (expr, expected) in [
+        ("i8 < 0", vec![true, false, false]),
+        ("i16 > 0", vec![false, true, false]),
+        ("i32 != 1", vec![false, true, false]),
+        ("i64 >= 1500.5", vec![false, true, false]),
+        ("u8 <= 10.0", vec![true, false, false]),
+        ("d32 = 20", vec![false, true, false]),
+        ("ts_us > 150", vec![false, true, false]),
+        ("ts_ns < 1500", vec![true, false, false]),
+        ("f32 = 1.5", vec![true, false, false]),
+        ("f32 != 1.5", vec![false, true, false]),
+        ("f32 < 2", vec![true, false, false]),
+        ("f64 <= 1.5", vec![true, false, false]),
+        ("f64 > 2", vec![false, true, false]),
+        ("f64 >= 2.5", vec![false, true, false]),
+    ] {
+        let pred = RowPredicate::parse(expr).expect(expr);
+        let mask = pred.evaluate_mask(&batch).expect(expr);
+        assert_eq!(
+            (0..3).map(|i| mask.value(i)).collect::<Vec<_>>(),
+            expected,
+            "mismatch for `{expr}`"
+        );
+    }
+
+    // Evaluation error paths: missing column, type mismatches, unsupported Arrow types
+    for bad_eval in [
+        "missing_col = 1",
+        "s = 123",             // string col vs int literal
+        "b = 'true'",          // bool col vs string literal
+        "i32 = 'abc'",         // int col vs string literal
+        "f64 = 'abc'",         // float col vs string literal
+        "bin = 'x'",           // unsupported Binary column in Compare
+        "i32 RLIKE '^[0-9]$'", // RLIKE on non-UTF8 column
+    ] {
+        let pred = RowPredicate::parse(bad_eval).expect(bad_eval);
+        assert!(
+            matches!(
+                pred.evaluate(&batch),
+                Err(PolicyError::PredicateEvaluation { .. })
+            ),
+            "expected PredicateEvaluation error for `{bad_eval}`"
+        );
+    }
+}
