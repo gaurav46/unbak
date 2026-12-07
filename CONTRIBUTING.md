@@ -31,14 +31,14 @@ You need:
 
 - Rust (stable; `rust-toolchain.toml` pins the components), with `cargo-deny` (`cargo install cargo-deny`)
 - Node.js 22 or newer, for `ui/`
-- Docker, for the test containers (SQL Server, ClickHouse, Postgres, MinIO)
+- Docker, for the test containers (SQL Server, ClickHouse, Postgres, an S3-compatible object store)
 - Python 3.10 or newer, only to rebuild the deck in `docs/deck/`
 
 The workspace is being bootstrapped (phase P0 in [docs/plan/04-phases.md](docs/plan/04-phases.md)).
 Once it lands:
 
 ```bash
-make dev        # start Postgres, ClickHouse and MinIO with docker compose
+make dev        # start Postgres, ClickHouse and the S3-compatible object store with docker compose
 make check      # fmt + clippy + tests + cargo-deny + UI lint/tests
 ```
 

@@ -165,8 +165,8 @@ a policy between environments, but the database is the source of truth.
 
 ## 2.8 Deployment
 
-- **Dev:** `deploy/docker-compose.yml` runs Postgres, ClickHouse, MinIO, unbak-server, a worker and
-  the UI dev server.
+- **Dev:** `deploy/docker-compose.yml` runs Postgres, ClickHouse, an S3-compatible object store
+  (RustFS), unbak-server, a worker and the UI dev server.
 - **Prod:** a Helm chart. The server is a Deployment. Workers run as an autoscaled pool (or k8s Jobs
   per run) with a read-only root, no inbound port, CPU/memory/ephemeral-disk limits, and their own
   identity for object-store access. The KEK is mounted as a secret file into the server and the workers.

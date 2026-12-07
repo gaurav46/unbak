@@ -15,7 +15,7 @@ This guide covers local development with Docker Compose, production Kubernetes d
 
 ## 1. Local Development Stack (Docker Compose)
 
-For local development and synthetic backup testing, use `deploy/docker-compose.yml` (runs Postgres, ClickHouse, MinIO, `unbak-server`, `unbak-worker`, and the UI dev server):
+For local development and synthetic backup testing, use `deploy/docker-compose.yml` (runs Postgres, ClickHouse, an S3-compatible object store (RustFS, service name `minio`), `unbak-server`, `unbak-worker`, and the UI dev server):
 
 ```bash
 # 1. Generate a local development KEK keyring (never reuse this key in staging or production)
@@ -37,6 +37,12 @@ docker compose -f deploy/docker-compose.yml up
 # 3. Verify control-plane health
 curl -fsS http://127.0.0.1:8080/healthz
 ```
+
+Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` image; the upstream MinIO images are no longer published on Docker Hub):
+
+- S3 API: `http://127.0.0.1:9002` (path-style addressing; any region, for example `us-east-1`)
+- Web console: `http://127.0.0.1:9001/rustfs/console/`
+- Credentials: `UNBAK_MINIO_USER` / `UNBAK_MINIO_PASSWORD` (dev-only defaults in the compose file; override them in `.env`)
 
 > **Note:** The Docker Compose stack is intended exclusively for local development with factory-generated synthetic `.bak` files. Never mount production backups, real PHI/PII, or production KEKs into the Compose stack.
 

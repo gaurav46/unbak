@@ -3,7 +3,8 @@
 # Services:
 #   - postgres    : Postgres 16 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
 #   - clickhouse  : ClickHouse 24.8-alpine analytics sink
-#   - minio       : S3-compatible object store for synthetic backups and Iceberg lake files
+#   - minio       : S3-compatible object store (RustFS) for synthetic backups and Iceberg lake files
+#                   S3 API on 127.0.0.1:9002, web console on 127.0.0.1:9001
 #   - unbak-server: Control-plane Axum REST API (profile: app)
 #   - unbak-worker: Sandboxed stateless partition worker (profile: app, read-only rootfs, no inbound ports)
 #   - ui          : React + Vite dev server (profile: ui)
@@ -54,20 +55,28 @@ services:
       retries: 15
 
   minio:
-    image: minio/minio:RELEASE.2025-02-18T16-25-55Z
+    # Service name and the minio_data volume are kept for compatibility; the
+    # server is RustFS (Apache-2.0, S3-compatible). The upstream MinIO images
+    # are no longer published on Docker Hub. Pinned by tag and digest.
+    image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
     restart: unless-stopped
-    command: server /data --console-address ":9001"
     environment:
       # DEV-ONLY defaults — override via .env; never use in production.
-      MINIO_ROOT_USER: ${UNBAK_MINIO_USER:-unbak_dev_minio}
-      MINIO_ROOT_PASSWORD: ${UNBAK_MINIO_PASSWORD:-dev_only_minio_change_me}
+      RUSTFS_ACCESS_KEY: ${UNBAK_MINIO_USER:-unbak_dev_minio}
+      RUSTFS_SECRET_KEY: ${UNBAK_MINIO_PASSWORD:-dev_only_minio_change_me}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      # Log to stdout (docker compose logs) instead of a file in the container.
+      RUSTFS_OBS_LOG_DIRECTORY: ""
     ports:
       - "127.0.0.1:9002:9000"
       - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health/ready"]
       interval: 5s
       timeout: 3s
       retries: 15
