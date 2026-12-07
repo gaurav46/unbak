@@ -3,14 +3,16 @@
 unbak (open source, Apache-2.0): backups and databases → governed, documented, optionally de-identified
 datasets in ClickHouse and Iceberg.
 The plan is in `docs/plan/` (start at `docs/plan/README.md`). Decisions are in `docs/adr/`.
-How to contribute: `CONTRIBUTING.md`. How to write code: `docs/CODING_GUIDELINES.md` (follow it). CI: `docs/ci.md`.
+How to contribute: `CONTRIBUTING.md`. How to write code: `docs/CODING_GUIDELINES.md` (follow it).
+How to set up, build, run and test: `docs/DEVELOPMENT.md`. CI: `docs/ci.md`.
 
-## Layout (target)
+## Layout
 
-- `crates/` Rust workspace: `unbak-core` (traits, byte budget, runtime), `unbak-types`, `unbak-policy`,
-  `unbak-deid`, `unbak-classify`, `source-*`, `sink-*`, `unbak-server` (Axum), `unbak-worker`,
-  `unbak-cli`, `unbak-testkit`
-- `ui/` React + TS + Vite · `deploy/` compose + helm · `fuzz/` cargo-fuzz · `docs/formats/` format notes
+- `crates/` Rust workspace: `unbak-core` (traits, byte budget, `Sensitive<T>`), `unbak-types`, `unbak-keys`,
+  `unbak-policy`, `unbak-deid`, `unbak-classify`, `source-mssql-bak`, `source-postgres`, `sink-clickhouse`,
+  `sink-iceberg`, `unbak-server` (Axum), `unbak-worker`, `unbak-cli` (`unbak` binary), `unbak-testkit`
+- `ui/` React + TS + Vite · `deploy/` compose + helm · `fuzz/` cargo-fuzz (own workspace, nightly) ·
+  `migrations/` metadata DB · `testdata/factory/` synthetic backup factory · `docs/formats/` format notes
 - `docs/deck/` stakeholder deck: edit `docs/deck/source/`, then run `python3 docs/deck/build.py`
 
 ## Non-negotiables
@@ -21,7 +23,8 @@ How to contribute: `CONTRIBUTING.md`. How to write code: `docs/CODING_GUIDELINES
 - **Keys and secrets** (ADR 0008): never store, log or return plaintext. Use envelope encryption in the
   metadata DB, with the KEK only from `UNBAK_KEK_FILE`, unwrapped into zeroizing, mlocked buffers.
 - **Deny by default** (ADR 0006): never decode or emit a column or row that the approved policy doesn't allow.
-- **No `unsafe`** in decoder, de-id or policy crates. Use checked arithmetic and validate every length read from a file.
+- **No `unsafe`** anywhere (workspace `forbid`). Use checked arithmetic and validate every length read from a file.
+- **No `std::env::var` in library code** (`clippy.toml`). Binaries take flags; secrets come from files, never flag values.
 - **Every allocation that scales with data goes through `ByteBudget`.**
 - **Sensitive values** use the `Sensitive<T>` wrapper. Never put them in `format!`, logs, errors or metric labels.
 - **Clean room** (ADR 0007): never copy or translate GPL code (OrcaMDF, Internals Viewer).
@@ -35,11 +38,15 @@ PR titles use Conventional Commits (CI checks this).
 
 ```
 cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo test --workspace --all-features --locked
 cargo deny check
-(cd ui && npm run lint && npm test)   # if ui/ changed
+(cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
+python3 docs/deck/build.py                                 # if docs/deck/source/ changed
 ```
+
+Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace -- --ignored smoke_`.
+Commits are signed off (`git commit -s`).
 
 ## Subagents
 
