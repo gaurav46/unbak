@@ -224,10 +224,44 @@ Stop the stack, and add `-v` to also delete its volumes:
 docker compose -f deploy/docker-compose.yml down
 ```
 
-The compose file also has an `app` profile (server and worker built inside containers) and a `ui`
-profile. They are still rough: the worker service expects `/run/secrets/worker_token` and the
-services expect a KEK at `/run/secrets/unbak_kek`, and the file does not mount either yet. For now,
-run the infrastructure in Docker and the server, worker and UI natively as above.
+#### The whole stack in containers
+
+Instead of running the server, worker and UI natively (§5.2 to §5.4), you can run them in Compose
+as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
+adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
+
+They need two **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6) and the
+bootstrap admin password `admin-password` (the same file as in §5.2). Create both as shown in
+[deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up
+```
+
+```bash
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
+container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` user
+from `admin-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
+worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
+runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
+is on <http://localhost:5173>.
+
+The server keeps its state in memory, so a restart logs the worker out and the worker exits. After
+changing Rust code, or when the worker has stopped, rebuild and restart the app services, which
+also mints a fresh token:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server worker-secrets unbak-worker
+```
+
+Pass the same `--profile` flags to `down`, or the app and UI containers keep running:
+
+```bash
+docker compose -f deploy/docker-compose.yml --profile app --profile ui down
+```
 
 ### 5.6 Keys (KEK) for local work
 
