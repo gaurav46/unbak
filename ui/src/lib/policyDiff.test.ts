@@ -64,4 +64,30 @@ describe('diffPolicyDefinitions', () => {
       target: 'table',
     });
   });
+
+  it('reports removed row rules and sorts multi-column conditional overrides', () => {
+    const withRowRules: PolicyDefinition = {
+      tables: [
+        {
+          ...base.tables[0]!,
+          rows: [
+            {
+              when: "region = 'east'",
+              column_overrides: { zip_code: 'null', patient_id: 'redact' },
+            },
+          ],
+        },
+      ],
+    };
+    const removed = diffPolicyDefinitions(withRowRules, base);
+    expect(removed).toEqual([
+      {
+        changeType: 'removed',
+        table: 'dbo.Patients',
+        target: 'row rule',
+        before: "when region = 'east': patient_id → redact, zip_code → null",
+        after: null,
+      },
+    ]);
+  });
 });
