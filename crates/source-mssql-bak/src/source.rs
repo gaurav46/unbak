@@ -37,8 +37,9 @@ use crate::fuzzy::{FuzzyBackupReport, measure_fuzzy_backup};
 use crate::lob::{DEFAULT_MAX_LOB_BYTES, LobPageStore};
 use crate::mtf::{extract_mqda_pages, iter_mqda_pages_with_offsets};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::page_compression::{PageCompressionInfo, is_page_compressed};
 use crate::record::parse_record;
-use crate::record_cd::{is_cd_record, parse_cd_record};
+use crate::record_cd::{is_cd_record, parse_cd_record, parse_cd_record_page};
 use crate::selective::{
     AllocationIndex, ExtentRange, PageId, SelectiveReadStats, decompress_selected_chunks,
     slice_page_from_runs,
@@ -927,7 +928,14 @@ fn decode_page_slots_to_channel(
     tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
 ) -> BakResult<bool> {
     let hdr = page.header();
-    for slot in 0..hdr.slot_count {
+    let page_ci = if is_page_compressed(page) {
+        Some(PageCompressionInfo::parse(page, cd_bit_mask)?)
+    } else {
+        None
+    };
+    let start_slot: u16 = u16::from(page_ci.is_some());
+
+    for slot in start_slot..hdr.slot_count {
         if let Some(limit) = max_rows
             && *emitted_rows >= limit
         {
@@ -937,7 +945,19 @@ fn decode_page_slots_to_channel(
             continue;
         };
 
-        if is_cd_record(rec_slice) {
+        if let Some(ci) = page_ci.as_ref() {
+            let cd = parse_cd_record_page(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+            if !cd.is_live_data() {
+                continue;
+            }
+            builder.append_page_cd_record_with_lob(
+                &cd,
+                ci,
+                lob_store,
+                max_lob_bytes,
+                Some(budget),
+            )?;
+        } else if is_cd_record(rec_slice) {
             let cd = parse_cd_record(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
             if !cd.is_live_data() {
                 continue;
@@ -1084,7 +1104,7 @@ pub fn decode_projected_from_mtf(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn decode_projected_from_mtf_range(
     mtf_bytes: &[u8],
     discovered: &DiscoveredBackup,
@@ -1156,7 +1176,14 @@ fn decode_projected_from_mtf_range(
             return Ok(());
         }
 
-        for slot in 0..hdr.slot_count {
+        let page_ci = if is_page_compressed(&page) {
+            Some(PageCompressionInfo::parse(&page, &cd_bit_mask)?)
+        } else {
+            None
+        };
+        let start_slot: u16 = u16::from(page_ci.is_some());
+
+        for slot in start_slot..hdr.slot_count {
             if let Some(limit) = max_rows
                 && emitted_rows >= limit
             {
@@ -1165,7 +1192,20 @@ fn decode_projected_from_mtf_range(
             let Some(rec_slice) = page.record_slice(slot)? else {
                 continue;
             };
-            if is_cd_record(rec_slice) {
+            if let Some(ci) = page_ci.as_ref() {
+                let cd =
+                    parse_cd_record_page(rec_slice, &cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
+                if !cd.is_live_data() {
+                    continue;
+                }
+                builder.append_page_cd_record_with_lob(
+                    &cd,
+                    ci,
+                    lob_ref,
+                    DEFAULT_MAX_LOB_BYTES,
+                    None,
+                )?;
+            } else if is_cd_record(rec_slice) {
                 let cd = parse_cd_record(rec_slice, &cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
                 if !cd.is_live_data() {
                     continue;
@@ -1228,7 +1268,7 @@ impl Source for MssqlBakSource {
             predicate_pushdown: false,
             partitionable: true,
             selective_read: true,
-            columnstore: false,
+            columnstore: true,
             incremental: false,
         }
     }

@@ -8,13 +8,25 @@ Decodes Microsoft SQL Server database backups (`.bak`) directly into Apache Arro
 streams without restoring the backup to a running SQL Server instance:
 
 - **Container & MTF parser** (`container`, `mtf`): uncompressed MTF 1.0 (`TAPE`) backups and
-  compressed `MSSQLBAK` v2 backups (algorithm 3 = XPRESS LZ77+Huffman), yielding 8 KiB SQL Server
-  database pages from `MQDA` streams.
-- **MS-XCA XPRESS decompressor** (`xpress`): clean-room `[MS-XCA]` §2.2 LZ77+Huffman decompressor
-  with two-level lookup tables, checked bounds, and decompression-bomb caps.
-- **Page & record decoder** (`page`, `record`, `record_cd`, `values`, `arrow_builder`): 8 KiB page
-  headers, reverse slot arrays, uncompressed (`NONE`) and `ROW`-compressed (`CD`) data records,
-  and all P0+P1 SQL Server types.
+  compressed `MSSQLBAK` v2 backups (algorithm `3` = XPRESS LZ77+Huffman; algorithm `4` = SQL
+  Server 2025 RFC 8878 ZSTD), yielding 8 KiB SQL Server database pages from `MQDA` streams.
+- **MS-XCA XPRESS & RFC 8878 ZSTD decompressors** (`xpress`, `zstd_codec`): clean-room `[MS-XCA]`
+  §2.2 LZ77+Huffman decompressor and pure-Rust `ruzstd` ZSTD decoder with checked bounds,
+  `ByteBudget` reservation, and strict decompression-bomb caps (`MAX_XPRESS_CHUNK_OUTPUT`,
+  `MAX_ZSTD_CHUNK_OUTPUT`).
+- **Differential backup overlay** (`differential`): parses `DCM` (`m_type == 16`) extent bitmaps
+  and overlays changed pages from a differential `.bak` onto a full base `.bak` by
+  `(file_id, page_id)` with fail-closed `diff_base_lsn` chain validation.
+- **AES-256 backup & TDE page decryption** (`crypto`): pure-Rust AES-256-CBC/CTR backup stream
+  and 8 KiB TDE page decryption consuming keys strictly as `unbak_core::SecretBytes` from
+  `unbak_core::KeyProvider` (ADR 0008), refusing EKM-held keys upfront.
+- **Page & record decoder** (`page`, `record`, `record_cd`, `page_compression`, `values`,
+  `arrow_builder`): 8 KiB page headers, reverse slot arrays, uncompressed (`NONE`), `ROW` (`CD`),
+  and `PAGE` (`CI` Anchor + Column Prefix + Page Dictionary `0xB`) data records, and all
+  P0–P3 SQL Server types.
+- **Columnstore segments & dictionaries** (`columnstore`): clean-room `CSSG` / `CSDC` segment and
+  dictionary reader supporting RLE and bit-packed encodings, decoded in bounded row slices under
+  `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning.
 - **Row-overflow & in-row LOBs** (`lob`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
   multi-chunk reassembly over `TextMix` (`3`) / `TextTree` (`4`) pages with cycle detection,
   bomb caps, `ByteBudget` reservation, and zero fetches for unselected columns.

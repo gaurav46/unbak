@@ -11,20 +11,27 @@ description = "Clean-room SQL Server .bak (MTF / MSSQLBAK v2 / MS-XCA XPRESS) so
 workspace = true
 
 [dependencies]
+aes = { version = "0.9.4", default-features = false, features = ["zeroize"] }
 arrow-array.workspace = true
 arrow-schema.workspace = true
 async-trait.workspace = true
+cbc = { version = "0.2.1", default-features = false, features = ["alloc", "block-padding", "zeroize"] }
+cipher = { version = "0.5.2", default-features = false, features = ["alloc", "block-padding", "zeroize"] }
+ctr = { version = "0.10.1", default-features = false, features = ["zeroize"] }
 futures.workspace = true
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 unbak-core.workspace = true
 unbak-types.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 arrow-ipc.workspace = true
 proptest.workspace = true
+unbak-keys.workspace = true
 
 [[bench]]
 name = "decode_throughput"

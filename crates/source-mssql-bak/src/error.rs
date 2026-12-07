@@ -48,6 +48,36 @@ pub enum BakError {
         detail: &'static str,
     },
 
+    /// Corrupt or hostile RFC 8878 ZSTD compressed stream (SQL Server 2025).
+    #[error("invalid ZSTD stream at input offset {offset}: {detail}")]
+    InvalidZstd {
+        /// Byte offset inside the compressed chunk payload.
+        offset: usize,
+        /// Value-free description of the decode failure.
+        detail: &'static str,
+    },
+
+    /// Backup stream or TDE page encryption/decryption failure (never contains key bytes or plaintext).
+    #[error("backup/TDE cryptographic error: {detail}")]
+    Crypto {
+        /// Value-free description of the cryptographic failure.
+        detail: &'static str,
+    },
+
+    /// Differential backup LSN chain does not match the full base backup (fail-closed).
+    #[error("differential LSN chain mismatch: {detail}")]
+    LsnChainMismatch {
+        /// Value-free description of the LSN continuity violation.
+        detail: &'static str,
+    },
+
+    /// Corrupt or malformed SQL Server columnstore segment or dictionary.
+    #[error("invalid columnstore structure: {detail}")]
+    InvalidColumnstore {
+        /// Value-free description of the columnstore failure.
+        detail: &'static str,
+    },
+
     /// Decompressed output or loop iteration exceeded configured bomb-protection caps.
     #[error("decompression limit exceeded in {context}: {actual} > cap {limit}")]
     DecompressionBomb {

@@ -25,7 +25,7 @@ All multi-byte integers are little-endian:
 |---|---|---|---|
 | `0x000` | 8 | `magic` | `b"MSSQLBAK"` |
 | `0x008` | 4 | `version` (`u32`) | `2` |
-| `0x00c` | 4 | `compression_algorithm` (`u32`) | `3` (`[MS-XCA]` LZ77+Huffman / XPRESS) |
+| `0x00c` | 4 | `compression_algorithm` (`u32`) | `3` (`[MS-XCA]` LZ77+Huffman / XPRESS) or `4` (RFC 8878 Zstandard / ZSTD, SQL Server 2025) |
 | `0x010` | 464 | Reserved / stripe metadata | Padded to `0x1e0` (480 bytes) |
 
 ### 2.2 Segments, Chunk Headers, and `SFMB` Boundaries
@@ -45,8 +45,9 @@ control word `w0` encodes:
 
 Observed `flags` values:
 
-- `0x21`: Compressed chunk (`comp_len` bytes of `[MS-XCA]` LZ77+Huffman payload decompressing to
-  `uncomp_sectors * 512` bytes).
+- `0x21`: Compressed chunk (`comp_len` bytes of `[MS-XCA]` XPRESS or RFC 8878 ZSTD payload
+  decompressing to `uncomp_sectors * 512` bytes, capped at `MAX_XPRESS_CHUNK_OUTPUT` /
+  `MAX_ZSTD_CHUNK_OUTPUT`).
 - `0x20`: Uncompressed raw chunk (`uncomp_sectors * 512` literal bytes following the 28-byte
   header).
 - `0x24`: End-of-segment marker without seek index; zero-padded to the next 4 KiB (`0x1000`)

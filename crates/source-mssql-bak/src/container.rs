@@ -8,6 +8,7 @@ use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 use crate::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
+use crate::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZstdChunkDecoder};
 
 /// 4-byte magic at offset 0 of an uncompressed MTF 1.0 backup.
 pub const TAPE_MAGIC: &[u8; 4] = b"TAPE";
@@ -74,12 +75,25 @@ pub enum ContainerFormat {
 pub enum CompressionAlgorithm {
     /// Algorithm 3: `[MS-XCA]` LZ77+Huffman (XPRESS).
     Xpress,
+    /// Algorithm 4: RFC 8878 Zstandard (ZSTD, introduced in SQL Server 2025).
+    Zstd,
+}
+
+impl CompressionAlgorithm {
+    /// Per-chunk decompression-bomb output cap for this algorithm.
+    #[must_use]
+    pub const fn max_chunk_output(self) -> usize {
+        match self {
+            Self::Xpress => MAX_XPRESS_CHUNK_OUTPUT,
+            Self::Zstd => MAX_ZSTD_CHUNK_OUTPUT,
+        }
+    }
 }
 
 /// Kind of physical frame indexed inside an `MSSQLBAK` v2 container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChunkKind {
-    /// MS-XCA XPRESS compressed chunk (`flags == 0x21`).
+    /// Compressed chunk (`flags == 0x21`, algorithm specified in `MSSQLBAK` v2 header).
     Compressed,
     /// Raw uncompressed chunk (`flags == 0x20`).
     Uncompressed,
@@ -160,9 +174,10 @@ pub fn detect_format(data: &[u8]) -> BakResult<ContainerFormat> {
     let alg_id = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
     let algorithm = match alg_id {
         3 => CompressionAlgorithm::Xpress,
+        4 => CompressionAlgorithm::Zstd,
         _ => {
             return Err(BakError::UnsupportedFeature {
-                detail: "only MSSQLBAK compression algorithm 3 (MS-XCA XPRESS) is supported in P0",
+                detail: "only MSSQLBAK compression algorithms 3 (MS-XCA XPRESS) and 4 (ZSTD) are supported",
             });
         }
     };
@@ -204,6 +219,11 @@ impl BakContainer {
                 needed: MSSQLBAK_HEADER_SIZE,
             });
         }
+
+        let max_chunk_output = match format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm.max_chunk_output(),
+            ContainerFormat::MtfUncompressed => MAX_XPRESS_CHUNK_OUTPUT,
+        };
 
         let mut chunks = Vec::new();
         let mut seek_index = Vec::new();
@@ -281,11 +301,11 @@ impl BakContainer {
                             .ok_or(BakError::Overflow {
                                 context: "chunk_uncomp_len",
                             })?;
-                    if uncomp_len == 0 || uncomp_len > MAX_XPRESS_CHUNK_OUTPUT {
+                    if uncomp_len == 0 || uncomp_len > max_chunk_output {
                         return Err(BakError::DecompressionBomb {
                             context: "mssqlbak_chunk_uncomp_len",
                             actual: uncomp_len,
-                            limit: MAX_XPRESS_CHUNK_OUTPUT,
+                            limit: max_chunk_output,
                         });
                     }
                     let payload_offset =
@@ -331,11 +351,11 @@ impl BakContainer {
                             .ok_or(BakError::Overflow {
                                 context: "raw_chunk_uncomp_len",
                             })?;
-                    if uncomp_len == 0 || uncomp_len > MAX_XPRESS_CHUNK_OUTPUT {
+                    if uncomp_len == 0 || uncomp_len > max_chunk_output {
                         return Err(BakError::DecompressionBomb {
                             context: "mssqlbak_raw_chunk_len",
                             actual: uncomp_len,
-                            limit: MAX_XPRESS_CHUNK_OUTPUT,
+                            limit: max_chunk_output,
                         });
                     }
                     let payload_offset =
@@ -475,6 +495,21 @@ impl BakContainer {
             .unwrap_or(0);
         let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
 
+        let algorithm = match self.format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
+            ContainerFormat::MtfUncompressed => {
+                return Err(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "decompress_chunk_range called on uncompressed MTF container",
+                });
+            }
+        };
+        let mut zstd_decoder = if algorithm == CompressionAlgorithm::Zstd {
+            Some(ZstdChunkDecoder::new())
+        } else {
+            None
+        };
+
         for chunk in slice {
             let payload_end =
                 chunk
@@ -493,7 +528,24 @@ impl BakContainer {
 
             match chunk.kind {
                 ChunkKind::Compressed => {
-                    decoder.decompress_into(payload, chunk.uncompressed_len, &mut chunk_scratch)?;
+                    match algorithm {
+                        CompressionAlgorithm::Xpress => {
+                            decoder.decompress_into(
+                                payload,
+                                chunk.uncompressed_len,
+                                &mut chunk_scratch,
+                            )?;
+                        }
+                        CompressionAlgorithm::Zstd => {
+                            if let Some(zstd) = zstd_decoder.as_mut() {
+                                zstd.decompress_into(
+                                    payload,
+                                    chunk.uncompressed_len,
+                                    &mut chunk_scratch,
+                                )?;
+                            }
+                        }
+                    }
                     out.extend_from_slice(&chunk_scratch);
                 }
                 ChunkKind::Uncompressed | ChunkKind::Sfmb => {
@@ -641,12 +693,15 @@ pub async fn decompress_mssqlbak_v2_budgeted(
     }
 
     let container = BakContainer::parse(data)?;
-    if !matches!(container.format, ContainerFormat::MssqlBakV2 { .. }) {
-        return Err(BakError::InvalidContainer {
-            offset: 0,
-            detail: "expected MSSQLBAK v2 container",
-        });
-    }
+    let algorithm = match container.format {
+        ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
+        ContainerFormat::MtfUncompressed => {
+            return Err(BakError::InvalidContainer {
+                offset: 0,
+                detail: "expected MSSQLBAK v2 container",
+            });
+        }
+    };
     let total =
         usize::try_from(container.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
             context: "mssqlbak_budgeted_total",
@@ -675,7 +730,12 @@ pub async fn decompress_mssqlbak_v2_budgeted(
     let mut permit = budget
         .acquire_cancellable(total_with_scratch, cancel)
         .await?;
-    let mut decoder = XpressHuffmanDecoder::new();
+    let mut xpress_decoder = XpressHuffmanDecoder::new();
+    let mut zstd_decoder = if algorithm == CompressionAlgorithm::Zstd {
+        Some(ZstdChunkDecoder::new())
+    } else {
+        None
+    };
     let mut out = Vec::with_capacity(total);
     let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
 
@@ -699,7 +759,24 @@ pub async fn decompress_mssqlbak_v2_budgeted(
                 })?;
         match chunk.kind {
             ChunkKind::Compressed => {
-                decoder.decompress_into(payload, chunk.uncompressed_len, &mut chunk_scratch)?;
+                match algorithm {
+                    CompressionAlgorithm::Xpress => {
+                        xpress_decoder.decompress_into(
+                            payload,
+                            chunk.uncompressed_len,
+                            &mut chunk_scratch,
+                        )?;
+                    }
+                    CompressionAlgorithm::Zstd => {
+                        if let Some(zstd) = zstd_decoder.as_mut() {
+                            zstd.decompress_into(
+                                payload,
+                                chunk.uncompressed_len,
+                                &mut chunk_scratch,
+                            )?;
+                        }
+                    }
+                }
                 out.extend_from_slice(&chunk_scratch);
             }
             ChunkKind::Uncompressed | ChunkKind::Sfmb => {
@@ -761,6 +838,15 @@ mod tests {
 
         bak[8..12].copy_from_slice(&2u32.to_le_bytes());
         bak[12..16].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            detect_format(&bak).expect("mssqlbak v2 zstd"),
+            ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Zstd,
+            }
+        );
+
+        bak[12..16].copy_from_slice(&99u32.to_le_bytes());
         assert!(matches!(
             detect_format(&bak),
             Err(BakError::UnsupportedFeature { .. })
@@ -862,5 +948,74 @@ mod tests {
             Err(BakError::InvalidContainer { .. })
         ));
         assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn decompresses_real_zstd_mssqlbak_v2_container_and_rejects_bomb() {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let mut chunk1_plain = vec![0x5Au8; 16 * 512]; // 8 KiB
+        chunk1_plain[0..4].copy_from_slice(b"TAPE");
+        let chunk2_plain = vec![0xA5u8; 16 * 512]; // 8 KiB
+        let comp1 = compress_to_vec(chunk1_plain.as_slice(), CompressionLevel::Fastest);
+        let comp2 = compress_to_vec(chunk2_plain.as_slice(), CompressionLevel::Fastest);
+
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&4u32.to_le_bytes()); // algorithm 4 = ZSTD
+
+        for comp in [&comp1, &comp2] {
+            let comp_len = u32::try_from(comp.len()).expect("comp len fits u16");
+            let w0: u32 = u32::from(FLAG_COMPRESSED_CHUNK) | (16u32 << 8) | (comp_len << 16);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            buf.extend_from_slice(comp);
+        }
+        buf.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
+        let aligned = align_up_strict(buf.len() - 1, TAPE_BLOCK_ALIGN).expect("align");
+        buf.resize(aligned, 0);
+
+        let container = BakContainer::parse(&buf).expect("parse zstd container");
+        assert_eq!(
+            container.format,
+            ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Zstd,
+            }
+        );
+        assert_eq!(container.chunks.len(), 2);
+        assert_eq!(container.total_uncompressed_bytes, 16_384);
+
+        let decoded = decompress_mssqlbak_v2(&buf, 1024 * 1024).expect("sync zstd decode");
+        assert_eq!(&decoded[0..8192], chunk1_plain.as_slice());
+        assert_eq!(&decoded[8192..16384], chunk2_plain.as_slice());
+
+        // Budgeted async decompression reserves and releases cleanly.
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let cancel = CancellationToken::new();
+        let (budgeted, permit) =
+            decompress_mssqlbak_v2_budgeted(&buf, 1024 * 1024, &budget, &cancel)
+                .await
+                .expect("budgeted zstd decode");
+        assert_eq!(budgeted, decoded);
+        assert_eq!(permit.bytes(), 16_384);
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // Bomb cap: claiming 1 sector (512 B) when payload actually decompresses to 8192 B fails.
+        let mut bomb = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        bomb[0..8].copy_from_slice(b"MSSQLBAK");
+        bomb[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bomb[12..16].copy_from_slice(&4u32.to_le_bytes());
+        let comp_len = u32::try_from(comp1.len()).expect("comp len");
+        let lie_w0: u32 = u32::from(FLAG_COMPRESSED_CHUNK) | (1u32 << 8) | (comp_len << 16);
+        bomb.extend_from_slice(&lie_w0.to_le_bytes());
+        bomb.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+        bomb.extend_from_slice(&comp1);
+        assert!(matches!(
+            decompress_mssqlbak_v2(&bomb, 1024 * 1024),
+            Err(BakError::DecompressionBomb { .. })
+        ));
     }
 }

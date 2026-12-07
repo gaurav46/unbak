@@ -20,6 +20,7 @@ use unbak_types::LogicalType;
 use crate::catalog::PhysicalColumn;
 use crate::error::{BakError, BakResult};
 use crate::lob::{DEFAULT_MAX_LOB_BYTES, LobPageStore};
+use crate::page_compression::{PageCompressionInfo, ResolvedPageColumn, resolve_page_cd_column};
 use crate::record::ParsedRecord;
 use crate::record_cd::{
     CdColumnValue, ParsedCdRecord, decode_cd_bigint, decode_cd_char_into, decode_cd_date,
@@ -100,6 +101,7 @@ pub struct ProjectedBatchBuilder {
     estimated_bytes: usize,
     string_scratch: String,
     binary_scratch: Vec<u8>,
+    page_symbol_scratch: Vec<u8>,
 }
 
 impl ProjectedBatchBuilder {
@@ -127,6 +129,7 @@ impl ProjectedBatchBuilder {
             estimated_bytes: 0,
             string_scratch: String::with_capacity(256),
             binary_scratch: Vec::new(),
+            page_symbol_scratch: Vec::new(),
         })
     }
 
@@ -351,6 +354,111 @@ impl ProjectedBatchBuilder {
                             &mut self.binary_scratch,
                         )?;
                     }
+                }
+                CdColumnValue::PageSymbol(_) => {
+                    return Err(BakError::UnsupportedFeature {
+                        detail: "PAGE compression dictionary symbols (CD 0xB) require PAGE CI context",
+                    });
+                }
+            }
+        }
+
+        self.row_count += 1;
+        self.estimated_bytes = self.estimated_bytes.saturating_add(row_bytes);
+        Ok(())
+    }
+
+    /// Decode ONLY the projected columns of a SQL Server `PAGE`-compressed `CD` record, resolving
+    /// `0xB` page dictionary & column prefix symbols through `ci` and optional complex pointers
+    /// through `lob_store`.
+    ///
+    /// Unselected columns are never dictionary-looked-up, prefix-expanded, decoded, or
+    /// LOB-resolved (ADR 0006).
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if a projected column fails PAGE symbol expansion, LOB resolution, or
+    /// wire decoding.
+    pub fn append_page_cd_record_with_lob(
+        &mut self,
+        record: &ParsedCdRecord<'_>,
+        ci: &PageCompressionInfo<'_>,
+        lob_store: Option<&LobPageStore<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+    ) -> BakResult<()> {
+        let mut row_bytes = 0usize;
+
+        for slot in &mut self.slots {
+            match resolve_page_cd_column(
+                record,
+                ci,
+                slot.meta.cd_ordinal,
+                &mut self.page_symbol_scratch,
+            )? {
+                ResolvedPageColumn::Null => {
+                    append_null(&mut slot.builder);
+                }
+                ResolvedPageColumn::Bit(flag) => match &mut slot.builder {
+                    ColumnBuilderKind::Boolean(b) => {
+                        b.append_value(flag);
+                        row_bytes = row_bytes.saturating_add(1);
+                    }
+                    _ => {
+                        return Err(BakError::InvalidValue {
+                            column: slot.meta.name.clone(),
+                            sql_type: slot.meta.sql_type.clone(),
+                            detail: "PAGE CD bit value encountered for non-bit Arrow builder",
+                        });
+                    }
+                },
+                ResolvedPageColumn::ZeroOrEmpty => {
+                    row_bytes = row_bytes.saturating_add(1);
+                    append_cd_value(
+                        &mut slot.builder,
+                        slot.encoding,
+                        &[],
+                        &slot.meta.name,
+                        &slot.meta.sql_type,
+                        &mut self.string_scratch,
+                        &mut self.binary_scratch,
+                    )?;
+                }
+                ResolvedPageColumn::Bytes(raw) => {
+                    row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
+                    append_cd_value(
+                        &mut slot.builder,
+                        slot.encoding,
+                        raw,
+                        &slot.meta.name,
+                        &slot.meta.sql_type,
+                        &mut self.string_scratch,
+                        &mut self.binary_scratch,
+                    )?;
+                }
+                ResolvedPageColumn::Complex(var_slice) => {
+                    if matches!(slot.encoding, ColumnEncoding::Bit { .. }) {
+                        return Err(BakError::InvalidValue {
+                            column: slot.meta.name.clone(),
+                            sql_type: slot.meta.sql_type.clone(),
+                            detail: "PAGE CD complex column is invalid for bit column",
+                        });
+                    }
+                    let store = lob_store.ok_or(BakError::UnsupportedFeature {
+                        detail: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
+                    })?;
+                    let reassembled =
+                        store.resolve_complex_column(var_slice.bytes, max_lob_bytes, budget)?;
+                    let raw = reassembled.as_bytes();
+                    row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
+                    append_cd_value(
+                        &mut slot.builder,
+                        slot.encoding,
+                        raw,
+                        &slot.meta.name,
+                        &slot.meta.sql_type,
+                        &mut self.string_scratch,
+                        &mut self.binary_scratch,
+                    )?;
                 }
             }
         }
