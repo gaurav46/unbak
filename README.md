@@ -17,46 +17,24 @@
 
 ---
 
-## Application Tour (Governance Console)
+## Application Walkthrough (Video)
 
-The React + TypeScript + Vite console ([ui/](ui/README.md)) talks to `unbak-server` over its OpenAPI-typed `/api` contract. All screenshots below are captured from the running console against synthetic demo fixtures (zero real PHI/PII).
+Watch the full end-to-end walkthrough of the React + TypeScript + Vite Governance Console ([ui/](ui/README.md)) — **Data Steward → Approver (Four-Eyes) → Operator → Committed Run & Compliance Report** — recorded directly from the running application against synthetic demo fixtures (zero real PHI/PII):
 
-### 1. Connections & Snapshots
-Register backup/database sources (`mssql-bak`, `postgres`) and target sinks (`clickhouse`, `iceberg`), and browse discovered full/differential backup snapshots.
+[![Watch the unbak 1080p User Guide Walkthrough](docs/video/user-guide-thumbnail.png)](docs/video/unbak-user-guide.mp4)
 
-![Connections & Snapshots](docs/screenshots/02-connections-snapshots.png)
+**[▶ Watch / Download `docs/video/unbak-user-guide.mp4` (1080p H.264 MP4 · 1m 35s · 7.0 MB)](docs/video/unbak-user-guide.mp4)**
 
-### 2. Catalog Explorer (1,000+ Column Virtualized Grid)
-Inspect schemas, tables, row/size estimates, primary keys, unsupported native types, classifications, and column documentation. Wide tables (1,040+ columns) stay fluid via `@tanstack/react-table` + `@tanstack/react-virtual`.
-
-![Catalog Explorer](docs/screenshots/03-catalog-explorer.png)
-
-### 3. Classification Queue (Masked by Default)
-Review automated HIPAA-18 & Secrets detector hits with match rates and confidence scores. Samples are server-masked by default; only users with the **Approver** role can trigger an audited, time-limited unmask with a justification.
-
-![Classification Queue](docs/screenshots/04-classification-queue.png)
-
-### 4. Policy Editor (Deny-by-Default)
-Build immutable policy versions with table/column allow-lists, per-column de-identification rules (`keep`, `drop`, `null`, `redact`, `tokenize`, `fake`, `date_shift`, `generalize`, `cast`), entity bindings (`patient`, `member`), and row exclusion/conditional rules.
-
-![Policy Editor](docs/screenshots/05-policy-editor.png)
-
-### 5. Approvals (Server-Enforced Four-Eyes)
-Review version-to-version policy diffs before promotion. The server blocks self-approval when the current Approver authored the policy version.
-
-![Approvals (Four-Eyes)](docs/screenshots/06-approvals.png)
-
-### 6. Pipelines, Runs & Compliance Reports
-Dry-run execution plans (read mode, partition count, byte/row estimates), follow distributed partition execution to atomic commit, and inspect immutable compliance reports (canary leak scan status, fuzzy-page count, key versions, column rules, and column lineage).
-
-![Pipelines, Runs & Compliance Report](docs/screenshots/07-pipelines-runs.png)
-
-<details>
-<summary>Sign-in Screen (Bearer Auth + RBAC)</summary>
-
-![Sign in to unbak](docs/screenshots/01-login.png)
-
-</details>
+| Timestamp | Screen / Workflow | What's Shown |
+|---|---|---|
+| `0:00` | **Intro** | Direct `.bak` & PostgreSQL extraction without SQL Server |
+| `0:08` | **Connections & Snapshots** | Registering `mssql-bak` / `postgres` sources, ClickHouse / Iceberg sinks, and full + differential `.bak` snapshots |
+| `0:18` | **Catalog Explorer** | Virtualized 1,040-column grid (`WideClinicalRegistry`, 18 DOM rows rendered) with live filtering & unsupported type flags |
+| `0:28` | **Classification Queue** | HIPAA-18 & Secrets detector scores, server-masked samples (`***-**-4821`), Approver-only audited unmask, steward accept |
+| `0:37` | **Policy Editor** | Deny-by-default table/column allow-list, `patient`/`member` entity bindings, `tokenize`/`date_shift`/`null` transforms, row rules |
+| `0:47` | **Approvals (Four-Eyes)** | Server-enforced dual control blocking self-approval, V2 → V3 policy diff table, peer sign-off with audit comment |
+| `1:06` | **Pipelines, Runs & Compliance** | Selective-mode dry-run plan, 4-partition distributed run to atomic commit, immutable Compliance Report (`Canary leak scan: passed`) & Column Lineage |
+| `1:30` | **Quickstart** | Clone, test, and run commands |
 
 <details>
 <summary>Light, Dark and System Themes</summary>
