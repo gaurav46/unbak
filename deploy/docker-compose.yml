@@ -1,17 +1,21 @@
 # Local development stack for unbak (NEVER use these defaults in production!).
 #
 # Services:
-#   - postgres    : Postgres 16 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
-#   - clickhouse  : ClickHouse 24.8-alpine analytics sink
-#   - minio       : S3-compatible object store for synthetic backups and Iceberg lake files
-#   - unbak-server: Control-plane Axum REST API (profile: app)
-#   - unbak-worker: Sandboxed stateless partition worker (profile: app, read-only rootfs, no inbound ports)
-#   - ui          : React + Vite dev server (profile: ui)
+#   - postgres      : Postgres 16 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
+#   - clickhouse    : ClickHouse 24.8-alpine analytics sink
+#   - minio         : S3-compatible object store for synthetic backups and Iceberg lake files
+#   - unbak-build   : One-shot cargo build of the server and worker binaries (profile: app)
+#   - unbak-server  : Control-plane Axum REST API (profile: app)
+#   - worker-secrets: One-shot that stages the worker's KEK copy and bearer token (profile: app)
+#   - unbak-worker  : Sandboxed stateless partition worker (profile: app, non-root, read-only rootfs, no inbound ports)
+#   - ui            : React + Vite dev server against the real API (profile: ui, needs the app profile)
+#
+# The app profile needs .dev-secrets/kek.json and .dev-secrets/admin-password (deploy/README.md §1).
 #
 # Usage:
-#   docker compose -f deploy/docker-compose.yml up -d                  # infrastructure only
-#   docker compose -f deploy/docker-compose.yml --profile app up -d    # infra + server + worker
-#   docker compose -f deploy/docker-compose.yml --profile ui up -d     # infra + ui dev server
+#   docker compose -f deploy/docker-compose.yml up -d                                # infrastructure only
+#   docker compose -f deploy/docker-compose.yml --profile app up -d                  # infra + server + worker
+#   docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d     # everything
 
 services:
   postgres:
@@ -72,29 +76,52 @@ services:
       timeout: 3s
       retries: 15
 
+  # One-shot build of the server and worker binaries (profile: app). The image tag and
+  # RUSTUP_TOOLCHAIN match rust-toolchain.toml exactly, so rustup never downloads a toolchain or
+  # the rustfmt/clippy components the file lists. The source is mounted read-only and the build
+  # goes to the `cargo_target` volume, so it never mixes with a native `target/` on the host.
+  # `docker compose up` re-runs it, and cargo rebuilds only what changed.
+  unbak-build:
+    profiles: ["app"]
+    image: rust:1.100.0-bookworm
+    working_dir: /workspace
+    command: ["cargo", "build", "--locked", "-p", "unbak-server", "-p", "unbak-worker"]
+    environment:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+      CARGO_TARGET_DIR: /cargo-target
+    volumes:
+      - ..:/workspace:ro
+      - cargo_registry:/usr/local/cargo/registry
+      - cargo_target:/cargo-target
+
+  # Control-plane API (profile: app). It currently keeps its state in memory (no DATABASE_URL
+  # yet), so users and sessions are lost on restart; the bootstrap admin is recreated each start.
   unbak-server:
     profiles: ["app"]
-    image: rust:1.100-bookworm
-    working_dir: /workspace
+    image: rust:1.100.0-bookworm
     command:
-      - cargo
-      - run
-      - --locked
-      - -p
-      - unbak-server
-      - --
+      - /cargo-target/debug/unbak-server
       - --bind
       - 0.0.0.0:8080
+      - --bootstrap-admin-user
+      - ${UNBAK_DEV_ADMIN_USER:-admin}
+      - --bootstrap-admin-password-file
+      - /run/secrets/admin_password
+    # The server drains on Ctrl-C (SIGINT); Docker would otherwise send SIGTERM and wait 10 s.
+    stop_signal: SIGINT
     environment:
       RUST_LOG: ${RUST_LOG:-unbak_server=info,tower_http=info}
-      UNBAK_KEK_FILE: ${UNBAK_KEK_FILE:-/run/secrets/unbak_kek}
-      DATABASE_URL: postgres://${UNBAK_PG_USER:-unbak_dev}:${UNBAK_PG_PASSWORD:-dev_only_change_me}@postgres:5432/${UNBAK_PG_DB:-unbak}
+      UNBAK_KEK_FILE: /run/secrets/unbak_kek
+    secrets:
+      - unbak_kek
+      - admin_password
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
-      - ..:/workspace
-      - cargo_cache:/usr/local/cargo/registry
+      - cargo_target:/cargo-target:ro
     depends_on:
+      unbak-build:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       clickhouse:
@@ -103,65 +130,113 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz"]
-      interval: 10s
+      interval: 5s
       timeout: 3s
       retries: 12
 
+  # One-shot (profile: app), run as root before the worker: copies the KEK and mints the
+  # bootstrap admin's bearer token (POST /api/auth/login) into the `worker_secrets` volume, both
+  # owned by the worker's uid and mode 0400. Compose bind-mounts secret files with your host
+  # owner, which the capability-less worker could not read. Sessions live in the server's memory
+  # and expire, so the token is minted on every `up` rather than kept in .dev-secrets/.
+  worker-secrets:
+    profiles: ["app"]
+    image: rust:1.100.0-bookworm
+    command:
+      - python3
+      - -I
+      - /opt/unbak-dev/stage_worker_secrets.py
+      - --server-url
+      - http://unbak-server:8080
+      - --username
+      - ${UNBAK_DEV_ADMIN_USER:-admin}
+      - --password-file
+      - /run/secrets/admin_password
+      - --kek-file
+      - /run/secrets/unbak_kek
+      - --output-dir
+      - /run/unbak-worker
+      - --owner
+      - "65532:65532"
+    secrets:
+      - unbak_kek
+      - admin_password
+    volumes:
+      - ./dev:/opt/unbak-dev:ro
+      - worker_secrets:/run/unbak-worker
+    depends_on:
+      unbak-server:
+        condition: service_healthy
+
+  # Sandboxed partition worker (profile: app): non-root, read-only root filesystem, no
+  # capabilities, no inbound ports, and no source tree or toolchain. It only runs the binary
+  # unbak-build produced, so the build never has to fit in the sandbox.
   unbak-worker:
     profiles: ["app"]
-    image: rust:1.100-bookworm
-    working_dir: /workspace
+    image: rust:1.100.0-bookworm
+    user: "65532:65532"
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:size=512M
+      - /tmp:size=64M
     command:
-      - cargo
-      - run
-      - --locked
-      - -p
-      - unbak-worker
-      - --
+      - /cargo-target/debug/unbak-worker
       - --server-url
       - http://unbak-server:8080
       - --worker-id
       - worker-dev-1
       - --token-file
-      - /run/secrets/worker_token
+      - /run/unbak-worker/token
       - --memory-limit-bytes
       - "67108864"
+    stop_signal: SIGINT
     environment:
       RUST_LOG: ${RUST_LOG:-unbak_worker=info}
-      UNBAK_KEK_FILE: ${UNBAK_KEK_FILE:-/run/secrets/unbak_kek}
-      CARGO_TARGET_DIR: /tmp/target
+      UNBAK_KEK_FILE: /run/unbak-worker/kek.json
     mem_limit: 512m
     volumes:
-      - ..:/workspace:ro
-      - cargo_cache:/usr/local/cargo/registry
+      - cargo_target:/cargo-target:ro
+      - worker_secrets:/run/unbak-worker:ro
     depends_on:
-      unbak-server:
-        condition: service_healthy
+      worker-secrets:
+        condition: service_completed_successfully
 
+  # Vite dev server (profile: ui) against the real API: MSW mocks off, /api proxied to the
+  # server. Start it together with the app profile. node_modules lives in a volume so the
+  # container's Linux build never overwrites a native ui/node_modules on the host.
   ui:
     profiles: ["ui"]
     image: node:22-alpine
     working_dir: /workspace/ui
     command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
     environment:
-      VITE_API_BASE_URL: http://unbak-server:8080
+      VITE_USE_MOCKS: "false"
+      VITE_API_PROXY_TARGET: http://unbak-server:8080
     ports:
       - "127.0.0.1:5173:5173"
     volumes:
       - ..:/workspace
+      - ui_node_modules:/workspace/ui/node_modules
     depends_on:
       unbak-server:
         condition: service_healthy
+
+# DEV-ONLY secrets for the app profile, created as in deploy/README.md §1. .dev-secrets/ is
+# git-ignored; never put a real or shared key in it.
+secrets:
+  unbak_kek:
+    file: ../.dev-secrets/kek.json
+  admin_password:
+    file: ../.dev-secrets/admin-password
 
 volumes:
   postgres_data:
   clickhouse_data:
   minio_data:
-  cargo_cache:
+  cargo_registry:
+  cargo_target:
+  worker_secrets:
+  ui_node_modules:
