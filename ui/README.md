@@ -11,6 +11,14 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 5. **Approvals (Four-Eyes)**: in-review versions with a diff against the previous version; approve / reject.
 6. **Pipelines & Runs**: create pipelines, dry-run plan, start runs, follow a run's partitions to commit, abort, compliance report and column lineage.
 
+## Theme
+
+The console uses a Material 3 colour scheme seeded from teal, with Light (the default, on a white surface), Dark and System modes. The switch is in the header and on the sign-in screen; the choice is stored in `localStorage` under `unbak.theme` (nothing else is stored there).
+
+- `src/index.css` holds the Material 3 colour roles (`--md-*`) for light and for `html[data-theme='dark']`, and remaps the Tailwind palette the screens use onto them (slate = neutrals, indigo = primary, emerald / amber / rose / sky = success / warning / error / info). Screens therefore follow the theme without `dark:` variants. New code can use the semantic utilities (`bg-surface`, `text-on-surface-variant`, `bg-primary`, `bg-secondary-container`, …).
+- `src/context/ThemeContext.tsx` resolves the preference (System follows `prefers-color-scheme`) and sets `data-theme` on `<html>`; `main.tsx` applies the stored choice before the first render.
+- Fonts (Roboto Flex, Roboto Mono) are bundled from `@fontsource-variable`, so the console makes no requests to font CDNs.
+
 ## API contract
 
 The UI talks to `unbak-server`'s control-plane API, served unversioned under `/api` (pre-1.0; the OpenAPI spec is the contract).

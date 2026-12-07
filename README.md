@@ -36,6 +36,15 @@ Watch the full end-to-end walkthrough of the React + TypeScript + Vite Governanc
 | `1:06` | **Pipelines, Runs & Compliance** | Selective-mode dry-run plan, 4-partition distributed run to atomic commit, immutable Compliance Report (`Canary leak scan: passed`) & Column Lineage |
 | `1:30` | **Quickstart** | Clone, test, and run commands |
 
+<details>
+<summary>Light, Dark and System Themes</summary>
+
+The console uses a Material 3 theme seeded from teal. It opens in light mode; the Light / Dark / System switch in the header (and on the sign-in screen) changes it, and the choice is remembered in the browser.
+
+![Classification Queue in the dark theme](docs/screenshots/08-dark-theme.png)
+
+</details>
+
 ---
 
 ## Architecture

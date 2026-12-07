@@ -88,7 +88,7 @@ export function PolicyEditorScreen() {
             type="button"
             disabled={!canAuthor}
             onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             New Policy
@@ -261,7 +261,7 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
       <button
         type="submit"
         disabled={createPolicy.isPending}
-        className="rounded-md bg-indigo-600 px-2.5 py-1 font-semibold text-white"
+        className="rounded-full bg-indigo-600 px-2.5 py-1 font-semibold text-white"
       >
         Create Policy
       </button>
@@ -373,7 +373,7 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
             type="button"
             disabled={!editable || !dirty || createVersion.isPending}
             onClick={saveVersion}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
           >
             <Save className="h-3.5 w-3.5" aria-hidden="true" />
             Save as v{policy.latest_version + 1} (draft)
@@ -383,7 +383,7 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
               type="button"
               disabled={!editable || dirty || latest?.state !== 'draft' || submitVersion.isPending}
               onClick={submitForApproval}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-50"
             >
               <Send className="h-3.5 w-3.5" aria-hidden="true" />
               Submit v{policy.latest_version} for Approval
@@ -806,7 +806,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
             <button
               type="button"
               onClick={addRowRule}
-              className="rounded-md bg-slate-900 px-2.5 py-1 font-semibold text-white"
+              className="rounded-full bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
             >
               Add Rule
             </button>

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { LogIn, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
+import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
@@ -25,14 +26,17 @@ export function LoginScreen() {
   };
 
   return (
-    <main className="min-h-screen bg-slate-50 flex items-center justify-center px-4">
+    <main className="relative min-h-screen bg-surface flex items-center justify-center px-4">
+      <div className="absolute right-4 top-4">
+        <ThemeSwitcher />
+      </div>
       <div className="w-full max-w-sm space-y-4">
         <div className="flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-indigo-600 text-white">
+          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
             <Shield className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-lg font-bold text-slate-900">Sign in to unbak</h1>
+            <h1 className="text-[22px] leading-7 font-medium text-slate-900">Sign in to unbak</h1>
             <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
@@ -49,7 +53,7 @@ export function LoginScreen() {
         <form
           onSubmit={(e) => void handleSubmit(e)}
           aria-label="Sign in"
-          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
+          className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4"
         >
           <div>
             <label htmlFor="login-username" className="block text-xs font-medium text-slate-700">
@@ -62,7 +66,7 @@ export function LoginScreen() {
               required
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-400 px-3 py-2.5 text-sm"
             />
           </div>
           <div>
@@ -76,7 +80,7 @@ export function LoginScreen() {
               required
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="mt-1 w-full rounded-md border border-slate-300 px-2.5 py-1.5 text-sm"
+              className="mt-1 w-full rounded-md border border-slate-400 px-3 py-2.5 text-sm"
             />
           </div>
 
@@ -92,7 +96,7 @@ export function LoginScreen() {
           <button
             type="submit"
             disabled={pending}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >
             <LogIn className="h-4 w-4" aria-hidden="true" />
             {pending ? 'Signing in…' : 'Sign in'}
