@@ -1,280 +1,353 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiRequest } from './client';
+import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { apiCall } from './client';
 import type {
+  AbortRunRequest,
   ApprovalDecisionRequest,
-  ApprovalItem,
-  BackupSnapshot,
-  BulkReviewRequest,
-  BulkReviewResponse,
-  CatalogColumn,
-  CatalogTable,
-  ClassificationSuggestion,
-  ComplianceReport,
-  Connection,
   CreateConnectionRequest,
+  CreatePipelineRequest,
+  CreatePolicyRequest,
   CreateSinkRequest,
-  DryRunPlan,
-  MaskedPreviewRequest,
-  MaskedPreviewResponse,
-  Pipeline,
-  PipelineRun,
-  PolicySummary,
-  PolicyVersion,
-  Sink,
+  Policy,
+  PolicyDefinition,
+  PolicyExport,
+  ReviewClassificationRequest,
+  Run,
+  RunStatus,
+  SourceSnapshot,
+  StartRunRequest,
   UnmaskSampleRequest,
-  UnmaskSampleResponse,
-  UpdatePolicyVersionRequest,
 } from './types';
+
+// ---------------------------------------------------------------------------------------------
+// Connections, sinks and snapshots
+// ---------------------------------------------------------------------------------------------
 
 export function useConnections() {
   return useQuery({
     queryKey: ['connections'],
-    queryFn: () => apiRequest<Connection[]>('/api/v1/connections'),
+    queryFn: ({ signal }) => apiCall('get', '/connections', { signal }),
   });
 }
 
 export function useCreateConnection() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: CreateConnectionRequest) =>
-      apiRequest<Connection>('/api/v1/connections', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
-    },
+    mutationFn: (body: CreateConnectionRequest) => apiCall('post', '/connections', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
   });
 }
 
 export function useSinks() {
   return useQuery({
     queryKey: ['sinks'],
-    queryFn: () => apiRequest<Sink[]>('/api/v1/sinks'),
+    queryFn: ({ signal }) => apiCall('get', '/sinks', { signal }),
   });
 }
 
 export function useCreateSink() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: CreateSinkRequest) =>
-      apiRequest<Sink>('/api/v1/sinks', {
-        method: 'POST',
-        body: JSON.stringify(payload),
+    mutationFn: (body: CreateSinkRequest) => apiCall('post', '/sinks', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+/** Snapshots are listed per connection: the server has no global snapshot list. */
+export function useSnapshots(connectionId: string | null) {
+  return useQuery({
+    queryKey: ['connections', connectionId, 'snapshots'],
+    enabled: Boolean(connectionId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/connections/{id}/snapshots', {
+        path: { id: connectionId ?? '' },
+        signal,
       }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
-    },
   });
 }
 
-export function useSnapshots() {
-  return useQuery({
-    queryKey: ['snapshots'],
-    queryFn: () => apiRequest<BackupSnapshot[]>('/api/v1/snapshots'),
-  });
+/** The most recently discovered snapshot, used where the UI needs "the current" catalog. */
+export function latestSnapshot(snapshots: readonly SourceSnapshot[] | undefined) {
+  if (!snapshots || snapshots.length === 0) return undefined;
+  return [...snapshots].sort((a, b) => b.discovered_at.localeCompare(a.discovered_at))[0];
 }
 
-export function useCatalogTables(snapshotId: string | null) {
+export function useCatalog(snapshotId: string | null) {
   return useQuery({
-    queryKey: ['catalog', snapshotId, 'tables'],
+    queryKey: ['snapshots', snapshotId, 'catalog'],
     enabled: Boolean(snapshotId),
-    queryFn: () =>
-      apiRequest<CatalogTable[]>(
-        `/api/v1/snapshots/${encodeURIComponent(snapshotId ?? '')}/catalog/tables`,
-      ),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/snapshots/{id}/catalog', { path: { id: snapshotId ?? '' }, signal }),
   });
 }
 
-export function useCatalogColumns(snapshotId: string | null, tableId: string | null) {
+// ---------------------------------------------------------------------------------------------
+// Classification review
+// ---------------------------------------------------------------------------------------------
+
+export function useClassifications(snapshotId: string | null) {
   return useQuery({
-    queryKey: ['catalog', snapshotId, 'tables', tableId, 'columns'],
-    enabled: Boolean(snapshotId && tableId),
-    queryFn: () =>
-      apiRequest<CatalogColumn[]>(
-        `/api/v1/snapshots/${encodeURIComponent(snapshotId ?? '')}/catalog/tables/${encodeURIComponent(tableId ?? '')}/columns`,
-      ),
+    queryKey: ['snapshots', snapshotId, 'classifications'],
+    enabled: Boolean(snapshotId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/snapshots/{id}/classifications', {
+        path: { id: snapshotId ?? '' },
+        signal,
+      }),
   });
 }
 
-export function useClassificationSuggestions() {
-  return useQuery({
-    queryKey: ['classifications', 'suggestions'],
-    queryFn: () => apiRequest<ClassificationSuggestion[]>('/api/v1/classifications/suggestions'),
-  });
+export interface ReviewVariables {
+  suggestionId: string;
+  body: ReviewClassificationRequest;
 }
 
-export function useBulkReviewSuggestions() {
+/**
+ * Review one or more suggestions. The server reviews one suggestion per request, so a bulk
+ * review is a sequence of calls; every outcome is reported so partial failures are visible.
+ */
+export function useReviewClassifications(snapshotId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: BulkReviewRequest) =>
-      apiRequest<BulkReviewResponse>('/api/v1/classifications/suggestions/bulk-review', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['classifications', 'suggestions'] });
-      void queryClient.invalidateQueries({ queryKey: ['catalog'] });
+    mutationFn: async (reviews: readonly ReviewVariables[]) => {
+      const failures: { suggestionId: string; error: unknown }[] = [];
+      for (const review of reviews) {
+        try {
+          await apiCall('post', '/classifications/{id}/review', {
+            path: { id: review.suggestionId },
+            body: review.body,
+          });
+        } catch (error) {
+          failures.push({ suggestionId: review.suggestionId, error });
+        }
+      }
+      return { reviewed: reviews.length - failures.length, failures };
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['snapshots', snapshotId] });
     },
   });
 }
 
+/** Audited unmask (Approver only, enforced by the server). The sample id is the suggestion id. */
 export function useUnmaskSample() {
   return useMutation({
     mutationFn: ({ suggestionId, body }: { suggestionId: string; body: UnmaskSampleRequest }) =>
-      apiRequest<UnmaskSampleResponse>(
-        `/api/v1/classifications/suggestions/${encodeURIComponent(suggestionId)}/unmask`,
-        {
-          method: 'POST',
-          body: JSON.stringify(body),
-        },
-      ),
+      apiCall('post', '/samples/{id}/unmask', { path: { id: suggestionId }, body }),
   });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Policies and approvals
+// ---------------------------------------------------------------------------------------------
 
 export function usePolicies() {
   return useQuery({
     queryKey: ['policies'],
-    queryFn: () => apiRequest<PolicySummary[]>('/api/v1/policies'),
+    queryFn: ({ signal }) => apiCall('get', '/policies', { signal }),
   });
 }
 
-export function usePolicyVersion(policyId: string | null, versionId: string | null) {
-  return useQuery({
-    queryKey: ['policies', policyId, 'versions', versionId],
-    enabled: Boolean(policyId && versionId),
-    queryFn: () =>
-      apiRequest<PolicyVersion>(
-        `/api/v1/policies/${encodeURIComponent(policyId ?? '')}/versions/${encodeURIComponent(versionId ?? '')}`,
-      ),
-  });
-}
-
-export function useUpdatePolicyVersion(policyId: string, versionId: string) {
+export function useCreatePolicy() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: UpdatePolicyVersionRequest) =>
-      apiRequest<PolicyVersion>(
-        `/api/v1/policies/${encodeURIComponent(policyId)}/versions/${encodeURIComponent(versionId)}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify(payload),
-        },
-      ),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(['policies', policyId, 'versions', versionId], updated);
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
-    },
+    mutationFn: (body: CreatePolicyRequest) => apiCall('post', '/policies', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
   });
 }
 
-export function useSubmitPolicyForApproval(policyId: string, versionId: string) {
+function policyExportQuery(policyId: string, version: number) {
+  return {
+    queryKey: ['policies', policyId, 'versions', version],
+    // `version` must always be explicit: without it the server returns the latest *approved*
+    // version, not the latest one.
+    queryFn: ({ signal }: { signal: AbortSignal }) =>
+      apiCall('get', '/policies/{id}/export', {
+        path: { id: policyId },
+        query: { version },
+        signal,
+      }),
+  };
+}
+
+/** A policy version with its policy and recorded approvals (`GET /policies/{id}/export`). */
+export function usePolicyVersion(policyId: string | null, version: number | null) {
+  return useQuery({
+    ...policyExportQuery(policyId ?? '', version ?? 0),
+    enabled: Boolean(policyId) && version !== null && version > 0,
+  });
+}
+
+export function useCreatePolicyVersion(policyId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () =>
-      apiRequest<PolicyVersion>(
-        `/api/v1/policies/${encodeURIComponent(policyId)}/versions/${encodeURIComponent(versionId)}/submit`,
-        {
-          method: 'POST',
-        },
-      ),
-    onSuccess: (updated) => {
-      queryClient.setQueryData(['policies', policyId, 'versions', versionId], updated);
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
-      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
-    },
+    mutationFn: (definition: PolicyDefinition) =>
+      apiCall('post', '/policies/{id}/versions', { path: { id: policyId }, body: { definition } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
   });
 }
 
-export function usePolicyMaskedPreview(policyId: string, versionId: string) {
+export function useSubmitPolicyVersion(policyId: string) {
+  const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (payload: MaskedPreviewRequest) =>
-      apiRequest<MaskedPreviewResponse>(
-        `/api/v1/policies/${encodeURIComponent(policyId)}/versions/${encodeURIComponent(versionId)}/preview`,
-        {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        },
-      ),
+    mutationFn: (version: number) =>
+      apiCall('post', '/policies/{id}/versions/{v}/submit', {
+        path: { id: policyId, v: version },
+      }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
   });
 }
 
-export function useApprovals(roleKey: string) {
-  return useQuery({
-    queryKey: ['approvals', roleKey],
-    queryFn: () => apiRequest<ApprovalItem[]>('/api/v1/approvals'),
-  });
+export interface ApprovalQueueEntry {
+  policy: Policy;
+  current: PolicyExport;
+  /** The version before `current`, for the diff; absent for a policy's first version. */
+  previous: PolicyExport | undefined;
 }
 
-export function useSubmitApprovalDecision() {
+/**
+ * Policy versions for the approvals screen. The server has no approvals list, so the queue is
+ * composed from `GET /policies` plus `GET /policies/{id}/export` for each latest version (and
+ * the version before it, for the diff).
+ */
+export function useApprovalQueue() {
+  const policiesQuery = usePolicies();
+  const policies = (policiesQuery.data ?? []).filter((p) => p.latest_version > 0);
+
+  const versionQueries = useQueries({
+    queries: policies.flatMap((p) => {
+      const queries = [policyExportQuery(p.id, p.latest_version)];
+      if (p.latest_version > 1) queries.push(policyExportQuery(p.id, p.latest_version - 1));
+      return queries;
+    }),
+  });
+
+  const byKey = new Map<string, PolicyExport>();
+  for (const q of versionQueries) {
+    if (q.data) byKey.set(`${q.data.policy.id}:${q.data.version.version}`, q.data);
+  }
+
+  const entries: ApprovalQueueEntry[] = [];
+  for (const policy of policies) {
+    const current = byKey.get(`${policy.id}:${policy.latest_version}`);
+    if (!current) continue;
+    entries.push({
+      policy,
+      current,
+      previous: byKey.get(`${policy.id}:${policy.latest_version - 1}`),
+    });
+  }
+
+  return {
+    entries,
+    isLoading: policiesQuery.isLoading || versionQueries.some((q) => q.isLoading),
+    error: policiesQuery.error ?? versionQueries.find((q) => q.error)?.error ?? null,
+  };
+}
+
+export function usePolicyDecision() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({
       policyId,
-      versionId,
-      payload,
+      version,
+      decision,
+      body,
     }: {
       policyId: string;
-      versionId: string;
-      payload: ApprovalDecisionRequest;
-    }) =>
-      apiRequest<ApprovalItem>(
-        `/api/v1/policies/${encodeURIComponent(policyId)}/versions/${encodeURIComponent(versionId)}/decisions`,
-        {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        },
-      ),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      version: number;
+      decision: 'approve' | 'reject';
+      body: ApprovalDecisionRequest;
+    }) => {
+      const path = { id: policyId, v: version };
+      return decision === 'approve'
+        ? apiCall('post', '/policies/{id}/versions/{v}/approve', { path, body })
+        : apiCall('post', '/policies/{id}/versions/{v}/reject', { path, body });
     },
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
   });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Pipelines and runs
+// ---------------------------------------------------------------------------------------------
 
 export function usePipelines() {
   return useQuery({
     queryKey: ['pipelines'],
-    queryFn: () => apiRequest<Pipeline[]>('/api/v1/pipelines'),
+    queryFn: ({ signal }) => apiCall('get', '/pipelines', { signal }),
+  });
+}
+
+export function useCreatePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
   });
 }
 
 export function useDryRunPipeline() {
   return useMutation({
     mutationFn: (pipelineId: string) =>
-      apiRequest<DryRunPlan>(`/api/v1/pipelines/${encodeURIComponent(pipelineId)}/dry-run`, {
-        method: 'POST',
-      }),
+      apiCall('post', '/pipelines/{id}/dry-run', { path: { id: pipelineId } }),
   });
 }
 
-export function useTriggerPipelineRun() {
+export function useStartRun() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (pipelineId: string) =>
-      apiRequest<PipelineRun>(`/api/v1/pipelines/${encodeURIComponent(pipelineId)}/runs`, {
-        method: 'POST',
-      }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['runs'] });
-    },
+    mutationFn: ({ pipelineId, body }: { pipelineId: string; body: StartRunRequest }) =>
+      apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
+    onSuccess: (run) => queryClient.setQueryData(['runs', run.id], run),
   });
 }
 
-export function useRuns() {
+const ACTIVE_RUN_STATUSES: readonly RunStatus[] = ['planned', 'running', 'committing'];
+
+export function isRunActive(run: Pick<Run, 'status'>): boolean {
+  return ACTIVE_RUN_STATUSES.includes(run.status);
+}
+
+let runPollIntervalMs = 2000;
+
+/** Tests shorten the poll interval instead of waiting on real time. */
+export function setRunPollIntervalMs(ms: number): void {
+  runPollIntervalMs = ms;
+}
+
+export function useRun(runId: string | null) {
   return useQuery({
-    queryKey: ['runs'],
-    queryFn: () => apiRequest<PipelineRun[]>('/api/v1/runs'),
+    queryKey: ['runs', runId],
+    enabled: Boolean(runId),
+    queryFn: ({ signal }) => apiCall('get', '/runs/{id}', { path: { id: runId ?? '' }, signal }),
+    refetchInterval: (query) =>
+      query.state.data && isRunActive(query.state.data) ? runPollIntervalMs : false,
   });
 }
 
-export function useComplianceReport(runId: string | null) {
+export function useAbortRun() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ runId, body }: { runId: string; body: AbortRunRequest }) =>
+      apiCall('post', '/runs/{id}/abort', { path: { id: runId }, body }),
+    onSuccess: (run) => queryClient.setQueryData(['runs', run.id], run),
+  });
+}
+
+export function useComplianceReport(runId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ['runs', runId, 'compliance-report'],
-    enabled: Boolean(runId),
-    queryFn: () =>
-      apiRequest<ComplianceReport>(
-        `/api/v1/runs/${encodeURIComponent(runId ?? '')}/compliance-report`,
-      ),
+    enabled: Boolean(runId) && enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs/{id}/compliance-report', { path: { id: runId ?? '' }, signal }),
+  });
+}
+
+export function useRunLineage(runId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ['runs', runId, 'lineage'],
+    enabled: Boolean(runId) && enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs/{id}/lineage', { path: { id: runId ?? '' }, signal }),
   });
 }

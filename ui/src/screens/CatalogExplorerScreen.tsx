@@ -8,50 +8,51 @@ import {
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
-import { useCatalogColumns, useCatalogTables, useSnapshots } from '../api/hooks';
+import { errorMessage } from '../api/client';
+import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
+import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { formatBytes, formatNumber } from '../lib/format';
 
 interface CatalogExplorerScreenProps {
-  selectedSnapshotId: string;
-  onChangeSnapshotId: (snapshotId: string) => void;
+  selection: SnapshotSelection;
+  onChangeSelection: (next: SnapshotSelection) => void;
 }
 
 export function CatalogExplorerScreen({
-  selectedSnapshotId,
-  onChangeSnapshotId,
+  selection,
+  onChangeSelection,
 }: CatalogExplorerScreenProps) {
-  const snapshotsQuery = useSnapshots();
-  const tablesQuery = useCatalogTables(selectedSnapshotId);
+  const catalogQuery = useCatalog(selection.snapshotId);
 
-  const [selectedTableId, setSelectedTableId] = useState<string>('tbl-wideregistry');
+  const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [columnFilter, setColumnFilter] = useState('');
   const [unsupportedOnly, setUnsupportedOnly] = useState(false);
 
-  const tables = useMemo(() => tablesQuery.data ?? [], [tablesQuery.data]);
+  const tables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
   const activeTable: CatalogTable | undefined = useMemo(
     () => tables.find((t) => t.id === selectedTableId) ?? tables[0],
     [tables, selectedTableId],
   );
-
-  const columnsQuery = useCatalogColumns(selectedSnapshotId, activeTable?.id ?? null);
+  const activeColumns = useMemo(() => activeTable?.columns ?? [], [activeTable]);
 
   const filteredColumns = useMemo(() => {
-    const raw = columnsQuery.data ?? [];
     const term = columnFilter.trim().toLowerCase();
-    return raw.filter((col) => {
+    return activeColumns.filter((col) => {
       if (unsupportedOnly && !col.unsupported_reason) return false;
       if (!term) return true;
-      return (
-        col.name.toLowerCase().includes(term) ||
-        col.logical_type.toLowerCase().includes(term) ||
-        col.native_type.toLowerCase().includes(term) ||
-        col.classification_label.toLowerCase().includes(term) ||
-        col.description.toLowerCase().includes(term)
-      );
+      return [
+        col.name,
+        col.logical_type,
+        col.native_type,
+        col.classification_label,
+        col.description,
+      ]
+        .filter((v): v is string => typeof v === 'string')
+        .some((v) => v.toLowerCase().includes(term));
     });
-  }, [columnsQuery.data, columnFilter, unsupportedOnly]);
+  }, [activeColumns, columnFilter, unsupportedOnly]);
 
   const tableColumns = useMemo<ColumnDef<CatalogColumn>[]>(
     () => [
@@ -88,28 +89,25 @@ export function CatalogExplorerScreen({
         accessorKey: 'nullable',
         header: 'Null',
         size: 72,
-        cell: (info) => (
-          <span className="text-xs text-slate-600">{info.getValue() ? 'NULL' : 'NOT NULL'}</span>
+        cell: ({ row }) => (
+          <span className="text-xs text-slate-600">
+            {row.original.is_primary_key ? 'PK' : row.original.nullable ? 'NULL' : 'NOT NULL'}
+          </span>
         ),
       },
       {
         accessorKey: 'classification_label',
         header: 'Classification',
         size: 145,
-        cell: ({ row }) => (
-          <div className="flex flex-col gap-0.5">
-            <ClassificationBadge label={row.original.classification_label} />
-            <span className="text-[10px] text-slate-500">{row.original.classification_status}</span>
-          </div>
-        ),
+        cell: ({ row }) => <ClassificationBadge label={row.original.classification_label} />,
       },
       {
         accessorKey: 'description',
         header: 'Documentation',
         size: 280,
         cell: ({ row }) => (
-          <div className="text-xs text-slate-700 truncate" title={row.original.description}>
-            {row.original.description}
+          <div className="text-xs text-slate-700 truncate" title={row.original.description ?? ''}>
+            {row.original.description ?? '—'}
           </div>
         ),
       },
@@ -183,27 +181,9 @@ export function CatalogExplorerScreen({
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-        <div className="flex items-center gap-3">
-          <label htmlFor="catalog-snapshot-select" className="text-xs font-semibold text-slate-700">
-            Active Snapshot
-          </label>
-          <select
-            id="catalog-snapshot-select"
-            value={selectedSnapshotId}
-            onChange={(e) => onChangeSnapshotId(e.target.value)}
-            className="rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-900"
-          >
-            {(snapshotsQuery.data ?? []).map((snap) => (
-              <option key={snap.id} value={snap.id}>
-                {snap.database_name} · {snap.backup_kind.toUpperCase()} ({snap.id})
-              </option>
-            ))}
-          </select>
-        </div>
+        <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
 
-        <div className="text-xs text-slate-500">
-          {tables.length} tables discovered · Virtualized grid handles 1,000+ columns at 60 fps
-        </div>
+        <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -218,8 +198,16 @@ export function CatalogExplorerScreen({
           </div>
 
           <div className="p-3 space-y-3">
-            {tablesQuery.isLoading && (
+            {catalogQuery.isLoading && (
               <div className="text-xs text-slate-500 px-2 py-4">Loading catalog tree…</div>
+            )}
+            {catalogQuery.error && (
+              <div role="alert" className="text-xs text-rose-700 px-2 py-4">
+                {errorMessage(catalogQuery.error)}
+              </div>
+            )}
+            {!selection.snapshotId && !catalogQuery.isLoading && (
+              <div className="text-xs text-slate-500 px-2 py-4">Select a snapshot.</div>
             )}
             {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
               <div key={schema}>
@@ -250,19 +238,20 @@ export function CatalogExplorerScreen({
                               {tbl.table_name}
                             </span>
                             <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                              {formatNumber(tbl.column_count)} cols
+                              {formatNumber(tbl.columns.length)} cols
                             </span>
                           </div>
                           <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                            <span>{formatNumber(tbl.row_count_est)} rows</span>
-                            <span>{formatBytes(tbl.total_bytes_est)}</span>
+                            <span>
+                              {tbl.estimated_rows != null
+                                ? `${formatNumber(tbl.estimated_rows)} rows`
+                                : 'rows unknown'}
+                            </span>
+                            <span>
+                              {tbl.estimated_bytes != null ? formatBytes(tbl.estimated_bytes) : ''}
+                            </span>
                           </div>
-                          {tbl.unsupported_column_count > 0 && (
-                            <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
-                              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                              {tbl.unsupported_column_count} unsupported
-                            </div>
-                          )}
+                          <UnsupportedCount table={tbl} />
                         </button>
                       </li>
                     );
@@ -288,17 +277,33 @@ export function CatalogExplorerScreen({
                 </h2>
                 {activeTable && (
                   <p className="text-xs text-slate-600 mt-0.5">
-                    {activeTable.description} · Owner:{' '}
-                    <span className="font-medium">{activeTable.owner}</span> · PK:{' '}
-                    <span className="font-mono">{activeTable.primary_key.join(', ')}</span>
+                    {activeTable.description ? `${activeTable.description} · ` : ''}PK:{' '}
+                    <span className="font-mono">
+                      {activeTable.primary_key.length > 0
+                        ? activeTable.primary_key.join(', ')
+                        : '—'}
+                    </span>
+                    {activeTable.foreign_keys.length > 0 && (
+                      <>
+                        {' '}
+                        · FKs:{' '}
+                        <span className="font-mono">
+                          {activeTable.foreign_keys
+                            .map(
+                              (fk) =>
+                                `${fk.columns.join(',')} → ${fk.referenced_schema}.${fk.referenced_table}`,
+                            )
+                            .join('; ')}
+                        </span>
+                      </>
+                    )}
                   </p>
                 )}
               </div>
 
               <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
                 Showing {formatNumber(filteredColumns.length)} of{' '}
-                {formatNumber(columnsQuery.data?.length ?? 0)} columns (DOM rendered:{' '}
-                {virtualRows.length})
+                {formatNumber(activeColumns.length)} columns (DOM rendered: {virtualRows.length})
               </div>
             </div>
 
@@ -350,7 +355,7 @@ export function CatalogExplorerScreen({
                 ))}
               </div>
 
-              {columnsQuery.isLoading ? (
+              {catalogQuery.isLoading ? (
                 <div className="px-5 py-8 text-sm text-slate-500">Loading columns…</div>
               ) : rows.length === 0 ? (
                 <div className="px-5 py-8 text-sm text-slate-500">
@@ -390,6 +395,17 @@ export function CatalogExplorerScreen({
           </div>
         </section>
       </div>
+    </div>
+  );
+}
+
+function UnsupportedCount({ table }: { table: CatalogTable }) {
+  const count = table.columns.filter((c: CatalogColumn) => c.unsupported_reason).length;
+  if (count === 0) return null;
+  return (
+    <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
+      <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+      {count} unsupported
     </div>
   );
 }

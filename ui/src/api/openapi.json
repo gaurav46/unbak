@@ -1,740 +1,184 @@
 {
-  "openapi": "3.1.0",
-  "info": {
-    "title": "unbak Control Plane API",
-    "version": "1.0.0",
-    "description": "Governance, catalog, classification, de-identification policy, four-eyes approval, and pipeline execution API for unbak."
-  },
-  "paths": {
-    "/api/v1/auth/me": {
-      "get": {
-        "operationId": "getCurrentUser",
-        "responses": {
-          "200": {
-            "description": "Current authenticated user session",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/SessionUser" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/connections": {
-      "get": {
-        "operationId": "listConnections",
-        "responses": {
-          "200": {
-            "description": "List of registered backup source connections",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/Connection" }
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "operationId": "createConnection",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/CreateConnectionRequest" }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Created backup source connection",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Connection" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/sinks": {
-      "get": {
-        "operationId": "listSinks",
-        "responses": {
-          "200": {
-            "description": "List of registered target sinks",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/Sink" }
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "operationId": "createSink",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/CreateSinkRequest" }
-            }
-          }
-        },
-        "responses": {
-          "201": {
-            "description": "Created target sink",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/Sink" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/snapshots": {
-      "get": {
-        "operationId": "listSnapshots",
-        "responses": {
-          "200": {
-            "description": "Discovered backup snapshots and full+diff chains",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/BackupSnapshot" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/snapshots/{snapshotId}/catalog/tables": {
-      "get": {
-        "operationId": "listCatalogTables",
-        "parameters": [
-          {
-            "name": "snapshotId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Catalog tables in the snapshot",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/CatalogTable" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/snapshots/{snapshotId}/catalog/tables/{tableId}/columns": {
-      "get": {
-        "operationId": "listCatalogColumns",
-        "parameters": [
-          {
-            "name": "snapshotId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "tableId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Catalog columns for a table",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/CatalogColumn" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/classifications/suggestions": {
-      "get": {
-        "operationId": "listClassificationSuggestions",
-        "responses": {
-          "200": {
-            "description": "Classification review queue with masked sample peeks",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/ClassificationSuggestion" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/classifications/suggestions/bulk-review": {
-      "post": {
-        "operationId": "bulkReviewSuggestions",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/BulkReviewRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Updated classification suggestions",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/BulkReviewResponse" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/classifications/suggestions/{suggestionId}/unmask": {
-      "post": {
-        "operationId": "unmaskSampleValues",
-        "parameters": [
-          {
-            "name": "suggestionId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/UnmaskSampleRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Server-audited unmasked sample values (Approver role only)",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/UnmaskSampleResponse" }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden — requires Approver role",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiError" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/policies": {
-      "get": {
-        "operationId": "listPolicies",
-        "responses": {
-          "200": {
-            "description": "List of governance policies",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/PolicySummary" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/policies/{policyId}/versions/{versionId}": {
-      "get": {
-        "operationId": "getPolicyVersion",
-        "parameters": [
-          {
-            "name": "policyId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "versionId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Policy version detail with server validation results",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/PolicyVersion" }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "operationId": "updatePolicyVersion",
-        "parameters": [
-          {
-            "name": "policyId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "versionId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/UpdatePolicyVersionRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Updated and server-validated policy version",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/PolicyVersion" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/policies/{policyId}/versions/{versionId}/submit": {
-      "post": {
-        "operationId": "submitPolicyForApproval",
-        "parameters": [
-          {
-            "name": "policyId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "versionId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Policy version moved to in_review",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/PolicyVersion" }
-              }
-            }
-          },
-          "422": {
-            "description": "Validation failed on server",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiError" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/policies/{policyId}/versions/{versionId}/preview": {
-      "post": {
-        "operationId": "previewPolicyMasked",
-        "parameters": [
-          {
-            "name": "policyId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "versionId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/MaskedPreviewRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Masked preview rows generated by a worker",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/MaskedPreviewResponse" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/approvals": {
-      "get": {
-        "operationId": "listApprovals",
-        "responses": {
-          "200": {
-            "description": "Pending and completed policy approvals with version diffs",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/ApprovalItem" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/policies/{policyId}/versions/{versionId}/decisions": {
-      "post": {
-        "operationId": "submitApprovalDecision",
-        "parameters": [
-          {
-            "name": "policyId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          },
-          {
-            "name": "versionId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": { "$ref": "#/components/schemas/ApprovalDecisionRequest" }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Recorded approval decision",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApprovalItem" }
-              }
-            }
-          },
-          "403": {
-            "description": "Forbidden — four-eyes violation or insufficient role",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ApiError" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/pipelines": {
-      "get": {
-        "operationId": "listPipelines",
-        "responses": {
-          "200": {
-            "description": "Configured pipelines",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/Pipeline" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/pipelines/{pipelineId}/dry-run": {
-      "post": {
-        "operationId": "dryRunPipeline",
-        "parameters": [
-          {
-            "name": "pipelineId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Read plan and cost estimate for dry run",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/DryRunPlan" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/pipelines/{pipelineId}/runs": {
-      "post": {
-        "operationId": "triggerPipelineRun",
-        "parameters": [
-          {
-            "name": "pipelineId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "201": {
-            "description": "Started pipeline run",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/PipelineRun" }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/runs": {
-      "get": {
-        "operationId": "listRuns",
-        "responses": {
-          "200": {
-            "description": "Active and historical pipeline runs",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": { "$ref": "#/components/schemas/PipelineRun" }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/api/v1/runs/{runId}/compliance-report": {
-      "get": {
-        "operationId": "getComplianceReport",
-        "parameters": [
-          {
-            "name": "runId",
-            "in": "path",
-            "required": true,
-            "schema": { "type": "string" }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Immutable per-run compliance report",
-            "content": {
-              "application/json": {
-                "schema": { "$ref": "#/components/schemas/ComplianceReport" }
-              }
-            }
-          }
-        }
-      }
-    }
-  },
   "components": {
     "schemas": {
-      "Role": {
-        "type": "string",
-        "enum": ["Viewer", "DataSteward", "Approver", "Operator", "Admin"]
-      },
-      "SessionUser": {
-        "type": "object",
-        "required": ["id", "username", "display_name", "role"],
+      "AbortRunRequest": {
         "properties": {
-          "id": { "type": "string" },
-          "username": { "type": "string" },
-          "display_name": { "type": "string" },
-          "role": { "$ref": "#/components/schemas/Role" }
-        }
-      },
-      "ApiError": {
-        "type": "object",
-        "required": ["code", "message"],
-        "properties": {
-          "code": { "type": "string" },
-          "message": { "type": "string" }
-        }
-      },
-      "StorageKind": {
-        "type": "string",
-        "enum": ["s3", "azure_blob", "gcs", "local_fs"]
-      },
-      "Connection": {
-        "type": "object",
-        "required": ["id", "name", "kind", "uri", "status", "secret_ref", "created_at", "snapshot_count"],
-        "properties": {
-          "id": { "type": "string" },
-          "name": { "type": "string" },
-          "kind": { "$ref": "#/components/schemas/StorageKind" },
-          "uri": { "type": "string" },
-          "region": { "type": "string" },
-          "status": { "type": "string", "enum": ["healthy", "degraded", "unreachable"] },
-          "secret_ref": { "type": "string" },
-          "created_at": { "type": "string" },
-          "snapshot_count": { "type": "integer" }
-        }
-      },
-      "CreateConnectionRequest": {
-        "type": "object",
-        "required": ["name", "kind", "uri"],
-        "properties": {
-          "name": { "type": "string" },
-          "kind": { "$ref": "#/components/schemas/StorageKind" },
-          "uri": { "type": "string" },
-          "region": { "type": "string" },
-          "secret_ref": { "type": "string" }
-        }
-      },
-      "SinkKind": {
-        "type": "string",
-        "enum": ["clickhouse", "iceberg"]
-      },
-      "Sink": {
-        "type": "object",
-        "required": ["id", "name", "kind", "endpoint", "default_namespace", "status", "created_at"],
-        "properties": {
-          "id": { "type": "string" },
-          "name": { "type": "string" },
-          "kind": { "$ref": "#/components/schemas/SinkKind" },
-          "endpoint": { "type": "string" },
-          "default_namespace": { "type": "string" },
-          "status": { "type": "string", "enum": ["healthy", "degraded", "unreachable"] },
-          "created_at": { "type": "string" }
-        }
-      },
-      "CreateSinkRequest": {
-        "type": "object",
-        "required": ["name", "kind", "endpoint", "default_namespace"],
-        "properties": {
-          "name": { "type": "string" },
-          "kind": { "$ref": "#/components/schemas/SinkKind" },
-          "endpoint": { "type": "string" },
-          "default_namespace": { "type": "string" }
-        }
-      },
-      "BackupSnapshot": {
-        "type": "object",
+          "reason": {
+            "type": "string"
+          }
+        },
         "required": [
-          "id",
-          "connection_id",
-          "connection_name",
-          "database_name",
-          "backup_kind",
-          "lsn_first",
-          "lsn_last",
-          "captured_at",
-          "size_bytes",
-          "sha256",
-          "stripe_count",
-          "table_count",
-          "column_count",
-          "status"
+          "reason"
         ],
-        "properties": {
-          "id": { "type": "string" },
-          "connection_id": { "type": "string" },
-          "connection_name": { "type": "string" },
-          "database_name": { "type": "string" },
-          "backup_kind": { "type": "string", "enum": ["full", "diff"] },
-          "base_snapshot_id": { "type": ["string", "null"] },
-          "lsn_first": { "type": "string" },
-          "lsn_last": { "type": "string" },
-          "captured_at": { "type": "string" },
-          "size_bytes": { "type": "integer" },
-          "sha256": { "type": "string" },
-          "stripe_count": { "type": "integer" },
-          "table_count": { "type": "integer" },
-          "column_count": { "type": "integer" },
-          "status": { "type": "string", "enum": ["discovered", "scanning", "ready", "error"] }
-        }
+        "type": "object"
       },
-      "ClassificationLabel": {
-        "type": "string",
-        "enum": ["phi.direct", "phi.quasi", "pii", "secret", "confidential", "public", "unclassified"]
-      },
-      "CatalogTable": {
-        "type": "object",
-        "required": [
-          "id",
-          "schema_name",
-          "table_name",
-          "row_count_est",
-          "total_bytes_est",
-          "column_count",
-          "classified_count",
-          "unsupported_column_count",
-          "primary_key",
-          "description",
-          "owner"
+      "ApprovalDecision": {
+        "enum": [
+          "approved",
+          "rejected"
         ],
+        "type": "string"
+      },
+      "ApprovalDecisionRequest": {
         "properties": {
-          "id": { "type": "string" },
-          "schema_name": { "type": "string" },
-          "table_name": { "type": "string" },
-          "row_count_est": { "type": "integer" },
-          "total_bytes_est": { "type": "integer" },
-          "column_count": { "type": "integer" },
-          "classified_count": { "type": "integer" },
-          "unsupported_column_count": { "type": "integer" },
-          "primary_key": {
-            "type": "array",
-            "items": { "type": "string" }
+          "comment": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ApprovalRecord": {
+        "properties": {
+          "approver_id": {
+            "format": "uuid",
+            "type": "string"
           },
-          "description": { "type": "string" },
-          "owner": { "type": "string" }
-        }
+          "comment": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "decision": {
+            "$ref": "#/components/schemas/ApprovalDecision"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "policy_version_id",
+          "approver_id",
+          "decision",
+          "comment",
+          "created_at"
+        ],
+        "type": "object"
       },
-      "CatalogColumn": {
-        "type": "object",
+      "AuditEntry": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_role": {
+            "type": "string"
+          },
+          "entry_hash": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "metadata": {},
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "prev_hash": {
+            "type": "string"
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "resource_kind": {
+            "type": "string"
+          },
+          "seq": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "id",
+          "occurred_at",
+          "actor_role",
+          "action",
+          "resource_kind",
+          "resource_id",
+          "metadata",
+          "prev_hash",
+          "entry_hash"
+        ],
+        "type": "object"
+      },
+      "AuditListResponse": {
+        "properties": {
+          "chain_valid": {
+            "type": "boolean"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "chain_valid",
+          "entries"
+        ],
+        "type": "object"
+      },
+      "CatalogColumnDto": {
+        "properties": {
+          "classification_label": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "is_primary_key": {
+            "type": "boolean"
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "native_type": {
+            "type": "string"
+          },
+          "nullable": {
+            "type": "boolean"
+          },
+          "ordinal": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unsupported_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "required": [
           "id",
           "ordinal",
@@ -742,576 +186,5317 @@
           "native_type",
           "logical_type",
           "nullable",
-          "max_length_bytes",
-          "classification_label",
-          "classification_status",
-          "description",
-          "unsupported_reason"
+          "is_primary_key"
         ],
-        "properties": {
-          "id": { "type": "string" },
-          "ordinal": { "type": "integer" },
-          "name": { "type": "string" },
-          "native_type": { "type": "string" },
-          "logical_type": { "type": "string" },
-          "nullable": { "type": "boolean" },
-          "max_length_bytes": { "type": ["integer", "null"] },
-          "classification_label": { "$ref": "#/components/schemas/ClassificationLabel" },
-          "classification_status": { "type": "string", "enum": ["approved", "suggested", "unreviewed"] },
-          "description": { "type": "string" },
-          "unsupported_reason": { "type": ["string", "null"] }
-        }
+        "type": "object"
       },
-      "ClassificationSuggestion": {
-        "type": "object",
+      "CatalogFkDto": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "constraint_name": {
+            "type": "string"
+          },
+          "referenced_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "referenced_schema": {
+            "type": "string"
+          },
+          "referenced_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "constraint_name",
+          "columns",
+          "referenced_schema",
+          "referenced_table",
+          "referenced_columns"
+        ],
+        "type": "object"
+      },
+      "CatalogResponse": {
+        "properties": {
+          "snapshot": {
+            "$ref": "#/components/schemas/SourceSnapshot"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogTableDto"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "snapshot",
+          "tables"
+        ],
+        "type": "object"
+      },
+      "CatalogTableDto": {
+        "properties": {
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogColumnDto"
+            },
+            "type": "array"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "estimated_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "estimated_rows": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "foreign_keys": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogFkDto"
+            },
+            "type": "array"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "primary_key": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
         "required": [
           "id",
-          "snapshot_id",
           "schema_name",
           "table_name",
-          "column_name",
-          "logical_type",
-          "suggested_label",
-          "detector_name",
-          "confidence",
-          "match_rate",
-          "sample_row_count",
-          "status",
-          "masked_samples"
+          "primary_key",
+          "columns",
+          "foreign_keys"
         ],
+        "type": "object"
+      },
+      "ClassificationLabel": {
+        "enum": [
+          "phi.direct",
+          "phi.quasi",
+          "pii",
+          "secret",
+          "confidential",
+          "public",
+          "free_text_possible_phi"
+        ],
+        "type": "string"
+      },
+      "ClassificationRecord": {
         "properties": {
-          "id": { "type": "string" },
-          "snapshot_id": { "type": "string" },
-          "schema_name": { "type": "string" },
-          "table_name": { "type": "string" },
-          "column_name": { "type": "string" },
-          "logical_type": { "type": "string" },
-          "suggested_label": { "$ref": "#/components/schemas/ClassificationLabel" },
-          "detector_name": { "type": "string" },
-          "confidence": { "type": "number" },
-          "match_rate": { "type": "number" },
-          "sample_row_count": { "type": "integer" },
-          "status": { "type": "string", "enum": ["pending", "accepted", "rejected"] },
+          "column_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "label": {
+            "$ref": "#/components/schemas/ClassificationLabel"
+          },
+          "rationale": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reviewed_by": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "suggestion_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "column_id",
+          "label",
+          "version",
+          "reviewed_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "ClassificationSuggestion": {
+        "properties": {
+          "approved_classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "column_name": {
+            "type": "string"
+          },
+          "detector": {
+            "type": "string"
+          },
+          "evidence_hash": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "masked_samples": {
-            "type": "array",
-            "items": { "type": "string" }
-          },
-          "reviewed_by": { "type": ["string", "null"] },
-          "reviewed_at": { "type": ["string", "null"] }
-        }
-      },
-      "BulkReviewRequest": {
-        "type": "object",
-        "required": ["suggestion_ids", "decision"],
-        "properties": {
-          "suggestion_ids": {
-            "type": "array",
-            "items": { "type": "string" }
-          },
-          "decision": { "type": "string", "enum": ["accept", "reject"] },
-          "override_label": { "$ref": "#/components/schemas/ClassificationLabel" },
-          "comment": { "type": "string" }
-        }
-      },
-      "BulkReviewResponse": {
-        "type": "object",
-        "required": ["updated_count", "suggestions"],
-        "properties": {
-          "updated_count": { "type": "integer" },
-          "suggestions": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/ClassificationSuggestion" }
-          }
-        }
-      },
-      "UnmaskSampleRequest": {
-        "type": "object",
-        "required": ["reason"],
-        "properties": {
-          "reason": { "type": "string" }
-        }
-      },
-      "UnmaskSampleResponse": {
-        "type": "object",
-        "required": ["suggestion_id", "audit_event_id", "unmasked_samples", "expires_at", "audited_by"],
-        "properties": {
-          "suggestion_id": { "type": "string" },
-          "audit_event_id": { "type": "string" },
-          "unmasked_samples": {
-            "type": "array",
-            "items": { "type": "string" }
-          },
-          "expires_at": { "type": "string" },
-          "audited_by": { "type": "string" }
-        }
-      },
-      "EnvironmentTag": {
-        "type": "string",
-        "enum": ["prod-analytics", "lower-env"]
-      },
-      "PolicyState": {
-        "type": "string",
-        "enum": ["draft", "in_review", "approved", "retired"]
-      },
-      "ColumnRuleKind": {
-        "type": "string",
-        "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast"]
-      },
-      "EntityType": {
-        "type": "string",
-        "enum": ["patient", "member"]
-      },
-      "PolicySummary": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "latest_version_id",
-          "latest_version_number",
-          "state",
-          "environment_tag",
-          "author",
-          "updated_at"
-        ],
-        "properties": {
-          "id": { "type": "string" },
-          "name": { "type": "string" },
-          "latest_version_id": { "type": "string" },
-          "latest_version_number": { "type": "integer" },
-          "state": { "$ref": "#/components/schemas/PolicyState" },
-          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
-          "author": { "type": "string" },
-          "updated_at": { "type": "string" }
-        }
-      },
-      "EntityBinding": {
-        "type": "object",
-        "required": ["entity_type", "key_column", "is_primary"],
-        "properties": {
-          "entity_type": { "$ref": "#/components/schemas/EntityType" },
-          "key_column": { "type": "string" },
-          "is_primary": { "type": "boolean" }
-        }
-      },
-      "PolicyColumnRule": {
-        "type": "object",
-        "required": ["column_name", "logical_type", "classification_label", "included", "rule"],
-        "properties": {
-          "column_name": { "type": "string" },
-          "logical_type": { "type": "string" },
-          "classification_label": { "$ref": "#/components/schemas/ClassificationLabel" },
-          "included": { "type": "boolean" },
-          "rule": { "$ref": "#/components/schemas/ColumnRuleKind" },
-          "entity_type": { "$ref": "#/components/schemas/EntityType" },
-          "key_ref": { "type": "string" }
-        }
-      },
-      "PolicyRowRule": {
-        "type": "object",
-        "required": ["id", "kind", "expression"],
-        "properties": {
-          "id": { "type": "string" },
-          "kind": { "type": "string", "enum": ["exclude_when", "conditional_column"] },
-          "expression": { "type": "string" },
-          "target_column": { "type": "string" },
-          "column_rule": { "$ref": "#/components/schemas/ColumnRuleKind" }
-        }
-      },
-      "PolicyTableConfig": {
-        "type": "object",
-        "required": ["schema_name", "table_name", "included", "entity_bindings", "columns", "row_rules"],
-        "properties": {
-          "schema_name": { "type": "string" },
-          "table_name": { "type": "string" },
-          "included": { "type": "boolean" },
-          "entity_bindings": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/EntityBinding" }
-          },
-          "columns": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyColumnRule" }
-          },
-          "row_rules": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyRowRule" }
-          }
-        }
-      },
-      "PolicyValidationError": {
-        "type": "object",
-        "required": ["code", "table", "column", "message"],
-        "properties": {
-          "code": { "type": "string" },
-          "table": { "type": "string" },
-          "column": { "type": ["string", "null"] },
-          "message": { "type": "string" }
-        }
-      },
-      "PolicyVersion": {
-        "type": "object",
-        "required": [
-          "id",
-          "policy_id",
-          "policy_name",
-          "version_number",
-          "state",
-          "environment_tag",
-          "target_sink_id",
-          "target_namespace",
-          "target_type_mode",
-          "author",
-          "created_at",
-          "tables",
-          "validation_errors"
-        ],
-        "properties": {
-          "id": { "type": "string" },
-          "policy_id": { "type": "string" },
-          "policy_name": { "type": "string" },
-          "version_number": { "type": "integer" },
-          "state": { "$ref": "#/components/schemas/PolicyState" },
-          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
-          "target_sink_id": { "type": "string" },
-          "target_namespace": { "type": "string" },
-          "target_type_mode": { "type": "string", "enum": ["RAW", "LAKE"] },
-          "author": { "type": "string" },
-          "created_at": { "type": "string" },
-          "tables": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyTableConfig" }
-          },
-          "validation_errors": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyValidationError" }
-          }
-        }
-      },
-      "UpdatePolicyVersionRequest": {
-        "type": "object",
-        "required": ["environment_tag", "target_type_mode", "tables"],
-        "properties": {
-          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
-          "target_type_mode": { "type": "string", "enum": ["RAW", "LAKE"] },
-          "tables": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyTableConfig" }
-          }
-        }
-      },
-      "MaskedPreviewRequest": {
-        "type": "object",
-        "required": ["table_name", "limit"],
-        "properties": {
-          "table_name": { "type": "string" },
-          "limit": { "type": "integer" }
-        }
-      },
-      "MaskedPreviewResponse": {
-        "type": "object",
-        "required": ["table_name", "columns", "rows", "row_rules_excluded_count", "masked", "worker_id"],
-        "properties": {
-          "table_name": { "type": "string" },
-          "columns": {
-            "type": "array",
-            "items": { "type": "string" }
-          },
-          "rows": {
-            "type": "array",
             "items": {
-              "type": "object",
-              "additionalProperties": { "type": "string" }
-            }
+              "type": "string"
+            },
+            "type": "array"
           },
-          "row_rules_excluded_count": { "type": "integer" },
-          "masked": { "type": "boolean" },
-          "worker_id": { "type": "string" }
-        }
-      },
-      "PolicyDiffEntry": {
-        "type": "object",
-        "required": ["change_type", "table", "target", "before", "after"],
-        "properties": {
-          "change_type": { "type": "string", "enum": ["added", "removed", "changed"] },
-          "table": { "type": "string" },
-          "target": { "type": "string" },
-          "before": { "type": ["string", "null"] },
-          "after": { "type": ["string", "null"] }
-        }
-      },
-      "ApprovalDecision": {
-        "type": "object",
-        "required": ["id", "reviewer", "decision", "comment", "decided_at"],
-        "properties": {
-          "id": { "type": "string" },
-          "reviewer": { "type": "string" },
-          "decision": { "type": "string", "enum": ["approve", "reject"] },
-          "comment": { "type": "string" },
-          "decided_at": { "type": "string" }
-        }
-      },
-      "ApprovalItem": {
-        "type": "object",
-        "required": [
-          "policy_id",
-          "policy_name",
-          "version_id",
-          "version_number",
-          "previous_version_number",
-          "state",
-          "environment_tag",
-          "author",
-          "submitted_at",
-          "can_approve",
-          "four_eyes_block_reason",
-          "decisions",
-          "diff"
-        ],
-        "properties": {
-          "policy_id": { "type": "string" },
-          "policy_name": { "type": "string" },
-          "version_id": { "type": "string" },
-          "version_number": { "type": "integer" },
-          "previous_version_number": { "type": ["integer", "null"] },
-          "state": { "$ref": "#/components/schemas/PolicyState" },
-          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
-          "author": { "type": "string" },
-          "submitted_at": { "type": "string" },
-          "can_approve": { "type": "boolean" },
-          "four_eyes_block_reason": { "type": ["string", "null"] },
-          "decisions": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/ApprovalDecision" }
+          "match_rate": {
+            "type": [
+              "number",
+              "null"
+            ]
           },
-          "diff": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/PolicyDiffEntry" }
-          }
-        }
-      },
-      "ApprovalDecisionRequest": {
-        "type": "object",
-        "required": ["decision", "comment"],
-        "properties": {
-          "decision": { "type": "string", "enum": ["approve", "reject"] },
-          "comment": { "type": "string" }
-        }
-      },
-      "ReadMode": {
-        "type": "string",
-        "enum": ["Selective", "Streaming"]
-      },
-      "Pipeline": {
-        "type": "object",
-        "required": [
-          "id",
-          "name",
-          "snapshot_id",
-          "policy_id",
-          "policy_version_label",
-          "sink_name",
-          "target_mode",
-          "environment_tag",
-          "schedule"
-        ],
-        "properties": {
-          "id": { "type": "string" },
-          "name": { "type": "string" },
-          "snapshot_id": { "type": "string" },
-          "policy_id": { "type": "string" },
-          "policy_version_label": { "type": "string" },
-          "sink_name": { "type": "string" },
-          "target_mode": { "type": "string", "enum": ["RAW", "LAKE"] },
-          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
-          "schedule": { "type": "string" }
-        }
-      },
-      "DryRunPlan": {
-        "type": "object",
-        "required": [
-          "pipeline_id",
-          "read_mode",
-          "estimated_bytes_to_read",
-          "total_backup_bytes",
-          "partition_count",
-          "estimated_duration_secs",
-          "tables_planned",
-          "columns_projected",
-          "warnings"
-        ],
-        "properties": {
-          "pipeline_id": { "type": "string" },
-          "read_mode": { "$ref": "#/components/schemas/ReadMode" },
-          "estimated_bytes_to_read": { "type": "integer" },
-          "total_backup_bytes": { "type": "integer" },
-          "partition_count": { "type": "integer" },
-          "estimated_duration_secs": { "type": "integer" },
-          "tables_planned": { "type": "integer" },
-          "columns_projected": { "type": "integer" },
-          "warnings": {
-            "type": "array",
-            "items": { "type": "string" }
-          }
-        }
-      },
-      "RunProgress": {
-        "type": "object",
-        "required": [
-          "byte_budget_used_bytes",
-          "byte_budget_limit_bytes",
-          "leased_partitions",
-          "completed_partitions",
-          "total_partitions",
-          "rows_per_sec",
-          "rows_read",
-          "rows_emitted",
-          "active_workers"
-        ],
-        "properties": {
-          "byte_budget_used_bytes": { "type": "integer" },
-          "byte_budget_limit_bytes": { "type": "integer" },
-          "leased_partitions": { "type": "integer" },
-          "completed_partitions": { "type": "integer" },
-          "total_partitions": { "type": "integer" },
-          "rows_per_sec": { "type": "integer" },
-          "rows_read": { "type": "integer" },
-          "rows_emitted": { "type": "integer" },
-          "active_workers": { "type": "integer" }
-        }
-      },
-      "PipelineRun": {
-        "type": "object",
-        "required": [
-          "id",
-          "pipeline_id",
-          "pipeline_name",
-          "policy_version_label",
-          "status",
-          "started_at",
-          "completed_at",
-          "read_mode",
-          "progress",
-          "compliance_report_id"
-        ],
-        "properties": {
-          "id": { "type": "string" },
-          "pipeline_id": { "type": "string" },
-          "pipeline_name": { "type": "string" },
-          "policy_version_label": { "type": "string" },
+          "score": {
+            "type": "number"
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": "string"
+          },
           "status": {
-            "type": "string",
-            "enum": ["queued", "planning", "running", "committing", "succeeded", "failed"]
+            "$ref": "#/components/schemas/SuggestionStatus"
           },
-          "started_at": { "type": "string" },
-          "completed_at": { "type": ["string", "null"] },
-          "read_mode": { "$ref": "#/components/schemas/ReadMode" },
-          "progress": { "$ref": "#/components/schemas/RunProgress" },
-          "compliance_report_id": { "type": ["string", "null"] }
-        }
+          "suggested_label": {
+            "$ref": "#/components/schemas/ClassificationLabel"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "snapshot_id",
+          "column_id",
+          "table_ref",
+          "column_name",
+          "suggested_label",
+          "detector",
+          "score",
+          "evidence_hash",
+          "masked_samples",
+          "status"
+        ],
+        "type": "object"
       },
-      "KeyVersionRef": {
-        "type": "object",
-        "required": ["key_id", "purpose", "version"],
-        "properties": {
-          "key_id": { "type": "string" },
-          "purpose": { "type": "string", "enum": ["tokenize", "date_shift", "fake_seed"] },
-          "version": { "type": "integer" }
-        }
+      "ColumnAction": {
+        "enum": [
+          "keep",
+          "drop",
+          "null",
+          "redact",
+          "tokenize",
+          "fake",
+          "date_shift",
+          "generalize",
+          "cast"
+        ],
+        "type": "string"
       },
-      "ComplianceColumnRule": {
-        "type": "object",
-        "required": ["table", "column", "classification_label", "applied_rule"],
+      "CommitRunRequest": {
         "properties": {
-          "table": { "type": "string" },
-          "column": { "type": "string" },
-          "classification_label": { "$ref": "#/components/schemas/ClassificationLabel" },
-          "applied_rule": { "$ref": "#/components/schemas/ColumnRuleKind" }
-        }
+          "commit_id": {
+            "type": "string"
+          },
+          "fuzzy_pages_measured": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "leak_scan_passed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "commit_id"
+        ],
+        "type": "object"
       },
-      "RowRuleHit": {
-        "type": "object",
-        "required": ["table", "expression", "action", "rows_matched"],
+      "CompletePartitionRequest": {
         "properties": {
-          "table": { "type": "string" },
-          "expression": { "type": "string" },
-          "action": { "type": "string" },
-          "rows_matched": { "type": "integer" }
-        }
+          "lineage_edges": {
+            "items": {
+              "$ref": "#/components/schemas/ReportedLineageEdge"
+            },
+            "type": "array"
+          },
+          "worker_id": {
+            "type": "string"
+          },
+          "write_manifest": {
+            "$ref": "#/components/schemas/PartitionWriteManifest"
+          }
+        },
+        "required": [
+          "worker_id",
+          "write_manifest"
+        ],
+        "type": "object"
       },
-      "CanaryLeakScan": {
-        "type": "object",
-        "required": ["canaries_planted", "hits_found", "passed"],
+      "ComplianceColumnSummary": {
         "properties": {
-          "canaries_planted": { "type": "integer" },
-          "hits_found": { "type": "integer" },
-          "passed": { "type": "boolean" }
-        }
-      },
-      "FuzzyPageReport": {
-        "type": "object",
-        "required": ["pages_scanned", "fuzzy_pages_detected", "resolution"],
-        "properties": {
-          "pages_scanned": { "type": "integer" },
-          "fuzzy_pages_detected": { "type": "integer" },
-          "resolution": { "type": "string" }
-        }
+          "classification": {
+            "type": "string"
+          },
+          "column": {
+            "type": "string"
+          },
+          "rule": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table",
+          "column",
+          "classification",
+          "rule"
+        ],
+        "type": "object"
       },
       "ComplianceReport": {
-        "type": "object",
+        "properties": {
+          "approver_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "column_summary": {
+            "items": {
+              "$ref": "#/components/schemas/ComplianceColumnSummary"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "fuzzy_pages_measured": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "key_versions": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "leak_scan_passed": {
+            "type": "boolean"
+          },
+          "policy_version_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "report_hash": {
+            "type": "string"
+          },
+          "row_rule_hits": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "rows_in": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "snapshot_hash": {
+            "type": "string"
+          }
+        },
         "required": [
           "id",
           "run_id",
-          "generated_at",
-          "immutable_sha256",
-          "snapshot_id",
-          "snapshot_sha256",
-          "policy_id",
-          "policy_name",
-          "policy_version_number",
-          "environment_tag",
-          "author",
-          "approvers",
+          "snapshot_hash",
+          "policy_version_id",
+          "approver_ids",
           "key_versions",
-          "column_rules",
+          "column_summary",
           "row_rule_hits",
-          "canary_leak_scan",
-          "fuzzy_page_report",
+          "leak_scan_passed",
+          "fuzzy_pages_measured",
           "rows_in",
-          "rows_out"
+          "rows_out",
+          "report_hash",
+          "created_at"
         ],
+        "type": "object"
+      },
+      "Connection": {
         "properties": {
-          "id": { "type": "string" },
-          "run_id": { "type": "string" },
-          "generated_at": { "type": "string" },
-          "immutable_sha256": { "type": "string" },
-          "snapshot_id": { "type": "string" },
-          "snapshot_sha256": { "type": "string" },
-          "policy_id": { "type": "string" },
-          "policy_name": { "type": "string" },
-          "policy_version_number": { "type": "integer" },
-          "environment_tag": { "$ref": "#/components/schemas/EnvironmentTag" },
-          "author": { "type": "string" },
-          "approvers": {
-            "type": "array",
-            "items": { "type": "string" }
+          "config": {},
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "config",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "CreateConnectionRequest": {
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "CreatePipelineRequest": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "target_mode": {
+            "$ref": "#/components/schemas/TargetMode"
+          }
+        },
+        "required": [
+          "name",
+          "connection_id",
+          "sink_id",
+          "policy_id",
+          "policy_version",
+          "target_mode"
+        ],
+        "type": "object"
+      },
+      "CreatePolicyRequest": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PolicyEnvironment"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "target_mode": {
+            "$ref": "#/components/schemas/TargetMode"
+          }
+        },
+        "required": [
+          "name",
+          "connection_id",
+          "sink_id",
+          "environment",
+          "target_mode"
+        ],
+        "type": "object"
+      },
+      "CreatePolicyVersionRequest": {
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/PolicyDefinition"
+          }
+        },
+        "required": [
+          "definition"
+        ],
+        "type": "object"
+      },
+      "CreateSecretRequest": {
+        "properties": {
+          "ciphertext_hex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kek_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "wrapped_dek_hex": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "purpose",
+          "kek_id"
+        ],
+        "type": "object"
+      },
+      "CreateSinkRequest": {
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "object_store_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "DocEntry": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "object_kind": {
+            "$ref": "#/components/schemas/DocObjectKind"
+          },
+          "object_ref": {
+            "type": "string"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "updated_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "object_kind",
+          "object_ref",
+          "description",
+          "tags",
+          "updated_at"
+        ],
+        "type": "object"
+      },
+      "DocObjectKind": {
+        "enum": [
+          "table",
+          "column",
+          "glossary"
+        ],
+        "type": "string"
+      },
+      "DryRunResponse": {
+        "properties": {
+          "estimated_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "estimated_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partition_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partition_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "read_mode": {
+            "$ref": "#/components/schemas/PlannedReadMode"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "read_mode",
+          "partition_count",
+          "estimated_bytes",
+          "estimated_rows",
+          "partition_ids",
+          "warnings"
+        ],
+        "type": "object"
+      },
+      "ErrorBody": {
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ErrorEnvelope": {
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ErrorBody"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "FailPartitionRequest": {
+        "properties": {
+          "error_detail": {
+            "type": "string"
+          },
+          "error_kind": {
+            "type": "string"
+          },
+          "retryable": {
+            "type": "boolean"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "error_kind",
+          "error_detail",
+          "retryable"
+        ],
+        "type": "object"
+      },
+      "HealthResponse": {
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "version"
+        ],
+        "type": "object"
+      },
+      "HeartbeatRequest": {
+        "properties": {
+          "checkpoint": {},
+          "lease_ttl_secs": {
+            "maximum": 3600,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "LeasePartitionRequest": {
+        "properties": {
+          "lease_ttl_secs": {
+            "maximum": 3600,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "LeasePartitionResponse": {
+        "properties": {
+          "partition": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunPartition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "partition"
+        ],
+        "type": "object"
+      },
+      "LineageEdge": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "dest_column": {
+            "type": "string"
+          },
+          "dest_table": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "source_column": {
+            "type": "string"
+          },
+          "source_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "policy_version_id",
+          "source_table",
+          "source_column",
+          "rule",
+          "dest_table",
+          "dest_column",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "LoginRequest": {
+        "properties": {
+          "password": {
+            "format": "password",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "username",
+          "password"
+        ],
+        "type": "object"
+      },
+      "LoginResponse": {
+        "properties": {
+          "access_token": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "token_type": {
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserProfile"
+          }
+        },
+        "required": [
+          "access_token",
+          "token_type",
+          "expires_at",
+          "user"
+        ],
+        "type": "object"
+      },
+      "PartitionStatus": {
+        "enum": [
+          "pending",
+          "leased",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "PartitionWriteManifest": {
+        "properties": {
+          "artifact_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "partition_id": {
+            "type": "string"
+          },
+          "rows_in": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "partition_id",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "artifact_ids"
+        ],
+        "type": "object"
+      },
+      "Pipeline": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "target_mode": {
+            "$ref": "#/components/schemas/TargetMode"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "connection_id",
+          "sink_id",
+          "policy_id",
+          "policy_version",
+          "target_mode",
+          "created_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PlannedReadMode": {
+        "enum": [
+          "streaming",
+          "selective",
+          "columnstore"
+        ],
+        "type": "string"
+      },
+      "Policy": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PolicyEnvironment"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "latest_version": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "target_mode": {
+            "$ref": "#/components/schemas/TargetMode"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "description",
+          "connection_id",
+          "sink_id",
+          "environment",
+          "target_mode",
+          "created_by",
+          "created_at",
+          "latest_version"
+        ],
+        "type": "object"
+      },
+      "PolicyColumnRule": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column": {
+            "type": "string"
+          },
+          "entity_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "column",
+          "action"
+        ],
+        "type": "object"
+      },
+      "PolicyDecisionResponse": {
+        "properties": {
+          "approval": {
+            "$ref": "#/components/schemas/ApprovalRecord"
+          },
+          "policy_version": {
+            "$ref": "#/components/schemas/PolicyVersion"
+          }
+        },
+        "required": [
+          "policy_version",
+          "approval"
+        ],
+        "type": "object"
+      },
+      "PolicyDefinition": {
+        "properties": {
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyTableRule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "tables"
+        ],
+        "type": "object"
+      },
+      "PolicyEnvironment": {
+        "enum": [
+          "prod-analytics",
+          "lower-env"
+        ],
+        "type": "string"
+      },
+      "PolicyExport": {
+        "properties": {
+          "approvals": {
+            "items": {
+              "$ref": "#/components/schemas/ApprovalRecord"
+            },
+            "type": "array"
+          },
+          "export_version": {
+            "type": "string"
+          },
+          "policy": {
+            "$ref": "#/components/schemas/Policy"
+          },
+          "version": {
+            "$ref": "#/components/schemas/PolicyVersion"
+          }
+        },
+        "required": [
+          "export_version",
+          "policy",
+          "version",
+          "approvals"
+        ],
+        "type": "object"
+      },
+      "PolicyRowRule": {
+        "properties": {
+          "column_overrides": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ColumnAction"
+            },
+            "type": "object"
+          },
+          "exclude_when": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "when": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "PolicyTableRule": {
+        "properties": {
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyColumnRule"
+            },
+            "type": "array"
+          },
+          "entity_key_column": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entity_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyRowRule"
+            },
+            "type": "array"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "columns"
+        ],
+        "type": "object"
+      },
+      "PolicyVersion": {
+        "properties": {
+          "author_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "definition": {
+            "$ref": "#/components/schemas/PolicyDefinition"
+          },
+          "definition_hash": {
+            "type": "string"
+          },
+          "finalized_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PolicyVersionState"
+          },
+          "submitted_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "policy_id",
+          "version",
+          "state",
+          "author_id",
+          "definition",
+          "definition_hash",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PolicyVersionState": {
+        "enum": [
+          "draft",
+          "in_review",
+          "approved",
+          "retired",
+          "rejected"
+        ],
+        "type": "string"
+      },
+      "ReportedLineageEdge": {
+        "properties": {
+          "dest_column": {
+            "type": "string"
+          },
+          "dest_table": {
+            "type": "string"
+          },
+          "rule": {
+            "type": "string"
+          },
+          "source_column": {
+            "type": "string"
+          },
+          "source_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_table",
+          "source_column",
+          "rule",
+          "dest_table",
+          "dest_column"
+        ],
+        "type": "object"
+      },
+      "ReviewClassificationRequest": {
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/ReviewDecision"
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rationale": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "type": "object"
+      },
+      "ReviewDecision": {
+        "enum": [
+          "accept",
+          "reject",
+          "override"
+        ],
+        "type": "string"
+      },
+      "Role": {
+        "enum": [
+          "viewer",
+          "data_steward",
+          "approver",
+          "operator",
+          "admin"
+        ],
+        "type": "string"
+      },
+      "RotateSecretRequest": {
+        "properties": {
+          "kek_id": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kek_id",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "Run": {
+        "properties": {
+          "bytes_written": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
           },
           "key_versions": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/KeyVersionRef" }
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "type": "object"
           },
-          "column_rules": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/ComplianceColumnRule" }
+          "partitions": {
+            "items": {
+              "$ref": "#/components/schemas/RunPartition"
+            },
+            "type": "array"
           },
-          "row_rule_hits": {
-            "type": "array",
-            "items": { "$ref": "#/components/schemas/RowRuleHit" }
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
           },
-          "canary_leak_scan": { "$ref": "#/components/schemas/CanaryLeakScan" },
-          "fuzzy_page_report": { "$ref": "#/components/schemas/FuzzyPageReport" },
-          "rows_in": { "type": "integer" },
-          "rows_out": { "type": "integer" }
-        }
+          "policy_version_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "read_mode": {
+            "$ref": "#/components/schemas/PlannedReadMode"
+          },
+          "rows_in": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          },
+          "triggered_by": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "pipeline_id",
+          "policy_version_id",
+          "status",
+          "read_mode",
+          "key_versions",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "triggered_by",
+          "started_at",
+          "partitions"
+        ],
+        "type": "object"
+      },
+      "RunPartition": {
+        "properties": {
+          "attempts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "checkpoint": {},
+          "error_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_attempts": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "partition_id": {
+            "type": "string"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "spec": {},
+          "status": {
+            "$ref": "#/components/schemas/PartitionStatus"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_schema": {
+            "type": "string"
+          },
+          "write_manifest": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PartitionWriteManifest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "partition_id",
+          "table_schema",
+          "table_name",
+          "spec",
+          "status",
+          "attempts",
+          "max_attempts"
+        ],
+        "type": "object"
+      },
+      "RunStatus": {
+        "enum": [
+          "planned",
+          "running",
+          "committing",
+          "committed",
+          "failed",
+          "aborted"
+        ],
+        "type": "string"
+      },
+      "SecretRef": {
+        "properties": {
+          "algorithm": {
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kek_id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "rotated_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "purpose",
+          "kek_id",
+          "algorithm",
+          "version",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "SinkRecord": {
+        "properties": {
+          "config": {},
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "object_store_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "config",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "SourceSnapshot": {
+        "properties": {
+          "backup_lsn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "content_hash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "discovered_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "snapshot_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "connection_id",
+          "snapshot_key",
+          "discovered_at"
+        ],
+        "type": "object"
+      },
+      "StartRunRequest": {
+        "properties": {
+          "partition_count": {
+            "maximum": 1024,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "SuggestionStatus": {
+        "enum": [
+          "pending",
+          "accepted",
+          "rejected",
+          "overridden"
+        ],
+        "type": "string"
+      },
+      "TargetMode": {
+        "enum": [
+          "raw",
+          "lake"
+        ],
+        "type": "string"
+      },
+      "UnmaskSampleRequest": {
+        "properties": {
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason"
+        ],
+        "type": "object"
+      },
+      "UnmaskSampleResponse": {
+        "properties": {
+          "accessed_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "audit_entry_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "sample_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "unmasked_samples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "sample_id",
+          "audit_entry_id",
+          "unmasked_samples",
+          "accessed_at"
+        ],
+        "type": "object"
+      },
+      "UpsertDocRequest": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "object_kind": {
+            "$ref": "#/components/schemas/DocObjectKind"
+          },
+          "object_ref": {
+            "type": "string"
+          },
+          "owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "object_kind",
+          "object_ref",
+          "description"
+        ],
+        "type": "object"
+      },
+      "UserProfile": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "$ref": "#/components/schemas/Role"
+            },
+            "type": "array"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "username",
+          "display_name",
+          "roles",
+          "active",
+          "created_at"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "bearerAuth": {
+        "bearerFormat": "OpaqueToken",
+        "scheme": "bearer",
+        "type": "http"
+      }
+    }
+  },
+  "info": {
+    "description": "Control-plane REST API for unbak: catalog discovery, classification review, four-eyes policy governance, distributed partition leasing (ADR 0010), envelope-encrypted key refs (ADR 0008), and hash-chained audit logs.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "title": "unbak Control Plane API",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/audit": {
+      "get": {
+        "operationId": "listAudit",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditListResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List hash-chained audit entries and chain verification status (Admin/Approver)",
+        "tags": [
+          "audit"
+        ]
+      }
+    },
+    "/api/auth/login": {
+      "post": {
+        "operationId": "login",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Authenticate with local username/password (Argon2id)",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/me": {
+      "get": {
+        "operationId": "getMe",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UserProfile"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return current authenticated user profile and roles",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/catalog/docs": {
+      "put": {
+        "operationId": "upsertCatalogDoc",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpsertDocRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DocEntry"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create or update data dictionary documentation (DataSteward/Admin)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/classifications/{id}/review": {
+      "post": {
+        "operationId": "reviewClassification",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewClassificationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassificationRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Accept, reject, or override a classification suggestion (DataSteward/Approver/Admin)",
+        "tags": [
+          "classification"
+        ]
+      }
+    },
+    "/api/connections": {
+      "get": {
+        "operationId": "listConnections",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Connection"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List configured source connections",
+        "tags": [
+          "connections"
+        ]
+      },
+      "post": {
+        "operationId": "createConnection",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Connection"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a source connection (Operator/Admin)",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
+    "/api/connections/{id}/snapshots": {
+      "get": {
+        "operationId": "listSnapshots",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SourceSnapshot"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List snapshots discovered for a connection",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/keys": {
+      "get": {
+        "operationId": "listKeys",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SecretRef"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List envelope-encrypted secret references (Admin/Approver; never plaintext)",
+        "tags": [
+          "keys"
+        ]
+      },
+      "post": {
+        "operationId": "createKey",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create or register an envelope-encrypted secret (Admin)",
+        "tags": [
+          "keys"
+        ]
+      }
+    },
+    "/api/keys/{id}/rotate": {
+      "post": {
+        "operationId": "rotateKey",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateSecretRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SecretRef"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rotate an envelope-encrypted secret version/KEK (Admin)",
+        "tags": [
+          "keys"
+        ]
+      }
+    },
+    "/api/lake/{sink}/duckdb.sql": {
+      "get": {
+        "operationId": "getLakeDuckDbViews",
+        "parameters": [
+          {
+            "description": "Sink name or UUID",
+            "in": "path",
+            "name": "sink",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "DuckDB SQL script"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Sink not found"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Generate DuckDB SQL view definitions over Iceberg metadata files",
+        "tags": [
+          "lake"
+        ]
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "operationId": "getOpenApi",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Serve OpenAPI 3.1.0 specification",
+        "tags": [
+          "system"
+        ]
+      }
+    },
+    "/api/pipelines": {
+      "get": {
+        "operationId": "listPipelines",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Pipeline"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List configured pipelines",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "post": {
+        "operationId": "createPipeline",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePipelineRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a pipeline referencing an approved policy version (Operator/Admin)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/dry-run": {
+      "post": {
+        "operationId": "dryRunPipeline",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DryRunResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute deterministic read plan and cost estimates (DataSteward/Operator/Admin)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/runs": {
+      "post": {
+        "operationId": "startRun",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Start a pipeline run and emit deterministic partitions (Operator/Admin)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/policies": {
+      "get": {
+        "operationId": "listPolicies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Policy"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List governance policies",
+        "tags": [
+          "policies"
+        ]
+      },
+      "post": {
+        "operationId": "createPolicy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Policy"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a governance policy (DataSteward/Admin)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/export": {
+      "get": {
+        "operationId": "exportPolicy",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional explicit version number",
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "minimum": 1,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyExport"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Export policy and version metadata for backup or environment promotion",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/versions": {
+      "post": {
+        "operationId": "createPolicyVersion",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePolicyVersionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersion"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Draft a new immutable policy version (DataSteward/Admin)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/versions/{v}/approve": {
+      "post": {
+        "operationId": "approvePolicyVersion",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Policy version number",
+            "in": "path",
+            "name": "v",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyDecisionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Approve a submitted policy version (Approver-only, enforces four-eyes)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/versions/{v}/reject": {
+      "post": {
+        "operationId": "rejectPolicyVersion",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Policy version number",
+            "in": "path",
+            "name": "v",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApprovalDecisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyDecisionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Reject a submitted policy version (Approver-only)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/versions/{v}/submit": {
+      "post": {
+        "operationId": "submitPolicyVersion",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Policy version number",
+            "in": "path",
+            "name": "v",
+            "required": true,
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyVersion"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Submit a draft policy version for four-eyes review (DataSteward/Admin)",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/runs/{id}": {
+      "get": {
+        "operationId": "getRun",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get run status and partition progress",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/abort": {
+      "post": {
+        "operationId": "abortRun",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AbortRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Abort an uncommitted run (Operator/Admin)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/commit": {
+      "post": {
+        "operationId": "commitRun",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommitRunRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Commit a completed run and generate immutable compliance report (Operator/Admin)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/compliance-report": {
+      "get": {
+        "operationId": "getComplianceReport",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComplianceReport"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the immutable compliance report for a committed run",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/lineage": {
+      "get": {
+        "operationId": "getRunLineage",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/LineageEdge"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get column lineage edges recorded for a run",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/samples/{id}/unmask": {
+      "post": {
+        "operationId": "unmaskSample",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnmaskSampleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UnmaskSampleResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Unmask sample values (Approver-only, mandatory reason, audited)",
+        "tags": [
+          "classification"
+        ]
+      }
+    },
+    "/api/sinks": {
+      "get": {
+        "operationId": "listSinks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SinkRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List configured target sinks",
+        "tags": [
+          "sinks"
+        ]
+      },
+      "post": {
+        "operationId": "createSink",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SinkRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a target sink (Operator/Admin)",
+        "tags": [
+          "sinks"
+        ]
+      }
+    },
+    "/api/snapshots/{id}/catalog": {
+      "get": {
+        "operationId": "getCatalog",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CatalogResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get tables, columns, FKs, docs, and approved classifications for a snapshot",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/snapshots/{id}/classifications": {
+      "get": {
+        "operationId": "listClassifications",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ClassificationSuggestion"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List classification suggestions (masked samples omitted for Viewer)",
+        "tags": [
+          "classification"
+        ]
+      }
+    },
+    "/api/worker/lease": {
+      "post": {
+        "operationId": "leasePartition",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeasePartitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeasePartitionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Lease the next available partition via SKIP LOCKED semantics (Operator/Admin)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/partitions/{id}/complete": {
+      "post": {
+        "operationId": "completePartition",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompletePartitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPartition"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Idempotently complete a leased partition with write manifest and lineage (Operator/Admin)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/partitions/{id}/fail": {
+      "post": {
+        "operationId": "failPartition",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailPartitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPartition"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Report a partition failure for retry or termination (Operator/Admin)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/partitions/{id}/heartbeat": {
+      "post": {
+        "operationId": "heartbeatPartition",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HeartbeatRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPartition"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Extend a partition lease and persist value-free checkpoint (Operator/Admin)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "healthz",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Service health check",
+        "tags": [
+          "system"
+        ]
       }
     }
   }

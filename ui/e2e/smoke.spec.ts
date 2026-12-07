@@ -1,69 +1,85 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 
-test.describe('unbak Governance UI v1 — End-to-End Smoke Flow', () => {
-  test('steward -> approver -> pipeline run -> immutable compliance report', async ({ page }) => {
+// Runs against the dev server with the MSW mock API, which serves the same `/api/...` routes,
+// schemas, auth and role checks as the control-plane server. All data is synthetic.
+const PASSWORD = 'demo-password';
+
+async function signIn(page: Page, username: string) {
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: /^sign in$/i }).click();
+  await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(username);
+}
+
+async function signOut(page: Page) {
+  await page.getByRole('button', { name: /sign out/i }).click();
+  await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+}
+
+test.describe('unbak governance UI: end-to-end smoke flow', () => {
+  test('steward -> approver -> operator run -> compliance report', async ({ page }) => {
+    const apiRequests: string[] = [];
+    page.on('request', (req) => {
+      const path = new URL(req.url()).pathname;
+      if (path.startsWith('/api/')) apiRequests.push(path);
+    });
+
     await page.goto('/');
+    await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
 
-    // 1. Connections & Snapshots
+    // 1. Data steward: connections, catalog, classification review.
+    await signIn(page, 'alex.steward');
     await expect(page.getByRole('heading', { name: 'Connections & Snapshots' })).toBeVisible();
-    await expect(page.getByText('clinical-backups-s3')).toBeVisible();
-    await expect(page.getByText('snap-clin-diff-02')).toBeVisible();
+    await expect(page.getByText('ClinicalDW_diff_20261204.bak')).toBeVisible();
 
-    // 2. Catalog Explorer (1,040-column virtualized wide table)
     await page.getByRole('button', { name: /catalog explorer/i }).click();
+    await page.getByRole('button', { name: /WideClinicalRegistry/ }).click();
     await expect(page.getByText(/showing 1,040 of 1,040 columns/i)).toBeVisible();
 
-    // 3. Classification Review Queue (DataSteward: masked only, never unmasked)
     await page.getByRole('button', { name: /classification queue/i }).click();
-    await expect(page.getByText('dbo.Patients.ssn')).toBeVisible();
-    await expect(page.getByText('***-**-4821')).toBeVisible();
-    await expect(page.getByRole('button', { name: /unmask \(audited\)/i })).toHaveCount(0);
+    const ssn = page.getByRole('article', { name: /dbo\.Patients\.ssn/i });
+    await expect(ssn.getByText('***-**-4821')).toBeVisible();
+    await expect(ssn.getByRole('button', { name: /unmask \(audited\)/i })).toHaveCount(0);
+    await ssn.getByRole('button', { name: /^accept$/i }).click();
+    await expect(ssn.getByText('accepted')).toBeVisible();
 
-    await page.getByRole('checkbox', { name: /select patients\.ssn/i }).check();
-    await page.getByRole('button', { name: /bulk accept \(1\)/i }).click();
-
-    // 4. Policy Editor (deny-by-default + lower-env phi.direct validation + masked preview)
     await page.getByRole('button', { name: /policy editor/i }).click();
-    await expect(page.getByText(/server validation passed/i)).toBeVisible();
-    await page.getByRole('button', { name: /run masked preview/i }).click();
-    await expect(page.getByText(/masked worker preview/i)).toBeVisible();
+    await expect(page.getByText(/table allow-list \(deny-by-default\)/i)).toBeVisible();
+    await signOut(page);
 
-    // 5. Switch to Approver role -> Audited Unmask + Four-Eyes Approval
-    const roleSwitcher = page.getByRole('region', { name: /active role switcher/i });
-    await roleSwitcher.getByRole('button', { name: 'Approver' }).click();
-
+    // 2. Approver: four-eyes approval of a peer-authored version.
+    await signIn(page, 'morgan.approver');
     await page.getByRole('button', { name: /approvals/i }).click();
-    const selfAuthoredCard = page.getByRole('article', {
+    const selfAuthored = page.getByRole('article', {
       name: /approval review for Claims Sandbox Subset version 2/i,
     });
-    await expect(
-      selfAuthoredCard.getByRole('button', { name: /approve policy v2/i }),
-    ).toBeDisabled();
-
-    const peerCard = page.getByRole('article', {
+    await expect(selfAuthored.getByRole('button', { name: /approve policy v2/i })).toBeDisabled();
+    const peer = page.getByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
     });
-    await peerCard
-      .getByLabel(/approval \/ rejection comment/i)
-      .fill('Four-eyes sign-off verified in Playwright smoke flow.');
-    await peerCard.getByRole('button', { name: /approve policy v3/i }).click();
-    await expect(peerCard.getByText('Approved')).toBeVisible();
+    await peer.getByLabel(/review comment/i).fill('Four-eyes sign-off in the smoke flow.');
+    await peer.getByRole('button', { name: /approve policy v3/i }).click();
+    await expect(peer.getByText('Approved', { exact: true })).toBeVisible();
+    await signOut(page);
 
-    // 6. Switch to Operator -> Dry Run -> Start Run -> Immutable Compliance Report
-    await roleSwitcher.getByRole('button', { name: 'Operator' }).click();
+    // 3. Operator: dry run, start a run, follow it to commit.
+    await signIn(page, 'riley.operator');
     await page.getByRole('button', { name: /pipelines & runs/i }).click();
     await page
-      .getByRole('button', { name: /dry run \(plan\)/i })
-      .first()
+      .getByRole('button', { name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i })
       .click();
-    const dryRunPlan = page.getByRole('region', { name: /dry-run execution plan/i });
-    await expect(dryRunPlan.getByText(/read mode: selective/i)).toBeVisible();
+    await expect(page.getByRole('region', { name: /dry-run execution plan/i })).toContainText(
+      'selective',
+    );
+    // Approving v3 retired v2, so the server refuses the pipeline that is still pinned to v2.
+    await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();
+    await expect(page.getByRole('alert')).toContainText(/v2 is retired/i);
+    await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
+    await expect(page.getByText('Committed', { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByText(/canary leak scan/i)).toContainText('passed');
 
-    await page
-      .getByRole('button', { name: /start run/i })
-      .first()
-      .click();
-    await expect(page.getByText(/immutable compliance report/i)).toBeVisible();
-    await expect(page.getByText(/canary leak scan: 0 hits/i)).toBeVisible();
+    // Every request used the server's unversioned API.
+    expect(apiRequests.length).toBeGreaterThan(0);
+    expect(apiRequests.filter((p) => p.startsWith('/api/v1/'))).toEqual([]);
   });
 });

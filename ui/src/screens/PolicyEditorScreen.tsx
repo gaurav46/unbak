@@ -1,23 +1,34 @@
-import { useEffect, useMemo, useState } from 'react';
-import { AlertOctagon, Eye, Plus, Send, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { Plus, Save, Send, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { errorMessage } from '../api/client';
 import {
+  latestSnapshot,
+  useCatalog,
+  useConnections,
+  useCreatePolicy,
+  useCreatePolicyVersion,
   usePolicies,
-  usePolicyMaskedPreview,
   usePolicyVersion,
-  useSubmitPolicyForApproval,
-  useUpdatePolicyVersion,
+  useSinks,
+  useSnapshots,
+  useSubmitPolicyVersion,
 } from '../api/hooks';
 import type {
-  ColumnRuleKind,
-  EntityType,
-  EnvironmentTag,
+  CatalogTable,
+  ClassificationLabel,
+  ColumnAction,
+  Policy,
+  PolicyColumnRule,
+  PolicyDefinition,
+  PolicyEnvironment,
   PolicyRowRule,
-  PolicyTableConfig,
+  PolicyTableRule,
+  TargetMode,
 } from '../api/types';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
 
-const ALL_COLUMN_RULES: readonly ColumnRuleKind[] = [
+const COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
   'drop',
   'null',
@@ -27,796 +38,781 @@ const ALL_COLUMN_RULES: readonly ColumnRuleKind[] = [
   'date_shift',
   'generalize',
   'cast',
-] as const;
+];
 
-const ENTITY_TYPES: readonly EntityType[] = ['patient', 'member'] as const;
+const LABELS: readonly ClassificationLabel[] = [
+  'phi.direct',
+  'phi.quasi',
+  'pii',
+  'secret',
+  'confidential',
+  'public',
+  'free_text_possible_phi',
+];
+
+/** Rendering thousands of editable rows at once is slow; the filter narrows wide tables. */
+const MAX_EDITOR_ROWS = 200;
+
+const SELECT_CLASS =
+  'rounded-md border border-slate-300 bg-white px-2 py-1 text-xs disabled:bg-slate-100';
+
+function tableKey(t: { schema_name: string; table_name: string }): string {
+  return `${t.schema_name}.${t.table_name}`;
+}
+
+function asLabel(value: string | null | undefined): ClassificationLabel | null {
+  return value && (LABELS as readonly string[]).includes(value)
+    ? (value as ClassificationLabel)
+    : null;
+}
 
 export function PolicyEditorScreen() {
-  const { user } = useSession();
-  const canEditRole = user.role === 'DataSteward' || user.role === 'Admin';
+  const { hasAnyRole } = useSession();
+  const canAuthor = hasAnyRole('data_steward', 'admin');
 
   const policiesQuery = usePolicies();
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
+  const [selectedPolicyId, setSelectedPolicyId] = useState<string | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
+  const policy = policies.find((p) => p.id === selectedPolicyId) ?? policies[0];
 
-  const [selectedPolicyId, setSelectedPolicyId] = useState<string>('pol-lowerenv-clinical');
-  const activeSummary = useMemo(
-    () => policies.find((p) => p.id === selectedPolicyId) ?? policies[0],
-    [policies, selectedPolicyId],
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <aside
+        aria-label="Policies"
+        className="lg:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden self-start"
+      >
+        <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
+          <button
+            type="button"
+            disabled={!canAuthor}
+            onClick={() => setShowCreate((v) => !v)}
+            className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            New Policy
+          </button>
+        </div>
+        {showCreate && (
+          <CreatePolicyForm
+            onCreated={(created) => {
+              setSelectedPolicyId(created.id);
+              setShowCreate(false);
+            }}
+          />
+        )}
+        {policiesQuery.isLoading && <div className="p-4 text-xs text-slate-500">Loading…</div>}
+        {policiesQuery.error && (
+          <div role="alert" className="p-4 text-xs text-rose-700">
+            {errorMessage(policiesQuery.error)}
+          </div>
+        )}
+        <ul className="p-2 space-y-1">
+          {policies.map((p) => (
+            <li key={p.id}>
+              <button
+                type="button"
+                aria-pressed={policy?.id === p.id}
+                onClick={() => setSelectedPolicyId(p.id)}
+                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm ${
+                  policy?.id === p.id
+                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                    : 'hover:bg-slate-50 text-slate-800'
+                }`}
+              >
+                <div className="font-medium">{p.name}</div>
+                <div className="text-[11px] text-slate-500">
+                  {p.environment} · {p.target_mode} · v{p.latest_version}
+                </div>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </aside>
+
+      <div className="lg:col-span-9">
+        {policy ? (
+          <PolicyVersionEditor key={policy.id} policy={policy} />
+        ) : (
+          !policiesQuery.isLoading && (
+            <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
+              No policies yet.
+            </div>
+          )
+        )}
+      </div>
+    </div>
   );
+}
 
-  const policyId = activeSummary?.id ?? 'pol-lowerenv-clinical';
-  const versionId = activeSummary?.latest_version_id ?? 'pv-lowerenv-2';
+function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }) {
+  const connections = useConnections().data ?? [];
+  const sinks = useSinks().data ?? [];
+  const createPolicy = useCreatePolicy();
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [environment, setEnvironment] = useState<PolicyEnvironment>('lower-env');
+  const [targetMode, setTargetMode] = useState<TargetMode>('raw');
+  const [connectionId, setConnectionId] = useState('');
+  const [sinkId, setSinkId] = useState('');
+  const [error, setError] = useState<string | null>(null);
 
-  const versionQuery = usePolicyVersion(policyId, versionId);
-  const updateMutation = useUpdatePolicyVersion(policyId, versionId);
-  const submitMutation = useSubmitPolicyForApproval(policyId, versionId);
-  const previewMutation = usePolicyMaskedPreview(policyId, versionId);
-
-  const policy = versionQuery.data;
-  const isDraft = policy?.state === 'draft';
-  const isEditable = canEditRole && isDraft;
-
-  const [selectedTableName, setSelectedTableName] = useState<string>('Patients');
-  const [newRuleKind, setNewRuleKind] = useState<'exclude_when' | 'conditional_column'>(
-    'exclude_when',
-  );
-  const [newRuleExpr, setNewRuleExpr] = useState('');
-  const [newRuleTargetCol, setNewRuleTargetCol] = useState('');
-  const [newRuleAction, setNewRuleAction] = useState<ColumnRuleKind>('redact');
-  const [newEntityType, setNewEntityType] = useState<EntityType>('member');
-  const [newEntityKeyCol, setNewEntityKeyCol] = useState('');
-  const [submitMessage, setSubmitMessage] = useState<string | null>(null);
-
-  const activeTable: PolicyTableConfig | undefined = useMemo(() => {
-    if (!policy) return undefined;
-    return policy.tables.find((t) => t.table_name === selectedTableName) ?? policy.tables[0];
-  }, [policy, selectedTableName]);
-
-  useEffect(() => {
-    previewMutation.reset();
-    submitMutation.reset();
-    setSubmitMessage(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [policyId, versionId, selectedTableName]);
-
-  const persistTables = (
-    nextTables: PolicyTableConfig[],
-    overrideEnv?: EnvironmentTag,
-    overrideMode?: 'RAW' | 'LAKE',
-  ) => {
-    if (!policy) return;
-    updateMutation.mutate({
-      environment_tag: overrideEnv ?? policy.environment_tag,
-      target_type_mode: overrideMode ?? policy.target_type_mode,
-      tables: nextTables,
-    });
-  };
-
-  const handleToggleTableIncluded = (tableName: string, included: boolean) => {
-    if (!policy || !isEditable) return;
-    const nextTables = policy.tables.map((t) =>
-      t.table_name === tableName ? { ...t, included } : t,
-    );
-    persistTables(nextTables);
-  };
-
-  const handleToggleColumnIncluded = (columnName: string, included: boolean) => {
-    if (!policy || !activeTable || !isEditable) return;
-    const nextTables = policy.tables.map((t) => {
-      if (t.table_name !== activeTable.table_name) return t;
-      return {
-        ...t,
-        columns: t.columns.map((c) => (c.column_name === columnName ? { ...c, included } : c)),
-      };
-    });
-    persistTables(nextTables);
-  };
-
-  const handleColumnRuleChange = (columnName: string, rule: ColumnRuleKind) => {
-    if (!policy || !activeTable || !isEditable) return;
-    const nextTables = policy.tables.map((t) => {
-      if (t.table_name !== activeTable.table_name) return t;
-      return {
-        ...t,
-        columns: t.columns.map((c) => (c.column_name === columnName ? { ...c, rule } : c)),
-      };
-    });
-    persistTables(nextTables);
-  };
-
-  const handleColumnEntityChange = (columnName: string, entityType: string) => {
-    if (!policy || !activeTable || !isEditable) return;
-    const nextTables = policy.tables.map((t) => {
-      if (t.table_name !== activeTable.table_name) return t;
-      return {
-        ...t,
-        columns: t.columns.map((c) =>
-          c.column_name === columnName
-            ? { ...c, entity_type: entityType ? (entityType as EntityType) : undefined }
-            : c,
-        ),
-      };
-    });
-    persistTables(nextTables);
-  };
-
-  const handleAddEntityBinding = () => {
-    if (!policy || !activeTable || !isEditable || !newEntityKeyCol.trim()) return;
-    const nextTables = policy.tables.map((t) => {
-      if (t.table_name !== activeTable.table_name) return t;
-      return {
-        ...t,
-        entity_bindings: [
-          ...t.entity_bindings,
-          {
-            entity_type: newEntityType,
-            key_column: newEntityKeyCol.trim(),
-            is_primary: t.entity_bindings.length === 0,
-          },
-        ],
-      };
-    });
-    persistTables(nextTables);
-    setNewEntityKeyCol('');
-  };
-
-  const handleRemoveEntityBinding = (index: number) => {
-    if (!policy || !activeTable || !isEditable) return;
-    const nextTables = policy.tables.map((t) => {
-      if (t.table_name !== activeTable.table_name) return t;
-      return {
-        ...t,
-        entity_bindings: t.entity_bindings.filter((_, idx) => idx !== index),
-      };
-    });
-    persistTables(nextTables);
-  };
-
-  const handleAddRowRule = () => {
-    if (!policy || !activeTable || !isEditable || !newRuleExpr.trim()) return;
-    const newRule: PolicyRowRule =
-      newRuleKind === 'exclude_when'
-        ? {
-            id: `rr-${Date.now()}`,
-            kind: 'exclude_when',
-            expression: newRuleExpr.trim(),
-          }
-        : {
-            id: `rr-${Date.now()}`,
-            kind: 'conditional_column',
-            expression: newRuleExpr.trim(),
-            target_column: newRuleTargetCol || activeTable.columns[0]?.column_name,
-            column_rule: newRuleAction,
-          };
-
-    const nextTables = policy.tables.map((t) =>
-      t.table_name === activeTable.table_name ? { ...t, row_rules: [...t.row_rules, newRule] } : t,
-    );
-    persistTables(nextTables);
-    setNewRuleExpr('');
-  };
-
-  const handleRemoveRowRule = (ruleId: string) => {
-    if (!policy || !activeTable || !isEditable) return;
-    const nextTables = policy.tables.map((t) =>
-      t.table_name === activeTable.table_name
-        ? { ...t, row_rules: t.row_rules.filter((r) => r.id !== ruleId) }
-        : t,
-    );
-    persistTables(nextTables);
-  };
-
-  const handleRunPreview = () => {
-    if (!activeTable) return;
-    previewMutation.mutate({
-      table_name: `${activeTable.schema_name}.${activeTable.table_name}`,
-      limit: 5,
-    });
-  };
-
-  const handleSubmitForReview = () => {
-    setSubmitMessage(null);
-    submitMutation.mutate(undefined, {
-      onSuccess: () => {
-        setSubmitMessage('Policy version submitted for four-eyes approval.');
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const conn = connectionId || connections[0]?.id;
+    const sink = sinkId || sinks[0]?.id;
+    if (!conn || !sink) {
+      setError('Register a source connection and a sink first.');
+      return;
+    }
+    setError(null);
+    createPolicy.mutate(
+      {
+        name: name.trim(),
+        description: description.trim(),
+        environment,
+        target_mode: targetMode,
+        connection_id: conn,
+        sink_id: sink,
       },
-    });
+      { onSuccess: onCreated, onError: (err) => setError(errorMessage(err)) },
+    );
   };
 
   return (
-    <div className="space-y-5">
-      {/* Top Policy Selector & Controls */}
-      <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+    <form
+      onSubmit={submit}
+      aria-label="Create policy"
+      className="border-b border-slate-200 bg-slate-50 p-3 space-y-2 text-xs"
+    >
+      <label className="block">
+        <span className="font-medium text-slate-700">Name</span>
+        <input
+          required
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+        />
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Description</span>
+        <input
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+        />
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Environment</span>
+        <select
+          value={environment}
+          onChange={(e) => setEnvironment(e.target.value as PolicyEnvironment)}
+          className={`mt-1 w-full ${SELECT_CLASS}`}
+        >
+          <option value="lower-env">lower-env</option>
+          <option value="prod-analytics">prod-analytics</option>
+        </select>
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Target mode</span>
+        <select
+          value={targetMode}
+          onChange={(e) => setTargetMode(e.target.value as TargetMode)}
+          className={`mt-1 w-full ${SELECT_CLASS}`}
+        >
+          <option value="raw">raw</option>
+          <option value="lake">lake</option>
+        </select>
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Source connection</span>
+        <select
+          value={connectionId}
+          onChange={(e) => setConnectionId(e.target.value)}
+          className={`mt-1 w-full ${SELECT_CLASS}`}
+        >
+          {connections.map((c) => (
+            <option key={c.id} value={c.id}>
+              {c.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Sink</span>
+        <select
+          value={sinkId}
+          onChange={(e) => setSinkId(e.target.value)}
+          className={`mt-1 w-full ${SELECT_CLASS}`}
+        >
+          {sinks.map((s) => (
+            <option key={s.id} value={s.id}>
+              {s.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      {error && (
+        <div role="alert" className="text-rose-700">
+          {error}
+        </div>
+      )}
+      <button
+        type="submit"
+        disabled={createPolicy.isPending}
+        className="rounded-md bg-indigo-600 px-2.5 py-1 font-semibold text-white"
+      >
+        Create Policy
+      </button>
+    </form>
+  );
+}
+
+function PolicyVersionEditor({ policy }: { policy: Policy }) {
+  const { hasAnyRole } = useSession();
+  const canAuthor = hasAnyRole('data_steward', 'admin');
+
+  const versionQuery = usePolicyVersion(policy.id, policy.latest_version);
+  const latest = versionQuery.data?.version;
+  const createVersion = useCreatePolicyVersion(policy.id);
+  const submitVersion = useSubmitPolicyVersion(policy.id);
+
+  // Columns come from the newest snapshot of the policy's source connection.
+  const snapshotsQuery = useSnapshots(policy.connection_id);
+  const snapshot = latestSnapshot(snapshotsQuery.data);
+  const catalogQuery = useCatalog(snapshot?.id ?? null);
+  const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
+
+  const [draft, setDraft] = useState<PolicyDefinition>({ tables: [] });
+  const [dirty, setDirty] = useState(false);
+  const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
+  const [selectedTable, setSelectedTable] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (latest) setDraft(structuredClone(latest.definition));
+  }, [latest]);
+
+  const editable = canAuthor;
+  const allTableKeys = useMemo(() => {
+    const keys = new Set(catalogTables.map(tableKey));
+    for (const t of draft.tables) keys.add(tableKey(t));
+    return [...keys];
+  }, [catalogTables, draft.tables]);
+  const firstIncluded = draft.tables[0];
+  const activeKey =
+    selectedTable ?? (firstIncluded ? tableKey(firstIncluded) : (allTableKeys[0] ?? null));
+
+  const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
+    setDraft((prev) => ({ tables: mutator(prev.tables) }));
+    setDirty(true);
+    setMessage(null);
+  };
+
+  const toggleTable = (key: string, include: boolean) => {
+    const [schema_name = '', ...rest] = key.split('.');
+    const table_name = rest.join('.');
+    update((tables) =>
+      include
+        ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
+        : tables.filter((t) => tableKey(t) !== key),
+    );
+    setSelectedTable(key);
+  };
+
+  const saveVersion = () => {
+    createVersion.mutate(draft, {
+      onSuccess: (created) => {
+        setDirty(false);
+        setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
+      },
+      onError: (err) => setMessage({ tone: 'error', text: errorMessage(err) }),
+    });
+  };
+
+  const submitForApproval = () => {
+    if (!latest) return;
+    submitVersion.mutate(latest.version, {
+      onSuccess: (pv) => setMessage({ tone: 'ok', text: `v${pv.version} submitted for approval.` }),
+      onError: (err) => setMessage({ tone: 'error', text: errorMessage(err) }),
+    });
+  };
+
+  const activeRule = draft.tables.find((t) => tableKey(t) === activeKey);
+  const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
+
+  return (
+    <div className="space-y-4">
+      <div className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <label
-              htmlFor="policy-selector"
-              className="block text-[11px] font-semibold uppercase tracking-wide text-slate-500"
-            >
-              Policy Version
-            </label>
-            <select
-              id="policy-selector"
-              value={policyId}
-              onChange={(e) => setSelectedPolicyId(e.target.value)}
-              className="mt-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-900"
-            >
-              {policies.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name} (v{p.latest_version_number} · {p.environment_tag})
-                </option>
-              ))}
-            </select>
+            <h2 className="text-base font-semibold text-slate-900">{policy.name}</h2>
+            <p className="text-xs text-slate-600">
+              {policy.description || 'No description'} · {policy.environment} · target{' '}
+              {policy.target_mode}
+            </p>
           </div>
-
-          {policy && (
-            <div className="flex flex-wrap items-center gap-2 pt-4">
-              <PolicyStateBadge state={policy.state} />
-              <span
-                className={`rounded-full border px-2.5 py-0.5 text-xs font-semibold ${
-                  policy.environment_tag === 'lower-env'
-                    ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                    : 'border-slate-200 bg-slate-100 text-slate-700'
-                }`}
-              >
-                Env: {policy.environment_tag}
-              </span>
-              <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-mono text-slate-700">
-                Mode: {policy.target_type_mode}
-              </span>
-            </div>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!activeTable || previewMutation.isPending}
-            onClick={handleRunPreview}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-50"
-          >
-            <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-            Run Masked Preview
-          </button>
-
-          <button
-            type="button"
-            disabled={
-              !isEditable || (policy?.validation_errors.length ?? 0) > 0 || submitMutation.isPending
-            }
-            onClick={handleSubmitForReview}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <Send className="h-3.5 w-3.5" aria-hidden="true" />
-            Submit for Approval
-          </button>
-        </div>
-      </div>
-
-      {submitMutation.isError && (
-        <div
-          role="alert"
-          className="rounded-xl border border-rose-300 bg-rose-50 px-5 py-3 text-sm text-rose-900"
-        >
-          {submitMutation.error instanceof Error
-            ? submitMutation.error.message
-            : 'Failed to submit policy version for approval.'}
-        </div>
-      )}
-
-      {/* Server-Computed Lower-Env / Governance Validation Banner */}
-      {policy && policy.validation_errors.length > 0 && (
-        <div
-          role="alert"
-          aria-live="assertive"
-          className="rounded-xl border border-rose-300 bg-rose-50 px-5 py-4 space-y-2"
-        >
-          <div className="flex items-center gap-2 text-sm font-bold text-rose-900">
-            <AlertOctagon className="h-5 w-5 text-rose-700 shrink-0" aria-hidden="true" />
-            Server Policy Validation Blocked ({policy.validation_errors.length}{' '}
-            {policy.validation_errors.length === 1 ? 'error' : 'errors'})
-          </div>
-          <ul className="list-disc pl-6 space-y-1 text-xs text-rose-800">
-            {policy.validation_errors.map((err, idx) => (
-              <li key={`${err.code}-${idx}`}>
-                <span className="font-mono font-semibold">[{err.code}]</span> {err.message}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {policy && policy.validation_errors.length === 0 && (
-        <div
-          role="status"
-          className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-5 py-3 flex items-center gap-2 text-xs font-medium text-emerald-900"
-        >
-          <ShieldCheck className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
-          <span>
-            Server validation passed · Deny-by-default allow-list active (unlisted tables and
-            columns are never decoded or emitted).
-            {submitMessage && <strong className="ml-2">{submitMessage}</strong>}
-          </span>
-        </div>
-      )}
-
-      {versionQuery.isLoading && (
-        <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
-          Loading policy version…
-        </div>
-      )}
-
-      {policy && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Deny-by-Default Table Allow-List */}
-          <aside
-            aria-label="Table allow-list"
-            className="lg:col-span-4 xl:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
-          >
-            <div className="border-b border-slate-200 px-4 py-3">
-              <h2 className="text-sm font-semibold text-slate-900">
-                Table Allow-List (Deny-by-Default)
-              </h2>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                Unchecked tables are excluded at the source I/O layer
-              </p>
-            </div>
-            <ul className="divide-y divide-slate-100">
-              {policy.tables.map((tbl) => {
-                const isSelected = activeTable?.table_name === tbl.table_name;
-                const includedColsCount = tbl.columns.filter((c) => c.included).length;
-                return (
-                  <li
-                    key={`${tbl.schema_name}.${tbl.table_name}`}
-                    className={`px-4 py-3 flex items-start gap-2.5 ${
-                      isSelected ? 'bg-indigo-50/70' : 'hover:bg-slate-50'
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      aria-label={`Include table ${tbl.schema_name}.${tbl.table_name} in allow-list`}
-                      checked={tbl.included}
-                      disabled={!isEditable}
-                      onChange={(e) => handleToggleTableIncluded(tbl.table_name, e.target.checked)}
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-indigo-600"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setSelectedTableName(tbl.table_name)}
-                      className="flex-1 text-left min-w-0"
-                    >
-                      <div className="font-mono text-xs font-semibold text-slate-900 truncate">
-                        {tbl.schema_name}.{tbl.table_name}
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-slate-500">
-                        {tbl.included ? (
-                          <span className="text-emerald-700 font-medium">
-                            Allowed · {includedColsCount}/{tbl.columns.length} cols
-                          </span>
-                        ) : (
-                          <span className="text-slate-500 font-medium">
-                            Excluded (Deny-by-default)
-                          </span>
-                        )}
-                      </div>
-                    </button>
-                  </li>
-                );
-              })}
-            </ul>
-          </aside>
-
-          {/* Table Rules Editor */}
-          <div className="lg:col-span-8 xl:col-span-9 space-y-5">
-            {activeTable && (
+          <div className="flex items-center gap-2 text-xs">
+            {latest ? (
               <>
-                {/* Entity Bindings */}
-                <section
-                  aria-labelledby="entity-bindings-heading"
-                  className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
-                >
-                  <div className="flex items-center gap-2">
-                    <Users className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                    <h2
-                      id="entity-bindings-heading"
-                      className="text-sm font-semibold text-slate-900"
-                    >
-                      Entity Bindings for {activeTable.schema_name}.{activeTable.table_name}
-                    </h2>
-                  </div>
-
-                  <div className="flex flex-wrap gap-2">
-                    {activeTable.entity_bindings.length === 0 ? (
-                      <span className="text-xs text-slate-500">
-                        No entity bindings declared (row-scoped or non-entity table).
-                      </span>
-                    ) : (
-                      activeTable.entity_bindings.map((binding, idx) => (
-                        <div
-                          key={`${binding.entity_type}-${binding.key_column}-${idx}`}
-                          className="inline-flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs text-indigo-950"
-                        >
-                          <span className="font-semibold capitalize">{binding.entity_type}</span>
-                          <span className="text-indigo-400">→</span>
-                          <code className="font-mono font-semibold">{binding.key_column}</code>
-                          {binding.is_primary && (
-                            <span className="rounded bg-indigo-200/70 px-1.5 py-0.5 text-[10px] font-semibold">
-                              Primary
-                            </span>
-                          )}
-                          {isEditable && (
-                            <button
-                              type="button"
-                              aria-label={`Remove entity binding ${binding.entity_type}`}
-                              onClick={() => handleRemoveEntityBinding(idx)}
-                              className="text-indigo-700 hover:text-rose-700"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          )}
-                        </div>
-                      ))
-                    )}
-                  </div>
-
-                  {isEditable && (
-                    <div className="flex flex-wrap items-end gap-2 pt-1">
-                      <div>
-                        <label
-                          htmlFor="entity-type-select"
-                          className="block text-[11px] font-medium text-slate-600"
-                        >
-                          Entity Type
-                        </label>
-                        <select
-                          id="entity-type-select"
-                          value={newEntityType}
-                          onChange={(e) => setNewEntityType(e.target.value as EntityType)}
-                          className="mt-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs"
-                        >
-                          {ENTITY_TYPES.map((et) => (
-                            <option key={et} value={et}>
-                              {et}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label
-                          htmlFor="entity-key-col"
-                          className="block text-[11px] font-medium text-slate-600"
-                        >
-                          Key Column
-                        </label>
-                        <select
-                          id="entity-key-col"
-                          value={newEntityKeyCol}
-                          onChange={(e) => setNewEntityKeyCol(e.target.value)}
-                          className="mt-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-mono"
-                        >
-                          <option value="">Select column…</option>
-                          {activeTable.columns.map((c) => (
-                            <option key={c.column_name} value={c.column_name}>
-                              {c.column_name}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={handleAddEntityBinding}
-                        disabled={!newEntityKeyCol}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-                      >
-                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                        Add Binding
-                      </button>
-                    </div>
-                  )}
-                </section>
-
-                {/* Column Allow-List & Transform Rules */}
-                <section
-                  aria-labelledby="column-rules-heading"
-                  className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
-                >
-                  <div className="border-b border-slate-200 px-5 py-3.5 flex items-center justify-between">
-                    <h2 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
-                      Column Projection &amp; De-identification Rules
-                    </h2>
-                    <span className="text-xs text-slate-500">
-                      {activeTable.columns.filter((c) => c.included).length} of{' '}
-                      {activeTable.columns.length} columns allowed
-                    </span>
-                  </div>
-
-                  <div className="overflow-x-auto">
-                    <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                      <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                        <tr>
-                          <th scope="col" className="px-4 py-2.5">
-                            Allow
-                          </th>
-                          <th scope="col" className="px-4 py-2.5">
-                            Column
-                          </th>
-                          <th scope="col" className="px-4 py-2.5">
-                            Classification
-                          </th>
-                          <th scope="col" className="px-4 py-2.5">
-                            Rule
-                          </th>
-                          <th scope="col" className="px-4 py-2.5">
-                            Entity Scope
-                          </th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-100">
-                        {activeTable.columns.map((col) => (
-                          <tr
-                            key={col.column_name}
-                            className={!col.included ? 'bg-slate-50/60 opacity-75' : ''}
-                          >
-                            <td className="px-4 py-2.5">
-                              <input
-                                type="checkbox"
-                                aria-label={`Allow column ${col.column_name}`}
-                                checked={col.included}
-                                disabled={!isEditable || !activeTable.included}
-                                onChange={(e) =>
-                                  handleToggleColumnIncluded(col.column_name, e.target.checked)
-                                }
-                                className="h-4 w-4 rounded border-slate-300 text-indigo-600"
-                              />
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <div className="font-mono font-semibold text-slate-900">
-                                {col.column_name}
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-500">
-                                {col.logical_type}
-                              </div>
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <ClassificationBadge label={col.classification_label} />
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <select
-                                aria-label={`Transform rule for ${col.column_name}`}
-                                value={col.rule}
-                                disabled={!isEditable || !activeTable.included}
-                                onChange={(e) =>
-                                  handleColumnRuleChange(
-                                    col.column_name,
-                                    e.target.value as ColumnRuleKind,
-                                  )
-                                }
-                                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-mono"
-                              >
-                                {ALL_COLUMN_RULES.map((rule) => (
-                                  <option key={rule} value={rule}>
-                                    {rule}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                            <td className="px-4 py-2.5">
-                              <select
-                                aria-label={`Entity scope for ${col.column_name}`}
-                                value={col.entity_type ?? ''}
-                                disabled={!isEditable || !activeTable.included}
-                                onChange={(e) =>
-                                  handleColumnEntityChange(col.column_name, e.target.value)
-                                }
-                                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs"
-                              >
-                                <option value="">None / table default</option>
-                                {ENTITY_TYPES.map((et) => (
-                                  <option key={et} value={et}>
-                                    {et}
-                                  </option>
-                                ))}
-                              </select>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                {/* Row-Rule Builder */}
-                <section
-                  aria-labelledby="row-rules-heading"
-                  className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
-                >
-                  <h2 id="row-rules-heading" className="text-sm font-semibold text-slate-900">
-                    Row Rules (Exclusion Predicates &amp; Conditional Masking)
-                  </h2>
-
-                  {activeTable.row_rules.length === 0 ? (
-                    <p className="text-xs text-slate-500">No row rules defined on this table.</p>
-                  ) : (
-                    <ul className="space-y-2">
-                      {activeTable.row_rules.map((rr) => (
-                        <li
-                          key={rr.id}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs"
-                        >
-                          <div className="space-y-0.5">
-                            <span className="inline-block rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] text-white mr-2">
-                              {rr.kind}
-                            </span>
-                            <code className="font-mono text-slate-800">{rr.expression}</code>
-                            {rr.kind === 'conditional_column' && rr.target_column && (
-                              <span className="ml-2 text-indigo-800 font-medium">
-                                → {rr.target_column}: {rr.column_rule}
-                              </span>
-                            )}
-                          </div>
-                          {isEditable && (
-                            <button
-                              type="button"
-                              aria-label={`Delete row rule ${rr.expression}`}
-                              onClick={() => handleRemoveRowRule(rr.id)}
-                              className="text-slate-500 hover:text-rose-700"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {isEditable && (
-                    <div className="grid grid-cols-1 md:grid-cols-12 gap-2 pt-2 border-t border-slate-100">
-                      <div className="md:col-span-3">
-                        <label
-                          htmlFor="row-rule-kind"
-                          className="block text-[11px] font-medium text-slate-600"
-                        >
-                          Rule Kind
-                        </label>
-                        <select
-                          id="row-rule-kind"
-                          value={newRuleKind}
-                          onChange={(e) =>
-                            setNewRuleKind(e.target.value as 'exclude_when' | 'conditional_column')
-                          }
-                          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs"
-                        >
-                          <option value="exclude_when">exclude_when</option>
-                          <option value="conditional_column">conditional_column</option>
-                        </select>
-                      </div>
-                      <div
-                        className={
-                          newRuleKind === 'conditional_column' ? 'md:col-span-4' : 'md:col-span-7'
-                        }
-                      >
-                        <label
-                          htmlFor="row-rule-expr"
-                          className="block text-[11px] font-medium text-slate-600"
-                        >
-                          Predicate Expression
-                        </label>
-                        <input
-                          id="row-rule-expr"
-                          type="text"
-                          value={newRuleExpr}
-                          onChange={(e) => setNewRuleExpr(e.target.value)}
-                          placeholder="e.g. category = 'integration'"
-                          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
-                        />
-                      </div>
-                      {newRuleKind === 'conditional_column' && (
-                        <>
-                          <div className="md:col-span-2">
-                            <label
-                              htmlFor="row-rule-col"
-                              className="block text-[11px] font-medium text-slate-600"
-                            >
-                              Column
-                            </label>
-                            <select
-                              id="row-rule-col"
-                              value={newRuleTargetCol}
-                              onChange={(e) => setNewRuleTargetCol(e.target.value)}
-                              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs font-mono"
-                            >
-                              {activeTable.columns.map((c) => (
-                                <option key={c.column_name} value={c.column_name}>
-                                  {c.column_name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                          <div className="md:col-span-1">
-                            <label
-                              htmlFor="row-rule-action"
-                              className="block text-[11px] font-medium text-slate-600"
-                            >
-                              Action
-                            </label>
-                            <select
-                              id="row-rule-action"
-                              value={newRuleAction}
-                              onChange={(e) => setNewRuleAction(e.target.value as ColumnRuleKind)}
-                              className="mt-1 w-full rounded-md border border-slate-300 bg-white px-1.5 py-1.5 text-xs font-mono"
-                            >
-                              <option value="redact">redact</option>
-                              <option value="null">null</option>
-                              <option value="tokenize">tokenize</option>
-                            </select>
-                          </div>
-                        </>
-                      )}
-                      <div className="md:col-span-2 flex items-end">
-                        <button
-                          type="button"
-                          onClick={handleAddRowRule}
-                          disabled={!newRuleExpr.trim()}
-                          className="w-full inline-flex items-center justify-center gap-1 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-                        >
-                          <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                          Add Rule
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </section>
-
-                {/* Masked Preview Panel */}
-                {previewMutation.data && (
-                  <section
-                    aria-labelledby="masked-preview-heading"
-                    className="rounded-xl border border-indigo-200 bg-white shadow-xs overflow-hidden"
-                  >
-                    <div className="border-b border-indigo-100 bg-indigo-50/70 px-5 py-3 flex flex-wrap items-center justify-between gap-2">
-                      <h2
-                        id="masked-preview-heading"
-                        className="text-sm font-semibold text-indigo-950"
-                      >
-                        Masked Worker Preview · {previewMutation.data.table_name}
-                      </h2>
-                      <div className="text-xs text-indigo-800">
-                        Worker: <code className="font-mono">{previewMutation.data.worker_id}</code>{' '}
-                        · Row-rules excluded:{' '}
-                        <strong>{previewMutation.data.row_rules_excluded_count}</strong>
-                      </div>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                        <thead className="bg-slate-50 font-mono text-[11px] text-slate-600">
-                          <tr>
-                            {previewMutation.data.columns.map((col) => (
-                              <th key={col} scope="col" className="px-4 py-2">
-                                {col}
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-100 font-mono">
-                          {previewMutation.data.rows.map((row, rowIdx) => (
-                            <tr key={`preview-row-${rowIdx}`}>
-                              {previewMutation.data.columns.map((col) => (
-                                <td key={col} className="px-4 py-2 text-slate-800">
-                                  {row[col] ?? ''}
-                                </td>
-                              ))}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                )}
+                <span className="font-mono">v{latest.version}</span>
+                <PolicyStateBadge state={latest.state} />
               </>
+            ) : (
+              <span className="text-slate-500">No versions yet</span>
             )}
           </div>
         </div>
-      )}
+        <p role="note" className="flex items-center gap-2 text-xs text-slate-600">
+          <ShieldCheck className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+          Table allow-list (deny-by-default): only the tables and columns listed in a version are
+          read. The server validates every version when it is saved.
+        </p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={!editable || !dirty || createVersion.isPending}
+            onClick={saveVersion}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" aria-hidden="true" />
+            Save as v{policy.latest_version + 1} (draft)
+          </button>
+          {latest && (
+            <button
+              type="button"
+              disabled={!editable || dirty || latest?.state !== 'draft' || submitVersion.isPending}
+              onClick={submitForApproval}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-50"
+            >
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              Submit v{policy.latest_version} for Approval
+            </button>
+          )}
+          {!canAuthor && (
+            <span className="text-xs text-slate-500">
+              Editing requires the Data Steward or Admin role.
+            </span>
+          )}
+        </div>
+        {message && (
+          <div
+            role={message.tone === 'error' ? 'alert' : 'status'}
+            className={`rounded-md px-3 py-2 text-sm ${
+              message.tone === 'error'
+                ? 'border border-rose-200 bg-rose-50 text-rose-800'
+                : 'border border-emerald-200 bg-emerald-50 text-emerald-800'
+            }`}
+          >
+            {message.text}
+          </div>
+        )}
+        {versionQuery.error && (
+          <div role="alert" className="text-sm text-rose-700">
+            {errorMessage(versionQuery.error)}
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <section
+          aria-label="Table allow-list"
+          className="xl:col-span-4 rounded-xl border border-slate-200 bg-white shadow-xs self-start"
+        >
+          <div className="border-b border-slate-200 px-4 py-3">
+            <h3 className="text-sm font-semibold text-slate-900">Tables</h3>
+            <p className="text-[11px] text-slate-500">
+              {snapshot
+                ? `From ${snapshot.snapshot_key}`
+                : 'No snapshot discovered for this source'}
+            </p>
+          </div>
+          <ul className="p-2 space-y-1">
+            {allTableKeys.map((key) => {
+              const included = draft.tables.some((t) => tableKey(t) === key);
+              return (
+                <li
+                  key={key}
+                  className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
+                >
+                  <input
+                    type="checkbox"
+                    aria-label={`Include table ${key}`}
+                    checked={included}
+                    disabled={!editable}
+                    onChange={(e) => toggleTable(key, e.target.checked)}
+                  />
+                  <button
+                    type="button"
+                    aria-pressed={activeKey === key}
+                    onClick={() => setSelectedTable(key)}
+                    className={`flex-1 text-left font-mono text-xs ${
+                      activeKey === key ? 'font-bold text-indigo-800' : 'text-slate-700'
+                    }`}
+                  >
+                    {key}
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+
+        <div className="xl:col-span-8 space-y-4">
+          {activeKey && activeRule ? (
+            <TableRuleEditor
+              key={activeKey}
+              rule={activeRule}
+              catalog={activeCatalog}
+              editable={editable}
+              onChange={(next) =>
+                update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
+              }
+            />
+          ) : (
+            <div className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-500">
+              {activeKey
+                ? `${activeKey} is not in the allow-list, so nothing from it is read.`
+                : 'Select a table.'}
+            </div>
+          )}
+        </div>
+      </div>
     </div>
+  );
+}
+
+interface TableRuleEditorProps {
+  rule: PolicyTableRule;
+  catalog: CatalogTable | undefined;
+  editable: boolean;
+  onChange: (next: PolicyTableRule) => void;
+}
+
+function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorProps) {
+  const [filter, setFilter] = useState('');
+  const [allowedOnly, setAllowedOnly] = useState(false);
+  const [ruleKind, setRuleKind] = useState<'exclude_when' | 'when'>('exclude_when');
+  const [ruleExpr, setRuleExpr] = useState('');
+  const [ruleColumn, setRuleColumn] = useState('');
+  const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
+
+  const rows = useMemo(() => {
+    const names = new Map<string, string | null>();
+    for (const c of catalog?.columns ?? []) names.set(c.name, c.classification_label ?? null);
+    for (const c of rule.columns) if (!names.has(c.column)) names.set(c.column, null);
+    return [...names.entries()].map(([name, catalogLabel]) => ({
+      name,
+      catalogLabel,
+      rule: rule.columns.find((c) => c.column === name),
+    }));
+  }, [catalog, rule.columns]);
+
+  const term = filter.trim().toLowerCase();
+  const visible = rows.filter(
+    (r) => (!allowedOnly || r.rule) && (!term || r.name.toLowerCase().includes(term)),
+  );
+
+  const setColumn = (name: string, next: PolicyColumnRule | null) => {
+    const others = rule.columns.filter((c) => c.column !== name);
+    onChange({ ...rule, columns: next ? [...others, next] : others });
+  };
+
+  const patchColumn = (name: string, patch: Partial<PolicyColumnRule>) => {
+    const current = rule.columns.find((c) => c.column === name);
+    if (!current) return;
+    onChange({
+      ...rule,
+      columns: rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c)),
+    });
+  };
+
+  const addRowRule = () => {
+    if (!ruleExpr.trim()) return;
+    const next: PolicyRowRule =
+      ruleKind === 'exclude_when'
+        ? { exclude_when: ruleExpr.trim(), column_overrides: {} }
+        : {
+            when: ruleExpr.trim(),
+            column_overrides: ruleColumn ? { [ruleColumn]: ruleAction } : {},
+          };
+    onChange({ ...rule, rows: [...(rule.rows ?? []), next] });
+    setRuleExpr('');
+  };
+
+  const allowedNames = rule.columns.map((c) => c.column);
+
+  return (
+    <>
+      <section
+        aria-labelledby="entity-binding-heading"
+        className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2"
+      >
+        <h3 id="entity-binding-heading" className="flex items-center gap-2 text-sm font-semibold">
+          <Users className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+          Entity binding · {tableKey(rule)}
+        </h3>
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <label htmlFor="entity-type">Entity type</label>
+          <input
+            id="entity-type"
+            disabled={!editable}
+            value={rule.entity_type ?? ''}
+            onChange={(e) => onChange({ ...rule, entity_type: e.target.value || null })}
+            placeholder="e.g. patient"
+            className="rounded-md border border-slate-300 px-2 py-1 disabled:bg-slate-100"
+          />
+          <label htmlFor="entity-key">Key column</label>
+          <select
+            id="entity-key"
+            disabled={!editable}
+            value={rule.entity_key_column ?? ''}
+            onChange={(e) => onChange({ ...rule, entity_key_column: e.target.value || null })}
+            className={SELECT_CLASS}
+          >
+            <option value="">(none)</option>
+            {rows.map((r) => (
+              <option key={r.name} value={r.name}>
+                {r.name}
+              </option>
+            ))}
+          </select>
+        </div>
+      </section>
+
+      <section
+        aria-labelledby="column-rules-heading"
+        className="rounded-xl border border-slate-200 bg-white shadow-xs"
+      >
+        <div className="border-b border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+          <h3 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
+            Column allow-list ({rule.columns.length} of {rows.length} allowed)
+          </h3>
+          <div className="flex items-center gap-2">
+            <input
+              type="search"
+              aria-label="Filter columns"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filter columns…"
+              className="rounded-md border border-slate-300 px-2 py-1 text-xs"
+            />
+            <label className="inline-flex items-center gap-1 text-xs">
+              <input
+                type="checkbox"
+                checked={allowedOnly}
+                onChange={(e) => setAllowedOnly(e.target.checked)}
+              />
+              Allowed only
+            </label>
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="min-w-full text-left text-xs">
+            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+              <tr>
+                <th scope="col" className="px-3 py-2">
+                  Allow
+                </th>
+                <th scope="col" className="px-3 py-2">
+                  Column
+                </th>
+                <th scope="col" className="px-3 py-2">
+                  Classification
+                </th>
+                <th scope="col" className="px-3 py-2">
+                  Action
+                </th>
+                <th scope="col" className="px-3 py-2">
+                  Key name
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {visible.slice(0, MAX_EDITOR_ROWS).map(({ name, catalogLabel, rule: col }) => (
+                <tr key={name}>
+                  <td className="px-3 py-1.5">
+                    <input
+                      type="checkbox"
+                      aria-label={`Allow column ${name}`}
+                      checked={Boolean(col)}
+                      disabled={!editable}
+                      onChange={(e) =>
+                        setColumn(
+                          name,
+                          e.target.checked
+                            ? {
+                                column: name,
+                                action: 'drop',
+                                classification: asLabel(catalogLabel),
+                              }
+                            : null,
+                        )
+                      }
+                    />
+                  </td>
+                  <td className="px-3 py-1.5 font-mono">{name}</td>
+                  <td className="px-3 py-1.5">
+                    {col ? (
+                      <select
+                        aria-label={`Classification for ${name}`}
+                        disabled={!editable}
+                        value={col.classification ?? ''}
+                        onChange={(e) =>
+                          patchColumn(name, { classification: asLabel(e.target.value) })
+                        }
+                        className={SELECT_CLASS}
+                      >
+                        <option value="">unclassified</option>
+                        {LABELS.map((l) => (
+                          <option key={l} value={l}>
+                            {l}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <ClassificationBadge label={catalogLabel} />
+                    )}
+                  </td>
+                  <td className="px-3 py-1.5">
+                    {col ? (
+                      <select
+                        aria-label={`Action for ${name}`}
+                        disabled={!editable}
+                        value={col.action}
+                        onChange={(e) =>
+                          patchColumn(name, { action: e.target.value as ColumnAction })
+                        }
+                        className={SELECT_CLASS}
+                      >
+                        {COLUMN_ACTIONS.map((a) => (
+                          <option key={a} value={a}>
+                            {a}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="text-slate-400">denied</span>
+                    )}
+                  </td>
+                  <td className="px-3 py-1.5">
+                    {col && col.action === 'tokenize' && (
+                      <input
+                        aria-label={`Key name for ${name}`}
+                        disabled={!editable}
+                        value={col.key_name ?? ''}
+                        onChange={(e) => patchColumn(name, { key_name: e.target.value || null })}
+                        className="w-40 rounded-md border border-slate-300 px-2 py-1 font-mono disabled:bg-slate-100"
+                      />
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {visible.length > MAX_EDITOR_ROWS && (
+            <p className="px-4 py-2 text-xs text-slate-500">
+              Showing {MAX_EDITOR_ROWS} of {visible.length} columns. Filter to see the rest.
+            </p>
+          )}
+        </div>
+      </section>
+
+      <section
+        aria-labelledby="row-rules-heading"
+        className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3"
+      >
+        <h3 id="row-rules-heading" className="text-sm font-semibold text-slate-900">
+          Row rules
+        </h3>
+        <ul className="space-y-1.5">
+          {(rule.rows ?? []).length === 0 && (
+            <li className="text-xs text-slate-500">No row rules: every row is read.</li>
+          )}
+          {(rule.rows ?? []).map((rr, idx) => {
+            const text = rr.exclude_when
+              ? `exclude when ${rr.exclude_when}`
+              : `when ${rr.when ?? '?'}: ${Object.entries(rr.column_overrides ?? {})
+                  .map(([c, a]) => `${c} → ${a}`)
+                  .join(', ')}`;
+            return (
+              <li
+                key={`${idx}-${text}`}
+                className="flex items-center justify-between rounded-md border border-slate-200 px-3 py-1.5 text-xs font-mono"
+              >
+                {text}
+                <button
+                  type="button"
+                  aria-label={`Delete row rule ${text}`}
+                  disabled={!editable}
+                  onClick={() =>
+                    onChange({ ...rule, rows: (rule.rows ?? []).filter((_, i) => i !== idx) })
+                  }
+                  className="text-rose-700 disabled:opacity-40"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+        {editable && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <select
+              aria-label="Row rule kind"
+              value={ruleKind}
+              onChange={(e) => setRuleKind(e.target.value as 'exclude_when' | 'when')}
+              className={SELECT_CLASS}
+            >
+              <option value="exclude_when">exclude rows when</option>
+              <option value="when">override a column when</option>
+            </select>
+            <input
+              aria-label="Row rule expression"
+              value={ruleExpr}
+              onChange={(e) => setRuleExpr(e.target.value)}
+              placeholder="facility_code = 'BH01'"
+              className="flex-1 min-w-[180px] rounded-md border border-slate-300 px-2 py-1 font-mono"
+            />
+            {ruleKind === 'when' && (
+              <>
+                <select
+                  aria-label="Override column"
+                  value={ruleColumn}
+                  onChange={(e) => setRuleColumn(e.target.value)}
+                  className={SELECT_CLASS}
+                >
+                  <option value="">(column)</option>
+                  {allowedNames.map((n) => (
+                    <option key={n} value={n}>
+                      {n}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Override action"
+                  value={ruleAction}
+                  onChange={(e) => setRuleAction(e.target.value as ColumnAction)}
+                  className={SELECT_CLASS}
+                >
+                  {COLUMN_ACTIONS.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={addRowRule}
+              className="rounded-md bg-slate-900 px-2.5 py-1 font-semibold text-white"
+            >
+              Add Rule
+            </button>
+          </div>
+        )}
+      </section>
+    </>
   );
 }

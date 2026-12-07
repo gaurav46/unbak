@@ -1,21 +1,23 @@
 import { useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { Role } from './api/types';
 import { AppShell, type ScreenId } from './components/AppShell';
-import { SessionProvider } from './context/SessionContext';
+import type { SnapshotSelection } from './components/SnapshotPicker';
+import { SessionProvider, useSession, type Session } from './context/SessionContext';
 import { ApprovalsScreen } from './screens/ApprovalsScreen';
 import { CatalogExplorerScreen } from './screens/CatalogExplorerScreen';
 import { ClassificationQueueScreen } from './screens/ClassificationQueueScreen';
 import { ConnectionsSnapshotsScreen } from './screens/ConnectionsSnapshotsScreen';
+import { LoginScreen } from './screens/LoginScreen';
 import { PipelinesRunsScreen } from './screens/PipelinesRunsScreen';
 import { PolicyEditorScreen } from './screens/PolicyEditorScreen';
 
 export interface AppProps {
   initialScreen?: ScreenId;
-  initialRole?: Role;
+  /** Pre-authenticated session (tests only); without it the login screen is shown. */
+  initialSession?: Session;
 }
 
-export function App({ initialScreen = 'connections', initialRole = 'DataSteward' }: AppProps) {
+export function App({ initialScreen = 'connections', initialSession }: AppProps) {
   const queryClient = useMemo(
     () =>
       new QueryClient({
@@ -29,33 +31,53 @@ export function App({ initialScreen = 'connections', initialRole = 'DataSteward'
     [],
   );
 
-  const [activeScreen, setActiveScreen] = useState<ScreenId>(initialScreen);
-  const [selectedSnapshotId, setSelectedSnapshotId] = useState<string>('snap-clin-full-01');
+  return (
+    <QueryClientProvider client={queryClient}>
+      <SessionProvider initialSession={initialSession}>
+        <AuthenticatedApp initialScreen={initialScreen} />
+      </SessionProvider>
+    </QueryClientProvider>
+  );
+}
 
-  const handleInspectSnapshot = (snapshotId: string) => {
-    setSelectedSnapshotId(snapshotId);
+function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
+  const { user } = useSession();
+  const [activeScreen, setActiveScreen] = useState<ScreenId>(initialScreen);
+  const [snapshotSelection, setSnapshotSelection] = useState<SnapshotSelection>({
+    connectionId: null,
+    snapshotId: null,
+  });
+
+  if (!user) {
+    return <LoginScreen />;
+  }
+
+  const handleInspectSnapshot = (selection: SnapshotSelection) => {
+    setSnapshotSelection(selection);
     setActiveScreen('catalog');
   };
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <SessionProvider initialRole={initialRole}>
-        <AppShell activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
-          {activeScreen === 'connections' && (
-            <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
-          )}
-          {activeScreen === 'catalog' && (
-            <CatalogExplorerScreen
-              selectedSnapshotId={selectedSnapshotId}
-              onChangeSnapshotId={setSelectedSnapshotId}
-            />
-          )}
-          {activeScreen === 'classifications' && <ClassificationQueueScreen />}
-          {activeScreen === 'policies' && <PolicyEditorScreen />}
-          {activeScreen === 'approvals' && <ApprovalsScreen />}
-          {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
-        </AppShell>
-      </SessionProvider>
-    </QueryClientProvider>
+    // Keyed by user so no screen state (e.g. unmasked samples) survives a change of user.
+    <AppShell key={user.id} activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
+      {activeScreen === 'connections' && (
+        <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
+      )}
+      {activeScreen === 'catalog' && (
+        <CatalogExplorerScreen
+          selection={snapshotSelection}
+          onChangeSelection={setSnapshotSelection}
+        />
+      )}
+      {activeScreen === 'classifications' && (
+        <ClassificationQueueScreen
+          selection={snapshotSelection}
+          onChangeSelection={setSnapshotSelection}
+        />
+      )}
+      {activeScreen === 'policies' && <PolicyEditorScreen />}
+      {activeScreen === 'approvals' && <ApprovalsScreen />}
+      {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
+    </AppShell>
   );
 }

@@ -1,4 +1,58 @@
-import type { ApiError, Role, SessionUser } from './types';
+import type { paths } from './generated/schema';
+
+/**
+ * The one place the UI names the control-plane API prefix.
+ *
+ * The server serves its API unversioned under `/api` (pre-1.0; the OpenAPI spec is the contract).
+ * If the API is ever versioned, change this constant and regenerate the spec; nothing else in
+ * `ui/src` may contain an `/api/` literal (enforced by `src/api/contract.test.ts`).
+ */
+export const API_BASE = '/api';
+
+type SpecPath = keyof paths;
+
+/** A route template relative to {@link API_BASE}, e.g. `/connections/{id}/snapshots`. */
+export type ApiRoute = SpecPath extends infer P
+  ? P extends `${typeof API_BASE}${infer Rest}`
+    ? Rest
+    : never
+  : never;
+
+export type HttpMethod = 'get' | 'post' | 'put';
+
+type PathItem<R extends ApiRoute> = paths[`${typeof API_BASE}${R}`];
+
+/** The HTTP methods the server actually implements for a route. */
+export type MethodOf<R extends ApiRoute> = {
+  [M in HttpMethod]: [PathItem<R>[M]] extends [undefined] ? never : M;
+}[HttpMethod];
+
+export type Operation<R extends ApiRoute, M extends MethodOf<R>> = NonNullable<PathItem<R>[M]>;
+
+type JsonContent<T> = T extends { content: { 'application/json': infer Body } } ? Body : never;
+
+type SuccessStatus = 200 | 201;
+
+export type SuccessBody<Op> = Op extends { responses: infer Responses }
+  ? JsonContent<Responses[Extract<keyof Responses, SuccessStatus>]>
+  : never;
+
+type RequestBodyOf<Op> = Op extends { requestBody?: infer RB }
+  ? JsonContent<NonNullable<RB>>
+  : never;
+
+type ParamsOf<Op, Where extends 'path' | 'query'> = Op extends {
+  parameters: { [K in Where]?: infer P };
+}
+  ? NonNullable<P>
+  : never;
+
+export interface ApiCallOptions<Op> {
+  path?: ParamsOf<Op, 'path'>;
+  query?: ParamsOf<Op, 'query'>;
+  body?: RequestBodyOf<Op>;
+  signal?: AbortSignal;
+}
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -12,82 +66,96 @@ export class ApiClientError extends Error {
   }
 }
 
-export const ROLE_PERSONAS: Record<Role, SessionUser> = {
-  Viewer: {
-    id: 'usr-viewer-01',
-    username: 'pat.viewer',
-    display_name: 'Pat Rivera',
-    role: 'Viewer',
-  },
-  DataSteward: {
-    id: 'usr-steward-01',
-    username: 'alex.steward',
-    display_name: 'Alex Chen',
-    role: 'DataSteward',
-  },
-  Approver: {
-    id: 'usr-approver-01',
-    username: 'morgan.approver',
-    display_name: 'Morgan Patel',
-    role: 'Approver',
-  },
-  Operator: {
-    id: 'usr-operator-01',
-    username: 'riley.operator',
-    display_name: 'Riley Brooks',
-    role: 'Operator',
-  },
-  Admin: {
-    id: 'usr-admin-01',
-    username: 'casey.admin',
-    display_name: 'Casey Morales',
-    role: 'Admin',
-  },
-};
+// The bearer token lives in memory only: it is never written to localStorage or sessionStorage,
+// so a reload or a new tab signs the user out.
+let bearerToken: string | null = null;
+let unauthorizedListener: (() => void) | null = null;
 
-let activeSession: SessionUser = ROLE_PERSONAS.DataSteward;
-
-export function setApiSessionUser(user: SessionUser): void {
-  activeSession = user;
+export function setBearerToken(token: string | null): void {
+  bearerToken = token;
 }
 
-export function getApiSessionUser(): SessionUser {
-  return activeSession;
+export function hasBearerToken(): boolean {
+  return bearerToken !== null;
 }
 
-export async function apiRequest<TResponse>(
-  path: string,
-  init: RequestInit = {},
-): Promise<TResponse> {
-  const headers = new Headers(init.headers);
-  headers.set('Accept', 'application/json');
-  if (init.body !== undefined && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  if (import.meta.env.DEV || import.meta.env.MODE === 'test') {
-    headers.set('X-Unbak-Role', activeSession.role);
-    headers.set('X-Unbak-User', activeSession.username);
-  }
+/** Called when the server answers 401 to an authenticated request (expired or revoked token). */
+export function setUnauthorizedListener(listener: (() => void) | null): void {
+  unauthorizedListener = listener;
+}
 
-  const response = await fetch(path, {
-    ...init,
-    credentials: 'same-origin',
+/** Expand a route template (`/runs/{id}`) into a full URL path with encoded parameters. */
+export function buildApiUrl(
+  route: string,
+  pathParams?: Record<string, string | number>,
+  query?: Record<string, string | number | boolean | undefined>,
+): string {
+  const expanded = route.replace(/\{([^}]+)\}/g, (_, name: string) => {
+    const value = pathParams?.[name];
+    if (value === undefined) {
+      throw new Error(`Missing path parameter "${name}" for route ${route}`);
+    }
+    return encodeURIComponent(String(value));
+  });
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(query ?? {})) {
+    if (value !== undefined) search.set(key, String(value));
+  }
+  const qs = search.toString();
+  return `${API_BASE}${expanded}${qs ? `?${qs}` : ''}`;
+}
+
+interface ErrorEnvelopeShape {
+  error?: { code?: unknown; message?: unknown };
+}
+
+async function toClientError(response: Response): Promise<ApiClientError> {
+  let code = 'HTTP_ERROR';
+  let message = `Request failed with status ${response.status}`;
+  try {
+    const body = (await response.json()) as ErrorEnvelopeShape;
+    if (typeof body.error?.code === 'string') code = body.error.code;
+    if (typeof body.error?.message === 'string') message = body.error.message;
+  } catch {
+    // Non-JSON error body (e.g. a proxy error page): keep the generic message.
+  }
+  return new ApiClientError(response.status, code, message);
+}
+
+/**
+ * Call a control-plane endpoint. The route, method, parameters, body and result are all typed
+ * from the generated OpenAPI schema, so calling an endpoint the server does not serve is a
+ * compile error.
+ */
+export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
+  method: M,
+  route: R,
+  options: ApiCallOptions<Operation<R, M>> = {},
+): Promise<SuccessBody<Operation<R, M>>> {
+  const url = buildApiUrl(route, options.path, options.query);
+
+  const headers = new Headers({ Accept: 'application/json' });
+  if (options.body !== undefined) headers.set('Content-Type', 'application/json');
+  if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
+
+  const response = await fetch(url, {
+    method: method.toUpperCase(),
     headers,
+    body: options.body === undefined ? undefined : JSON.stringify(options.body),
+    credentials: 'same-origin',
+    signal: options.signal,
   });
 
   if (!response.ok) {
-    let errorBody: ApiError | null = null;
-    try {
-      errorBody = (await response.json()) as ApiError;
-    } catch {
-      errorBody = null;
+    if (response.status === 401 && bearerToken) {
+      unauthorizedListener?.();
     }
-    throw new ApiClientError(
-      response.status,
-      errorBody?.code ?? 'HTTP_ERROR',
-      errorBody?.message ?? `Request failed with status ${response.status}`,
-    );
+    throw await toClientError(response);
   }
 
-  return (await response.json()) as TResponse;
+  return (await response.json()) as SuccessBody<Operation<R, M>>;
+}
+
+export function errorMessage(error: unknown, fallback = 'Request failed.'): string {
+  return error instanceof Error && error.message ? error.message : fallback;
 }

@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
   Clock,
   FileWarning,
@@ -9,8 +10,14 @@ import {
   ShieldAlert,
   ShieldCheck,
   XCircle,
+  type LucideIcon,
 } from 'lucide-react';
-import type { ClassificationLabel, PolicyState } from '../api/types';
+import type {
+  ClassificationLabel,
+  PolicyVersionState,
+  RunStatus,
+  SuggestionStatus,
+} from '../api/types';
 
 type Tone = 'emerald' | 'amber' | 'rose' | 'indigo' | 'slate' | 'sky';
 
@@ -23,189 +30,97 @@ const TONE_CLASSES: Record<Tone, string> = {
   sky: 'bg-sky-50 text-sky-800 border-sky-200',
 };
 
-export function ClassificationBadge({ label }: { label: ClassificationLabel }) {
-  switch (label) {
-    case 'phi.direct':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold ${TONE_CLASSES.rose}`}
-        >
-          <ShieldAlert className="h-3 w-3 shrink-0" aria-hidden="true" />
-          phi.direct
-        </span>
-      );
-    case 'phi.quasi':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold ${TONE_CLASSES.amber}`}
-        >
-          <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-          phi.quasi
-        </span>
-      );
-    case 'secret':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold ${TONE_CLASSES.rose}`}
-        >
-          <KeyRound className="h-3 w-3 shrink-0" aria-hidden="true" />
-          secret
-        </span>
-      );
-    case 'pii':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold ${TONE_CLASSES.indigo}`}
-        >
-          <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-          pii
-        </span>
-      );
-    case 'confidential':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.sky}`}
-        >
-          <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-          confidential
-        </span>
-      );
-    case 'public':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.emerald}`}
-        >
-          <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
-          public
-        </span>
-      );
-    default:
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.slate}`}
-        >
-          <FileWarning className="h-3 w-3 shrink-0" aria-hidden="true" />
-          unclassified
-        </span>
-      );
-  }
-}
-
-export function HealthBadge({ status }: { status: 'healthy' | 'degraded' | 'unreachable' }) {
-  if (status === 'healthy') {
-    return (
-      <span
-        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.emerald}`}
-      >
-        <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
-        Healthy
-      </span>
-    );
-  }
-  if (status === 'degraded') {
-    return (
-      <span
-        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.amber}`}
-      >
-        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-        Degraded
-      </span>
-    );
-  }
+function Badge({ tone, icon: Icon, children }: { tone: Tone; icon: LucideIcon; children: string }) {
   return (
     <span
-      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${TONE_CLASSES.rose}`}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-semibold ${TONE_CLASSES[tone]}`}
     >
-      <XCircle className="h-3 w-3 shrink-0" aria-hidden="true" />
-      Unreachable
+      <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
+      {children}
     </span>
   );
 }
 
-export function PolicyStateBadge({ state }: { state: PolicyState }) {
-  switch (state) {
-    case 'approved':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.emerald}`}
-        >
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Approved
-        </span>
-      );
-    case 'in_review':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.amber}`}
-        >
-          <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          In Review
-        </span>
-      );
-    case 'draft':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.sky}`}
-        >
-          <FileWarning className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Draft
-        </span>
-      );
-    default:
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.slate}`}
-        >
-          <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Retired
-        </span>
-      );
-  }
+const CLASSIFICATION_STYLE: Record<ClassificationLabel, [Tone, LucideIcon]> = {
+  'phi.direct': ['rose', ShieldAlert],
+  'phi.quasi': ['amber', AlertTriangle],
+  secret: ['rose', KeyRound],
+  free_text_possible_phi: ['amber', FileWarning],
+  pii: ['indigo', Lock],
+  confidential: ['sky', Lock],
+  public: ['emerald', ShieldCheck],
+};
+
+function isKnownLabel(label: string): label is ClassificationLabel {
+  return Object.prototype.hasOwnProperty.call(CLASSIFICATION_STYLE, label);
 }
 
-export function RunStatusBadge({
-  status,
-}: {
-  status: 'queued' | 'planning' | 'running' | 'committing' | 'succeeded' | 'failed';
-}) {
-  switch (status) {
-    case 'succeeded':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.emerald}`}
-        >
-          <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Succeeded
-        </span>
-      );
-    case 'running':
-    case 'planning':
-    case 'committing':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.indigo}`}
-        >
-          <Play className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          {status.charAt(0).toUpperCase() + status.slice(1)}
-        </span>
-      );
-    case 'failed':
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.rose}`}
-        >
-          <XCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Failed
-        </span>
-      );
-    default:
-      return (
-        <span
-          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-semibold ${TONE_CLASSES.slate}`}
-        >
-          <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          Queued
-        </span>
-      );
+/** Accepts any string because catalog columns carry the label as free text. */
+export function ClassificationBadge({ label }: { label: string | null | undefined }) {
+  if (!label) {
+    return (
+      <Badge tone="slate" icon={FileWarning}>
+        unclassified
+      </Badge>
+    );
   }
+  const [tone, icon] = isKnownLabel(label)
+    ? CLASSIFICATION_STYLE[label]
+    : (['slate', Lock] as const);
+  return (
+    <Badge tone={tone} icon={icon}>
+      {label}
+    </Badge>
+  );
+}
+
+const POLICY_STATE_STYLE: Record<PolicyVersionState, [Tone, LucideIcon, string]> = {
+  draft: ['sky', FileWarning, 'Draft'],
+  in_review: ['amber', Clock, 'In Review'],
+  approved: ['emerald', CheckCircle2, 'Approved'],
+  rejected: ['rose', XCircle, 'Rejected'],
+  retired: ['slate', Ban, 'Retired'],
+};
+
+export function PolicyStateBadge({ state }: { state: PolicyVersionState }) {
+  const [tone, icon, text] = POLICY_STATE_STYLE[state];
+  return (
+    <Badge tone={tone} icon={icon}>
+      {text}
+    </Badge>
+  );
+}
+
+const RUN_STATUS_STYLE: Record<RunStatus, [Tone, LucideIcon, string]> = {
+  planned: ['slate', Clock, 'Planned'],
+  running: ['indigo', Play, 'Running'],
+  committing: ['indigo', Play, 'Committing'],
+  committed: ['emerald', CheckCircle2, 'Committed'],
+  failed: ['rose', XCircle, 'Failed'],
+  aborted: ['slate', Ban, 'Aborted'],
+};
+
+export function RunStatusBadge({ status }: { status: RunStatus }) {
+  const [tone, icon, text] = RUN_STATUS_STYLE[status];
+  return (
+    <Badge tone={tone} icon={icon}>
+      {text}
+    </Badge>
+  );
+}
+
+const SUGGESTION_STATUS_STYLE: Record<SuggestionStatus, [Tone, LucideIcon, string]> = {
+  pending: ['amber', Clock, 'pending'],
+  accepted: ['emerald', CheckCircle2, 'accepted'],
+  rejected: ['rose', XCircle, 'rejected'],
+  overridden: ['indigo', ShieldCheck, 'overridden'],
+};
+
+export function SuggestionStatusBadge({ status }: { status: SuggestionStatus }) {
+  const [tone, icon, text] = SUGGESTION_STATUS_STYLE[status];
+  return (
+    <Badge tone={tone} icon={icon}>
+      {text}
+    </Badge>
+  );
 }

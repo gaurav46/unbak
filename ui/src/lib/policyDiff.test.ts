@@ -1,0 +1,67 @@
+import { describe, expect, it } from 'vitest';
+import type { PolicyDefinition } from '../api/types';
+import { diffPolicyDefinitions } from './policyDiff';
+
+const base: PolicyDefinition = {
+  tables: [
+    {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'patient',
+      entity_key_column: 'patient_id',
+      columns: [
+        { column: 'patient_id', action: 'tokenize', classification: 'public' },
+        { column: 'zip_code', action: 'generalize', classification: 'phi.quasi' },
+      ],
+      rows: [],
+    },
+  ],
+};
+
+describe('diffPolicyDefinitions', () => {
+  it('reports every table and column of a first version as added', () => {
+    const diff = diffPolicyDefinitions(undefined, base);
+    expect(diff.map((d) => [d.changeType, d.target])).toEqual([
+      ['added', 'table'],
+      ['added', 'column patient_id'],
+      ['added', 'column zip_code'],
+    ]);
+  });
+
+  it('reports column, binding, row-rule and table changes', () => {
+    const next: PolicyDefinition = {
+      tables: [
+        {
+          ...base.tables[0]!,
+          entity_key_column: 'mrn',
+          columns: [
+            { column: 'zip_code', action: 'null', classification: 'phi.quasi' },
+            { column: 'mrn', action: 'tokenize', classification: 'phi.direct' },
+          ],
+          rows: [{ exclude_when: "status = 'test'", column_overrides: {} }],
+        },
+        { schema_name: 'dbo', table_name: 'Visits', columns: [{ column: 'id', action: 'keep' }] },
+      ],
+    };
+    const diff = diffPolicyDefinitions(base, next).map(
+      (d) => `${d.changeType} ${d.table} ${d.target}`,
+    );
+    expect(diff).toEqual([
+      'removed dbo.Patients column patient_id',
+      'changed dbo.Patients column zip_code',
+      'added dbo.Patients column mrn',
+      'changed dbo.Patients entity binding',
+      'added dbo.Patients row rule',
+      'added dbo.Visits table',
+      'added dbo.Visits column id',
+    ]);
+  });
+
+  it('reports removed tables and nothing for identical definitions', () => {
+    expect(diffPolicyDefinitions(base, base)).toEqual([]);
+    expect(diffPolicyDefinitions(base, { tables: [] })[0]).toMatchObject({
+      changeType: 'removed',
+      target: 'table',
+    });
+  });
+});

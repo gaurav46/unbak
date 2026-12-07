@@ -1,65 +1,127 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
+import { Activity, FileCheck, KeyRound, Play, Plus, ScanSearch, ShieldCheck } from 'lucide-react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { errorMessage } from '../api/client';
 import {
-  Activity,
-  AlertTriangle,
-  CheckCircle2,
-  Cpu,
-  FileCheck,
-  KeyRound,
-  Play,
-  ScanSearch,
-  ShieldCheck,
-} from 'lucide-react';
-import {
+  isRunActive,
+  useAbortRun,
   useComplianceReport,
+  useConnections,
+  useCreatePipeline,
   useDryRunPipeline,
   usePipelines,
-  useRuns,
-  useTriggerPipelineRun,
+  usePolicies,
+  useRun,
+  useRunLineage,
+  useSinks,
+  useStartRun,
 } from '../api/hooks';
-import { ClassificationBadge, RunStatusBadge } from '../components/StatusBadge';
+import type { DryRunResponse, Pipeline, TargetMode } from '../api/types';
+import { RunStatusBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
-import { formatBytes, formatDuration, formatNumber, formatShortHash } from '../lib/format';
+import { formatBytes, formatNumber, formatShortHash } from '../lib/format';
+
+/**
+ * The server has no "list runs" endpoint, so the screen remembers the runs started in this
+ * session (in the query cache, which is cleared on sign-out) and can open any run by id.
+ */
+const SESSION_RUNS_KEY = ['session-runs'] as const;
+
+function useSessionRunIds() {
+  const queryClient = useQueryClient();
+  const query = useQuery({
+    queryKey: SESSION_RUNS_KEY,
+    queryFn: () => [] as string[],
+    initialData: [] as string[],
+    staleTime: Infinity,
+    gcTime: Infinity,
+  });
+  const add = (runId: string) =>
+    queryClient.setQueryData<string[]>(SESSION_RUNS_KEY, (prev = []) =>
+      prev.includes(runId) ? prev : [runId, ...prev],
+    );
+  return { runIds: query.data, add };
+}
 
 export function PipelinesRunsScreen() {
-  const { user } = useSession();
-  const canOperate =
-    user.role === 'Operator' || user.role === 'Admin' || user.role === 'DataSteward';
+  const { hasAnyRole } = useSession();
+  // UI hints mirroring the server's RBAC.
+  const canCreate = hasAnyRole('operator', 'admin');
+  const canDryRun = hasAnyRole('data_steward', 'operator', 'admin');
+  const canStart = hasAnyRole('operator', 'admin');
 
   const pipelinesQuery = usePipelines();
-  const runsQuery = useRuns();
-  const dryRunMutation = useDryRunPipeline();
-  const triggerRunMutation = useTriggerPipelineRun();
+  const policies = usePolicies().data ?? [];
+  const sinks = useSinks().data ?? [];
+  const connections = useConnections().data ?? [];
+  const dryRun = useDryRunPipeline();
+  const startRun = useStartRun();
+  const { runIds, add } = useSessionRunIds();
 
-  const [selectedReportRunId, setSelectedReportRunId] = useState<string | null>('run-20261205-001');
+  const [showCreate, setShowCreate] = useState(false);
+  const [plan, setPlan] = useState<DryRunResponse | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(runIds[0] ?? null);
+  const [lookupId, setLookupId] = useState('');
 
-  const reportQuery = useComplianceReport(selectedReportRunId);
+  const nameOf = (list: { id: string; name: string }[], id: string) =>
+    list.find((x) => x.id === id)?.name ?? id.slice(-8);
 
-  const activeRun = (runsQuery.data ?? []).find((r) => r.status === 'running');
-  const activeRunByteBudgetPct =
-    activeRun && activeRun.progress.byte_budget_limit_bytes > 0
-      ? Math.min(
-          100,
-          Math.round(
-            (activeRun.progress.byte_budget_used_bytes /
-              activeRun.progress.byte_budget_limit_bytes) *
-              100,
-          ),
-        )
-      : 0;
+  const handleDryRun = (pipeline: Pipeline) => {
+    setActionError(null);
+    dryRun.mutate(pipeline.id, {
+      onSuccess: setPlan,
+      onError: (err) => setActionError(errorMessage(err)),
+    });
+  };
+
+  const handleStart = (pipeline: Pipeline) => {
+    setActionError(null);
+    startRun.mutate(
+      { pipelineId: pipeline.id, body: {} },
+      {
+        onSuccess: (run) => {
+          add(run.id);
+          setSelectedRunId(run.id);
+        },
+        onError: (err) => setActionError(errorMessage(err)),
+      },
+    );
+  };
 
   return (
     <div className="space-y-6">
-      {/* Pipelines & Dry Run / Trigger */}
       <section aria-labelledby="pipelines-heading" className="space-y-3">
         <div className="flex items-center justify-between">
           <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
-            Configured Pipelines
+            Pipelines
           </h2>
-          <span className="text-xs text-slate-500">
-            Partition-aware execution · Projection pushdown enforced
-          </span>
+          <button
+            type="button"
+            disabled={!canCreate}
+            onClick={() => setShowCreate((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
+          >
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            New Pipeline
+          </button>
         </div>
+
+        {showCreate && <CreatePipelineForm onDone={() => setShowCreate(false)} />}
+
+        {actionError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+          >
+            {actionError}
+          </div>
+        )}
+        {pipelinesQuery.error && (
+          <div role="alert" className="text-sm text-rose-700">
+            {errorMessage(pipelinesQuery.error)}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           {(pipelinesQuery.data ?? []).map((pipe) => (
@@ -67,51 +129,36 @@ export function PipelinesRunsScreen() {
               key={pipe.id}
               className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-3"
             >
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <h3 className="font-mono text-sm font-bold text-slate-900">{pipe.name}</h3>
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    Policy: <strong>{pipe.policy_version_label}</strong> → Sink:{' '}
-                    <span className="font-mono">{pipe.sink_name}</span> ({pipe.target_mode})
-                  </p>
-                </div>
-                <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-700">
-                  {pipe.environment_tag}
-                </span>
+              <div>
+                <h3 className="font-mono text-sm font-bold text-slate-900">{pipe.name}</h3>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  {nameOf(connections, pipe.connection_id)} → policy{' '}
+                  <strong>
+                    {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
+                  </strong>{' '}
+                  → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
+                </p>
+                {pipe.schedule_cron && (
+                  <p className="text-xs text-slate-500 font-mono">schedule {pipe.schedule_cron}</p>
+                )}
               </div>
-
-              <div className="text-xs text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
-                <span>
-                  Snapshot: <code className="font-mono text-slate-700">{pipe.snapshot_id}</code>
-                </span>
-                <span>
-                  Schedule: <code className="font-mono text-slate-700">{pipe.schedule}</code>
-                </span>
-              </div>
-
-              <div className="flex flex-wrap gap-2 pt-1">
+              <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  disabled={dryRunMutation.isPending}
-                  onClick={() => dryRunMutation.mutate(pipe.id)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-50"
+                  disabled={!canDryRun || dryRun.isPending}
+                  onClick={() => handleDryRun(pipe)}
+                  aria-label={`Dry run (plan) ${pipe.name}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                 >
                   <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
                   Dry Run (Plan)
                 </button>
                 <button
                   type="button"
-                  disabled={!canOperate || triggerRunMutation.isPending}
-                  onClick={() =>
-                    triggerRunMutation.mutate(pipe.id, {
-                      onSuccess: (createdRun) => {
-                        if (createdRun.compliance_report_id) {
-                          setSelectedReportRunId(createdRun.id);
-                        }
-                      },
-                    })
-                  }
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                  disabled={!canStart || startRun.isPending}
+                  onClick={() => handleStart(pipe)}
+                  aria-label={`Start run ${pipe.name}`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
                   <Play className="h-3.5 w-3.5" aria-hidden="true" />
                   Start Run
@@ -122,412 +169,445 @@ export function PipelinesRunsScreen() {
         </div>
       </section>
 
-      {/* Dry-Run Plan Card */}
-      {dryRunMutation.data && (
+      {plan && (
         <section
-          aria-labelledby="dry-run-heading"
-          className="rounded-xl border border-indigo-200 bg-white p-5 shadow-xs space-y-4"
+          aria-label="Dry-run execution plan"
+          className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-5 space-y-2"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <ScanSearch className="h-5 w-5 text-indigo-600" aria-hidden="true" />
-              <h2 id="dry-run-heading" className="text-base font-semibold text-slate-900">
-                Dry-Run Execution Plan
-              </h2>
-            </div>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-3 py-1 text-xs font-bold text-indigo-900">
-              Read Mode: {dryRunMutation.data.read_mode}
+          <h3 className="text-sm font-semibold text-indigo-950">
+            Dry-run plan · {nameOf(pipelinesQuery.data ?? [], plan.pipeline_id)}
+          </h3>
+          <div className="text-xs text-slate-700 flex flex-wrap gap-x-5 gap-y-1">
+            <span>
+              Read mode: <strong>{plan.read_mode}</strong>
+            </span>
+            <span>
+              Partitions: <strong>{plan.partition_count}</strong>
+            </span>
+            <span>
+              Estimated rows: <strong>{formatNumber(plan.estimated_rows)}</strong>
+            </span>
+            <span>
+              Estimated bytes: <strong>{formatBytes(plan.estimated_bytes)}</strong>
             </span>
           </div>
-
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <div className="text-[11px] font-medium text-slate-500">Estimated Bytes to Read</div>
-              <div className="mt-1 text-base font-bold text-slate-900">
-                {formatBytes(dryRunMutation.data.estimated_bytes_to_read)}
-              </div>
-              <div className="text-[11px] text-slate-500">
-                of {formatBytes(dryRunMutation.data.total_backup_bytes)} total
-              </div>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <div className="text-[11px] font-medium text-slate-500">Partition Count</div>
-              <div className="mt-1 text-base font-bold text-slate-900">
-                {formatNumber(dryRunMutation.data.partition_count)}
-              </div>
-              <div className="text-[11px] text-slate-500">SKIP LOCKED lease queue</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <div className="text-[11px] font-medium text-slate-500">Projected Schema</div>
-              <div className="mt-1 text-base font-bold text-slate-900">
-                {dryRunMutation.data.tables_planned} tables ·{' '}
-                {dryRunMutation.data.columns_projected} cols
-              </div>
-              <div className="text-[11px] text-slate-500">Minimal allow-list projection</div>
-            </div>
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <div className="text-[11px] font-medium text-slate-500">Estimated Duration</div>
-              <div className="mt-1 text-base font-bold text-slate-900">
-                {formatDuration(dryRunMutation.data.estimated_duration_secs)}
-              </div>
-              <div className="text-[11px] text-slate-500">Deterministic partition plan</div>
-            </div>
+          <div className="text-[11px] font-mono text-slate-600">
+            {plan.partition_ids.join(' · ')}
           </div>
-
-          {dryRunMutation.data.warnings.length > 0 && (
-            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 space-y-1">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-900">
-                <AlertTriangle className="h-4 w-4" aria-hidden="true" />
-                Planner Warnings
-              </div>
-              <ul className="list-disc pl-5 text-xs text-amber-900 space-y-0.5">
-                {dryRunMutation.data.warnings.map((w, idx) => (
-                  <li key={`plan-warn-${idx}`}>{w}</li>
-                ))}
-              </ul>
+          {plan.warnings.map((w) => (
+            <div key={w} className="text-xs text-amber-900">
+              ⚠ {w}
             </div>
-          )}
+          ))}
         </section>
       )}
 
-      {/* Live Run Progress Panel */}
-      {activeRun && (
-        <section
-          aria-labelledby="live-run-heading"
-          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <Activity className="h-5 w-5 text-indigo-600" aria-hidden="true" />
-              <div>
-                <h2 id="live-run-heading" className="text-base font-semibold text-slate-900">
-                  Live Run Progress · <span className="font-mono">{activeRun.id}</span>
-                </h2>
-                <p className="text-xs text-slate-500">
-                  {activeRun.pipeline_name} · Read Mode: {activeRun.read_mode}
-                </p>
-              </div>
-            </div>
-            <RunStatusBadge status={activeRun.status} />
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-1.5">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-medium text-slate-600">Worker Byte Budget</span>
-                <span className="font-mono font-semibold text-slate-900">
-                  {activeRunByteBudgetPct}%
-                </span>
-              </div>
-              <div
-                role="progressbar"
-                aria-label="Worker byte budget usage"
-                aria-valuenow={activeRunByteBudgetPct}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                className="h-2 rounded-full bg-slate-200 overflow-hidden"
-              >
-                <div
-                  className="h-full bg-indigo-600 rounded-full"
-                  style={{ width: `${activeRunByteBudgetPct}%` }}
-                />
-              </div>
-              <div className="text-[11px] font-mono text-slate-500">
-                {formatBytes(activeRun.progress.byte_budget_used_bytes)} /{' '}
-                {formatBytes(activeRun.progress.byte_budget_limit_bytes)}
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-              <div className="text-xs font-medium text-slate-600">Leased Partitions</div>
-              <div className="mt-1 text-lg font-bold text-slate-900">
-                {activeRun.progress.leased_partitions} active
-              </div>
-              <div className="text-[11px] text-slate-500">
-                {activeRun.progress.completed_partitions} / {activeRun.progress.total_partitions}{' '}
-                completed ({activeRun.progress.active_workers} workers)
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-              <div className="text-xs font-medium text-slate-600">Throughput</div>
-              <div className="mt-1 text-lg font-bold text-slate-900">
-                {formatNumber(activeRun.progress.rows_per_sec)} rows/s
-              </div>
-              <div className="text-[11px] text-slate-500">Arrow RecordBatch pipeline</div>
-            </div>
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
-              <div className="text-xs font-medium text-slate-600">Rows Read / Emitted</div>
-              <div className="mt-1 text-sm font-bold text-slate-900 font-mono">
-                {formatNumber(activeRun.progress.rows_read)}
-              </div>
-              <div className="text-[11px] font-mono text-emerald-700">
-                Emitted: {formatNumber(activeRun.progress.rows_emitted)}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Run History */}
-      <section
-        aria-labelledby="run-history-heading"
-        className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
-      >
-        <div className="border-b border-slate-200 px-5 py-3.5 flex items-center gap-2">
-          <Cpu className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-          <h2 id="run-history-heading" className="text-sm font-semibold text-slate-900">
-            Run History
+      <section aria-labelledby="runs-heading" className="space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 id="runs-heading" className="text-base font-semibold text-slate-900">
+            Runs
           </h2>
+          <form
+            className="flex items-center gap-2"
+            onSubmit={(e: FormEvent<HTMLFormElement>) => {
+              e.preventDefault();
+              if (lookupId.trim()) setSelectedRunId(lookupId.trim());
+            }}
+          >
+            <label htmlFor="run-lookup" className="text-xs text-slate-700">
+              Open run by ID
+            </label>
+            <input
+              id="run-lookup"
+              value={lookupId}
+              onChange={(e) => setLookupId(e.target.value)}
+              className="w-72 rounded-md border border-slate-300 px-2 py-1 font-mono text-xs"
+            />
+            <button
+              type="submit"
+              className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold"
+            >
+              Open
+            </button>
+          </form>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-            <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+        {runIds.length > 0 && (
+          <div className="flex flex-wrap gap-2" role="group" aria-label="Runs started this session">
+            {runIds.map((id) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={selectedRunId === id}
+                onClick={() => setSelectedRunId(id)}
+                className={`rounded-md px-2.5 py-1 font-mono text-xs ${
+                  selectedRunId === id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700'
+                }`}
+              >
+                run …{id.slice(-8)}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {selectedRunId ? (
+          <RunDetail runId={selectedRunId} />
+        ) : (
+          <p className="text-sm text-slate-500">
+            Start a run, or open one by ID, to see its progress and compliance report.
+          </p>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function CreatePipelineForm({ onDone }: { onDone: () => void }) {
+  const policies = usePolicies().data ?? [];
+  const create = useCreatePipeline();
+  const [name, setName] = useState('');
+  const [policyId, setPolicyId] = useState('');
+  const [version, setVersion] = useState('');
+  const [cron, setCron] = useState('');
+  const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
+  const [error, setError] = useState<string | null>(null);
+
+  const policy = policies.find((p) => p.id === policyId) ?? policies[0];
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!policy) return;
+    setError(null);
+    create.mutate(
+      {
+        name: name.trim(),
+        policy_id: policy.id,
+        policy_version: Number(version) || policy.latest_version,
+        connection_id: policy.connection_id,
+        sink_id: policy.sink_id,
+        target_mode: targetMode || policy.target_mode,
+        schedule_cron: cron.trim() || null,
+      },
+      { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
+    );
+  };
+
+  return (
+    <form
+      onSubmit={submit}
+      aria-label="Create pipeline"
+      className="rounded-xl border border-slate-200 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs"
+    >
+      <label className="block">
+        <span className="font-medium text-slate-700">Pipeline name</span>
+        <input
+          required
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+        />
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Policy</span>
+        <select
+          value={policy?.id ?? ''}
+          onChange={(e) => setPolicyId(e.target.value)}
+          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1"
+        >
+          {policies.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Policy version (must be approved)</span>
+        <input
+          type="number"
+          min={1}
+          value={version}
+          placeholder={policy ? String(policy.latest_version) : ''}
+          onChange={(e) => setVersion(e.target.value)}
+          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+        />
+      </label>
+      <label className="block">
+        <span className="font-medium text-slate-700">Target mode</span>
+        <select
+          value={targetMode}
+          onChange={(e) => setTargetMode(e.target.value as TargetMode | '')}
+          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1"
+        >
+          <option value="">policy default ({policy?.target_mode ?? '—'})</option>
+          <option value="raw">raw</option>
+          <option value="lake">lake</option>
+        </select>
+      </label>
+      <label className="block sm:col-span-2">
+        <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
+        <input
+          value={cron}
+          onChange={(e) => setCron(e.target.value)}
+          placeholder="0 2 * * *"
+          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 font-mono"
+        />
+      </label>
+      <p className="sm:col-span-2 text-slate-500">
+        The source connection and sink come from the selected policy.
+      </p>
+      {error && (
+        <div role="alert" className="sm:col-span-2 text-rose-700">
+          {error}
+        </div>
+      )}
+      <div className="sm:col-span-2">
+        <button
+          type="submit"
+          disabled={create.isPending || !policy}
+          className="rounded-md bg-indigo-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50"
+        >
+          Create Pipeline
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function RunDetail({ runId }: { runId: string }) {
+  const { hasAnyRole } = useSession();
+  const canAbort = hasAnyRole('operator', 'admin');
+  const runQuery = useRun(runId);
+  const run = runQuery.data;
+  const committed = run?.status === 'committed';
+  const reportQuery = useComplianceReport(runId, committed);
+  const lineageQuery = useRunLineage(runId, committed);
+  const abort = useAbortRun();
+  const [abortReason, setAbortReason] = useState('');
+  const [abortError, setAbortError] = useState<string | null>(null);
+
+  if (runQuery.isLoading) return <p className="text-sm text-slate-500">Loading run…</p>;
+  if (runQuery.error || !run) {
+    return (
+      <div role="alert" className="text-sm text-rose-700">
+        {errorMessage(runQuery.error, 'Run not found.')}
+      </div>
+    );
+  }
+
+  const done = run.partitions.filter((p) => p.status === 'completed').length;
+  const total = run.partitions.length;
+  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+  const report = reportQuery.data;
+
+  return (
+    <div className="space-y-4">
+      <article
+        aria-label={`Run ${run.id}`}
+        className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Activity className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+            <span className="font-mono text-sm font-semibold">{run.id}</span>
+            <RunStatusBadge status={run.status} />
+          </div>
+          <span className="text-xs text-slate-600">
+            Read mode <strong>{run.read_mode}</strong>
+            {run.commit_id && (
+              <>
+                {' '}
+                · commit <span className="font-mono">{run.commit_id}</span>
+              </>
+            )}
+          </span>
+        </div>
+
+        <div>
+          <div className="flex justify-between text-xs text-slate-600 mb-1">
+            <span>
+              Partitions {done} / {total}
+            </span>
+            <span>
+              {formatNumber(run.rows_in)} rows in · {formatNumber(run.rows_out)} rows out ·{' '}
+              {formatBytes(run.bytes_written)}
+            </span>
+          </div>
+          <div
+            role="progressbar"
+            aria-label="Partitions completed"
+            aria-valuenow={pct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            className="h-2 rounded-full bg-slate-200 overflow-hidden"
+          >
+            <div className="h-full bg-indigo-600" style={{ width: `${pct}%` }} />
+          </div>
+        </div>
+
+        <div className="overflow-x-auto rounded-lg border border-slate-200">
+          <table className="min-w-full text-left text-xs">
+            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
               <tr>
-                <th scope="col" className="px-4 py-2.5">
-                  Run ID
+                <th scope="col" className="px-3 py-2">
+                  Partition
                 </th>
-                <th scope="col" className="px-4 py-2.5">
-                  Pipeline
-                </th>
-                <th scope="col" className="px-4 py-2.5">
+                <th scope="col" className="px-3 py-2">
                   Status
                 </th>
-                <th scope="col" className="px-4 py-2.5">
-                  Read Mode
+                <th scope="col" className="px-3 py-2">
+                  Attempts
                 </th>
-                <th scope="col" className="px-4 py-2.5">
-                  Partitions
+                <th scope="col" className="px-3 py-2">
+                  Lease owner
                 </th>
-                <th scope="col" className="px-4 py-2.5">
-                  Rows Out
-                </th>
-                <th scope="col" className="px-4 py-2.5">
-                  Compliance Report
+                <th scope="col" className="px-3 py-2">
+                  Rows out
                 </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {(runsQuery.data ?? []).map((run) => (
-                <tr key={run.id} className="hover:bg-slate-50">
-                  <td className="px-4 py-3 font-mono font-semibold text-slate-900">{run.id}</td>
-                  <td className="px-4 py-3">
-                    <div className="font-medium text-slate-900">{run.pipeline_name}</div>
-                    <div className="text-[11px] text-slate-500">{run.policy_version_label}</div>
+              {run.partitions.map((p) => (
+                <tr key={p.id}>
+                  <td className="px-3 py-1.5 font-mono">{p.partition_id}</td>
+                  <td className="px-3 py-1.5">
+                    {p.status}
+                    {p.error_kind ? ` (${p.error_kind})` : ''}
                   </td>
-                  <td className="px-4 py-3">
-                    <RunStatusBadge status={run.status} />
+                  <td className="px-3 py-1.5">
+                    {p.attempts}/{p.max_attempts}
                   </td>
-                  <td className="px-4 py-3 font-mono text-slate-700">{run.read_mode}</td>
-                  <td className="px-4 py-3 font-mono text-slate-700">
-                    {run.progress.completed_partitions}/{run.progress.total_partitions}
-                  </td>
-                  <td className="px-4 py-3 font-mono text-slate-700">
-                    {formatNumber(run.progress.rows_emitted)}
-                  </td>
-                  <td className="px-4 py-3">
-                    {run.compliance_report_id ? (
-                      <button
-                        type="button"
-                        onClick={() => setSelectedReportRunId(run.id)}
-                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold ${
-                          selectedReportRunId === run.id
-                            ? 'bg-indigo-600 text-white'
-                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
-                        }`}
-                      >
-                        <FileCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                        View Report
-                      </button>
-                    ) : (
-                      <span className="text-slate-400">Pending commit</span>
-                    )}
+                  <td className="px-3 py-1.5 font-mono">{p.lease_owner ?? '—'}</td>
+                  <td className="px-3 py-1.5">
+                    {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
-      </section>
 
-      {/* Immutable Compliance Report Viewer */}
-      {reportQuery.data && (
+        {canAbort && isRunActive(run) && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <label htmlFor="abort-reason">Abort reason</label>
+            <input
+              id="abort-reason"
+              value={abortReason}
+              onChange={(e) => setAbortReason(e.target.value)}
+              className="flex-1 min-w-[200px] rounded-md border border-slate-300 px-2 py-1"
+            />
+            <button
+              type="button"
+              disabled={!abortReason.trim() || abort.isPending}
+              onClick={() =>
+                abort.mutate(
+                  { runId: run.id, body: { reason: abortReason.trim() } },
+                  { onError: (err) => setAbortError(errorMessage(err)) },
+                )
+              }
+              className="rounded-md bg-rose-600 px-2.5 py-1 font-semibold text-white disabled:opacity-50"
+            >
+              Abort Run
+            </button>
+            {abortError && (
+              <span role="alert" className="text-rose-700">
+                {abortError}
+              </span>
+            )}
+          </div>
+        )}
+      </article>
+
+      {committed && report && (
         <section
-          aria-labelledby="compliance-report-heading"
-          className="rounded-xl border border-emerald-200 bg-white shadow-xs overflow-hidden"
+          aria-labelledby="compliance-heading"
+          className="rounded-xl border border-emerald-200 bg-white p-5 shadow-xs space-y-3"
         >
-          <div className="border-b border-emerald-200 bg-emerald-50/70 px-5 py-4 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5">
-              <ShieldCheck className="h-5 w-5 text-emerald-700" aria-hidden="true" />
-              <div>
-                <h2 id="compliance-report-heading" className="text-base font-bold text-emerald-950">
-                  Immutable Compliance Report ·{' '}
-                  <span className="font-mono">{reportQuery.data.id}</span>
-                </h2>
-                <p className="text-xs text-emerald-800">
-                  Run {reportQuery.data.run_id} · Report SHA-256:{' '}
-                  <code className="font-mono">
-                    {formatShortHash(reportQuery.data.immutable_sha256)}
-                  </code>
-                </p>
-              </div>
+          <h3
+            id="compliance-heading"
+            className="flex items-center gap-2 text-sm font-semibold text-slate-900"
+          >
+            <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+            Compliance report
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
+            <div className="flex items-center gap-1.5">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+              Canary leak scan: <strong>{report.leak_scan_passed ? 'passed' : 'FAILED'}</strong>
             </div>
-
-            <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-white px-3 py-1 text-xs font-bold text-emerald-800">
-              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-              Canary Leak Scan: {reportQuery.data.canary_leak_scan.hits_found} hits (
-              {reportQuery.data.canary_leak_scan.canaries_planted} planted)
-            </div>
-          </div>
-
-          <div className="p-5 space-y-5">
-            {/* Provenance Summary */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <div className="text-slate-500 font-medium">Source Snapshot &amp; Hash</div>
-                <div className="mt-1 font-mono font-semibold text-slate-900">
-                  {reportQuery.data.snapshot_id}
-                </div>
-                <div className="font-mono text-[11px] text-slate-500">
-                  {formatShortHash(reportQuery.data.snapshot_sha256)}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <div className="text-slate-500 font-medium">Policy &amp; Approvers</div>
-                <div className="mt-1 font-semibold text-slate-900">
-                  {reportQuery.data.policy_name} v{reportQuery.data.policy_version_number}
-                </div>
-                <div className="text-[11px] text-slate-600">
-                  Author: <span className="font-mono">{reportQuery.data.author}</span> · Approvers:{' '}
-                  <span className="font-mono">{reportQuery.data.approvers.join(', ')}</span>
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <div className="text-slate-500 font-medium">Fuzzy-Page Measurement</div>
-                <div className="mt-1 font-semibold text-slate-900">
-                  {reportQuery.data.fuzzy_page_report.fuzzy_pages_detected} fuzzy /{' '}
-                  {formatNumber(reportQuery.data.fuzzy_page_report.pages_scanned)} pages
-                </div>
-                <div className="font-mono text-[11px] text-slate-500">
-                  {reportQuery.data.fuzzy_page_report.resolution}
-                </div>
-              </div>
-
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                <div className="text-slate-500 font-medium">Row Accounting</div>
-                <div className="mt-1 font-mono font-semibold text-slate-900">
-                  In: {formatNumber(reportQuery.data.rows_in)}
-                </div>
-                <div className="font-mono text-[11px] text-emerald-700">
-                  Out: {formatNumber(reportQuery.data.rows_out)}
-                </div>
-              </div>
-            </div>
-
-            {/* Key Version Refs (IDs Only) */}
             <div>
-              <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 flex items-center gap-1.5 mb-2">
-                <KeyRound className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
-                Envelope Key References (IDs &amp; Versions Only — Zero Key Material)
-              </h3>
-              <div className="flex flex-wrap gap-2">
-                {reportQuery.data.key_versions.map((kv) => (
-                  <span
-                    key={kv.key_id}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-mono text-slate-800"
-                  >
-                    <strong>{kv.key_id}</strong> ({kv.purpose} · v{kv.version})
-                  </span>
-                ))}
-              </div>
+              Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
             </div>
-
-            {/* Column Rules Applied */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                  Applied Column De-identification Rules
-                </h3>
-                <div className="rounded-lg border border-slate-200 overflow-hidden">
-                  <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                    <thead className="bg-slate-50 text-[11px] text-slate-500">
-                      <tr>
-                        <th scope="col" className="px-3 py-2">
-                          Column
-                        </th>
-                        <th scope="col" className="px-3 py-2">
-                          Label
-                        </th>
-                        <th scope="col" className="px-3 py-2">
-                          Rule
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {reportQuery.data.column_rules.map((cr, idx) => (
-                        <tr key={`${cr.table}-${cr.column}-${idx}`}>
-                          <td className="px-3 py-2 font-mono text-slate-900">
-                            {cr.table}.{cr.column}
-                          </td>
-                          <td className="px-3 py-2">
-                            <ClassificationBadge label={cr.classification_label} />
-                          </td>
-                          <td className="px-3 py-2 font-mono font-semibold text-indigo-800">
-                            {cr.applied_rule}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              <div>
-                <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">
-                  Row-Rule Hit Counts
-                </h3>
-                <div className="rounded-lg border border-slate-200 overflow-hidden">
-                  <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                    <thead className="bg-slate-50 text-[11px] text-slate-500">
-                      <tr>
-                        <th scope="col" className="px-3 py-2">
-                          Table &amp; Expression
-                        </th>
-                        <th scope="col" className="px-3 py-2">
-                          Action
-                        </th>
-                        <th scope="col" className="px-3 py-2 text-right">
-                          Hits
-                        </th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {reportQuery.data.row_rule_hits.map((hit, idx) => (
-                        <tr key={`${hit.table}-${idx}`}>
-                          <td className="px-3 py-2">
-                            <div className="font-mono font-semibold text-slate-900">
-                              {hit.table}
-                            </div>
-                            <div className="font-mono text-[11px] text-slate-500 break-all">
-                              {hit.expression}
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 font-mono text-slate-700">{hit.action}</td>
-                          <td className="px-3 py-2 font-mono font-semibold text-right text-slate-900">
-                            {formatNumber(hit.rows_matched)}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
+            <div>
+              Rows: <strong>{formatNumber(report.rows_in)}</strong> in →{' '}
+              <strong>{formatNumber(report.rows_out)}</strong> out
             </div>
+            <div className="font-mono">Report hash {formatShortHash(report.report_hash)}</div>
+            <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+              <KeyRound className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+              Key versions:{' '}
+              {Object.entries(report.key_versions).map(([k, v]) => (
+                <span key={k} className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
+                  {k} v{v}
+                </span>
+              ))}
+              {Object.keys(report.key_versions).length === 0 && '—'}
+            </div>
+            {Object.keys(report.row_rule_hits).length > 0 && (
+              <div className="sm:col-span-2">
+                Row-rule hits:{' '}
+                {Object.entries(report.row_rule_hits)
+                  .map(([rule, hits]) => `${rule}: ${formatNumber(hits)}`)
+                  .join(' · ')}
+              </div>
+            )}
           </div>
+          <table className="min-w-full text-left text-xs">
+            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+              <tr>
+                <th scope="col" className="px-3 py-1.5">
+                  Table
+                </th>
+                <th scope="col" className="px-3 py-1.5">
+                  Column
+                </th>
+                <th scope="col" className="px-3 py-1.5">
+                  Classification
+                </th>
+                <th scope="col" className="px-3 py-1.5">
+                  Rule
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {report.column_summary.map((c) => (
+                <tr key={`${c.table}.${c.column}`}>
+                  <td className="px-3 py-1 font-mono">{c.table}</td>
+                  <td className="px-3 py-1 font-mono">{c.column}</td>
+                  <td className="px-3 py-1">{c.classification}</td>
+                  <td className="px-3 py-1 font-mono">{c.rule}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {committed && (lineageQuery.data?.length ?? 0) > 0 && (
+        <section
+          aria-labelledby="lineage-heading"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+        >
+          <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900 mb-2">
+            Column lineage
+          </h3>
+          <ul className="space-y-1 text-xs font-mono text-slate-700">
+            {lineageQuery.data?.map((e) => (
+              <li key={e.id}>
+                {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
+              </li>
+            ))}
+          </ul>
         </section>
       )}
     </div>

@@ -9,6 +9,7 @@ import {
   Plus,
   Server,
 } from 'lucide-react';
+import { errorMessage } from '../api/client';
 import {
   useConnections,
   useCreateConnection,
@@ -16,108 +17,134 @@ import {
   useSinks,
   useSnapshots,
 } from '../api/hooks';
-import type { BackupSnapshot, SinkKind, StorageKind } from '../api/types';
-import { HealthBadge } from '../components/StatusBadge';
+import type { Connection } from '../api/types';
+import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
-import { formatBytes, formatNumber, formatShortHash } from '../lib/format';
+import { formatShortHash } from '../lib/format';
 
 interface ConnectionsSnapshotsScreenProps {
-  onInspectSnapshot: (snapshotId: string) => void;
+  onInspectSnapshot: (selection: SnapshotSelection) => void;
 }
 
-const STORAGE_KIND_LABELS: Record<StorageKind, string> = {
-  s3: 'Amazon S3 / Compatible',
-  azure_blob: 'Azure Blob / ADLS Gen2',
-  gcs: 'Google Cloud Storage',
-  local_fs: 'Local / Mounted Path',
-};
+const SOURCE_KINDS = [
+  { value: 'mssql-bak', label: 'SQL Server backup (.bak)' },
+  { value: 'postgres', label: 'PostgreSQL' },
+] as const;
 
-const SINK_KIND_LABELS: Record<SinkKind, string> = {
-  clickhouse: 'ClickHouse',
-  iceberg: 'Apache Iceberg (SQL Catalog)',
-};
+const SINK_KINDS = [
+  { value: 'clickhouse', label: 'ClickHouse' },
+  { value: 'iceberg', label: 'Apache Iceberg' },
+] as const;
+
+const INPUT_CLASS = 'mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm';
+
+/** Parse the free-form `config` object. Secrets never go here: they are referenced by id. */
+function parseConfig(text: string): { value?: Record<string, unknown>; error?: string } {
+  if (!text.trim()) return { value: {} };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { error: 'Config must be a JSON object.' };
+    }
+    return { value: parsed as Record<string, unknown> };
+  } catch {
+    return { error: 'Config is not valid JSON.' };
+  }
+}
+
+function configSummary(config: unknown): string {
+  if (config === null || typeof config !== 'object') return '—';
+  const entries = Object.entries(config as Record<string, unknown>);
+  if (entries.length === 0) return '—';
+  return entries
+    .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+    .join(' · ');
+}
 
 export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
-  const { user } = useSession();
-  const canMutate =
-    user.role === 'Admin' || user.role === 'Operator' || user.role === 'DataSteward';
+  const { hasAnyRole } = useSession();
+  // Mirrors the server's RBAC for POST /connections and POST /sinks.
+  const canRegister = hasAnyRole('operator', 'admin');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
-  const snapshotsQuery = useSnapshots();
   const createConnection = useCreateConnection();
   const createSink = useCreateSink();
 
   const [showConnForm, setShowConnForm] = useState(false);
   const [connName, setConnName] = useState('');
-  const [connKind, setConnKind] = useState<StorageKind>('s3');
-  const [connUri, setConnUri] = useState('');
-  const [connRegion, setConnRegion] = useState('us-east-1');
-  const [connSecretRef, setConnSecretRef] = useState('');
+  const [connKind, setConnKind] = useState<string>(SOURCE_KINDS[0].value);
+  const [connConfig, setConnConfig] = useState('{\n  "uri": ""\n}');
+  const [connSecretId, setConnSecretId] = useState('');
+  const [connError, setConnError] = useState<string | null>(null);
 
   const [showSinkForm, setShowSinkForm] = useState(false);
   const [sinkName, setSinkName] = useState('');
-  const [sinkKind, setSinkKind] = useState<SinkKind>('clickhouse');
-  const [sinkEndpoint, setSinkEndpoint] = useState('');
-  const [sinkNamespace, setSinkNamespace] = useState('');
+  const [sinkKind, setSinkKind] = useState<string>(SINK_KINDS[0].value);
+  const [sinkUrl, setSinkUrl] = useState('');
+  const [sinkConfig, setSinkConfig] = useState('{}');
+  const [sinkError, setSinkError] = useState<string | null>(null);
 
   const handleCreateConnection = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!connName.trim() || !connUri.trim()) return;
+    const config = parseConfig(connConfig);
+    if (config.error) {
+      setConnError(config.error);
+      return;
+    }
+    setConnError(null);
     createConnection.mutate(
       {
         name: connName.trim(),
         kind: connKind,
-        uri: connUri.trim(),
-        region: connRegion.trim() || undefined,
-        secret_ref: connSecretRef.trim() || undefined,
+        config: config.value,
+        secret_id: connSecretId.trim() || null,
       },
       {
         onSuccess: () => {
           setConnName('');
-          setConnUri('');
-          setConnSecretRef('');
+          setConnSecretId('');
           setShowConnForm(false);
         },
+        onError: (err) => setConnError(errorMessage(err)),
       },
     );
   };
 
   const handleCreateSink = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!sinkName.trim() || !sinkEndpoint.trim() || !sinkNamespace.trim()) return;
+    const config = parseConfig(sinkConfig);
+    if (config.error) {
+      setSinkError(config.error);
+      return;
+    }
+    setSinkError(null);
     createSink.mutate(
       {
         name: sinkName.trim(),
         kind: sinkKind,
-        endpoint: sinkEndpoint.trim(),
-        default_namespace: sinkNamespace.trim(),
+        config: config.value,
+        object_store_url: sinkUrl.trim() || null,
       },
       {
         onSuccess: () => {
           setSinkName('');
-          setSinkEndpoint('');
-          setSinkNamespace('');
+          setSinkUrl('');
           setShowSinkForm(false);
         },
+        onError: (err) => setSinkError(errorMessage(err)),
       },
     );
   };
 
-  const snapshotsByDatabase = (snapshotsQuery.data ?? []).reduce<Record<string, BackupSnapshot[]>>(
-    (acc, snap) => {
-      const list = acc[snap.database_name] ?? [];
-      list.push(snap);
-      acc[snap.database_name] = list;
-      return acc;
-    },
-    {},
-  );
-
   return (
     <div className="space-y-6">
+      {!canRegister && (
+        <p role="note" className="text-xs text-slate-500">
+          Registering sources and sinks requires the Operator or Admin role.
+        </p>
+      )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        {/* Source Connections */}
         <section
           aria-labelledby="connections-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
@@ -127,16 +154,14 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
               <Cloud className="h-5 w-5 text-indigo-600" aria-hidden="true" />
               <div>
                 <h2 id="connections-heading" className="text-base font-semibold text-slate-900">
-                  Backup Source Connections
+                  Source Connections
                 </h2>
-                <p className="text-xs text-slate-500">
-                  Object stores and file shares for range-read backup ingestion
-                </p>
+                <p className="text-xs text-slate-500">Backups and databases unbak reads from</p>
               </div>
             </div>
             <button
               type="button"
-              disabled={!canMutate}
+              disabled={!canRegister}
               onClick={() => setShowConnForm((prev) => !prev)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -149,7 +174,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
             <form
               onSubmit={handleCreateConnection}
               className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
-              aria-label="Register backup source connection"
+              aria-label="Register source connection"
             >
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -163,69 +188,59 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                     value={connName}
                     onChange={(e) => setConnName(e.target.value)}
                     placeholder="e.g. clinical-gcs-archive"
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                    className={INPUT_CLASS}
                   />
                 </div>
                 <div>
                   <label htmlFor="conn-kind" className="block text-xs font-medium text-slate-700">
-                    Storage Provider
+                    Source Kind
                   </label>
                   <select
                     id="conn-kind"
                     value={connKind}
-                    onChange={(e) => setConnKind(e.target.value as StorageKind)}
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                    onChange={(e) => setConnKind(e.target.value)}
+                    className={INPUT_CLASS}
                   >
-                    {(Object.keys(STORAGE_KIND_LABELS) as StorageKind[]).map((kind) => (
-                      <option key={kind} value={kind}>
-                        {STORAGE_KIND_LABELS[kind]}
+                    {SOURCE_KINDS.map((k) => (
+                      <option key={k.value} value={k.value}>
+                        {k.label}
                       </option>
                     ))}
                   </select>
                 </div>
                 <div className="sm:col-span-2">
-                  <label htmlFor="conn-uri" className="block text-xs font-medium text-slate-700">
-                    Backup Location URI
+                  <label htmlFor="conn-config" className="block text-xs font-medium text-slate-700">
+                    Config (JSON, no secrets)
                   </label>
-                  <input
-                    id="conn-uri"
-                    type="text"
-                    required
-                    value={connUri}
-                    onChange={(e) => setConnUri(e.target.value)}
-                    placeholder="s3://synthetic-bucket/mssql/backups/"
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
+                  <textarea
+                    id="conn-config"
+                    rows={3}
+                    value={connConfig}
+                    onChange={(e) => setConnConfig(e.target.value)}
+                    className={`${INPUT_CLASS} font-mono text-xs`}
                   />
                 </div>
-                <div>
-                  <label htmlFor="conn-region" className="block text-xs font-medium text-slate-700">
-                    Region (optional)
-                  </label>
-                  <input
-                    id="conn-region"
-                    type="text"
-                    value={connRegion}
-                    onChange={(e) => setConnRegion(e.target.value)}
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
-                  />
-                </div>
-                <div>
+                <div className="sm:col-span-2">
                   <label
-                    htmlFor="conn-secret-ref"
+                    htmlFor="conn-secret-id"
                     className="block text-xs font-medium text-slate-700"
                   >
-                    Encrypted Secret Ref (ID only)
+                    Secret ID (optional, from Keys)
                   </label>
                   <input
-                    id="conn-secret-ref"
+                    id="conn-secret-id"
                     type="text"
-                    value={connSecretRef}
-                    onChange={(e) => setConnSecretRef(e.target.value)}
-                    placeholder="sec-gcs-readonly-03"
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
+                    value={connSecretId}
+                    onChange={(e) => setConnSecretId(e.target.value)}
+                    className={`${INPUT_CLASS} font-mono`}
                   />
                 </div>
               </div>
+              {connError && (
+                <div role="alert" className="text-xs text-rose-700">
+                  {connError}
+                </div>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -249,29 +264,33 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
             {connectionsQuery.isLoading && (
               <div className="px-5 py-6 text-sm text-slate-500">Loading connections…</div>
             )}
+            {connectionsQuery.error && (
+              <div role="alert" className="px-5 py-4 text-sm text-rose-700">
+                {errorMessage(connectionsQuery.error)}
+              </div>
+            )}
             {(connectionsQuery.data ?? []).map((conn) => (
-              <div key={conn.id} className="px-5 py-3.5 flex items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <HardDrive className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                    <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
-                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                      {conn.kind}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-xs font-mono text-slate-600 truncate">{conn.uri}</div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    Secret Ref: <span className="font-mono">{conn.secret_ref}</span> ·{' '}
-                    {conn.snapshot_count} snapshot{conn.snapshot_count === 1 ? '' : 's'}
-                  </div>
+              <div key={conn.id} className="px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <HardDrive className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
+                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                    {conn.kind}
+                  </span>
                 </div>
-                <HealthBadge status={conn.status} />
+                <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                  {configSummary(conn.config)}
+                </div>
+                {conn.secret_id && (
+                  <div className="mt-1 text-xs text-slate-500">
+                    Secret: <span className="font-mono">{conn.secret_id}</span>
+                  </div>
+                )}
               </div>
             ))}
           </div>
         </section>
 
-        {/* Target Sinks */}
         <section
           aria-labelledby="sinks-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
@@ -283,14 +302,12 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                 <h2 id="sinks-heading" className="text-base font-semibold text-slate-900">
                   Target Sinks
                 </h2>
-                <p className="text-xs text-slate-500">
-                  ClickHouse clusters and Apache Iceberg SQL catalog lakehouses
-                </p>
+                <p className="text-xs text-slate-500">ClickHouse and Apache Iceberg destinations</p>
               </div>
             </div>
             <button
               type="button"
-              disabled={!canMutate}
+              disabled={!canRegister}
               onClick={() => setShowSinkForm((prev) => !prev)}
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
@@ -317,7 +334,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                     value={sinkName}
                     onChange={(e) => setSinkName(e.target.value)}
                     placeholder="e.g. iceberg-sandbox"
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                    className={INPUT_CLASS}
                   />
                 </div>
                 <div>
@@ -327,51 +344,47 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                   <select
                     id="sink-kind"
                     value={sinkKind}
-                    onChange={(e) => setSinkKind(e.target.value as SinkKind)}
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm"
+                    onChange={(e) => setSinkKind(e.target.value)}
+                    className={INPUT_CLASS}
                   >
-                    {(Object.keys(SINK_KIND_LABELS) as SinkKind[]).map((kind) => (
-                      <option key={kind} value={kind}>
-                        {SINK_KIND_LABELS[kind]}
+                    {SINK_KINDS.map((k) => (
+                      <option key={k.value} value={k.value}>
+                        {k.label}
                       </option>
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label
-                    htmlFor="sink-endpoint"
-                    className="block text-xs font-medium text-slate-700"
-                  >
-                    Endpoint / Warehouse URL
+                <div className="sm:col-span-2">
+                  <label htmlFor="sink-url" className="block text-xs font-medium text-slate-700">
+                    Object Store URL (optional)
                   </label>
                   <input
-                    id="sink-endpoint"
+                    id="sink-url"
                     type="text"
-                    required
-                    value={sinkEndpoint}
-                    onChange={(e) => setSinkEndpoint(e.target.value)}
+                    value={sinkUrl}
+                    onChange={(e) => setSinkUrl(e.target.value)}
                     placeholder="s3://synthetic-warehouse/iceberg/"
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
+                    className={`${INPUT_CLASS} font-mono`}
                   />
                 </div>
-                <div>
-                  <label
-                    htmlFor="sink-namespace"
-                    className="block text-xs font-medium text-slate-700"
-                  >
-                    Default Database / Namespace
+                <div className="sm:col-span-2">
+                  <label htmlFor="sink-config" className="block text-xs font-medium text-slate-700">
+                    Sink Config (JSON, no secrets)
                   </label>
-                  <input
-                    id="sink-namespace"
-                    type="text"
-                    required
-                    value={sinkNamespace}
-                    onChange={(e) => setSinkNamespace(e.target.value)}
-                    placeholder="clinical_sandbox"
-                    className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-sm font-mono"
+                  <textarea
+                    id="sink-config"
+                    rows={2}
+                    value={sinkConfig}
+                    onChange={(e) => setSinkConfig(e.target.value)}
+                    className={`${INPUT_CLASS} font-mono text-xs`}
                   />
                 </div>
               </div>
+              {sinkError && (
+                <div role="alert" className="text-xs text-rose-700">
+                  {sinkError}
+                </div>
+              )}
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
@@ -395,31 +408,34 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
             {sinksQuery.isLoading && (
               <div className="px-5 py-6 text-sm text-slate-500">Loading sinks…</div>
             )}
+            {sinksQuery.error && (
+              <div role="alert" className="px-5 py-4 text-sm text-rose-700">
+                {errorMessage(sinksQuery.error)}
+              </div>
+            )}
             {(sinksQuery.data ?? []).map((sink) => (
-              <div key={sink.id} className="px-5 py-3.5 flex items-start justify-between gap-4">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                    <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
-                    <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
-                      {sink.kind}
-                    </span>
-                  </div>
-                  <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                    {sink.endpoint}
-                  </div>
-                  <div className="mt-1 text-xs text-slate-500">
-                    Namespace: <span className="font-mono">{sink.default_namespace}</span>
-                  </div>
+              <div key={sink.id} className="px-5 py-3.5">
+                <div className="flex items-center gap-2">
+                  <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+                  <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
+                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
+                    {sink.kind}
+                  </span>
                 </div>
-                <HealthBadge status={sink.status} />
+                {sink.object_store_url && (
+                  <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                    {sink.object_store_url}
+                  </div>
+                )}
+                <div className="mt-1 text-xs font-mono text-slate-500 truncate">
+                  {configSummary(sink.config)}
+                </div>
               </div>
             ))}
           </div>
         </section>
       </div>
 
-      {/* Backup Snapshot Chains */}
       <section
         aria-labelledby="snapshots-heading"
         className="rounded-xl border border-slate-200 bg-white shadow-xs"
@@ -428,91 +444,85 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           <GitBranch className="h-5 w-5 text-indigo-600" aria-hidden="true" />
           <div>
             <h2 id="snapshots-heading" className="text-base font-semibold text-slate-900">
-              Backup Snapshot Chains (Full + Differential)
+              Discovered Snapshots
             </h2>
-            <p className="text-xs text-slate-500">
-              Discovered backup sets with LSN bounds, stripe counts, and cryptographic SHA-256
-              hashes
-            </p>
+            <p className="text-xs text-slate-500">Backup sets and database snapshots per source</p>
           </div>
         </div>
-
-        <div className="p-5 space-y-5">
-          {snapshotsQuery.isLoading && (
-            <div className="text-sm text-slate-500">Discovering backup snapshots…</div>
-          )}
-
-          {Object.entries(snapshotsByDatabase).map(([dbName, chain]) => (
-            <div key={dbName} className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-              <div className="flex items-center gap-2 mb-3">
-                <Database className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-                <h3 className="text-sm font-semibold text-slate-900">{dbName}</h3>
-                <span className="text-xs text-slate-500">
-                  ({chain.length} snapshot{chain.length === 1 ? '' : 's'} in chain)
-                </span>
-              </div>
-
-              <div className="space-y-2.5">
-                {chain.map((snap) => (
-                  <div
-                    key={snap.id}
-                    className={`rounded-lg border bg-white p-3.5 flex flex-wrap items-center justify-between gap-4 ${
-                      snap.backup_kind === 'diff' ? 'ml-6 border-indigo-200' : 'border-slate-200'
-                    }`}
-                  >
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`inline-flex items-center rounded-md px-2 py-0.5 text-xs font-semibold uppercase tracking-wide ${
-                            snap.backup_kind === 'full'
-                              ? 'bg-slate-900 text-white'
-                              : 'bg-indigo-100 text-indigo-800'
-                          }`}
-                        >
-                          {snap.backup_kind}
-                        </span>
-                        <span className="font-mono text-sm font-semibold text-slate-900">
-                          {snap.id}
-                        </span>
-                        {snap.base_snapshot_id && (
-                          <span className="text-xs text-slate-500">
-                            base: <span className="font-mono">{snap.base_snapshot_id}</span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
-                        <span>
-                          Size: <strong>{formatBytes(snap.size_bytes)}</strong> ({snap.stripe_count}{' '}
-                          stripes)
-                        </span>
-                        <span>
-                          Schema: <strong>{snap.table_count}</strong> tables ·{' '}
-                          <strong>{formatNumber(snap.column_count)}</strong> columns
-                        </span>
-                        <span className="font-mono">
-                          LSN {snap.lsn_first} → {snap.lsn_last}
-                        </span>
-                        <span className="font-mono text-slate-500">
-                          SHA-256: {formatShortHash(snap.sha256)}
-                        </span>
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      onClick={() => onInspectSnapshot(snap.id)}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                    >
-                      Inspect Catalog
-                      <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </div>
+        <div className="p-5 space-y-4">
+          {(connectionsQuery.data ?? []).map((conn) => (
+            <ConnectionSnapshots key={conn.id} connection={conn} onInspect={onInspectSnapshot} />
           ))}
         </div>
       </section>
+    </div>
+  );
+}
+
+function ConnectionSnapshots({
+  connection,
+  onInspect,
+}: {
+  connection: Connection;
+  onInspect: (selection: SnapshotSelection) => void;
+}) {
+  const snapshotsQuery = useSnapshots(connection.id);
+  const snapshots = [...(snapshotsQuery.data ?? [])].sort((a, b) =>
+    a.discovered_at.localeCompare(b.discovered_at),
+  );
+
+  return (
+    <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
+      <div className="flex items-center gap-2 mb-3">
+        <Database className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+        <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
+        <span className="text-xs text-slate-500">
+          ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
+        </span>
+      </div>
+      {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
+      {snapshotsQuery.error && (
+        <div role="alert" className="text-xs text-rose-700">
+          {errorMessage(snapshotsQuery.error)}
+        </div>
+      )}
+      <ul className="space-y-2">
+        {snapshots.map((snap) => (
+          <li
+            key={snap.id}
+            className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="font-mono text-sm font-semibold text-slate-900">
+                {snap.snapshot_key}
+              </div>
+              <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                {snap.database_name && (
+                  <span>
+                    Database: <strong>{snap.database_name}</strong>
+                  </span>
+                )}
+                {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
+                {snap.content_hash && (
+                  <span className="font-mono text-slate-500">
+                    Hash: {formatShortHash(snap.content_hash)}
+                  </span>
+                )}
+                <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+              aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              Inspect Catalog
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

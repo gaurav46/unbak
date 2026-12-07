@@ -2,84 +2,125 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from './App';
+import { setBearerToken } from './api/client';
+import { MOCK_PASSWORD } from './mocks/data';
+import { renderAppAs } from './test/renderApp';
 
-describe('App navigation, accessibility, and Connections screen', () => {
-  it('renders all 6 governance screens with accessible landmarks and keyboard navigation', async () => {
+/** The connection list (the name also appears as a heading in the snapshot section). */
+const findConnection = async (name: string) =>
+  within(await screen.findByRole('region', { name: /source connections/i })).findByText(name);
+
+describe('sign-in', () => {
+  it('signs in against POST /api/auth/login and signs out again', async () => {
     const user = userEvent.setup();
-    render(<App initialScreen="connections" initialRole="DataSteward" />);
+    render(<App />);
+
+    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/username/i), 'alex.steward');
+    await user.type(screen.getByLabelText(/password/i), 'wrong-password');
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/invalid username or password/i);
+
+    await user.clear(screen.getByLabelText(/password/i));
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    const userPanel = await screen.findByRole('region', { name: /signed-in user/i });
+    expect(within(userPanel).getByText('alex.steward')).toBeInTheDocument();
+    expect(within(userPanel).getByText('Data Steward')).toBeInTheDocument();
+    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+
+    await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
+    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+  });
+
+  it('returns to the login screen when the server rejects the token', async () => {
+    renderAppAs('alex.steward');
+    // Simulate an expired or revoked token.
+    setBearerToken('revoked-token');
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /pipelines & runs/i }));
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/session expired or was revoked/i);
+  });
+});
+
+describe('navigation and Connections screen', () => {
+  it('renders all six screens against the server API', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward');
 
     expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-    const navButtons = within(nav).getAllByRole('button');
-    expect(navButtons).toHaveLength(6);
+    expect(within(nav).getAllByRole('button')).toHaveLength(6);
 
-    // Screen 1: Connections & Snapshots
-    expect(await screen.findByText('clinical-backups-s3')).toBeInTheDocument();
+    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
     expect(screen.getByText('clickhouse-lower-env')).toBeInTheDocument();
-    expect(screen.getByText('snap-clin-diff-02')).toBeInTheDocument();
+    expect(await screen.findByText('ClinicalDW_diff_20261204.bak')).toBeInTheDocument();
 
-    // Screen 2: Catalog Explorer
     await user.click(within(nav).getByRole('button', { name: /catalog explorer/i }));
-    expect(
-      await screen.findByRole('heading', { name: 'dbo.WideClinicalRegistry' }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
 
-    // Screen 3: Classification Queue
     await user.click(within(nav).getByRole('button', { name: /classification queue/i }));
     expect(await screen.findByText('dbo.Patients.ssn')).toBeInTheDocument();
 
-    // Screen 4: Policy Editor
     await user.click(within(nav).getByRole('button', { name: /policy editor/i }));
     expect(await screen.findByText(/table allow-list \(deny-by-default\)/i)).toBeInTheDocument();
 
-    // Screen 5: Approvals (Four-Eyes)
     await user.click(within(nav).getByRole('button', { name: /approvals/i }));
     expect(await screen.findByText(/four-eyes dual control/i)).toBeInTheDocument();
 
-    // Screen 6: Pipelines & Runs
     await user.click(within(nav).getByRole('button', { name: /pipelines & runs/i }));
-    expect(
-      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
-    ).toBeInTheDocument();
+    expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
   });
 
-  it('allows registering a new backup source connection and target sink', async () => {
+  it('lets an operator register a source connection and a sink', async () => {
     const user = userEvent.setup();
-    render(<App initialScreen="connections" initialRole="Admin" />);
-
-    await screen.findByText('clinical-backups-s3');
+    renderAppAs('riley.operator');
+    await findConnection('clinical-backups-s3');
 
     await user.click(screen.getByRole('button', { name: /add source/i }));
     await user.type(screen.getByLabelText(/connection name/i), 'clinical-gcs-east');
-    await user.selectOptions(screen.getByLabelText(/storage provider/i), 'gcs');
-    await user.type(screen.getByLabelText(/backup location uri/i), 'gs://synthetic-clinical/bak/');
+    await user.selectOptions(screen.getByLabelText(/source kind/i), 'mssql-bak');
+    const config = screen.getByLabelText(/config \(json, no secrets\)/i);
+    await user.clear(config);
+    await user.click(config);
+    await user.paste('{"uri": "gs://synthetic-clinical/bak/"}');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 
-    expect(await screen.findByText('clinical-gcs-east')).toBeInTheDocument();
-    expect(screen.getByText('gs://synthetic-clinical/bak/')).toBeInTheDocument();
+    expect(await findConnection('clinical-gcs-east')).toBeInTheDocument();
+    expect(screen.getByText('uri=gs://synthetic-clinical/bak/')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     await user.type(screen.getByLabelText(/sink name/i), 'iceberg-qa-lake');
     await user.selectOptions(screen.getByLabelText(/sink engine/i), 'iceberg');
-    await user.type(
-      screen.getByLabelText(/endpoint \/ warehouse url/i),
-      's3://synthetic-qa/iceberg/',
-    );
-    await user.type(screen.getByLabelText(/default database \/ namespace/i), 'qa_clinical');
+    await user.type(screen.getByLabelText(/object store url/i), 's3://synthetic-qa/iceberg/');
     await user.click(screen.getByRole('button', { name: /save sink/i }));
 
     expect(await screen.findByText('iceberg-qa-lake')).toBeInTheDocument();
   });
 
-  it('supports switching roles via the role switcher bar', async () => {
+  it('rejects malformed connection config before calling the server', async () => {
     const user = userEvent.setup();
-    render(<App initialScreen="connections" initialRole="Viewer" />);
+    renderAppAs('riley.operator');
+    await findConnection('clinical-backups-s3');
 
-    const switcher = screen.getByRole('region', { name: /active role switcher/i });
-    expect(within(switcher).getByText('pat.viewer')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    await user.type(screen.getByLabelText(/connection name/i), 'broken');
+    const config = screen.getByLabelText(/config \(json, no secrets\)/i);
+    await user.clear(config);
+    await user.type(config, 'not json');
+    await user.click(screen.getByRole('button', { name: /save source connection/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not valid json/i);
+  });
+
+  it('disables registration for roles the server would refuse', async () => {
+    renderAppAs('alex.steward');
+    await findConnection('clinical-backups-s3');
     expect(screen.getByRole('button', { name: /add source/i })).toBeDisabled();
-
-    await user.click(within(switcher).getByRole('button', { name: 'Approver' }));
-    expect(within(switcher).getByText('morgan.approver')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /add sink/i })).toBeDisabled();
   });
 });

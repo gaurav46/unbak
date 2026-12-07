@@ -2,21 +2,43 @@
 
 React + TypeScript + Vite single-page console for `unbak` governance, de-identification, four-eyes approvals, and pipeline runs (ADR 0005).
 
-## Screens (v1)
+## Screens
 
-1. **Connections & Snapshots** — Register S3/Azure/GCS/local backup sources and ClickHouse/Iceberg sinks; inspect full + differential snapshot chains.
-2. **Catalog Explorer** — Schema/table tree and virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) supporting wide tables with 1,000+ columns.
-3. **Classification Queue** — Detector evidence, confidence/match-rate bars, bulk accept/reject, and server-masked sample peek with Approver-only audited unmask.
-4. **Policy Editor** — Deny-by-default table/column allow-list, entity bindings (`patient` / `member`), row-rule builder, server validation banner (blocking `keep` on `phi.direct` in `lower-env`), and masked worker preview.
-5. **Approvals (Four-Eyes)** — Policy version diffs and server-enforced dual-control approval guard.
-6. **Pipelines & Runs** — Dry-run plan (`Selective` / `Streaming`), live worker progress (byte budget, leased partitions, throughput), run history, and immutable Compliance Report viewer.
+1. **Connections & Snapshots**: register source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks; list the snapshots discovered for each source.
+2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
+3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, and Approver-only audited unmask.
+4. **Policy Editor**: deny-by-default table/column allow-list built from the source's latest catalog, per-column action and classification, entity binding, row rules. Saving creates a new draft version (versions are immutable); the server validates it.
+5. **Approvals (Four-Eyes)**: in-review versions with a diff against the previous version; approve / reject.
+6. **Pipelines & Runs**: create pipelines, dry-run plan, start runs, follow a run's partitions to commit, abort, compliance report and column lineage.
+
+## API contract
+
+The UI talks to `unbak-server`'s control-plane API, served unversioned under `/api` (pre-1.0; the OpenAPI spec is the contract).
+
+- `src/api/openapi.json` is the server's spec. Regenerate it, and the TypeScript types, whenever the server's API changes:
+
+  ```bash
+  cargo run -p unbak-cli -- openapi --output ui/src/api/openapi.json
+  (cd ui && npm run gen:api)
+  ```
+
+  Never edit `src/api/generated/schema.ts` by hand. `src/api/contract.test.ts` fails if `src/api/openapi.json` differs from `docs/api/openapi.json`.
+- `API_BASE` in `src/api/client.ts` is the only place the `/api` prefix appears (a test enforces it).
+- Every call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way.
+- Where the server has no endpoint for a view, the UI composes existing ones: snapshots per connection, the approval queue from `GET /api/policies` plus `GET /api/policies/{id}/export?version=N`, bulk review as one review call per suggestion, and runs started in the current session (there is no runs list).
+
+## Sign-in
+
+The server authenticates with `Authorization: Bearer <token>` from `POST /api/auth/login`; roles come from the server's user profile. The token is kept in memory only, so a reload signs the user out, and a 401 returns to the login screen.
+
+With the mock API, sign in as `pat.viewer`, `alex.steward`, `morgan.approver`, `jordan.approver`, `riley.operator` or `casey.admin` with password `demo-password` (synthetic, mock-only accounts).
 
 ## Scripts
 
 ```bash
 npm ci               # Install locked dependencies
 npm run gen:api      # Regenerate src/api/generated/schema.ts from src/api/openapi.json
-npm run dev          # Start Vite dev server (MSW mocks active by default; set VITE_USE_MOCKS=false for live unbak-server)
+npm run dev          # Vite dev server with MSW mocks
 npm run lint         # ESLint (typescript-eslint, react-hooks, jsx-a11y)
 npm run typecheck    # TypeScript strict + noUncheckedIndexedAccess check
 npm test             # Vitest + Testing Library + MSW single run
@@ -24,8 +46,17 @@ npm run build        # Production bundle in ui/dist/
 npm run test:e2e     # Playwright smoke test (ui/e2e/smoke.spec.ts)
 ```
 
+Against a running server instead of the mocks (Vite proxies `/api`):
+
+```bash
+VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://localhost:8080 npm run dev
+```
+
+The compose `ui` profile (`docker compose -f deploy/docker-compose.yml --profile app --profile ui up`) sets both variables.
+
 ## Security & Governance Invariants
 
-- API types are generated from `src/api/openapi.json` via `openapi-typescript`. Never hand-edit `src/api/generated/schema.ts`.
-- Unmasked sample values are never rendered unless the active session holds the `Approver` role and explicitly invokes the server-audited unmask endpoint. Leaving the `Approver` role clears any in-memory unmasked samples immediately.
-- Four-eyes approval and lower-env validation rules are enforced on the server and reflected in the UI.
+- Unmasked sample values are never rendered unless the user holds the `approver` role and explicitly calls the audited unmask endpoint with a reason. Revealed values are dropped after two minutes, on "Re-mask", and whenever the signed-in user changes.
+- Viewers receive no sample values at all (the server omits them).
+- Four-eyes approval, RBAC and lower-env validation are enforced by the server; the UI only reflects them and shows the server's error.
+- All mock data is synthetic.

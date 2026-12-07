@@ -3,14 +3,14 @@ import {
   Database,
   FileCheck2,
   FolderTree,
+  LogOut,
   PlayCircle,
   Shield,
   SlidersHorizontal,
   UserCheck,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { ALL_ROLES, useSession } from '../context/SessionContext';
-import type { Role } from '../api/types';
+import { ROLE_LABELS, useCurrentUser, useSession } from '../context/SessionContext';
 
 export type ScreenId =
   'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines';
@@ -28,7 +28,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     id: 'connections',
     label: 'Connections & Snapshots',
     shortLabel: 'Connections',
-    description: 'Backup sources, target sinks, and full + diff chains',
+    description: 'Backup sources, target sinks, and discovered snapshots',
     icon: Database,
   },
   {
@@ -42,14 +42,14 @@ export const NAV_ITEMS: readonly NavItem[] = [
     id: 'classifications',
     label: 'Classification Queue',
     shortLabel: 'Classifications',
-    description: 'Detector evidence, bulk review, and audited unmask',
+    description: 'Detector evidence, review decisions, and audited unmask',
     icon: CheckSquare,
   },
   {
     id: 'policies',
     label: 'Policy Editor',
     shortLabel: 'Policies',
-    description: 'Deny-by-default rules, entity bindings, and masked preview',
+    description: 'Deny-by-default allow-list, entity bindings, and row rules',
     icon: SlidersHorizontal,
   },
   {
@@ -63,7 +63,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     id: 'pipelines',
     label: 'Pipelines & Runs',
     shortLabel: 'Pipelines',
-    description: 'Dry-run plan, live worker progress, and compliance reports',
+    description: 'Dry-run plan, run progress, compliance reports, and lineage',
     icon: PlayCircle,
   },
 ] as const;
@@ -75,7 +75,8 @@ interface AppShellProps {
 }
 
 export function AppShell({ activeScreen, onSelectScreen, children }: AppShellProps) {
-  const { user, setRole } = useSession();
+  const user = useCurrentUser();
+  const { logout } = useSession();
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
 
   return (
@@ -94,7 +95,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
           </div>
           <div>
             <div className="text-base font-bold tracking-tight text-white">unbak</div>
-            <div className="text-xs text-slate-400">Governance Console v1</div>
+            <div className="text-xs text-slate-400">Governance Console</div>
           </div>
         </div>
 
@@ -129,9 +130,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
 
         <div className="mt-auto hidden lg:block border-t border-slate-800 px-4 py-3 text-xs text-slate-400">
           <div className="font-medium text-slate-300">Deny-by-Default Active</div>
-          <div className="mt-0.5">
-            Synthetic demo dataset · Server-enforced RBAC &amp; four-eyes
-          </div>
+          <div className="mt-0.5">Server-enforced RBAC &amp; four-eyes</div>
         </div>
       </aside>
 
@@ -145,39 +144,31 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
 
             <div
               role="region"
-              aria-label="Active role switcher"
-              className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5"
+              aria-label="Signed-in user"
+              className="flex flex-wrap items-center gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5"
             >
-              <div className="flex items-center gap-1.5 text-xs text-slate-600 pr-2 border-r border-slate-200">
+              <div className="flex items-center gap-1.5 text-xs text-slate-600">
                 <UserCheck className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
                 <span className="font-medium text-slate-800">{user.username}</span>
-                <span className="sr-only">current role {user.role}</span>
               </div>
-
-              <div
-                className="flex flex-wrap items-center gap-1"
-                role="group"
-                aria-label="Switch demo role"
+              <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
+                {user.roles.map((role) => (
+                  <li
+                    key={role}
+                    className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-xs font-medium text-slate-700"
+                  >
+                    {ROLE_LABELS[role]}
+                  </li>
+                ))}
+              </ul>
+              <button
+                type="button"
+                onClick={logout}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100"
               >
-                {ALL_ROLES.map((role: Role) => {
-                  const selected = user.role === role;
-                  return (
-                    <button
-                      key={role}
-                      type="button"
-                      aria-pressed={selected}
-                      onClick={() => setRole(role)}
-                      className={`rounded-md px-2 py-1 text-xs font-medium transition-colors ${
-                        selected
-                          ? 'bg-indigo-600 text-white shadow-xs'
-                          : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      {role}
-                    </button>
-                  );
-                })}
-              </div>
+                <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                Sign out
+              </button>
             </div>
           </div>
         </header>

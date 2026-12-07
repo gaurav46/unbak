@@ -151,7 +151,9 @@ services:
     working_dir: /workspace/ui
     command: sh -c "npm ci && npm run dev -- --host 0.0.0.0"
     environment:
-      VITE_API_BASE_URL: http://unbak-server:8080
+      # Use the real control plane (not the MSW mocks) and proxy /api to it.
+      VITE_USE_MOCKS: "false"
+      VITE_API_PROXY_TARGET: http://unbak-server:8080
     ports:
       - "127.0.0.1:5173:5173"
     volumes:

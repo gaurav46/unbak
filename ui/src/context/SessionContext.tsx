@@ -1,48 +1,99 @@
-import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { ROLE_PERSONAS, setApiSessionUser } from '../api/client';
-import type { Role, SessionUser } from '../api/types';
+import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
+import type { LoginResponse, Role, UserProfile } from '../api/types';
 
-export const ALL_ROLES: readonly Role[] = [
-  'Viewer',
-  'DataSteward',
-  'Approver',
-  'Operator',
-  'Admin',
-] as const;
+export const ROLE_LABELS: Record<Role, string> = {
+  viewer: 'Viewer',
+  data_steward: 'Data Steward',
+  approver: 'Approver',
+  operator: 'Operator',
+  admin: 'Admin',
+};
+
+export interface Session {
+  accessToken: string;
+  user: UserProfile;
+}
 
 interface SessionContextValue {
-  user: SessionUser;
-  setRole: (role: Role) => void;
+  user: UserProfile | null;
+  /** True when the signed-in user holds any of the given roles (the server still enforces it). */
+  hasAnyRole: (...roles: Role[]) => boolean;
+  login: (username: string, password: string) => Promise<UserProfile>;
+  logout: () => void;
+  /** Set when the server rejected the session (401), so the login screen can explain why. */
+  sessionEndedReason: string | null;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
 
 interface SessionProviderProps {
-  initialRole?: Role;
+  /** Pre-authenticated session (tests only). */
+  initialSession?: Session;
   children: ReactNode;
 }
 
-export function SessionProvider({ initialRole = 'DataSteward', children }: SessionProviderProps) {
+export function SessionProvider({ initialSession, children }: SessionProviderProps) {
   const queryClient = useQueryClient();
-  const [user, setUser] = useState<SessionUser>(() => {
-    const persona = ROLE_PERSONAS[initialRole];
-    setApiSessionUser(persona);
-    return persona;
+  const [user, setUser] = useState<UserProfile | null>(() => {
+    if (!initialSession) return null;
+    setBearerToken(initialSession.accessToken);
+    return initialSession.user;
   });
+  const [sessionEndedReason, setSessionEndedReason] = useState<string | null>(null);
 
-  const setRole = useCallback(
-    (role: Role) => {
-      const next = ROLE_PERSONAS[role];
-      setApiSessionUser(next);
-      setUser(next);
-      void queryClient.invalidateQueries({ queryKey: ['approvals'] });
-      void queryClient.invalidateQueries({ queryKey: ['auth'] });
+  const endSession = useCallback(
+    (reason: string | null) => {
+      setBearerToken(null);
+      setUser(null);
+      setSessionEndedReason(reason);
+      // Drop every cached response so nothing from this session is shown to the next one.
+      queryClient.clear();
     },
     [queryClient],
   );
 
-  const value = useMemo(() => ({ user, setRole }), [user, setRole]);
+  useEffect(() => {
+    setUnauthorizedListener(() =>
+      endSession('Your session expired or was revoked. Sign in again.'),
+    );
+    return () => setUnauthorizedListener(null);
+  }, [endSession]);
+
+  const login = useCallback(
+    async (username: string, password: string) => {
+      const response: LoginResponse = await apiCall('post', '/auth/login', {
+        body: { username, password },
+      });
+      queryClient.clear();
+      setBearerToken(response.access_token);
+      setSessionEndedReason(null);
+      setUser(response.user);
+      return response.user;
+    },
+    [queryClient],
+  );
+
+  const logout = useCallback(() => endSession(null), [endSession]);
+
+  const hasAnyRole = useCallback(
+    (...roles: Role[]) => Boolean(user && roles.some((role) => user.roles.includes(role))),
+    [user],
+  );
+
+  const value = useMemo(
+    () => ({ user, hasAnyRole, login, logout, sessionEndedReason }),
+    [user, hasAnyRole, login, logout, sessionEndedReason],
+  );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
 }
@@ -53,4 +104,13 @@ export function useSession(): SessionContextValue {
     throw new Error('useSession must be used inside SessionProvider');
   }
   return ctx;
+}
+
+/** The signed-in user. Only call this below the login gate in `App`. */
+export function useCurrentUser(): UserProfile {
+  const { user } = useSession();
+  if (!user) {
+    throw new Error('useCurrentUser called without a signed-in user');
+  }
+  return user;
 }

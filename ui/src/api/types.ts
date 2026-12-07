@@ -1,58 +1,60 @@
 import type { components } from './generated/schema';
 
-export type Role = components['schemas']['Role'];
-export type SessionUser = components['schemas']['SessionUser'];
-export type ApiError = components['schemas']['ApiError'];
+type Schemas = components['schemas'];
 
-export type StorageKind = components['schemas']['StorageKind'];
-export type Connection = components['schemas']['Connection'];
-export type CreateConnectionRequest = components['schemas']['CreateConnectionRequest'];
+export type Role = Schemas['Role'];
+export type UserProfile = Schemas['UserProfile'];
+export type LoginRequest = Schemas['LoginRequest'];
+export type LoginResponse = Schemas['LoginResponse'];
+export type ErrorEnvelope = Schemas['ErrorEnvelope'];
 
-export type SinkKind = components['schemas']['SinkKind'];
-export type Sink = components['schemas']['Sink'];
-export type CreateSinkRequest = components['schemas']['CreateSinkRequest'];
+export type Connection = Schemas['Connection'];
+export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];
+export type SinkRecord = Schemas['SinkRecord'];
+export type CreateSinkRequest = Schemas['CreateSinkRequest'];
+export type SourceSnapshot = Schemas['SourceSnapshot'];
 
-export type BackupSnapshot = components['schemas']['BackupSnapshot'];
+export type CatalogResponse = Schemas['CatalogResponse'];
+export type CatalogTable = Schemas['CatalogTableDto'];
+export type CatalogColumn = Schemas['CatalogColumnDto'];
+export type CatalogForeignKey = Schemas['CatalogFkDto'];
 
-export type ClassificationLabel = components['schemas']['ClassificationLabel'];
-export type CatalogTable = components['schemas']['CatalogTable'];
-export type CatalogColumn = components['schemas']['CatalogColumn'];
+export type ClassificationLabel = Schemas['ClassificationLabel'];
+export type ClassificationSuggestion = Schemas['ClassificationSuggestion'];
+export type ClassificationRecord = Schemas['ClassificationRecord'];
+export type SuggestionStatus = Schemas['SuggestionStatus'];
+export type ReviewDecision = Schemas['ReviewDecision'];
+export type ReviewClassificationRequest = Schemas['ReviewClassificationRequest'];
+export type UnmaskSampleRequest = Schemas['UnmaskSampleRequest'];
+export type UnmaskSampleResponse = Schemas['UnmaskSampleResponse'];
 
-export type ClassificationSuggestion = components['schemas']['ClassificationSuggestion'];
-export type BulkReviewRequest = components['schemas']['BulkReviewRequest'];
-export type BulkReviewResponse = components['schemas']['BulkReviewResponse'];
-export type UnmaskSampleRequest = components['schemas']['UnmaskSampleRequest'];
-export type UnmaskSampleResponse = components['schemas']['UnmaskSampleResponse'];
+export type Policy = Schemas['Policy'];
+export type CreatePolicyRequest = Schemas['CreatePolicyRequest'];
+export type PolicyEnvironment = Schemas['PolicyEnvironment'];
+export type TargetMode = Schemas['TargetMode'];
+export type PolicyVersion = Schemas['PolicyVersion'];
+export type CreatePolicyVersionRequest = Schemas['CreatePolicyVersionRequest'];
+export type PolicyVersionState = Schemas['PolicyVersionState'];
+export type PolicyDefinition = Schemas['PolicyDefinition'];
+export type PolicyTableRule = Schemas['PolicyTableRule'];
+export type PolicyColumnRule = Schemas['PolicyColumnRule'];
+export type PolicyRowRule = Schemas['PolicyRowRule'];
+export type ColumnAction = Schemas['ColumnAction'];
+export type PolicyExport = Schemas['PolicyExport'];
+export type ApprovalRecord = Schemas['ApprovalRecord'];
+export type ApprovalDecision = Schemas['ApprovalDecision'];
+export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
+export type PolicyDecisionResponse = Schemas['PolicyDecisionResponse'];
 
-export type EnvironmentTag = components['schemas']['EnvironmentTag'];
-export type PolicyState = components['schemas']['PolicyState'];
-export type ColumnRuleKind = components['schemas']['ColumnRuleKind'];
-export type EntityType = components['schemas']['EntityType'];
-export type PolicySummary = components['schemas']['PolicySummary'];
-export type EntityBinding = components['schemas']['EntityBinding'];
-export type PolicyColumnRule = components['schemas']['PolicyColumnRule'];
-export type PolicyRowRule = components['schemas']['PolicyRowRule'];
-export type PolicyTableConfig = components['schemas']['PolicyTableConfig'];
-export type PolicyValidationError = components['schemas']['PolicyValidationError'];
-export type PolicyVersion = components['schemas']['PolicyVersion'];
-export type UpdatePolicyVersionRequest = components['schemas']['UpdatePolicyVersionRequest'];
-export type MaskedPreviewRequest = components['schemas']['MaskedPreviewRequest'];
-export type MaskedPreviewResponse = components['schemas']['MaskedPreviewResponse'];
-
-export type PolicyDiffEntry = components['schemas']['PolicyDiffEntry'];
-export type ApprovalDecision = components['schemas']['ApprovalDecision'];
-export type ApprovalItem = components['schemas']['ApprovalItem'];
-export type ApprovalDecisionRequest = components['schemas']['ApprovalDecisionRequest'];
-
-export type ReadMode = components['schemas']['ReadMode'];
-export type Pipeline = components['schemas']['Pipeline'];
-export type DryRunPlan = components['schemas']['DryRunPlan'];
-export type RunProgress = components['schemas']['RunProgress'];
-export type PipelineRun = components['schemas']['PipelineRun'];
-
-export type KeyVersionRef = components['schemas']['KeyVersionRef'];
-export type ComplianceColumnRule = components['schemas']['ComplianceColumnRule'];
-export type RowRuleHit = components['schemas']['RowRuleHit'];
-export type CanaryLeakScan = components['schemas']['CanaryLeakScan'];
-export type FuzzyPageReport = components['schemas']['FuzzyPageReport'];
-export type ComplianceReport = components['schemas']['ComplianceReport'];
+export type Pipeline = Schemas['Pipeline'];
+export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
+export type DryRunResponse = Schemas['DryRunResponse'];
+export type PlannedReadMode = Schemas['PlannedReadMode'];
+export type StartRunRequest = Schemas['StartRunRequest'];
+export type AbortRunRequest = Schemas['AbortRunRequest'];
+export type Run = Schemas['Run'];
+export type RunStatus = Schemas['RunStatus'];
+export type RunPartition = Schemas['RunPartition'];
+export type PartitionStatus = Schemas['PartitionStatus'];
+export type ComplianceReport = Schemas['ComplianceReport'];
+export type LineageEdge = Schemas['LineageEdge'];

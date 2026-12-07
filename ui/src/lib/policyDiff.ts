@@ -1,0 +1,147 @@
+import type {
+  PolicyColumnRule,
+  PolicyDefinition,
+  PolicyRowRule,
+  PolicyTableRule,
+} from '../api/types';
+
+export type ChangeType = 'added' | 'removed' | 'changed';
+
+export interface PolicyDiffEntry {
+  changeType: ChangeType;
+  table: string;
+  /** What changed within the table: `table`, `column <name>`, `row rule` or `entity binding`. */
+  target: string;
+  before: string | null;
+  after: string | null;
+}
+
+const key = (t: PolicyTableRule) => `${t.schema_name}.${t.table_name}`;
+
+function describeColumn(c: PolicyColumnRule): string {
+  const parts = [c.action, c.classification ?? 'unclassified'];
+  if (c.entity_type) parts.push(`entity=${c.entity_type}`);
+  if (c.key_name) parts.push(`key=${c.key_name}`);
+  return parts.join(' · ');
+}
+
+function describeRow(r: PolicyRowRule): string {
+  if (r.exclude_when) return `exclude when ${r.exclude_when}`;
+  const overrides = Object.entries(r.column_overrides ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([c, a]) => `${c} → ${a}`)
+    .join(', ');
+  return `when ${r.when ?? '?'}: ${overrides}`;
+}
+
+function describeBinding(t: PolicyTableRule): string | null {
+  return t.entity_type || t.entity_key_column
+    ? `${t.entity_type ?? '?'} via ${t.entity_key_column ?? '?'}`
+    : null;
+}
+
+/** Diff two policy definitions; `before` is undefined for a policy's first version. */
+export function diffPolicyDefinitions(
+  before: PolicyDefinition | undefined,
+  after: PolicyDefinition,
+): PolicyDiffEntry[] {
+  const entries: PolicyDiffEntry[] = [];
+  const beforeTables = new Map((before?.tables ?? []).map((t) => [key(t), t]));
+  const afterTables = new Map(after.tables.map((t) => [key(t), t]));
+
+  for (const [name, t] of beforeTables) {
+    if (!afterTables.has(name)) {
+      entries.push({
+        changeType: 'removed',
+        table: name,
+        target: 'table',
+        before: `${t.columns.length} columns`,
+        after: null,
+      });
+    }
+  }
+
+  for (const [name, t] of afterTables) {
+    const prev = beforeTables.get(name);
+    if (!prev) {
+      entries.push({
+        changeType: 'added',
+        table: name,
+        target: 'table',
+        before: null,
+        after: `${t.columns.length} columns`,
+      });
+    }
+
+    const prevCols = new Map((prev?.columns ?? []).map((c) => [c.column, c]));
+    const nextCols = new Map(t.columns.map((c) => [c.column, c]));
+    for (const [col, c] of prevCols) {
+      if (!nextCols.has(col)) {
+        entries.push({
+          changeType: 'removed',
+          table: name,
+          target: `column ${col}`,
+          before: describeColumn(c),
+          after: null,
+        });
+      }
+    }
+    for (const [col, c] of nextCols) {
+      const p = prevCols.get(col);
+      if (!p) {
+        entries.push({
+          changeType: 'added',
+          table: name,
+          target: `column ${col}`,
+          before: null,
+          after: describeColumn(c),
+        });
+      } else if (describeColumn(p) !== describeColumn(c)) {
+        entries.push({
+          changeType: 'changed',
+          table: name,
+          target: `column ${col}`,
+          before: describeColumn(p),
+          after: describeColumn(c),
+        });
+      }
+    }
+
+    const prevBinding = prev ? describeBinding(prev) : null;
+    const nextBinding = describeBinding(t);
+    if (prev && prevBinding !== nextBinding) {
+      entries.push({
+        changeType: prevBinding && nextBinding ? 'changed' : nextBinding ? 'added' : 'removed',
+        table: name,
+        target: 'entity binding',
+        before: prevBinding,
+        after: nextBinding,
+      });
+    }
+
+    const prevRows = new Set((prev?.rows ?? []).map(describeRow));
+    const nextRows = new Set((t.rows ?? []).map(describeRow));
+    for (const r of prevRows) {
+      if (!nextRows.has(r))
+        entries.push({
+          changeType: 'removed',
+          table: name,
+          target: 'row rule',
+          before: r,
+          after: null,
+        });
+    }
+    for (const r of nextRows) {
+      if (!prevRows.has(r))
+        entries.push({
+          changeType: 'added',
+          table: name,
+          target: 'row rule',
+          before: null,
+          after: r,
+        });
+    }
+  }
+
+  return entries;
+}
