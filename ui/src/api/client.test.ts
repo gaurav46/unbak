@@ -65,7 +65,7 @@ describe('API client', () => {
     }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(ApiClientError);
     expect(error).toMatchObject({ status: 403, code: 'forbidden' });
-    expect(errorMessage(error)).toMatch(/endpoint requires one of roles \[operator, admin\]/);
+    expect(errorMessage(error)).toMatch(/endpoint requires permission `connections:manage`/);
   });
 
   it('falls back to HTTP_ERROR when the error body has no envelope fields', async () => {

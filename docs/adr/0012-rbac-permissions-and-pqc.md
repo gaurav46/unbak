@@ -1,0 +1,70 @@
+# ADR 0012 · Granular Permission RBAC, Custom Roles, and End-to-End NIST Post-Quantum Cryptography
+
+- Status: accepted (2026-12-07)
+- Extends: [ADR 0006 (Deny by default)](0006-deny-by-default.md), [ADR 0008 (Keys in metadata DB)](0008-keys-in-metadata-db.md)
+
+## Context
+
+`unbak` shipped in P1 with five static roles (`viewer`, `data_steward`, `approver`, `operator`, `admin`), Argon2id passwords transported over TLS, opaque random bearer tokens, SHA-256 hash-chained audit logs, and classical `AES-256-GCM` DEK/KEK envelope encryption.
+
+Real governance teams need:
+
+1. **In-console administration of users, custom roles, and fine-grained permissions** — for example, a read-only `compliance_auditor` role that can inspect key metadata and verify the audit log without gaining access to policy approvals, sample unmasking, or pipeline execution.
+2. **Defense against "harvest now, decrypt later" (HNDL) and future quantum forgery** across credential transport, long-lived audit trails, bearer tokens, and envelope-encrypted secrets, while preserving `#![forbid(unsafe_code)]`, pure-Rust builds (zero `openssl`), and permissive open-source licensing ([ADR 0007](0007-clean-room-licensing.md)).
+
+## Decision
+
+### 1. Granular Permission Matrix, Custom Roles & Per-User Overrides
+
+- Authorization is governed by **16 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
+  - **Catalog & Sources:** `catalog:read`, `connections:manage`, `docs:write`
+  - **Classification & Samples:** `classifications:review`, `samples:view_masked`, `samples:unmask`
+  - **Policies & Approvals:** `policies:author`, `policies:approve`
+  - **Pipelines & Runs:** `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
+  - **Keys & Audit:** `keys:read`, `keys:manage`, `audit:read`
+  - **Administration:** `users:manage`, `roles:manage`
+- **Built-in roles remain seeded with strict separation-of-duties defaults:**
+  - `viewer`: `catalog:read`
+  - `data_steward`: `catalog:read`, `docs:write`, `classifications:review`, `samples:view_masked`, `policies:author`, `pipelines:dry_run`
+  - `approver`: `catalog:read`, `classifications:review`, `samples:view_masked`, `samples:unmask`, `policies:approve`, `keys:read`, `audit:read`
+  - `operator`: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
+  - `admin`: all permissions **except** `samples:unmask` and `policies:approve`, preserving separation of duties unless explicitly delegated.
+- **Custom roles & per-user overrides:** Administrators holding `roles:manage` can create, edit, and delete unassigned custom roles and customize role permission matrices. Administrators holding `users:manage` can assign multiple roles and attach audited per-user `grant` / `deny` overrides. Effective permissions follow **deny-by-default**:
+  $$\text{effective}(u) = \left(\bigcup_{r \in \text{roles}(u)} \text{perms}(r) \cup \text{grants}(u)\right) \setminus \text{denies}(u)$$
+  An explicit `deny` override **always** wins over both role grants and `grant` overrides.
+- **Five server-enforced administration guardrails:**
+  1. **Last-active-admin protection:** The server refuses to deactivate, delete, strip permissions from, or apply a `deny` override that would leave zero active users holding both `users:manage` and `roles:manage`.
+  2. **Self-lockout protection:** An administrator cannot deactivate or delete their own account, nor remove their own `users:manage` or `roles:manage` permissions.
+  3. **Immediate session revocation:** Deactivating a user, resetting a password, removing a role, shrinking a role's permissions, or adding a `deny` override immediately revokes all active bearer tokens for the affected user(s).
+  4. **High-risk permission confirmation & auditing:** Granting `samples:unmask`, `policies:approve`, `keys:manage`, `users:manage`, or `roles:manage` requires explicit UI confirmation and records `high_risk: true` in the signed audit log.
+  5. **Unconditional four-eyes separation:** Even if a custom role or override grants both `policies:author` and `policies:approve`, `author_id != approver_id` remains unconditionally enforced server-side.
+
+### 2. End-to-End NIST Post-Quantum Cryptography (FIPS 203 & FIPS 204)
+
+All post-quantum cryptography uses pure-Rust, `#![forbid(unsafe_code)]`, permissive-licensed RustCrypto crates (`ml-kem` 0.3, `ml-dsa` 0.1, `hkdf` 0.13) on the server (`crates/unbak-keys`, `crates/unbak-server`) and audited zero-dependency `@noble/post-quantum` + WebCrypto in the browser (`ui/src/lib/pqc.ts`).
+
+1. **Application-layer credential encapsulation (`NIST FIPS 203 ML-KEM-768`):**
+   - `GET /api/crypto/pqc-keys` publishes the server's active `ML-KEM-768` encapsulation key (1,184 bytes) and `ML-DSA-65` verifying keys (1,952 bytes) with SHA-256 fingerprints.
+   - Before calling `POST /api/auth/login`, `POST /api/users`, or `POST /api/users/{id}/reset-password`, the UI encapsulates a fresh `ML-KEM-768` shared secret, derives a 256-bit AES-GCM key via `HKDF-SHA256` with `salt = SHA-256(kem_ciphertext)` and `info = "unbak:pqc-cred:ml-kem-768:v1\0" || aad` (where `aad` binds operation and target principal, e.g., `auth.login:<username>`), and encrypts the password with `AES-256-GCM`.
+   - No plaintext password appears in browser HTTP request payloads. Legacy CLI plaintext login over TLS remains accepted for script compatibility and is tagged `plaintext-over-tls` in audit metadata, while PQC requests record `ML-KEM-768+HKDF-SHA256+AES-256-GCM`.
+2. **Post-quantum signed bearer tokens (`NIST FIPS 204 ML-DSA-65`):**
+   - Issued tokens use format `unbak_pqt_<base64url(claims_json)>.<base64url(ml_dsa65_signature)>` signed with domain context `unbak:pqc-token:ml-dsa-65:v1`.
+   - Every authenticated request verifies **both** the `ML-DSA-65` signature (against active or retained retired token-signing keys) **and** the SHA-256 token hash in `api_tokens`, guaranteeing immediate server-side revocation.
+3. **Quantum-safe tamper-evident audit log (`SHA-256` chain + `NIST FIPS 204 ML-DSA-65`):**
+   - Every audit entry links `prev_hash → entry_hash` via SHA-256 and attaches a detached `ML-DSA-65` signature over `entry_hash` using domain context `unbak:pqc-audit:ml-dsa-65:v1`.
+   - `POST /api/audit/verify` verifies the full SHA-256 chain and all `ML-DSA-65` signatures server-side. The Governance Console additionally performs **independent client-side verification** directly in the browser via `@noble/post-quantum` against the published active and retired `ML-DSA-65` verifying keys.
+4. **Hybrid v2 envelope encryption in `unbak-keys` (`ML-KEM-768 + AES-256-GCM`):**
+   - Alongside classical v1 envelopes ([ADR 0008](0008-keys-in-metadata-db.md)), `EnvelopeCipher` supports v2 envelopes (`version = 2`, `algorithm = "ML-KEM-768+AES-256-GCM"`), combining the classical 256-bit KEK with a per-secret `ML-KEM-768` shared secret via `HKDF-SHA256` (`unbak:hybrid-kek:ml-kem-768:v2`). Rotating either KEK or KEM key re-wraps only the DEK (`rewrap_dek_pqc`).
+5. **Key rotation with continuous verifiability:**
+   - `POST /api/crypto/pqc-keys/rotate` (requiring `keys:manage`) rotates active `ML-KEM-768` and/or `ML-DSA-65` keypairs, archives retired `ML-DSA-65` verifying keys in `pqc_keys` so pre-rotation audit entries and unexpired tokens remain verifiable, and writes a signed `pqc.keys.rotate` audit record.
+
+### 3. Schema & Cross-Language Interoperability
+
+- Reversible Postgres migration `migrations/0002_rbac_permissions_pqc.up.sql` (and `.down.sql`) adds `roles`, `role_permissions`, `user_permission_overrides`, and `pqc_keys`, relaxes `role_bindings.role` to reference `roles(name)`, and adds PQC signature/key columns on `audit_log`, `api_tokens`, and `secrets`.
+- Deterministic FIPS 203 and FIPS 204 test vectors are pinned identically in both `crates/unbak-keys/tests/pqc_props.rs` and `ui/src/lib/pqc.test.ts`, proving byte-for-byte wire compatibility between RustCrypto and `@noble/post-quantum` + WebCrypto.
+
+## Consequences
+
+- **Positive:** Administrators can delegate narrowly scoped roles (e.g., auditors, regional operators) through the UI without loosening four-eyes or self-lockout guarantees, and sensitive credentials, tokens, audit logs, and DEKs gain standardized NIST FIPS 203/204 quantum resistance with zero native C/OpenSSL build dependencies.
+- **Trade-offs:** `ML-DSA-65` signatures (3,309 bytes) and `ML-KEM-768` ciphertexts (1,088 bytes) increase per-entry audit storage and bearer token header sizes (~4.6 KB per `Authorization` header), well within standard HTTP/2 and reverse-proxy header limits (default 8–16 KB).
+- **Operational note:** Operators running reverse proxies with very low header-size limits should keep `Authorization` header buffers at ≥ 8 KiB to accommodate `ML-DSA-65` signed bearer tokens.

@@ -1,15 +1,19 @@
-//! Append-only, SHA-256 hash-chained audit log primitives and integrity verification.
+//! Append-only, SHA-256 hash-chained & NIST FIPS 204 `ML-DSA-65` signed audit log primitives
+//! and integrity verification.
 //!
 //! Every control-plane mutation appends an [`AuditEntry`] whose `entry_hash` commits to all
-//! canonical fields plus `prev_hash`. Any modification, deletion, or reordering breaks
-//! [`verify_chain`].
+//! canonical fields plus `prev_hash`, and is additionally signed with `ML-DSA-65` so any
+//! modification, deletion, reordering, or key forgery breaks [`verify_chain_with_pqc`].
+
+use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
+use unbak_keys::{MlDsa65Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_SIG_ALGORITHM, verify_ml_dsa_65_b64};
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::models::AuditEntry;
+use crate::models::{AuditEntry, AuditVerifyResponse};
 
 /// Domain-separation prefix for canonical audit log hashing (`v1`).
 const AUDIT_DOMAIN: &[u8] = b"unbak:audit:v1\0";
@@ -79,7 +83,7 @@ pub fn compute_entry_hash(
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Construct a fully hashed [`AuditEntry`] chained onto `prev_hash`.
+/// Construct a SHA-256 hash-chained [`AuditEntry`] without a PQC signature.
 pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<AuditEntry> {
     let id = Uuid::new_v4();
     let occurred_at = Timestamp::now();
@@ -108,7 +112,34 @@ pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<Audit
         metadata: event.metadata,
         prev_hash: prev_hash.to_owned(),
         entry_hash,
+        pqc_key_id: None,
+        pqc_algorithm: None,
+        pqc_signature_b64: None,
     })
+}
+
+/// Construct a SHA-256 hash-chained AND NIST FIPS 204 `ML-DSA-65` signed [`AuditEntry`].
+///
+/// The detached signature is computed over `entry.entry_hash.as_bytes()` with FIPS 204 domain
+/// separation context [`PQC_AUDIT_SIG_CONTEXT`], enabling independent client-side verification
+/// using only the public verifying key.
+///
+/// # Errors
+/// Returns [`ServerError::Crypto`] if `ML-DSA-65` signing fails.
+pub fn build_signed_entry(
+    seq: u64,
+    prev_hash: &str,
+    event: AuditEvent,
+    signing_key: &MlDsa65Keypair,
+) -> Result<AuditEntry> {
+    let mut entry = build_entry(seq, prev_hash, event)?;
+    let sig_b64 = signing_key
+        .sign_with_context(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes())
+        .map_err(|e| ServerError::Crypto(format!("ML-DSA-65 audit signing failed: {e}")))?;
+    entry.pqc_key_id = Some(signing_key.key_id().to_owned());
+    entry.pqc_algorithm = Some(PQC_SIG_ALGORITHM.to_owned());
+    entry.pqc_signature_b64 = Some(sig_b64);
+    Ok(entry)
 }
 
 /// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain.
@@ -164,6 +195,80 @@ pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
         expected_prev = entry.entry_hash.clone();
     }
     Ok(())
+}
+
+/// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
+/// across `entries`, resolving historical verifying keys by `pqc_key_id`.
+pub fn verify_chain_with_pqc(
+    entries: &[AuditEntry],
+    verifying_keys_b64: &BTreeMap<String, String>,
+) -> AuditVerifyResponse {
+    let entries_checked = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+    let mut chain_error: Option<String> = None;
+    let chain_valid = match verify_chain(entries) {
+        Ok(()) => true,
+        Err(err) => {
+            chain_error = Some(err.to_string());
+            false
+        }
+    };
+
+    let mut signed_entries: u64 = 0;
+    let mut pqc_signatures_valid = chain_valid;
+    let mut pqc_error: Option<String> = None;
+
+    for entry in entries {
+        let (Some(key_id), Some(sig_b64)) = (
+            entry.pqc_key_id.as_deref(),
+            entry.pqc_signature_b64.as_deref(),
+        ) else {
+            pqc_signatures_valid = false;
+            if pqc_error.is_none() {
+                pqc_error = Some(format!(
+                    "audit entry seq {} is missing ML-DSA-65 signature metadata",
+                    entry.seq
+                ));
+            }
+            continue;
+        };
+
+        signed_entries = signed_entries.saturating_add(1);
+
+        let Some(vk_b64) = verifying_keys_b64.get(key_id) else {
+            pqc_signatures_valid = false;
+            if pqc_error.is_none() {
+                pqc_error = Some(format!(
+                    "audit entry seq {} references unknown PQC key_id `{key_id}`",
+                    entry.seq
+                ));
+            }
+            continue;
+        };
+
+        if let Err(err) = verify_ml_dsa_65_b64(
+            vk_b64,
+            PQC_AUDIT_SIG_CONTEXT,
+            entry.entry_hash.as_bytes(),
+            sig_b64,
+        ) {
+            pqc_signatures_valid = false;
+            if pqc_error.is_none() {
+                pqc_error = Some(format!(
+                    "audit entry seq {} failed ML-DSA-65 verification: {err}",
+                    entry.seq
+                ));
+            }
+        }
+    }
+
+    AuditVerifyResponse {
+        chain_valid,
+        pqc_signatures_valid,
+        entries_checked,
+        signed_entries,
+        algorithm: PQC_SIG_ALGORITHM.to_owned(),
+        error: chain_error.or(pqc_error),
+    }
 }
 
 fn hash_str(hasher: &mut Sha256, value: &str) {
@@ -244,6 +349,74 @@ mod tests {
             verify_chain(&[e1, broken_link]),
             Err(ServerError::AuditIntegrity { seq: 2, .. })
         ));
+    }
+
+    #[test]
+    fn ml_dsa_65_signed_audit_entries_verify_across_key_rotation_and_detect_forgery() {
+        let kp1 = MlDsa65Keypair::generate("audit-pqc-1").expect("kp1");
+        let kp2 = MlDsa65Keypair::generate("audit-pqc-2").expect("kp2");
+
+        let e1 = build_signed_entry(
+            1,
+            GENESIS_PREV_HASH,
+            AuditEvent {
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "admin".to_owned(),
+                action: "user.create".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: "u1".to_owned(),
+                metadata: json!({"roles": ["viewer"]}),
+            },
+            &kp1,
+        )
+        .expect("signed entry 1");
+
+        let e2 = build_signed_entry(
+            2,
+            &e1.entry_hash,
+            AuditEvent {
+                actor_id: Some(Uuid::new_v4()),
+                actor_role: "admin".to_owned(),
+                action: "pqc.rotate".to_owned(),
+                resource_kind: "pqc_key".to_owned(),
+                resource_id: "audit-pqc-2".to_owned(),
+                metadata: json!({"reason": "scheduled"}),
+            },
+            &kp2,
+        )
+        .expect("signed entry 2");
+
+        let mut keys = BTreeMap::new();
+        keys.insert(kp1.key_id().to_owned(), kp1.verifying_key_b64());
+        keys.insert(kp2.key_id().to_owned(), kp2.verifying_key_b64());
+
+        let report = verify_chain_with_pqc(&[e1.clone(), e2.clone()], &keys);
+        assert!(report.chain_valid);
+        assert!(report.pqc_signatures_valid);
+        assert_eq!(report.entries_checked, 2);
+        assert_eq!(report.signed_entries, 2);
+        assert!(report.error.is_none());
+
+        // Corrupted ML-DSA-65 signature is detected even if SHA-256 chain is intact.
+        let mut forged = e2.clone();
+        forged.pqc_signature_b64 = Some("AAAA".to_owned());
+        let bad = verify_chain_with_pqc(&[e1.clone(), forged], &keys);
+        assert!(bad.chain_valid);
+        assert!(!bad.pqc_signatures_valid);
+        assert!(bad.error.is_some());
+
+        // Unknown key_id is flagged cleanly.
+        let mut partial_keys = BTreeMap::new();
+        partial_keys.insert(kp1.key_id().to_owned(), kp1.verifying_key_b64());
+        let missing_key = verify_chain_with_pqc(&[e1, e2], &partial_keys);
+        assert!(missing_key.chain_valid);
+        assert!(!missing_key.pqc_signatures_valid);
+        assert!(
+            missing_key
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("unknown PQC key_id"))
+        );
     }
 
     #[test]

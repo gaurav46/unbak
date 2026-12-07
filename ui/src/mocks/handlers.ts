@@ -1,7 +1,9 @@
 /**
  * MSW handlers that mirror the control-plane API: the same paths (built from `API_BASE` and the
- * generated route types), the same `Authorization: Bearer` auth, the same role checks and the
- * same `{ error: { code, message } }` envelope as `crates/unbak-server/src/api.rs`.
+ * generated route types), the same `Authorization: Bearer` auth, the same granular permission
+ * enforcement, real NIST FIPS 203 ML-KEM-768 credential decapsulation, real NIST FIPS 204
+ * ML-DSA-65 audit signatures, and the same `{ error: { code, message } }` envelope as
+ * `crates/unbak-server/src/api.rs`.
  */
 import { http, HttpResponse, type HttpHandler } from 'msw';
 import {
@@ -19,22 +21,47 @@ import type {
   CreatePipelineRequest,
   CreatePolicyRequest,
   CreatePolicyVersionRequest,
+  CreateRoleRequest,
   CreateSinkRequest,
+  CreateUserRequest,
   LoginRequest,
+  Permission,
+  PermissionOverride,
+  PqcEncryptedEnvelope,
+  ResetPasswordRequest,
   ReviewClassificationRequest,
-  Role,
+  RoleRecord,
+  RotatePqcKeysRequest,
   Run,
   RunPartition,
   StartRunRequest,
   UnmaskSampleRequest,
+  UpdateRoleRequest,
+  UpdateUserRequest,
   UserProfile,
 } from '../api/types';
 import {
+  decapsulatePassword,
+  generateMlDsa65Keypair,
+  generateMlKem768Keypair,
+  PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+  PQC_KEM_ALGORITHM,
+  PQC_SIG_ALGORITHM,
+  verifyAuditEntrySignature,
+} from '../lib/pqc';
+import {
+  appendMockAuditEntry,
   createInitialMockState,
   definitionHash,
+  ensureMockPqc,
+  GENESIS_AUDIT_HASH,
+  hasFullAdminPermissions,
   MOCK_ID_KIND,
   nextAuditId,
   nextMockId,
+  PERMISSION_CATALOG,
+  pqcPublicKeysDto,
+  resolveEffectivePermissions,
   toProfile,
   validatePolicyDefinition,
   type MockState,
@@ -50,9 +77,9 @@ export function resetMockState(): void {
 export function issueMockSession(username: string): { accessToken: string; user: UserProfile } {
   const u = state.users.find((candidate) => candidate.username === username);
   if (!u) throw new Error(`unknown mock user ${username}`);
-  const token = `mock-token-${username}-${state.tokens.size + 1}`;
+  const token = `unbak_pqt_mock_${username}_${state.tokens.size + 1}`;
   state.tokens.set(token, u.id);
-  return { accessToken: token, user: toProfile(u) };
+  return { accessToken: token, user: toProfile(u, state) };
 }
 
 class MockHttpError extends Error {
@@ -75,10 +102,114 @@ const conflict = (detail: string) => new MockHttpError(409, 'conflict', `conflic
 const validation = (detail: string) =>
   new MockHttpError(422, 'validation_error', `validation error: ${detail}`);
 
-function requireAnyRole(caller: UserProfile, allowed: Role[]): void {
-  if (!allowed.some((role) => caller.roles.includes(role))) {
-    throw forbidden(`endpoint requires one of roles [${allowed.join(', ')}]`);
+function requirePermission(caller: UserProfile, perm: Permission): void {
+  if (!caller.permissions.includes(perm)) {
+    throw forbidden(`endpoint requires permission \`${perm}\``);
   }
+}
+
+function requireAnyPermission(caller: UserProfile, perms: readonly Permission[]): void {
+  if (!perms.some((p) => caller.permissions.includes(p))) {
+    throw forbidden(`endpoint requires one of permissions [${perms.join(', ')}]`);
+  }
+}
+
+function primaryRoleOf(user: UserProfile): string {
+  for (const r of ['admin', 'approver', 'operator', 'data_steward', 'viewer']) {
+    if (user.roles.includes(r)) return r;
+  }
+  return user.roles[0] ?? 'viewer';
+}
+
+function revokeUserTokens(userId: string): number {
+  let count = 0;
+  for (const [token, ownerId] of state.tokens.entries()) {
+    if (ownerId === userId) {
+      state.tokens.delete(token);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function roleRecordWithCounts(role: RoleRecord): RoleRecord {
+  const userCount = state.users.filter((u) => u.roles.includes(role.name)).length;
+  return { ...role, permissions: [...role.permissions], user_count: userCount };
+}
+
+function countActiveFullAdmins(opts?: {
+  excludeUserId?: string;
+  overrideUser?: {
+    id: string;
+    active: boolean;
+    roles: string[];
+    overrides: PermissionOverride[];
+  };
+  overrideRole?: { id: string; permissions: Permission[] };
+}): number {
+  const rolesView = opts?.overrideRole
+    ? state.roles.map((r) =>
+        r.id === opts.overrideRole!.id ? { ...r, permissions: opts.overrideRole!.permissions } : r,
+      )
+    : state.roles;
+
+  return state.users
+    .filter((u) => u.id !== opts?.excludeUserId)
+    .filter((u) => {
+      const active = opts?.overrideUser?.id === u.id ? opts.overrideUser.active : u.active;
+      if (!active) return false;
+      const roles = opts?.overrideUser?.id === u.id ? opts.overrideUser.roles : u.roles;
+      const overrides =
+        opts?.overrideUser?.id === u.id ? opts.overrideUser.overrides : u.permission_overrides;
+      return hasFullAdminPermissions(resolveEffectivePermissions(roles, overrides, rolesView));
+    }).length;
+}
+
+async function resolvePasswordInput(
+  aad: string,
+  pqcEnvelope: PqcEncryptedEnvelope | null | undefined,
+  plaintext: string | null | undefined,
+): Promise<{ password: string; transport: string }> {
+  if (pqcEnvelope) {
+    const pqc = await ensureMockPqc(state);
+    try {
+      const password = await decapsulatePassword(pqc.kemSecretKey, pqc.kemKeyId, aad, pqcEnvelope);
+      return { password, transport: PQC_CREDENTIAL_ENVELOPE_ALGORITHM };
+    } catch (err) {
+      throw validation(
+        `failed to decapsulate ML-KEM-768 credential envelope: ${err instanceof Error ? err.message : 'invalid ciphertext'}`,
+      );
+    }
+  }
+  if (typeof plaintext === 'string') {
+    return { password: plaintext, transport: 'plaintext-over-tls' };
+  }
+  throw validation('either pqc_encrypted_password or password must be provided');
+}
+
+function validateRolesList(roleNames: readonly string[]): string[] {
+  if (roleNames.length === 0) {
+    throw validation('user must be assigned at least one role');
+  }
+  const deduped: string[] = [];
+  for (const name of roleNames) {
+    if (!state.roles.some((r) => r.name === name)) {
+      throw validation(`unknown role \`${name}\``);
+    }
+    if (!deduped.includes(name)) deduped.push(name);
+  }
+  return deduped;
+}
+
+function validateOverrides(overrides: readonly PermissionOverride[]): PermissionOverride[] {
+  const seen = new Set<Permission>();
+  for (const ov of overrides) {
+    if (seen.has(ov.permission)) {
+      throw validation(`duplicate permission override for \`${ov.permission}\``);
+    }
+    seen.add(ov.permission);
+  }
+  return overrides.map((ov) => ({ ...ov }));
 }
 
 interface ResolverContext {
@@ -89,7 +220,7 @@ interface ResolverContext {
 }
 
 interface RouteOptions {
-  /** Endpoints that need no bearer token (login, health). */
+  /** Endpoints that need no bearer token (login, pqc-keys, health). */
   public?: boolean;
   status?: number;
 }
@@ -102,8 +233,8 @@ function authenticate(request: Request): UserProfile {
   }
   const userId = state.tokens.get(header.slice('Bearer '.length));
   const u = state.users.find((candidate) => candidate.id === userId);
-  if (!u) throw unauthorized('invalid or expired bearer token');
-  return toProfile(u);
+  if (!u || !u.active) throw unauthorized('invalid or expired bearer token');
+  return toProfile(u, state);
 }
 
 /** Register a handler for a route the server serves; the result type is the server's. */
@@ -170,12 +301,12 @@ function findRun(id: string): Run {
   return run;
 }
 
-function decide(
+async function decide(
   ctx: ResolverContext,
   decision: 'approved' | 'rejected',
   body: ApprovalDecisionRequest,
 ) {
-  requireAnyRole(ctx.caller, ['approver']);
+  requirePermission(ctx.caller, 'policies:approve');
   const policyId = ctx.params.id ?? '';
   findPolicy(policyId);
   const pv = findVersion(policyId, parseVersion(ctx.params.v));
@@ -206,6 +337,14 @@ function decide(
     created_at: now,
   };
   state.approvals.push(approval);
+  await appendMockAuditEntry(state, {
+    actor_id: ctx.caller.id,
+    actor_role: primaryRoleOf(ctx.caller),
+    action: decision === 'approved' ? 'policy.version.approve' : 'policy.version.reject',
+    resource_kind: 'policy_version',
+    resource_id: pv.id,
+    metadata: { policy_id: policyId, version: pv.version },
+  });
   return { approval, policy_version: pv };
 }
 
@@ -307,35 +446,554 @@ function partitionsFor(pipelineId: string, partitionCount: number) {
   };
 }
 
+async function verifyMockAuditEntries() {
+  const pqc = await ensureMockPqc(state);
+  const keysById = new Map<string, string>();
+  keysById.set(pqc.auditKeyId, pqc.auditSummary.public_key_b64);
+  for (const retired of pqc.retiredSigningKeys) {
+    if (retired.purpose === 'audit_signing') {
+      keysById.set(retired.key_id, retired.public_key_b64);
+    }
+  }
+
+  let chainValid = true;
+  let pqcValid = true;
+  let signedEntries = 0;
+  let error: string | null = null;
+  let expectedPrev = GENESIS_AUDIT_HASH;
+
+  for (let i = 0; i < state.auditEntries.length; i += 1) {
+    const entry = state.auditEntries[i]!;
+    if (entry.seq !== i + 1 || entry.prev_hash !== expectedPrev) {
+      chainValid = false;
+      pqcValid = false;
+      error = error ?? `hash chain mismatch at sequence ${entry.seq}`;
+    }
+    expectedPrev = entry.entry_hash;
+
+    if (!entry.pqc_key_id || !entry.pqc_signature_b64) {
+      pqcValid = false;
+      error = error ?? `audit entry seq ${entry.seq} missing ML-DSA-65 signature`;
+      continue;
+    }
+    signedEntries += 1;
+    const vk = keysById.get(entry.pqc_key_id);
+    if (!vk || !verifyAuditEntrySignature(vk, entry.entry_hash, entry.pqc_signature_b64)) {
+      pqcValid = false;
+      error = error ?? `audit entry seq ${entry.seq} failed ML-DSA-65 verification`;
+    }
+  }
+
+  return {
+    chain_valid: chainValid,
+    pqc_signatures_valid: pqcValid,
+    entries_checked: state.auditEntries.length,
+    signed_entries: signedEntries,
+    algorithm: PQC_SIG_ALGORITHM,
+    error,
+  };
+}
+
 export const handlers: HttpHandler[] = [
+  // --- Post-Quantum Cryptography --------------------------------------------------------------
+  route(
+    'get',
+    '/crypto/pqc-keys',
+    async () => {
+      const pqc = await ensureMockPqc(state);
+      return pqcPublicKeysDto(pqc);
+    },
+    { public: true },
+  ),
+  route('post', '/crypto/pqc-keys/rotate', async ({ request, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<RotatePqcKeysRequest>(request);
+    if (!body.reason?.trim()) throw validation('rotation reason must be non-empty');
+    const rotateKem = body.rotate_kem ?? true;
+    const rotateSigning = body.rotate_signing ?? true;
+    if (!rotateKem && !rotateSigning) {
+      throw validation('at least one of rotate_kem or rotate_signing must be true');
+    }
+
+    const pqc = await ensureMockPqc(state);
+    const now = new Date().toISOString();
+
+    if (rotateKem) {
+      pqc.kemVersion += 1;
+      const nextKem = await generateMlKem768Keypair();
+      pqc.kemKeyId = `pqc-kem-v${pqc.kemVersion}`;
+      pqc.kemSecretKey = nextKem.secretKey;
+      pqc.kemSummary = {
+        key_id: pqc.kemKeyId,
+        purpose: 'credential_kem',
+        algorithm: PQC_KEM_ALGORITHM,
+        standard: 'NIST FIPS 203',
+        public_key_b64: nextKem.publicKeyB64,
+        fingerprint_sha256: nextKem.fingerprintSha256,
+        active: true,
+        created_at: now,
+        rotated_at: null,
+      };
+    }
+
+    if (rotateSigning) {
+      pqc.retiredSigningKeys.push({ ...pqc.auditSummary, active: false, rotated_at: now });
+      pqc.retiredSigningKeys.push({ ...pqc.tokenSummary, active: false, rotated_at: now });
+      pqc.sigVersion += 1;
+      const [nextAudit, nextToken] = await Promise.all([
+        generateMlDsa65Keypair(),
+        generateMlDsa65Keypair(),
+      ]);
+      pqc.auditKeyId = `pqc-audit-v${pqc.sigVersion}`;
+      pqc.auditSecretKey = nextAudit.secretKey;
+      pqc.auditSummary = {
+        key_id: pqc.auditKeyId,
+        purpose: 'audit_signing',
+        algorithm: PQC_SIG_ALGORITHM,
+        standard: 'NIST FIPS 204',
+        public_key_b64: nextAudit.publicKeyB64,
+        fingerprint_sha256: nextAudit.fingerprintSha256,
+        active: true,
+        created_at: now,
+        rotated_at: null,
+      };
+      pqc.tokenKeyId = `pqc-token-v${pqc.sigVersion}`;
+      pqc.tokenSecretKey = nextToken.secretKey;
+      pqc.tokenSummary = {
+        key_id: pqc.tokenKeyId,
+        purpose: 'token_signing',
+        algorithm: PQC_SIG_ALGORITHM,
+        standard: 'NIST FIPS 204',
+        public_key_b64: nextToken.publicKeyB64,
+        fingerprint_sha256: nextToken.fingerprintSha256,
+        active: true,
+        created_at: now,
+        rotated_at: null,
+      };
+    }
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pqc.keys.rotate',
+      resource_kind: 'pqc_key',
+      resource_id: pqc.auditKeyId,
+      metadata: {
+        reason: body.reason.trim(),
+        rotate_kem: rotateKem,
+        rotate_signing: rotateSigning,
+        credential_kem_key_id: pqc.kemKeyId,
+        audit_signing_key_id: pqc.auditKeyId,
+        token_signing_key_id: pqc.tokenKeyId,
+        high_risk: true,
+      },
+    });
+    return pqcPublicKeysDto(pqc);
+  }),
+
   // --- auth -----------------------------------------------------------------------------------
   route(
     'post',
     '/auth/login',
     async ({ request }) => {
       const body = await jsonBody<LoginRequest>(request);
+      const { password, transport } = await resolvePasswordInput(
+        `auth.login:${body.username}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
       const u = state.users.find((c) => c.username === body.username);
-      if (!u || u.password !== body.password) throw unauthorized('invalid username or password');
-      const token = `mock-token-${u.username}-${state.tokens.size + 1}`;
+      if (!u || !u.active || u.password !== password) {
+        throw unauthorized('invalid username or password');
+      }
+      const token = `unbak_pqt_mock_${u.username}_${state.tokens.size + 1}`;
       state.tokens.set(token, u.id);
+      const profile = toProfile(u, state);
+      await appendMockAuditEntry(state, {
+        actor_id: profile.id,
+        actor_role: primaryRoleOf(profile),
+        action: 'auth.login',
+        resource_kind: 'user',
+        resource_id: profile.id,
+        metadata: {
+          username: profile.username,
+          transport_crypto: transport,
+          token_signature_algorithm: PQC_SIG_ALGORITHM,
+        },
+      });
       return {
         access_token: token,
         token_type: 'Bearer',
         expires_at: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
-        user: toProfile(u),
+        pqc_transport: transport,
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+        user: profile,
       };
     },
     { public: true },
   ),
   route('get', '/auth/me', ({ caller }) => caller),
 
+  // --- permissions, users & roles (Admin RBAC) ------------------------------------------------
+  route('get', '/permissions', () => [...PERMISSION_CATALOG]),
+  route('get', '/users', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return [...state.users]
+      .sort((a, b) => a.username.localeCompare(b.username))
+      .map((u) => toProfile(u, state));
+  }),
+  route(
+    'post',
+    '/users',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateUserRequest>(request);
+      const username = body.username?.trim() ?? '';
+      if (!/^[A-Za-z0-9._-]{2,64}$/.test(username)) {
+        throw validation('username must be 2–64 ASCII letters, digits, `.`, `_`, or `-`');
+      }
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName) throw validation('display_name must be non-empty');
+      if (state.users.some((u) => u.username === username)) {
+        throw conflict(`username \`${username}\` already exists`);
+      }
+      const { password, transport } = await resolvePasswordInput(
+        `users.create:${username}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
+      if (password.length < 8 || password.length > 256) {
+        throw validation('password must be between 8 and 256 characters');
+      }
+      const roles = validateRolesList(body.roles ?? []);
+      const overrides = validateOverrides(body.permission_overrides ?? []);
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.user),
+        username,
+        display_name: displayName,
+        roles,
+        permission_overrides: overrides,
+        active: true,
+        created_at: new Date().toISOString(),
+        password,
+      };
+      state.users.push(created);
+      const profile = toProfile(created, state);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'user.create',
+        resource_kind: 'user',
+        resource_id: profile.id,
+        metadata: {
+          username: profile.username,
+          roles: profile.roles,
+          override_count: profile.permission_overrides.length,
+          transport_crypto: transport,
+        },
+      });
+      return profile;
+    },
+    { status: 201 },
+  ),
+  route('patch', '/users/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const userId = params.id ?? '';
+    const existing = state.users.find((u) => u.id === userId);
+    if (!existing) throw notFound('user', userId);
+    const body = await jsonBody<UpdateUserRequest>(request);
+
+    const prevPerms = resolveEffectivePermissions(
+      existing.roles,
+      existing.permission_overrides,
+      state.roles,
+    );
+    const nextActive = body.active ?? existing.active;
+    const nextRoles = body.roles ? validateRolesList(body.roles) : [...existing.roles];
+    const nextOverrides = body.permission_overrides
+      ? validateOverrides(body.permission_overrides)
+      : existing.permission_overrides.map((ov) => ({ ...ov }));
+    const nextPerms = resolveEffectivePermissions(nextRoles, nextOverrides, state.roles);
+
+    if (userId === caller.id) {
+      if (!nextActive) {
+        throw conflict('self-lockout protection: cannot deactivate your own account');
+      }
+      if (!hasFullAdminPermissions(nextPerms)) {
+        throw conflict(
+          'self-lockout protection: cannot remove your own users:manage or roles:manage permissions',
+        );
+      }
+    }
+
+    if (
+      countActiveFullAdmins() > 0 &&
+      countActiveFullAdmins({
+        overrideUser: {
+          id: userId,
+          active: nextActive,
+          roles: nextRoles,
+          overrides: nextOverrides,
+        },
+      }) === 0
+    ) {
+      throw conflict(
+        'last-admin protection: at least one active user with users:manage and roles:manage must remain',
+      );
+    }
+
+    if (body.display_name !== undefined && body.display_name !== null) {
+      if (!body.display_name.trim()) throw validation('display_name must be non-empty');
+      existing.display_name = body.display_name.trim();
+    }
+    existing.active = nextActive;
+    existing.roles = nextRoles;
+    existing.permission_overrides = nextOverrides;
+
+    const downgraded = !nextActive || prevPerms.some((p) => !nextPerms.includes(p));
+    const revokedSessions = downgraded ? revokeUserTokens(userId) : 0;
+
+    const updated = toProfile(existing, state);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.update',
+      resource_kind: 'user',
+      resource_id: userId,
+      metadata: {
+        username: updated.username,
+        active: updated.active,
+        roles: updated.roles,
+        revoked_sessions: revokedSessions,
+      },
+    });
+    return updated;
+  }),
+  route('delete', '/users/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const userId = params.id ?? '';
+    if (userId === caller.id) {
+      throw conflict('self-lockout protection: cannot delete your own account');
+    }
+    const idx = state.users.findIndex((u) => u.id === userId);
+    if (idx === -1) throw notFound('user', userId);
+    if (countActiveFullAdmins() > 0 && countActiveFullAdmins({ excludeUserId: userId }) === 0) {
+      throw conflict('last-admin protection: cannot delete the last active administrator');
+    }
+    const [removed] = state.users.splice(idx, 1);
+    const revoked = revokeUserTokens(userId);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.delete',
+      resource_kind: 'user',
+      resource_id: userId,
+      metadata: { username: removed?.username, revoked_sessions: revoked, high_risk: true },
+    });
+    return { user_id: userId, deleted: true };
+  }),
+  route('post', '/users/{id}/reset-password', async ({ request, params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const userId = params.id ?? '';
+    const existing = state.users.find((u) => u.id === userId);
+    if (!existing) throw notFound('user', userId);
+    const body = await jsonBody<ResetPasswordRequest>(request);
+    const { password, transport } = await resolvePasswordInput(
+      `users.reset-password:${userId}`,
+      body.pqc_encrypted_password,
+      body.password,
+    );
+    if (password.length < 8 || password.length > 256) {
+      throw validation('password must be between 8 and 256 characters');
+    }
+    existing.password = password;
+    const revoked = revokeUserTokens(userId);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.password_reset',
+      resource_kind: 'user',
+      resource_id: userId,
+      metadata: {
+        username: existing.username,
+        revoked_sessions: revoked,
+        transport_crypto: transport,
+        high_risk: true,
+      },
+    });
+    return { user_id: userId, revoked_count: revoked };
+  }),
+  route('post', '/users/{id}/revoke-sessions', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const userId = params.id ?? '';
+    const existing = state.users.find((u) => u.id === userId);
+    if (!existing) throw notFound('user', userId);
+    const revoked = revokeUserTokens(userId);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.sessions_revoke',
+      resource_kind: 'user',
+      resource_id: userId,
+      metadata: { username: existing.username, revoked_count: revoked },
+    });
+    return { user_id: userId, revoked_count: revoked };
+  }),
+  route('get', '/roles', ({ caller }) => {
+    requireAnyPermission(caller, ['users:manage', 'roles:manage']);
+    return state.roles
+      .map(roleRecordWithCounts)
+      .sort((a, b) => Number(b.built_in) - Number(a.built_in) || a.name.localeCompare(b.name));
+  }),
+  route(
+    'post',
+    '/roles',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'roles:manage');
+      const body = await jsonBody<CreateRoleRequest>(request);
+      const slug = body.name?.trim() ?? '';
+      if (!/^[a-z][a-z0-9_]{1,47}$/.test(slug)) {
+        throw validation('role slug must be 2–48 lowercase letters, digits, or `_`');
+      }
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName) throw validation('role display_name must be non-empty');
+      const perms = [...new Set(body.permissions ?? [])];
+      if (perms.length === 0) throw validation('role must grant at least one permission');
+      if (state.roles.some((r) => r.name === slug)) {
+        throw conflict(`role \`${slug}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const created: RoleRecord = {
+        id: nextMockId(MOCK_ID_KIND.role),
+        name: slug,
+        display_name: displayName,
+        description: body.description?.trim() ?? '',
+        built_in: false,
+        permissions: perms,
+        user_count: 0,
+        created_at: now,
+        updated_at: now,
+      };
+      state.roles.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'role.create',
+        resource_kind: 'role',
+        resource_id: created.id,
+        metadata: { name: created.name, permissions: created.permissions },
+      });
+      return roleRecordWithCounts(created);
+    },
+    { status: 201 },
+  ),
+  route('patch', '/roles/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'roles:manage');
+    const roleId = params.id ?? '';
+    const role = state.roles.find((r) => r.id === roleId);
+    if (!role) throw notFound('role', roleId);
+    const body = await jsonBody<UpdateRoleRequest>(request);
+
+    let revokedTotal = 0;
+    if (body.permissions !== undefined && body.permissions !== null) {
+      const nextPerms = [...new Set(body.permissions)];
+      if (nextPerms.length === 0) throw validation('role must retain at least one permission');
+      if (role.name === 'admin' && !hasFullAdminPermissions(nextPerms)) {
+        throw validation(
+          'built-in admin role must retain users:manage and roles:manage permissions',
+        );
+      }
+      if (
+        countActiveFullAdmins() > 0 &&
+        countActiveFullAdmins({ overrideRole: { id: roleId, permissions: nextPerms } }) === 0
+      ) {
+        throw conflict(
+          'last-admin protection: editing this role would leave zero active administrators',
+        );
+      }
+      const shrunk = role.permissions.some((p) => !nextPerms.includes(p));
+      role.permissions = nextPerms;
+      role.updated_at = new Date().toISOString();
+      if (shrunk) {
+        for (const u of state.users) {
+          if (u.roles.includes(role.name)) revokedTotal += revokeUserTokens(u.id);
+        }
+      }
+    }
+    if (body.display_name !== undefined && body.display_name !== null) {
+      if (!body.display_name.trim()) throw validation('role display_name must be non-empty');
+      role.display_name = body.display_name.trim();
+      role.updated_at = new Date().toISOString();
+    }
+    if (body.description !== undefined && body.description !== null) {
+      role.description = body.description.trim();
+      role.updated_at = new Date().toISOString();
+    }
+    const updated = roleRecordWithCounts(role);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'role.update',
+      resource_kind: 'role',
+      resource_id: roleId,
+      metadata: {
+        name: updated.name,
+        permissions: updated.permissions,
+        revoked_sessions: revokedTotal,
+      },
+    });
+    return updated;
+  }),
+  route('delete', '/roles/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'roles:manage');
+    const roleId = params.id ?? '';
+    const idx = state.roles.findIndex((r) => r.id === roleId);
+    if (idx === -1) throw notFound('role', roleId);
+    const role = state.roles[idx]!;
+    if (role.built_in) throw conflict(`built-in role \`${role.name}\` cannot be deleted`);
+    const assigned = state.users.filter((u) => u.roles.includes(role.name)).length;
+    if (assigned > 0) {
+      throw conflict(
+        `role \`${role.name}\` is still assigned to ${assigned} user(s); reassign them before deleting`,
+      );
+    }
+    state.roles.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'role.delete',
+      resource_kind: 'role',
+      resource_id: roleId,
+      metadata: { name: role.name },
+    });
+    return { role_id: roleId, deleted: true };
+  }),
+
+  // --- audit log ------------------------------------------------------------------------------
+  route('get', '/audit', async ({ caller }) => {
+    requirePermission(caller, 'audit:read');
+    const report = await verifyMockAuditEntries();
+    return {
+      chain_valid: report.chain_valid,
+      pqc_verified: report.pqc_signatures_valid,
+      entries: state.auditEntries.map((e) => ({ ...e })),
+    };
+  }),
+  route('get', '/audit/verify', async ({ caller }) => {
+    requirePermission(caller, 'audit:read');
+    return verifyMockAuditEntries();
+  }),
+
   // --- connections, sinks, snapshots, catalog -------------------------------------------------
-  route('get', '/connections', () => state.connections),
+  route('get', '/connections', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.connections;
+  }),
   route(
     'post',
     '/connections',
     async ({ request, caller }) => {
-      requireAnyRole(caller, ['operator', 'admin']);
+      requirePermission(caller, 'connections:manage');
       const body = await jsonBody<CreateConnectionRequest>(request);
       if (!body.name?.trim() || !body.kind?.trim()) {
         throw validation('connection name and kind must be non-empty');
@@ -354,12 +1012,15 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
-  route('get', '/sinks', () => state.sinks),
+  route('get', '/sinks', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.sinks;
+  }),
   route(
     'post',
     '/sinks',
     async ({ request, caller }) => {
-      requireAnyRole(caller, ['operator', 'admin']);
+      requirePermission(caller, 'connections:manage');
       const body = await jsonBody<CreateSinkRequest>(request);
       if (!body.name?.trim() || !body.kind?.trim()) {
         throw validation('sink name and kind must be non-empty');
@@ -382,12 +1043,14 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
-  route('get', '/connections/{id}/snapshots', ({ params }) => {
+  route('get', '/connections/{id}/snapshots', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';
     if (!state.connections.some((c) => c.id === id)) throw notFound('connection', id);
     return state.snapshots.filter((s) => s.connection_id === id);
   }),
-  route('get', '/snapshots/{id}/catalog', ({ params }) => {
+  route('get', '/snapshots/{id}/catalog', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';
     const snapshot = state.snapshots.find((s) => s.id === id);
     const catalog = state.catalogs.get(id);
@@ -397,18 +1060,16 @@ export const handlers: HttpHandler[] = [
 
   // --- classifications ------------------------------------------------------------------------
   route('get', '/snapshots/{id}/classifications', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';
     if (!state.snapshots.some((s) => s.id === id)) throw notFound('snapshot', id);
-    // Viewers never see sample values, even masked ones (as on the server).
-    const includeSamples = ['data_steward', 'approver', 'admin'].some((r) =>
-      caller.roles.includes(r as Role),
-    );
+    const includeSamples = caller.permissions.includes('samples:view_masked');
     return state.suggestions
       .filter((s) => s.snapshot_id === id)
       .map((s) => (includeSamples ? s : { ...s, masked_samples: [] }));
   }),
   route('post', '/classifications/{id}/review', async ({ request, params, caller }) => {
-    requireAnyRole(caller, ['data_steward', 'approver', 'admin']);
+    requirePermission(caller, 'classifications:review');
     const body = await jsonBody<ReviewClassificationRequest>(request);
     const suggestion = state.suggestions.find((s) => s.id === params.id);
     if (!suggestion) throw notFound('classification suggestion', params.id ?? '');
@@ -443,7 +1104,7 @@ export const handlers: HttpHandler[] = [
     return record;
   }),
   route('post', '/samples/{id}/unmask', async ({ request, params, caller }) => {
-    requireAnyRole(caller, ['approver']);
+    requirePermission(caller, 'samples:unmask');
     const body = await jsonBody<UnmaskSampleRequest>(request);
     if (!body.reason?.trim()) throw validation('unmasking samples requires a non-empty reason');
     const samples = state.unmaskedSamples.get(params.id ?? '');
@@ -457,12 +1118,15 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- policies -------------------------------------------------------------------------------
-  route('get', '/policies', () => state.policies),
+  route('get', '/policies', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.policies;
+  }),
   route(
     'post',
     '/policies',
     async ({ request, caller }) => {
-      requireAnyRole(caller, ['data_steward', 'admin']);
+      requirePermission(caller, 'policies:author');
       const body = await jsonBody<CreatePolicyRequest>(request);
       if (!body.name?.trim()) throw validation('policy name must be non-empty');
       if (state.policies.some((p) => p.name === body.name)) {
@@ -493,7 +1157,7 @@ export const handlers: HttpHandler[] = [
     'post',
     '/policies/{id}/versions',
     async ({ request, params, caller }) => {
-      requireAnyRole(caller, ['data_steward', 'admin']);
+      requirePermission(caller, 'policies:author');
       const body = await jsonBody<CreatePolicyVersionRequest>(request);
       const policy = findPolicy(params.id ?? '');
       const problem = validatePolicyDefinition(policy.environment, body.definition);
@@ -517,7 +1181,7 @@ export const handlers: HttpHandler[] = [
     { status: 201 },
   ),
   route('post', '/policies/{id}/versions/{v}/submit', ({ params, caller }) => {
-    requireAnyRole(caller, ['data_steward', 'admin']);
+    requirePermission(caller, 'policies:author');
     findPolicy(params.id ?? '');
     const v = parseVersion(params.v);
     const pv = findVersion(params.id ?? '', v);
@@ -534,7 +1198,8 @@ export const handlers: HttpHandler[] = [
   route('post', '/policies/{id}/versions/{v}/reject', async (ctx) =>
     decide(ctx, 'rejected', await jsonBody<ApprovalDecisionRequest>(ctx.request)),
   ),
-  route('get', '/policies/{id}/export', ({ params, url }) => {
+  route('get', '/policies/{id}/export', ({ params, url, caller }) => {
+    requirePermission(caller, 'catalog:read');
     const policy = findPolicy(params.id ?? '');
     const raw = url.searchParams.get('version');
     const v =
@@ -556,12 +1221,15 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- pipelines and runs ---------------------------------------------------------------------
-  route('get', '/pipelines', () => state.pipelines),
+  route('get', '/pipelines', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.pipelines;
+  }),
   route(
     'post',
     '/pipelines',
     async ({ request, caller }) => {
-      requireAnyRole(caller, ['operator', 'admin']);
+      requirePermission(caller, 'pipelines:manage');
       const body = await jsonBody<CreatePipelineRequest>(request);
       if (!body.name?.trim()) throw validation('pipeline name must be non-empty');
       findPolicy(body.policy_id);
@@ -589,7 +1257,7 @@ export const handlers: HttpHandler[] = [
     { status: 201 },
   ),
   route('post', '/pipelines/{id}/dry-run', ({ params, caller }) => {
-    requireAnyRole(caller, ['data_steward', 'operator', 'admin']);
+    requirePermission(caller, 'pipelines:dry_run');
     const { pipeline, pv, specs } = partitionsFor(params.id ?? '', 4);
     const warnings =
       pv.state === 'approved' ? [] : [`policy version v${pv.version} is ${pv.state}, not approved`];
@@ -607,7 +1275,7 @@ export const handlers: HttpHandler[] = [
     'post',
     '/pipelines/{id}/runs',
     async ({ request, params, caller }) => {
-      requireAnyRole(caller, ['operator', 'admin']);
+      requirePermission(caller, 'runs:execute');
       const body = await jsonBody<StartRunRequest>(request);
       const { pipeline, pv, specs } = partitionsFor(params.id ?? '', body.partition_count ?? 4);
       if (pv.state !== 'approved') {
@@ -657,13 +1325,14 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
-  route('get', '/runs/{id}', ({ params }) => {
+  route('get', '/runs/{id}', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
     advanceRun(run);
     return run;
   }),
   route('post', '/runs/{id}/abort', async ({ request, params, caller }) => {
-    requireAnyRole(caller, ['operator', 'admin']);
+    requirePermission(caller, 'runs:execute');
     const body = await jsonBody<AbortRunRequest>(request);
     if (!body.reason?.trim()) throw validation('aborting a run requires a reason');
     const run = findRun(params.id ?? '');
@@ -674,12 +1343,14 @@ export const handlers: HttpHandler[] = [
     run.finished_at = new Date().toISOString();
     return run;
   }),
-  route('get', '/runs/{id}/compliance-report', ({ params }) => {
+  route('get', '/runs/{id}/compliance-report', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
     const report = state.reports.find((r) => r.run_id === params.id);
     if (!report) throw notFound('compliance report', params.id ?? '');
     return report;
   }),
-  route('get', '/runs/{id}/lineage', ({ params }) => {
+  route('get', '/runs/{id}/lineage', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
     findRun(params.id ?? '');
     return state.lineage.filter((e) => e.run_id === params.id);
   }),

@@ -10,7 +10,260 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// RBAC roles defined in `docs/plan/01-goals.md`.
+pub use unbak_keys::PqcEncryptedEnvelope;
+
+/// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Permission {
+    /// Browse connections, sinks, snapshots, catalog tables/columns, policies, pipelines, runs, and lineage.
+    #[serde(rename = "catalog:read")]
+    CatalogRead,
+    /// Create and manage source connections and target sinks.
+    #[serde(rename = "connections:manage")]
+    ConnectionsManage,
+    /// Create or update data-dictionary documentation entries.
+    #[serde(rename = "docs:write")]
+    DocsWrite,
+    /// Accept, reject, or override column sensitivity classifications.
+    #[serde(rename = "classifications:review")]
+    ClassificationsReview,
+    /// Inspect masked sample previews during classification review.
+    #[serde(rename = "samples:view_masked")]
+    SamplesViewMasked,
+    /// Unmask sensitive sample values (high-risk; requires justification and PQC-signed audit trail).
+    #[serde(rename = "samples:unmask")]
+    SamplesUnmask,
+    /// Author policies, create draft versions, and submit versions for four-eyes review.
+    #[serde(rename = "policies:author")]
+    PoliciesAuthor,
+    /// Approve or reject policy versions (high-risk; unconditionally enforces four-eyes separation).
+    #[serde(rename = "policies:approve")]
+    PoliciesApprove,
+    /// Create and configure data pipelines bound to approved policies.
+    #[serde(rename = "pipelines:manage")]
+    PipelinesManage,
+    /// Run deterministic pipeline dry-runs and cost estimates.
+    #[serde(rename = "pipelines:dry_run")]
+    PipelinesDryRun,
+    /// Start, commit, and abort runs and lease/heartbeat/complete worker partitions.
+    #[serde(rename = "runs:execute")]
+    RunsExecute,
+    /// List envelope-encrypted secret metadata references (never plaintext).
+    #[serde(rename = "keys:read")]
+    KeysRead,
+    /// Create or rotate envelope-encrypted secrets and Post-Quantum Cryptography keys (high-risk).
+    #[serde(rename = "keys:manage")]
+    KeysManage,
+    /// Inspect and cryptographically verify the tamper-evident audit log.
+    #[serde(rename = "audit:read")]
+    AuditRead,
+    /// Create, update, deactivate, delete users, reset passwords, and revoke sessions (high-risk).
+    #[serde(rename = "users:manage")]
+    UsersManage,
+    /// Create, update, and delete roles and edit granular role permission matrices (high-risk).
+    #[serde(rename = "roles:manage")]
+    RolesManage,
+}
+
+impl Permission {
+    /// All 16 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 16] = [
+        Self::CatalogRead,
+        Self::ConnectionsManage,
+        Self::DocsWrite,
+        Self::ClassificationsReview,
+        Self::SamplesViewMasked,
+        Self::SamplesUnmask,
+        Self::PoliciesAuthor,
+        Self::PoliciesApprove,
+        Self::PipelinesManage,
+        Self::PipelinesDryRun,
+        Self::RunsExecute,
+        Self::KeysRead,
+        Self::KeysManage,
+        Self::AuditRead,
+        Self::UsersManage,
+        Self::RolesManage,
+    ];
+
+    /// Canonical colon-namespaced permission identifier persisted in PostgreSQL and OpenAPI.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CatalogRead => "catalog:read",
+            Self::ConnectionsManage => "connections:manage",
+            Self::DocsWrite => "docs:write",
+            Self::ClassificationsReview => "classifications:review",
+            Self::SamplesViewMasked => "samples:view_masked",
+            Self::SamplesUnmask => "samples:unmask",
+            Self::PoliciesAuthor => "policies:author",
+            Self::PoliciesApprove => "policies:approve",
+            Self::PipelinesManage => "pipelines:manage",
+            Self::PipelinesDryRun => "pipelines:dry_run",
+            Self::RunsExecute => "runs:execute",
+            Self::KeysRead => "keys:read",
+            Self::KeysManage => "keys:manage",
+            Self::AuditRead => "audit:read",
+            Self::UsersManage => "users:manage",
+            Self::RolesManage => "roles:manage",
+        }
+    }
+
+    /// Logical functional category for grouping in the Admin UI permission matrix.
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::CatalogRead | Self::ConnectionsManage | Self::DocsWrite => "Catalog & Sources",
+            Self::ClassificationsReview | Self::SamplesViewMasked | Self::SamplesUnmask => {
+                "Classification & Samples"
+            }
+            Self::PoliciesAuthor | Self::PoliciesApprove => "Governance & Policies",
+            Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
+                "Pipelines & Execution"
+            }
+            Self::KeysRead | Self::KeysManage | Self::AuditRead => "Keys & Audit",
+            Self::UsersManage | Self::RolesManage => "Administration",
+        }
+    }
+
+    /// Short human-readable label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CatalogRead => "Read Catalog",
+            Self::ConnectionsManage => "Manage Connections & Sinks",
+            Self::DocsWrite => "Edit Documentation",
+            Self::ClassificationsReview => "Review Classifications",
+            Self::SamplesViewMasked => "View Masked Samples",
+            Self::SamplesUnmask => "Unmask Sensitive Samples",
+            Self::PoliciesAuthor => "Author Policies",
+            Self::PoliciesApprove => "Approve Policies",
+            Self::PipelinesManage => "Manage Pipelines",
+            Self::PipelinesDryRun => "Dry-Run Pipelines",
+            Self::RunsExecute => "Execute Runs & Workers",
+            Self::KeysRead => "Inspect Key Metadata",
+            Self::KeysManage => "Manage & Rotate Keys",
+            Self::AuditRead => "Read & Verify Audit Log",
+            Self::UsersManage => "Manage Users & Sessions",
+            Self::RolesManage => "Manage Roles & Permissions",
+        }
+    }
+
+    /// Detailed description explaining what this permission grants.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CatalogRead => {
+                "Browse connections, sinks, snapshots, catalog tables/columns, policies, pipelines, runs, and lineage."
+            }
+            Self::ConnectionsManage => {
+                "Register and configure source connections and target sinks."
+            }
+            Self::DocsWrite => "Create and edit table, column, and glossary documentation.",
+            Self::ClassificationsReview => {
+                "Accept, reject, or override automated PHI/PII classification suggestions."
+            }
+            Self::SamplesViewMasked => {
+                "Inspect masked value previews while reviewing column classifications."
+            }
+            Self::SamplesUnmask => {
+                "Unmask sensitive sample values with mandatory business justification and PQC-signed audit trail."
+            }
+            Self::PoliciesAuthor => {
+                "Create governance policies, author draft versions, and submit for four-eyes review."
+            }
+            Self::PoliciesApprove => {
+                "Approve or reject policy versions (four-eyes separation unconditionally enforced)."
+            }
+            Self::PipelinesManage => {
+                "Create and configure pipelines linked to approved policy versions."
+            }
+            Self::PipelinesDryRun => {
+                "Compute deterministic read plans, partition counts, and cost estimates."
+            }
+            Self::RunsExecute => {
+                "Start, commit, and abort runs and lease/heartbeat/complete worker partitions."
+            }
+            Self::KeysRead => "Inspect envelope-encrypted secret references (never plaintext).",
+            Self::KeysManage => {
+                "Create or rotate envelope-encrypted secrets and NIST ML-KEM-768 / ML-DSA-65 keys."
+            }
+            Self::AuditRead => {
+                "Read the append-only audit log and verify SHA-256 hash chain + ML-DSA-65 signatures."
+            }
+            Self::UsersManage => {
+                "Create, edit, activate/deactivate, and delete users, reset passwords, and revoke active sessions."
+            }
+            Self::RolesManage => {
+                "Create, edit, and delete custom roles and customize granular permission matrices."
+            }
+        }
+    }
+
+    /// Returns `true` for high-risk permissions requiring elevated audit awareness & confirmation.
+    pub const fn is_high_risk(self) -> bool {
+        matches!(
+            self,
+            Self::SamplesUnmask
+                | Self::PoliciesApprove
+                | Self::KeysManage
+                | Self::UsersManage
+                | Self::RolesManage
+        )
+    }
+
+    /// Construct rich metadata DTO describing this permission.
+    pub fn info(self) -> PermissionInfo {
+        PermissionInfo {
+            permission: self,
+            category: self.category().to_owned(),
+            label: self.label().to_owned(),
+            description: self.description().to_owned(),
+            high_risk: self.is_high_risk(),
+        }
+    }
+}
+
+impl fmt::Display for Permission {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Descriptive permission metadata returned by `GET /api/permissions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionInfo {
+    /// Canonical permission identifier.
+    pub permission: Permission,
+    /// Functional domain grouping.
+    pub category: String,
+    /// Human-readable short label.
+    pub label: String,
+    /// Detailed explanation of what the permission grants.
+    pub description: String,
+    /// Whether granting this permission triggers high-risk governance warnings.
+    pub high_risk: bool,
+}
+
+/// Explicit per-user permission override effect (deny always beats grant, ADR 0006).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionEffect {
+    /// Grant this permission even if none of the user's assigned roles include it.
+    Grant,
+    /// Explicitly revoke/deny this permission even if an assigned role grants it.
+    Deny,
+}
+
+/// Per-user explicit permission grant or deny override.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PermissionOverride {
+    /// Target permission.
+    pub permission: Permission,
+    /// Override effect (`grant` or `deny`).
+    pub effect: PermissionEffect,
+    /// Human-readable justification recorded in audit logs.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Built-in RBAC roles defined in `docs/plan/01-goals.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -27,7 +280,27 @@ pub enum Role {
 }
 
 impl Role {
-    /// Canonical lowercase snake_case representation persisted in Postgres `role_bindings`.
+    /// All 5 built-in roles in canonical display order.
+    pub const ALL: [Self; 5] = [
+        Self::Viewer,
+        Self::DataSteward,
+        Self::Approver,
+        Self::Operator,
+        Self::Admin,
+    ];
+
+    /// Deterministic UUID seeded in PostgreSQL migration `0002` and `InMemoryStore`.
+    pub const fn built_in_id(self) -> Uuid {
+        match self {
+            Self::Viewer => Uuid::from_u128(0x101),
+            Self::DataSteward => Uuid::from_u128(0x102),
+            Self::Approver => Uuid::from_u128(0x103),
+            Self::Operator => Uuid::from_u128(0x104),
+            Self::Admin => Uuid::from_u128(0x105),
+        }
+    }
+
+    /// Canonical lowercase snake_case representation persisted in Postgres `roles`/`role_bindings`.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Viewer => "viewer",
@@ -37,12 +310,148 @@ impl Role {
             Self::Admin => "admin",
         }
     }
+
+    /// Human-readable role title.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Viewer => "Viewer",
+            Self::DataSteward => "Data Steward",
+            Self::Approver => "Approver",
+            Self::Operator => "Operator",
+            Self::Admin => "Administrator",
+        }
+    }
+
+    /// Human-readable summary of this built-in role.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Viewer => {
+                "Browse catalog, docs, policies, runs, and lineage. Cannot view sample values."
+            }
+            Self::DataSteward => {
+                "Classify columns, author docs, draft policies, inspect masked samples, and run dry-runs."
+            }
+            Self::Approver => {
+                "Approve or reject policy versions (four-eyes), review classifications, view unmasked samples (audited), and inspect keys and audit logs."
+            }
+            Self::Operator => {
+                "Configure connections and sinks, manage and dry-run pipelines, and execute runs and workers."
+            }
+            Self::Admin => {
+                "Manage users, custom roles, granular permissions, encryption and PQC keys, and governance operations."
+            }
+        }
+    }
+
+    /// Default permission set seeded for this built-in role.
+    pub const fn default_permissions(self) -> &'static [Permission] {
+        match self {
+            Self::Viewer => &[Permission::CatalogRead],
+            Self::DataSteward => &[
+                Permission::CatalogRead,
+                Permission::DocsWrite,
+                Permission::ClassificationsReview,
+                Permission::SamplesViewMasked,
+                Permission::PoliciesAuthor,
+                Permission::PipelinesDryRun,
+            ],
+            Self::Approver => &[
+                Permission::CatalogRead,
+                Permission::ClassificationsReview,
+                Permission::SamplesViewMasked,
+                Permission::SamplesUnmask,
+                Permission::PoliciesApprove,
+                Permission::KeysRead,
+                Permission::AuditRead,
+            ],
+            Self::Operator => &[
+                Permission::CatalogRead,
+                Permission::ConnectionsManage,
+                Permission::PipelinesManage,
+                Permission::PipelinesDryRun,
+                Permission::RunsExecute,
+            ],
+            Self::Admin => &[
+                Permission::CatalogRead,
+                Permission::ConnectionsManage,
+                Permission::DocsWrite,
+                Permission::ClassificationsReview,
+                Permission::SamplesViewMasked,
+                Permission::PoliciesAuthor,
+                Permission::PipelinesManage,
+                Permission::PipelinesDryRun,
+                Permission::RunsExecute,
+                Permission::KeysRead,
+                Permission::KeysManage,
+                Permission::AuditRead,
+                Permission::UsersManage,
+                Permission::RolesManage,
+            ],
+        }
+    }
 }
 
 impl fmt::Display for Role {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// Built-in or custom RBAC role definition with its assigned granular permissions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoleRecord {
+    /// Unique role identifier.
+    pub id: Uuid,
+    /// Canonical lowercase slug (for example `"admin"`, `"compliance_auditor"`).
+    pub name: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Role purpose description.
+    pub description: String,
+    /// Whether this is one of the 5 seeded built-in roles (cannot be deleted).
+    pub built_in: bool,
+    /// Granular permissions granted by this role.
+    pub permissions: Vec<Permission>,
+    /// Number of user accounts currently assigned this role.
+    pub user_count: u32,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `POST /api/roles` to create a custom role.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateRoleRequest {
+    /// Lowercase role slug (`^[a-z][a-z0-9_]{1,47}$`).
+    pub name: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: String,
+    /// Initial granular permissions.
+    pub permissions: Vec<Permission>,
+}
+
+/// Request body for `PATCH /api/roles/{id}` to update a role's metadata or permission matrix.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateRoleRequest {
+    /// Updated display name.
+    pub display_name: Option<String>,
+    /// Updated description.
+    pub description: Option<String>,
+    /// Replacement permission list.
+    pub permissions: Option<Vec<Permission>>,
+}
+
+/// Response returned by `DELETE /api/roles/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteRoleResponse {
+    /// Deleted role ID.
+    pub role_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
 }
 
 /// Health-check response returned by `GET /healthz`.
@@ -63,23 +472,217 @@ pub struct UserProfile {
     pub username: String,
     /// Human-readable display name.
     pub display_name: String,
-    /// Assigned RBAC roles.
-    pub roles: Vec<Role>,
+    /// Assigned RBAC role slugs (built-in or custom).
+    pub roles: Vec<String>,
+    /// Server-resolved effective granular permissions (`(role_perms U grants) \ denies`).
+    #[serde(default)]
+    pub permissions: Vec<Permission>,
+    /// Explicit per-user permission grants or denies.
+    #[serde(default)]
+    pub permission_overrides: Vec<PermissionOverride>,
     /// Whether the account is active.
     pub active: bool,
+    /// Count of non-revoked, unexpired active bearer sessions for this user.
+    #[serde(default)]
+    pub active_sessions: u32,
     /// Account creation timestamp.
     pub created_at: Timestamp,
 }
 
+/// Request body for `POST /api/users` to create a local user account (Admin-only).
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM, preferred for browser UI)
+/// or plaintext `password` over TLS (CLI/automation compatibility). Custom [`fmt::Debug`] redacts
+/// all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CreateUserRequest {
+    /// Unique login username (`^[a-zA-Z0-9._-]{2,64}$`).
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+    /// Assigned RBAC role slugs (at least one role required).
+    pub roles: Vec<String>,
+    /// Optional explicit per-user permission overrides.
+    #[serde(default)]
+    pub permission_overrides: Vec<PermissionOverride>,
+}
+
+impl fmt::Debug for CreateUserRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateUserRequest")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .field("roles", &self.roles)
+            .field("permission_overrides", &self.permission_overrides)
+            .finish()
+    }
+}
+
+/// Request body for `PATCH /api/users/{id}` to update profile, status, roles, or overrides.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateUserRequest {
+    /// Updated display name.
+    pub display_name: Option<String>,
+    /// Activate or deactivate account (deactivating revokes all active sessions immediately).
+    pub active: Option<bool>,
+    /// Replacement assigned RBAC role slugs.
+    pub roles: Option<Vec<String>>,
+    /// Replacement per-user permission overrides.
+    pub permission_overrides: Option<Vec<PermissionOverride>>,
+}
+
+/// Request body for `POST /api/users/{id}/reset-password` (Admin-only).
+///
+/// Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ResetPasswordRequest {
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for ResetPasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResetPasswordRequest")
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Response returned by `POST /api/users/{id}/revoke-sessions`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeSessionsResponse {
+    /// Target user ID.
+    pub user_id: Uuid,
+    /// Number of active bearer sessions revoked.
+    pub revoked_count: u32,
+}
+
+/// Response returned by `DELETE /api/users/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteUserResponse {
+    /// Deleted user ID.
+    pub user_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+}
+
+/// Purpose classification for control-plane Post-Quantum Cryptography keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PqcKeyPurpose {
+    /// NIST FIPS 203 `ML-KEM-768` encapsulation key for browser-to-server credential encryption.
+    CredentialKem,
+    /// NIST FIPS 204 `ML-DSA-65` signing key for tamper-evident audit log entries.
+    AuditSigning,
+    /// NIST FIPS 204 `ML-DSA-65` signing key for bearer session tokens.
+    TokenSigning,
+    /// NIST FIPS 203 `ML-KEM-768` key for hybrid v2 envelope secret wrapping.
+    HybridKek,
+}
+
+/// Public Post-Quantum Cryptography key metadata exposed via `GET /api/crypto/pqc-keys`.
+///
+/// Contains only public key material (`encapsulation_key` or `verifying_key`), never private keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqcKeySummary {
+    /// Unique PQC key identifier (for example `"pqc-kem-v1"` or `"pqc-audit-v1"`).
+    pub key_id: String,
+    /// Key purpose.
+    pub purpose: PqcKeyPurpose,
+    /// Algorithm identifier (`"ML-KEM-768"` or `"ML-DSA-65"`).
+    pub algorithm: String,
+    /// NIST standard citation (`"NIST FIPS 203"` or `"NIST FIPS 204"`).
+    pub standard: String,
+    /// Standard base64-encoded public key bytes.
+    pub public_key_b64: String,
+    /// Lowercase hex SHA-256 fingerprint of the public key bytes.
+    pub fingerprint_sha256: String,
+    /// Whether this key is currently active for new operations.
+    pub active: bool,
+    /// Key generation timestamp.
+    pub created_at: Timestamp,
+    /// Retirement/rotation timestamp, if rotated.
+    pub rotated_at: Option<Timestamp>,
+}
+
+/// Public PQC key bundle returned by `GET /api/crypto/pqc-keys`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqcPublicKeysResponse {
+    /// Active FIPS 203 `ML-KEM-768` encapsulation key for credential encryption.
+    pub credential_kem: PqcKeySummary,
+    /// Active FIPS 204 `ML-DSA-65` verifying key for audit log signature verification.
+    pub audit_signing: PqcKeySummary,
+    /// Active FIPS 204 `ML-DSA-65` verifying key for bearer token signature verification.
+    pub token_signing: PqcKeySummary,
+    /// Retired `ML-DSA-65` public keys retained so historical audit entries verify seamlessly.
+    #[serde(default)]
+    pub retired_signing_keys: Vec<PqcKeySummary>,
+}
+
+/// Request body for `POST /api/crypto/pqc-keys/rotate` (`keys:manage`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RotatePqcKeysRequest {
+    /// Mandatory operational reason recorded in the ML-DSA-65 signed audit log.
+    pub reason: String,
+    /// Whether to rotate the `ML-KEM-768` credential transport keypair (default: `true`).
+    #[serde(default = "default_true")]
+    pub rotate_kem: bool,
+    /// Whether to rotate the `ML-DSA-65` audit & token signing keypairs (default: `true`).
+    #[serde(default = "default_true")]
+    pub rotate_signing: bool,
+}
+
+/// Cryptographic integrity verification report returned by `GET /api/audit/verify`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AuditVerifyResponse {
+    /// Whether the SHA-256 hash chain verified across all entries.
+    pub chain_valid: bool,
+    /// Whether every signed entry's FIPS 204 `ML-DSA-65` signature verified cleanly.
+    pub pqc_signatures_valid: bool,
+    /// Total number of audit entries checked.
+    pub entries_checked: u64,
+    /// Number of entries carrying an `ML-DSA-65` signature.
+    pub signed_entries: u64,
+    /// Active signature algorithm (`"ML-DSA-65"`).
+    pub algorithm: String,
+    /// Optional safe diagnostic detail if verification failed.
+    pub error: Option<String>,
+}
+
 /// Login request body for `POST /api/auth/login`.
 ///
-/// Custom [`fmt::Debug`] redacts `password`.
+/// Accepts `pqc_encrypted_password` (FIPS 203 `ML-KEM-768 + AES-256-GCM`, always used by the
+/// React UI) or optional `password` over TLS (CLI/integration test compatibility).
+/// Custom [`fmt::Debug`] redacts all credential fields.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LoginRequest {
     /// Username to authenticate.
     pub username: String,
-    /// Plaintext password (verified against Argon2id hash, never logged).
-    pub password: String,
+    /// Optional plaintext password over TLS (verified against Argon2id hash, never logged).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
 }
 
 impl fmt::Debug for LoginRequest {
@@ -87,6 +690,10 @@ impl fmt::Debug for LoginRequest {
         f.debug_struct("LoginRequest")
             .field("username", &self.username)
             .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
             .finish()
     }
 }
@@ -96,13 +703,17 @@ impl fmt::Debug for LoginRequest {
 /// Custom [`fmt::Debug`] redacts `access_token`.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct LoginResponse {
-    /// Bearer token for subsequent `Authorization: Bearer <token>` requests.
+    /// Post-quantum (`ML-DSA-65`) signed bearer token for `Authorization: Bearer <token>`.
     pub access_token: String,
     /// Token type (`"Bearer"`).
     pub token_type: String,
     /// Expiration timestamp in UTC.
     pub expires_at: Timestamp,
-    /// Authenticated user profile.
+    /// Credential transport protection used (`"ML-KEM-768+AES-256-GCM"` or `"plaintext-over-tls"`).
+    pub pqc_transport: String,
+    /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
+    pub token_signature_algorithm: String,
+    /// Authenticated user profile including resolved effective permissions.
     pub user: UserProfile,
 }
 
@@ -112,6 +723,8 @@ impl fmt::Debug for LoginResponse {
             .field("access_token", &"<redacted>")
             .field("token_type", &self.token_type)
             .field("expires_at", &self.expires_at)
+            .field("pqc_transport", &self.pqc_transport)
+            .field("token_signature_algorithm", &self.token_signature_algorithm)
             .field("user", &self.user)
             .finish()
     }
@@ -1163,7 +1776,7 @@ pub struct LineageEdge {
     pub created_at: Timestamp,
 }
 
-/// Append-only, SHA-256 hash-chained audit log entry.
+/// Append-only, SHA-256 hash-chained & NIST FIPS 204 `ML-DSA-65` signed audit log entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditEntry {
     /// Monotonic sequence number (`1, 2, 3, ...`).
@@ -1188,13 +1801,25 @@ pub struct AuditEntry {
     pub prev_hash: String,
     /// This entry's SHA-256 hex digest over all canonical fields including `prev_hash`.
     pub entry_hash: String,
+    /// Identifier of the `ML-DSA-65` key that signed `entry_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_key_id: Option<String>,
+    /// Post-quantum signature algorithm (`"ML-DSA-65"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_algorithm: Option<String>,
+    /// Standard base64-encoded FIPS 204 `ML-DSA-65` detached signature over `entry_hash`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pqc_signature_b64: Option<String>,
 }
 
 /// Response returned by `GET /api/audit`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditListResponse {
-    /// Whether the entire hash chain verified cleanly.
+    /// Whether the entire SHA-256 hash chain verified cleanly.
     pub chain_valid: bool,
+    /// Whether every `ML-DSA-65` signature across the log verified cleanly.
+    #[serde(default)]
+    pub pqc_verified: bool,
     /// Ordered audit entries (`seq` ascending).
     pub entries: Vec<AuditEntry>,
 }
@@ -1226,7 +1851,26 @@ mod tests {
             (Role::Admin, "admin"),
         ] {
             assert_eq!(role.to_string(), expected);
+            assert!(!role.display_name().is_empty());
+            assert!(!role.description().is_empty());
+            assert!(!role.default_permissions().is_empty());
         }
+
+        // All 16 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 16);
+        for perm in Permission::ALL {
+            let info = perm.info();
+            assert_eq!(info.permission, perm);
+            assert_eq!(perm.to_string(), perm.as_str());
+            assert!(perm.as_str().contains(':'));
+            assert!(!info.category.is_empty());
+            assert!(!info.label.is_empty());
+            assert!(!info.description.is_empty());
+        }
+        assert!(Permission::UsersManage.is_high_risk());
+        assert!(Permission::RolesManage.is_high_risk());
+        assert!(Permission::SamplesUnmask.is_high_risk());
+        assert!(!Permission::CatalogRead.is_high_risk());
 
         for (label, expected) in [
             (ClassificationLabel::PhiDirect, "phi.direct"),
@@ -1245,29 +1889,55 @@ mod tests {
 
         let login_req = LoginRequest {
             username: "op".to_owned(),
-            password: "CANARY_PASSWORD_123".to_owned(),
+            password: Some("CANARY_PASSWORD_123".to_owned()),
+            pqc_encrypted_password: None,
         };
         let req_dbg = format!("{login_req:?}");
         assert!(req_dbg.contains("<redacted>"));
         assert!(!req_dbg.contains("CANARY_PASSWORD_123"));
 
+        let create_user_req = CreateUserRequest {
+            username: "new_u".to_owned(),
+            display_name: "New User".to_owned(),
+            password: Some("CANARY_CREATE_PW_456".to_owned()),
+            pqc_encrypted_password: None,
+            roles: vec!["viewer".to_owned()],
+            permission_overrides: vec![],
+        };
+        let cu_dbg = format!("{create_user_req:?}");
+        assert!(cu_dbg.contains("<redacted>"));
+        assert!(!cu_dbg.contains("CANARY_CREATE_PW_456"));
+
+        let reset_req = ResetPasswordRequest {
+            password: Some("CANARY_RESET_PW_789".to_owned()),
+            pqc_encrypted_password: None,
+        };
+        let rr_dbg = format!("{reset_req:?}");
+        assert!(rr_dbg.contains("<redacted>"));
+        assert!(!rr_dbg.contains("CANARY_RESET_PW_789"));
+
         let now = Timestamp::now();
         let login_resp = LoginResponse {
-            access_token: "unbak_tok_CANARY_999".to_owned(),
+            access_token: "unbak_pqt_CANARY_999".to_owned(),
             token_type: "Bearer".to_owned(),
             expires_at: now,
+            pqc_transport: "ML-KEM-768+AES-256-GCM".to_owned(),
+            token_signature_algorithm: "ML-DSA-65".to_owned(),
             user: UserProfile {
                 id: Uuid::new_v4(),
                 username: "op".to_owned(),
                 display_name: "Op".to_owned(),
-                roles: vec![Role::Operator],
+                roles: vec!["operator".to_owned()],
+                permissions: Role::Operator.default_permissions().to_vec(),
+                permission_overrides: vec![],
                 active: true,
+                active_sessions: 1,
                 created_at: now,
             },
         };
         let resp_dbg = format!("{login_resp:?}");
         assert!(resp_dbg.contains("<redacted>"));
-        assert!(!resp_dbg.contains("unbak_tok_CANARY_999"));
+        assert!(!resp_dbg.contains("unbak_pqt_CANARY_999"));
 
         let secret_req = CreateSecretRequest {
             name: "k1".to_owned(),
@@ -1294,5 +1964,10 @@ mod tests {
         let commit_req: CommitRunRequest =
             serde_json::from_str(r#"{"commit_id":"c1"}"#).expect("commit req");
         assert!(commit_req.leak_scan_passed);
+
+        let rot_req: RotatePqcKeysRequest =
+            serde_json::from_str(r#"{"reason":"quarterly"}"#).expect("rotate pqc req");
+        assert!(rot_req.rotate_kem);
+        assert!(rot_req.rotate_signing);
     }
 }

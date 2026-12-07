@@ -1,0 +1,237 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it } from 'vitest';
+import { formatTimestamp } from '../lib/format';
+import { renderAppAs } from '../test/renderApp';
+
+describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum Security)', () => {
+  it('blocks non-admin Viewer with clear notice while displaying own effective permissions', async () => {
+    renderAppAs('pat.viewer', 'users');
+
+    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
+    expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /^users$/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /roles & permissions/i })).not.toBeInTheDocument();
+  });
+
+  it('gives Approver read-only access to the Post-Quantum Security & Audit tab without key rotation', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'users');
+
+    expect(
+      await screen.findByRole('tab', { name: /post-quantum security & audit/i }),
+    ).toHaveAttribute('aria-selected', 'true');
+    expect(
+      screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
+    ).not.toBeInTheDocument();
+
+    // Wait for seeded ML-DSA-65 audit entries to load, then verify locally in browser!
+    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    expect(
+      await screen.findByText(/audit signatures verified locally in browser/i),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /server verify/i }));
+    expect(await screen.findByText(/server cryptographic audit verification/i)).toBeInTheDocument();
+  });
+
+  it('lets Admin filter, create (ML-KEM-768), edit access with overrides, reset password, revoke sessions, deactivate, and delete users', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    expect(
+      screen.getByText(/end-to-end nist post-quantum cryptography active/i),
+    ).toBeInTheDocument();
+
+    // Self-lockout UI protection on Casey's own card.
+    const selfCard = screen.getByRole('article', { name: /user casey\.admin/i });
+    expect(within(selfCard).getByRole('button', { name: /deactivate/i })).toBeDisabled();
+    expect(within(selfCard).getByRole('button', { name: /delete/i })).toBeDisabled();
+
+    // Search & filter controls.
+    await user.type(screen.getByLabelText(/search users/i), 'morgan');
+    expect(screen.getByRole('article', { name: /user morgan\.approver/i })).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /user pat\.viewer/i })).not.toBeInTheDocument();
+    await user.clear(screen.getByLabelText(/search users/i));
+
+    // Create a new user with high-risk role guardrail + permission override.
+    await user.click(screen.getByRole('button', { name: /new user/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    await user.type(within(createForm).getByLabelText(/^username$/i), 'taylor.auditor');
+    await user.type(within(createForm).getByLabelText(/display name/i), 'Taylor Auditor');
+    await user.type(within(createForm).getByLabelText(/initial password/i), 'synthetic-pqc-pass-9');
+
+    // Add explicit grant override for audit:read.
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'audit:read',
+    );
+    await user.selectOptions(within(createForm).getByLabelText(/override effect/i), 'grant');
+    await user.type(within(createForm).getByLabelText(/override reason/i), 'Q4 audit');
+    await user.click(within(createForm).getByRole('button', { name: /add override/i }));
+
+    // Selecting Approver triggers high-risk warning & requires explicit checkbox.
+    await user.click(within(createForm).getByLabelText(/^approver$/i));
+    await user.click(
+      within(createForm).getByRole('button', { name: /create user \(ml-kem-768\)/i }),
+    );
+    expect(
+      await within(createForm).findByText(/confirm granting high-risk permissions/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(createForm).getByLabelText(/i confirm granting these high-risk/i));
+    await user.click(
+      within(createForm).getByRole('button', { name: /create user \(ml-kem-768\)/i }),
+    );
+
+    expect(
+      await screen.findByText(
+        /created user taylor\.auditor with ml-kem-768 protected credentials/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Edit taylor.auditor's access: add a deny override on samples:unmask & inspect preview.
+    const taylorCard = screen.getByRole('article', { name: /user taylor\.auditor/i });
+    await user.click(within(taylorCard).getByRole('button', { name: /edit access/i }));
+    const editForm = within(taylorCard).getByRole('form', {
+      name: /edit access for taylor\.auditor/i,
+    });
+    await user.selectOptions(
+      within(editForm).getByLabelText(/edit override permission/i),
+      'samples:unmask',
+    );
+    await user.selectOptions(within(editForm).getByLabelText(/edit override effect/i), 'deny');
+    await user.type(within(editForm).getByLabelText(/edit override reason/i), 'No raw PHI access');
+    await user.click(within(editForm).getByRole('button', { name: /apply override/i }));
+    await user.click(within(editForm).getByRole('button', { name: /save user access/i }));
+    expect(await screen.findByText(/updated access for taylor\.auditor/i)).toBeInTheDocument();
+
+    // Reset password via ML-KEM-768.
+    await user.click(within(taylorCard).getByRole('button', { name: /reset password/i }));
+    const resetForm = within(taylorCard).getByRole('form', {
+      name: /reset password for taylor\.auditor/i,
+    });
+    await user.type(
+      within(resetForm).getByLabelText(/new password for taylor\.auditor/i),
+      'synthetic-rotated-99',
+    );
+    await user.click(
+      within(resetForm).getByRole('button', { name: /set password \(ml-kem-768\)/i }),
+    );
+    expect(
+      await screen.findByText(/reset password for taylor\.auditor via ml-kem-768/i),
+    ).toBeInTheDocument();
+
+    // Revoke sessions, deactivate, reactivate, and delete.
+    await user.click(within(taylorCard).getByRole('button', { name: /revoke sessions/i }));
+    expect(
+      await screen.findByText(/revoked 0 active session\(s\) for taylor\.auditor/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(taylorCard).getByRole('button', { name: /deactivate/i }));
+    expect(await screen.findByText(/deactivated taylor\.auditor/i)).toBeInTheDocument();
+
+    await user.click(within(taylorCard).getByRole('button', { name: /activate/i }));
+    expect(await screen.findByText(/reactivated taylor\.auditor/i)).toBeInTheDocument();
+
+    await user.click(within(taylorCard).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(taylorCard).getByRole('button', { name: /confirm delete/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('article', { name: /user taylor\.auditor/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('lets Admin create custom roles, customize granular permissions with guardrails, and delete unassigned custom roles', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await user.click(await screen.findByRole('tab', { name: /roles & permissions/i }));
+    expect(await screen.findByText(/role definitions & permission matrix/i)).toBeInTheDocument();
+
+    // Built-in admin role locks users:manage and roles:manage checkboxes.
+    const adminEditor = screen.getByRole('form', { name: /edit role admin/i });
+    expect(within(adminEditor).getByLabelText(/manage users & sessions/i)).toBeDisabled();
+    expect(within(adminEditor).getByLabelText(/manage roles & permissions/i)).toBeDisabled();
+
+    // Create custom role `compliance_auditor`.
+    await user.click(screen.getByRole('button', { name: /new custom role/i }));
+    const newRoleForm = screen.getByRole('form', { name: /create custom role/i });
+    await user.type(within(newRoleForm).getByLabelText(/role slug/i), 'compliance_auditor');
+    await user.type(within(newRoleForm).getByLabelText(/display name/i), 'Compliance Auditor');
+    await user.type(
+      within(newRoleForm).getByLabelText(/description/i),
+      'Read-only governance & PQC audit review',
+    );
+    await user.click(within(newRoleForm).getByLabelText(/read & verify audit log/i));
+    await user.click(within(newRoleForm).getByLabelText(/inspect key metadata/i));
+    await user.click(within(newRoleForm).getByRole('button', { name: /^create role$/i }));
+
+    expect(
+      await screen.findByText(/created custom role "compliance auditor"/i),
+    ).toBeInTheDocument();
+
+    // Edit newly created custom role: add high-risk permission `keys:manage` with confirmation!
+    const customEditor = screen.getByRole('form', { name: /edit role compliance_auditor/i });
+    await user.click(within(customEditor).getByLabelText(/manage & rotate keys/i));
+    await user.click(within(customEditor).getByRole('button', { name: /save role permissions/i }));
+    expect(
+      await within(customEditor).findByText(/confirm adding new high-risk permissions/i),
+    ).toBeInTheDocument();
+    await user.click(within(customEditor).getByLabelText(/i confirm adding elevated high-risk/i));
+    await user.click(within(customEditor).getByRole('button', { name: /save role permissions/i }));
+    expect(
+      await screen.findByText(/saved permission matrix for "compliance auditor"/i),
+    ).toBeInTheDocument();
+
+    // Delete unassigned custom role.
+    await user.click(within(customEditor).getByRole('button', { name: /delete role/i }));
+    await user.click(within(customEditor).getByRole('button', { name: /confirm delete/i }));
+    expect(
+      await screen.findByText(/deleted custom role "compliance auditor"/i),
+    ).toBeInTheDocument();
+  });
+
+  it('lets Admin rotate ML-KEM-768 & ML-DSA-65 keys and verify all pre- and post-rotation audit signatures locally', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
+    const activeKeysRegion = await screen.findByRole('region', {
+      name: /active post-quantum keys/i,
+    });
+    expect(within(activeKeysRegion).getByText('pqc-kem-v1')).toBeInTheDocument();
+    expect(within(activeKeysRegion).getByText('pqc-audit-v1')).toBeInTheDocument();
+
+    const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+    await user.type(
+      within(rotateForm).getByLabelText(/rotation justification/i),
+      'Scheduled Q4 NIST PQC rotation',
+    );
+    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+    expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+    expect(within(activeKeysRegion).getByText('pqc-kem-v2')).toBeInTheDocument();
+    expect(within(activeKeysRegion).getByText('pqc-audit-v2')).toBeInTheDocument();
+    expect(screen.getByText(/retired ml-dsa-65 verifying keys/i)).toBeInTheDocument();
+
+    // Verify all entries (both v1-signed and v2-signed) client-side via @noble/post-quantum!
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    expect(
+      await screen.findByText(/audit signatures verified locally in browser/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('ML-DSA-65 valid').length).toBeGreaterThanOrEqual(3);
+
+    // Format timestamp fallback edge case coverage.
+    expect(formatTimestamp('not-a-date')).toBe('not-a-date');
+    expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+});

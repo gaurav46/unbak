@@ -1,12 +1,15 @@
 import { useState, type FormEvent } from 'react';
-import { LogIn, Shield } from 'lucide-react';
+import { KeyRound, LogIn, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
+import { usePqcKeys } from '../api/hooks';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
+import { shortFingerprint } from '../lib/pqc';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
 export function LoginScreen() {
   const { login, sessionEndedReason } = useSession();
+  const pqcKeysQuery = usePqcKeys();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
@@ -25,6 +28,8 @@ export function LoginScreen() {
     }
   };
 
+  const kemKey = pqcKeysQuery.data?.credential_kem;
+
   return (
     <main className="relative min-h-screen bg-surface flex items-center justify-center px-4 py-16">
       <div className="absolute right-4 top-4">
@@ -37,7 +42,22 @@ export function LoginScreen() {
           </div>
           <div>
             <h1 className="text-[22px] leading-7 font-medium text-slate-900">Sign in to unbak</h1>
-            <p className="text-xs text-slate-500">Governance console</p>
+            <p className="text-xs text-slate-500">Governance console · Post-Quantum protected</p>
+          </div>
+        </div>
+
+        <div
+          aria-label="Post-quantum transport status"
+          className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900"
+        >
+          <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+          <div className="min-w-0">
+            <div className="font-semibold">ML-KEM-768 + ML-DSA-65 active</div>
+            <div className="truncate font-mono text-[11px] opacity-85">
+              {kemKey
+                ? `${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`
+                : 'Fetching NIST FIPS 203 public key…'}
+            </div>
           </div>
         </div>
 
@@ -99,7 +119,7 @@ export function LoginScreen() {
             className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
           >
             <LogIn className="h-4 w-4" aria-hidden="true" />
-            {pending ? 'Signing in…' : 'Sign in'}
+            {pending ? 'Encapsulating & signing in…' : 'Sign in'}
           </button>
         </form>
 

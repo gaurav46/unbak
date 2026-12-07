@@ -1,7 +1,8 @@
 //! In-memory [`MetadataStore`] implementation with atomic partition leasing, four-eyes
-//! governance enforcement, envelope-encrypted secret storage, and hash-chained audit logging.
+//! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
+//! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -11,31 +12,38 @@ use sha2::{Digest, Sha256};
 use unbak_core::{
     PartitionId, PartitionSpec, Projection, Selection, Sensitive, TableId, Zeroizing,
 };
+use unbak_keys::{
+    MlDsa65Keypair, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, decapsulate_open,
+};
 use uuid::Uuid;
 
-use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_entry, verify_chain};
+use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
 use crate::auth::{
-    AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, secret_string,
-    token_hashes_equal, verify_password_async,
+    AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
+    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
+    verify_password_async, verify_pqc_bearer_token,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
-    AuditListResponse, CatalogResponse, CatalogTableDto, ClassificationRecord,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationRecord,
     ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
     ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateSecretRequest,
-    CreateSinkRequest, DocEntry, DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest,
-    HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus, Pipeline,
-    PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, ReviewClassificationRequest, ReviewDecision, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse, UpsertDocRequest, UserProfile,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry,
+    DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
+    LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
+    PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    MetadataStore, NewClassificationSuggestion, NewUser, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition,
+    MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
+    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
+    validate_object_store_url, validate_policy_definition, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -44,8 +52,25 @@ const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 
 struct StoredUser {
-    profile: UserProfile,
+    id: Uuid,
+    username: String,
+    display_name: String,
+    roles: Vec<String>,
+    permission_overrides: Vec<PermissionOverride>,
+    active: bool,
+    created_at: Timestamp,
     password_hash: ZeroizingSecret,
+}
+
+struct StoredRole {
+    id: Uuid,
+    name: String,
+    display_name: String,
+    description: String,
+    built_in: bool,
+    permissions: Vec<Permission>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
 }
 
 struct StoredToken {
@@ -70,9 +95,126 @@ struct StoredSampleAccess {
     _accessed_at: Timestamp,
 }
 
+struct PqcKeyState {
+    kem_version: u32,
+    sig_version: u32,
+    credential_kem: MlKem768Keypair,
+    credential_kem_created_at: Timestamp,
+    audit_signing: MlDsa65Keypair,
+    audit_signing_created_at: Timestamp,
+    token_signing: MlDsa65Keypair,
+    token_signing_created_at: Timestamp,
+    retired_signing_keys: Vec<PqcKeySummary>,
+}
+
+impl PqcKeyState {
+    fn initialize() -> Self {
+        let now = Timestamp::now();
+        // OS CSPRNG failure during store boot is unrecoverable; surface cleanly if it ever occurs.
+        #[allow(clippy::expect_used)]
+        let credential_kem =
+            MlKem768Keypair::generate("pqc-kem-v1").expect("OS CSPRNG for ML-KEM-768");
+        #[allow(clippy::expect_used)]
+        let audit_signing =
+            MlDsa65Keypair::generate("pqc-audit-v1").expect("OS CSPRNG for ML-DSA-65 audit key");
+        #[allow(clippy::expect_used)]
+        let token_signing =
+            MlDsa65Keypair::generate("pqc-token-v1").expect("OS CSPRNG for ML-DSA-65 token key");
+
+        Self {
+            kem_version: 1,
+            sig_version: 1,
+            credential_kem,
+            credential_kem_created_at: now,
+            audit_signing,
+            audit_signing_created_at: now,
+            token_signing,
+            token_signing_created_at: now,
+            retired_signing_keys: Vec::new(),
+        }
+    }
+
+    fn credential_kem_summary(&self) -> PqcKeySummary {
+        PqcKeySummary {
+            key_id: self.credential_kem.key_id().to_owned(),
+            purpose: PqcKeyPurpose::CredentialKem,
+            algorithm: PQC_KEM_ALGORITHM.to_owned(),
+            standard: "NIST FIPS 203".to_owned(),
+            public_key_b64: self.credential_kem.encapsulation_key_b64(),
+            fingerprint_sha256: self.credential_kem.fingerprint_sha256().to_owned(),
+            active: true,
+            created_at: self.credential_kem_created_at,
+            rotated_at: None,
+        }
+    }
+
+    fn audit_signing_summary(&self) -> PqcKeySummary {
+        PqcKeySummary {
+            key_id: self.audit_signing.key_id().to_owned(),
+            purpose: PqcKeyPurpose::AuditSigning,
+            algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            standard: "NIST FIPS 204".to_owned(),
+            public_key_b64: self.audit_signing.verifying_key_b64(),
+            fingerprint_sha256: self.audit_signing.fingerprint_sha256().to_owned(),
+            active: true,
+            created_at: self.audit_signing_created_at,
+            rotated_at: None,
+        }
+    }
+
+    fn token_signing_summary(&self) -> PqcKeySummary {
+        PqcKeySummary {
+            key_id: self.token_signing.key_id().to_owned(),
+            purpose: PqcKeyPurpose::TokenSigning,
+            algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            standard: "NIST FIPS 204".to_owned(),
+            public_key_b64: self.token_signing.verifying_key_b64(),
+            fingerprint_sha256: self.token_signing.fingerprint_sha256().to_owned(),
+            active: true,
+            created_at: self.token_signing_created_at,
+            rotated_at: None,
+        }
+    }
+
+    fn public_keys_response(&self) -> PqcPublicKeysResponse {
+        PqcPublicKeysResponse {
+            credential_kem: self.credential_kem_summary(),
+            audit_signing: self.audit_signing_summary(),
+            token_signing: self.token_signing_summary(),
+            retired_signing_keys: self.retired_signing_keys.clone(),
+        }
+    }
+
+    fn audit_verifying_keys_map(&self) -> BTreeMap<String, String> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            self.audit_signing.key_id().to_owned(),
+            self.audit_signing.verifying_key_b64(),
+        );
+        for key in &self.retired_signing_keys {
+            if key.purpose == PqcKeyPurpose::AuditSigning {
+                map.insert(key.key_id.clone(), key.public_key_b64.clone());
+            }
+        }
+        map
+    }
+
+    fn token_verifying_keys(&self) -> Vec<PqcKeySummary> {
+        let mut keys = vec![self.token_signing_summary()];
+        for key in &self.retired_signing_keys {
+            if key.purpose == PqcKeyPurpose::TokenSigning {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+}
+
 struct StoreInner {
+    roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
     tokens: Vec<StoredToken>,
+    pqc: PqcKeyState,
     secrets: BTreeMap<Uuid, StoredSecret>,
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
@@ -97,6 +239,25 @@ struct StoreInner {
 
 impl StoreInner {
     fn new() -> Self {
+        let now = Timestamp::now();
+        let mut roles = BTreeMap::new();
+        for role in Role::ALL {
+            let id = role.built_in_id();
+            roles.insert(
+                id,
+                StoredRole {
+                    id,
+                    name: role.as_str().to_owned(),
+                    display_name: role.display_name().to_owned(),
+                    description: role.description().to_owned(),
+                    built_in: true,
+                    permissions: role.default_permissions().to_vec(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            );
+        }
+
         let entity_types = vec![
             EntityType {
                 id: Uuid::from_u128(1),
@@ -113,8 +274,10 @@ impl StoreInner {
         ];
 
         Self {
+            roles,
             users: BTreeMap::new(),
             tokens: Vec::new(),
+            pqc: PqcKeyState::initialize(),
             secrets: BTreeMap::new(),
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
@@ -138,6 +301,136 @@ impl StoreInner {
         }
     }
 
+    fn effective_permissions_for(
+        &self,
+        role_names: &[String],
+        overrides: &[PermissionOverride],
+        override_role_perms: Option<(Uuid, &[Permission])>,
+    ) -> Vec<Permission> {
+        let mut role_perms = Vec::new();
+        for role_name in role_names {
+            if let Some(role) = self.roles.values().find(|r| r.name == *role_name) {
+                if let Some((target_id, replacement)) = override_role_perms
+                    && role.id == target_id
+                {
+                    role_perms.extend_from_slice(replacement);
+                } else {
+                    role_perms.extend_from_slice(&role.permissions);
+                }
+            }
+        }
+        resolve_effective_permissions(role_perms, overrides)
+    }
+
+    fn user_profile(&self, user: &StoredUser) -> UserProfile {
+        let now = Timestamp::now();
+        let active_sessions = u32::try_from(
+            self.tokens
+                .iter()
+                .filter(|t| t.user_id == user.id && !t.revoked && t.expires_at > now)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+
+        UserProfile {
+            id: user.id,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            roles: user.roles.clone(),
+            permissions: self.effective_permissions_for(
+                &user.roles,
+                &user.permission_overrides,
+                None,
+            ),
+            permission_overrides: user.permission_overrides.clone(),
+            active: user.active,
+            active_sessions,
+            created_at: user.created_at,
+        }
+    }
+
+    fn role_record(&self, role: &StoredRole) -> RoleRecord {
+        let user_count = u32::try_from(
+            self.users
+                .values()
+                .filter(|u| u.roles.iter().any(|rn| rn == &role.name))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+
+        RoleRecord {
+            id: role.id,
+            name: role.name.clone(),
+            display_name: role.display_name.clone(),
+            description: role.description.clone(),
+            built_in: role.built_in,
+            permissions: role.permissions.clone(),
+            user_count,
+            created_at: role.created_at,
+            updated_at: role.updated_at,
+        }
+    }
+
+    fn validate_roles_exist(&self, role_names: &[String]) -> Result<Vec<String>> {
+        if role_names.is_empty() {
+            return Err(ServerError::Validation(
+                "user must be assigned at least one role".to_owned(),
+            ));
+        }
+        let mut deduped = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in role_names {
+            if !self.roles.values().any(|r| r.name == *name) {
+                return Err(ServerError::Validation(format!("unknown role `{name}`")));
+            }
+            if seen.insert(name.clone()) {
+                deduped.push(name.clone());
+            }
+        }
+        Ok(deduped)
+    }
+
+    fn count_active_full_admins(
+        &self,
+        exclude_user: Option<Uuid>,
+        override_user: Option<(Uuid, bool, &[String], &[PermissionOverride])>,
+        override_role: Option<(Uuid, &[Permission])>,
+    ) -> usize {
+        self.users
+            .values()
+            .filter(|u| Some(u.id) != exclude_user)
+            .filter(|u| {
+                let (active, roles, overrides) = match override_user {
+                    Some((uid, a, r, ov)) if uid == u.id => (a, r, ov),
+                    _ => (
+                        u.active,
+                        u.roles.as_slice(),
+                        u.permission_overrides.as_slice(),
+                    ),
+                };
+                if !active {
+                    return false;
+                }
+                let perms = self.effective_permissions_for(roles, overrides, override_role);
+                has_full_admin_permissions(&perms)
+            })
+            .count()
+    }
+
+    fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
+        let now = Timestamp::now();
+        let mut revoked_count: u32 = 0;
+        for tok in &mut self.tokens {
+            if tok.user_id == user_id && !tok.revoked {
+                tok.revoked = true;
+                if tok.expires_at > now {
+                    revoked_count = revoked_count.saturating_add(1);
+                }
+            }
+        }
+        revoked_count
+    }
+
     fn append_audit_locked(&mut self, event: AuditEvent) -> Result<AuditEntry> {
         let next_seq = u64::try_from(self.audit_log.len())
             .ok()
@@ -148,7 +441,7 @@ impl StoreInner {
             .last()
             .map(|e| e.entry_hash.as_str())
             .unwrap_or(GENESIS_PREV_HASH);
-        let entry = build_entry(next_seq, prev_hash, event)?;
+        let entry = build_signed_entry(next_seq, prev_hash, event, &self.pqc.audit_signing)?;
         self.audit_log.push(entry.clone());
         Ok(entry)
     }
@@ -185,7 +478,8 @@ impl Default for InMemoryStore {
 }
 
 impl InMemoryStore {
-    /// Create a fresh empty store seeded with built-in entity types (`patient`, `member`).
+    /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
+    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
@@ -302,31 +596,29 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let mut guard = self.write()?;
-        if guard
-            .users
-            .values()
-            .any(|u| u.profile.username == user.username)
-        {
+        if guard.users.values().any(|u| u.username == user.username) {
             return Err(ServerError::Conflict(format!(
                 "username `{}` already exists",
                 user.username
             )));
         }
-        let profile = UserProfile {
+        let role_names: Vec<String> = user
+            .roles
+            .into_iter()
+            .map(|r| r.as_str().to_owned())
+            .collect();
+        let stored = StoredUser {
             id: Uuid::new_v4(),
             username: user.username,
             display_name: user.display_name,
-            roles: user.roles,
+            roles: role_names,
+            permission_overrides: Vec::new(),
             active: true,
             created_at: Timestamp::now(),
+            password_hash: secret_string(user.password_hash),
         };
-        guard.users.insert(
-            profile.id,
-            StoredUser {
-                profile: profile.clone(),
-                password_hash: secret_string(user.password_hash),
-            },
-        );
+        let profile = guard.user_profile(&stored);
+        guard.users.insert(stored.id, stored);
         Ok(profile)
     }
 
@@ -340,10 +632,10 @@ impl MetadataStore for InMemoryStore {
             guard
                 .users
                 .values()
-                .find(|u| u.profile.username == username)
+                .find(|u| u.username == username)
                 .map(|found| {
                     (
-                        found.profile.clone(),
+                        guard.user_profile(found),
                         secret_string(found.password_hash.expose_secret().as_str()),
                     )
                 })
@@ -402,7 +694,7 @@ impl MetadataStore for InMemoryStore {
         guard
             .users
             .get(&tok.user_id)
-            .map(|u| u.profile.clone())
+            .map(|u| guard.user_profile(u))
             .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))
     }
 
@@ -441,7 +733,7 @@ impl MetadataStore for InMemoryStore {
         guard.connections.insert(conn.id, conn.clone());
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "connection.create".to_owned(),
             resource_kind: "connection".to_owned(),
             resource_id: conn.id.to_string(),
@@ -485,7 +777,7 @@ impl MetadataStore for InMemoryStore {
         guard.sinks.insert(sink.id, sink.clone());
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "sink.create".to_owned(),
             resource_kind: "sink".to_owned(),
             resource_id: sink.id.to_string(),
@@ -558,7 +850,7 @@ impl MetadataStore for InMemoryStore {
         );
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "key.create".to_owned(),
             resource_kind: "secret".to_owned(),
             resource_id: meta.id.to_string(),
@@ -602,7 +894,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "key.rotate".to_owned(),
             resource_kind: "secret".to_owned(),
             resource_id: updated.id.to_string(),
@@ -722,7 +1014,7 @@ impl MetadataStore for InMemoryStore {
         guard.doc_entries.insert(req.object_ref, entry.clone());
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "catalog.doc.upsert".to_owned(),
             resource_kind: match entry.object_kind {
                 DocObjectKind::Table => "table",
@@ -879,7 +1171,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "classification.review".to_owned(),
             resource_kind: "classification".to_owned(),
             resource_id: record.id.to_string(),
@@ -929,7 +1221,7 @@ impl MetadataStore for InMemoryStore {
         // Audit metadata records identifiers, count, and reason — NEVER the sample values!
         let audit_entry = guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "sample.unmask".to_owned(),
             resource_kind: "sample".to_owned(),
             resource_id: suggestion_id.to_string(),
@@ -1005,7 +1297,7 @@ impl MetadataStore for InMemoryStore {
         guard.policies.insert(policy.id, policy.clone());
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "policy.create".to_owned(),
             resource_kind: "policy".to_owned(),
             resource_id: policy.id.to_string(),
@@ -1064,7 +1356,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "policy.version.draft".to_owned(),
             resource_kind: "policy_version".to_owned(),
             resource_id: pv.id.to_string(),
@@ -1101,7 +1393,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "policy.version.submit".to_owned(),
             resource_kind: "policy_version".to_owned(),
             resource_id: updated.id.to_string(),
@@ -1188,7 +1480,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "policy.version.approve".to_owned(),
             resource_kind: "policy_version".to_owned(),
             resource_id: updated.id.to_string(),
@@ -1250,7 +1542,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "policy.version.reject".to_owned(),
             resource_kind: "policy_version".to_owned(),
             resource_id: updated.id.to_string(),
@@ -1369,7 +1661,7 @@ impl MetadataStore for InMemoryStore {
         guard.pipelines.insert(pipeline.id, pipeline.clone());
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "pipeline.create".to_owned(),
             resource_kind: "pipeline".to_owned(),
             resource_id: pipeline.id.to_string(),
@@ -1524,7 +1816,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "run.start".to_owned(),
             resource_kind: "run".to_owned(),
             resource_id: run_id.to_string(),
@@ -1694,7 +1986,7 @@ impl MetadataStore for InMemoryStore {
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "run.commit".to_owned(),
             resource_kind: "run".to_owned(),
             resource_id: run_id.to_string(),
@@ -1746,7 +2038,7 @@ impl MetadataStore for InMemoryStore {
         }
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label().to_owned(),
+            actor_role: actor.primary_role_label(),
             action: "run.abort".to_owned(),
             resource_kind: "run".to_owned(),
             resource_id: run_id.to_string(),
@@ -2009,11 +2301,19 @@ impl MetadataStore for InMemoryStore {
     async fn list_audit(&self) -> Result<AuditListResponse> {
         let guard = self.read()?;
         let entries = guard.audit_log.clone();
-        let chain_valid = verify_chain(&entries).is_ok();
+        let keys_map = guard.pqc.audit_verifying_keys_map();
+        let verify = verify_chain_with_pqc(&entries, &keys_map);
         Ok(AuditListResponse {
-            chain_valid,
+            chain_valid: verify.chain_valid,
+            pqc_verified: verify.pqc_signatures_valid,
             entries,
         })
+    }
+
+    async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
+        let guard = self.read()?;
+        let keys_map = guard.pqc.audit_verifying_keys_map();
+        Ok(verify_chain_with_pqc(&guard.audit_log, &keys_map))
     }
 
     async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String> {
@@ -2053,6 +2353,699 @@ impl MetadataStore for InMemoryStore {
 
         render_duckdb_views_sql(&sink.name, base_url, &tables)
     }
+
+    async fn pqc_public_keys(&self) -> Result<PqcPublicKeysResponse> {
+        let guard = self.read()?;
+        Ok(guard.pqc.public_keys_response())
+    }
+
+    async fn decrypt_pqc_credential(
+        &self,
+        aad: &str,
+        envelope: &PqcEncryptedEnvelope,
+    ) -> Result<ZeroizingSecret> {
+        let guard = self.read()?;
+        let secret_bytes = decapsulate_open(&guard.pqc.credential_kem, aad.as_bytes(), envelope)
+            .map_err(|e| {
+                ServerError::Validation(format!(
+                    "failed to decapsulate ML-KEM-768 credential envelope (refresh /api/crypto/pqc-keys if rotated): {e}"
+                ))
+            })?;
+        let text = String::from_utf8(secret_bytes.expose_secret().to_vec()).map_err(|_| {
+            ServerError::Validation("decrypted credential is not valid UTF-8".to_owned())
+        })?;
+        Ok(secret_string(text))
+    }
+
+    async fn mint_pqc_session_token(
+        &self,
+        user_id: Uuid,
+        _name: &str,
+        expires_at: Timestamp,
+    ) -> Result<ZeroizingSecret> {
+        let mut guard = self.write()?;
+        if !guard.users.contains_key(&user_id) {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            });
+        }
+        let (token, _sig) = mint_pqc_bearer_token(&guard.pqc.token_signing, user_id, expires_at)?;
+        let token_hash = hash_bearer_token(&token);
+        guard.tokens.push(StoredToken {
+            user_id,
+            token_hash,
+            expires_at,
+            revoked: false,
+        });
+        Ok(token)
+    }
+
+    async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
+        let guard = self.read()?;
+        let keys = guard.pqc.token_verifying_keys();
+        verify_pqc_bearer_token(token, &keys)
+    }
+
+    async fn rotate_pqc_keys(
+        &self,
+        actor: &AuthUser,
+        req: RotatePqcKeysRequest,
+    ) -> Result<PqcPublicKeysResponse> {
+        if req.reason.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "rotation reason must be non-empty".to_owned(),
+            ));
+        }
+        if !req.rotate_kem && !req.rotate_signing {
+            return Err(ServerError::Validation(
+                "at least one of rotate_kem or rotate_signing must be true".to_owned(),
+            ));
+        }
+
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+
+        if req.rotate_kem {
+            let next_ver = guard.pqc.kem_version.saturating_add(1);
+            let next_id = format!("pqc-kem-v{next_ver}");
+            let next_kem = MlKem768Keypair::generate(&next_id)
+                .map_err(|e| ServerError::Crypto(format!("ML-KEM-768 rotation failed: {e}")))?;
+            guard.pqc.kem_version = next_ver;
+            guard.pqc.credential_kem = next_kem;
+            guard.pqc.credential_kem_created_at = now;
+        }
+
+        if req.rotate_signing {
+            let mut retired_audit = guard.pqc.audit_signing_summary();
+            retired_audit.active = false;
+            retired_audit.rotated_at = Some(now);
+            guard.pqc.retired_signing_keys.push(retired_audit);
+
+            let mut retired_token = guard.pqc.token_signing_summary();
+            retired_token.active = false;
+            retired_token.rotated_at = Some(now);
+            guard.pqc.retired_signing_keys.push(retired_token);
+
+            let next_ver = guard.pqc.sig_version.saturating_add(1);
+            let next_audit =
+                MlDsa65Keypair::generate(format!("pqc-audit-v{next_ver}")).map_err(|e| {
+                    ServerError::Crypto(format!("ML-DSA-65 audit rotation failed: {e}"))
+                })?;
+            let next_token =
+                MlDsa65Keypair::generate(format!("pqc-token-v{next_ver}")).map_err(|e| {
+                    ServerError::Crypto(format!("ML-DSA-65 token rotation failed: {e}"))
+                })?;
+
+            guard.pqc.sig_version = next_ver;
+            guard.pqc.audit_signing = next_audit;
+            guard.pqc.audit_signing_created_at = now;
+            guard.pqc.token_signing = next_token;
+            guard.pqc.token_signing_created_at = now;
+        }
+
+        let summary = guard.pqc.public_keys_response();
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "pqc.keys.rotate".to_owned(),
+            resource_kind: "pqc_key".to_owned(),
+            resource_id: summary.audit_signing.key_id.clone(),
+            metadata: json!({
+                "reason": req.reason,
+                "rotate_kem": req.rotate_kem,
+                "rotate_signing": req.rotate_signing,
+                "credential_kem_key_id": summary.credential_kem.key_id,
+                "audit_signing_key_id": summary.audit_signing.key_id,
+                "token_signing_key_id": summary.token_signing.key_id,
+                "high_risk": true
+            }),
+        })?;
+        Ok(summary)
+    }
+
+    async fn list_users(&self) -> Result<Vec<UserProfile>> {
+        let guard = self.read()?;
+        let mut users: Vec<UserProfile> = guard
+            .users
+            .values()
+            .map(|u| guard.user_profile(u))
+            .collect();
+        users.sort_by(|a, b| a.username.cmp(&b.username));
+        Ok(users)
+    }
+
+    async fn get_user(&self, user_id: Uuid) -> Result<UserProfile> {
+        let guard = self.read()?;
+        guard
+            .users
+            .get(&user_id)
+            .map(|u| guard.user_profile(u))
+            .ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })
+    }
+
+    async fn create_user_admin(
+        &self,
+        actor: &AuthUser,
+        username: String,
+        display_name: String,
+        password_hash: String,
+        roles: Vec<String>,
+        permission_overrides: Vec<PermissionOverride>,
+        pqc_transport: &str,
+    ) -> Result<UserProfile> {
+        let trimmed_user = username.trim();
+        validate_username(trimmed_user)?;
+        let trimmed_display = display_name.trim();
+        if trimmed_display.is_empty() {
+            return Err(ServerError::Validation(
+                "display_name must be non-empty".to_owned(),
+            ));
+        }
+        validate_unique_overrides(&permission_overrides)?;
+
+        let mut guard = self.write()?;
+        if guard.users.values().any(|u| u.username == trimmed_user) {
+            return Err(ServerError::Conflict(format!(
+                "username `{trimmed_user}` already exists"
+            )));
+        }
+        let validated_roles = guard.validate_roles_exist(&roles)?;
+
+        let stored = StoredUser {
+            id: Uuid::new_v4(),
+            username: trimmed_user.to_owned(),
+            display_name: trimmed_display.to_owned(),
+            roles: validated_roles,
+            permission_overrides,
+            active: true,
+            created_at: Timestamp::now(),
+            password_hash: secret_string(password_hash),
+        };
+        let profile = guard.user_profile(&stored);
+        let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
+        guard.users.insert(stored.id, stored);
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "user.create".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: profile.id.to_string(),
+            metadata: json!({
+                "username": profile.username,
+                "roles": profile.roles,
+                "override_count": profile.permission_overrides.len(),
+                "transport_crypto": pqc_transport,
+                "high_risk": high_risk
+            }),
+        })?;
+        Ok(profile)
+    }
+
+    async fn update_user(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+        req: UpdateUserRequest,
+    ) -> Result<UserProfile> {
+        if let Some(ref overrides) = req.permission_overrides {
+            validate_unique_overrides(overrides)?;
+        }
+
+        let mut guard = self.write()?;
+        let (prev_active, prev_roles, prev_overrides, prev_perms, username) = {
+            let existing = guard.users.get(&user_id).ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            let perms = guard.effective_permissions_for(
+                &existing.roles,
+                &existing.permission_overrides,
+                None,
+            );
+            (
+                existing.active,
+                existing.roles.clone(),
+                existing.permission_overrides.clone(),
+                perms,
+                existing.username.clone(),
+            )
+        };
+
+        let next_active = req.active.unwrap_or(prev_active);
+        let next_roles = match req.roles {
+            Some(ref r) => guard.validate_roles_exist(r)?,
+            None => prev_roles,
+        };
+        let next_overrides = req.permission_overrides.unwrap_or(prev_overrides);
+        let next_perms = guard.effective_permissions_for(&next_roles, &next_overrides, None);
+
+        // Guardrail 1: Self-lockout protection.
+        if user_id == actor.id() {
+            if !next_active {
+                return Err(ServerError::Conflict(
+                    "self-lockout protection: cannot deactivate your own account".to_owned(),
+                ));
+            }
+            if !has_full_admin_permissions(&next_perms) {
+                return Err(ServerError::Conflict(
+                    "self-lockout protection: cannot remove your own users:manage or roles:manage permissions".to_owned(),
+                ));
+            }
+        }
+
+        // Guardrail 2: Last-active-admin lockout protection.
+        let current_admins = guard.count_active_full_admins(None, None, None);
+        if current_admins > 0 {
+            let remaining_admins = guard.count_active_full_admins(
+                None,
+                Some((user_id, next_active, &next_roles, &next_overrides)),
+                None,
+            );
+            if remaining_admins == 0 {
+                return Err(ServerError::Conflict(
+                    "last-admin protection: at least one active user with users:manage and roles:manage must remain".to_owned(),
+                ));
+            }
+        }
+
+        if let Some(ref dn) = req.display_name
+            && dn.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "display_name must be non-empty".to_owned(),
+            ));
+        }
+
+        let downgraded = !next_active || prev_perms.iter().any(|old_p| !next_perms.contains(old_p));
+        let newly_granted_high_risk = next_perms
+            .iter()
+            .any(|p| p.is_high_risk() && !prev_perms.contains(p));
+
+        if let Some(u) = guard.users.get_mut(&user_id) {
+            if let Some(dn) = req.display_name {
+                u.display_name = dn.trim().to_owned();
+            }
+            u.active = next_active;
+            u.roles = next_roles;
+            u.permission_overrides = next_overrides;
+        }
+
+        let revoked_sessions = if downgraded {
+            guard.revoke_user_tokens_locked(user_id)
+        } else {
+            0
+        };
+
+        let updated = guard
+            .users
+            .get(&user_id)
+            .map(|u| guard.user_profile(u))
+            .ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "user.update".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: user_id.to_string(),
+            metadata: json!({
+                "username": username,
+                "active": updated.active,
+                "roles": updated.roles,
+                "override_count": updated.permission_overrides.len(),
+                "revoked_sessions": revoked_sessions,
+                "high_risk": newly_granted_high_risk
+            }),
+        })?;
+        Ok(updated)
+    }
+
+    async fn reset_user_password(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+        password_hash: String,
+        pqc_transport: &str,
+    ) -> Result<RevokeSessionsResponse> {
+        let mut guard = self.write()?;
+        let username = {
+            let user = guard.users.get_mut(&user_id).ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            user.password_hash = secret_string(password_hash);
+            user.username.clone()
+        };
+        let revoked_count = guard.revoke_user_tokens_locked(user_id);
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "user.password_reset".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: user_id.to_string(),
+            metadata: json!({
+                "username": username,
+                "revoked_sessions": revoked_count,
+                "transport_crypto": pqc_transport,
+                "high_risk": true
+            }),
+        })?;
+
+        Ok(RevokeSessionsResponse {
+            user_id,
+            revoked_count,
+        })
+    }
+
+    async fn revoke_user_sessions(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+    ) -> Result<RevokeSessionsResponse> {
+        let mut guard = self.write()?;
+        let username = guard
+            .users
+            .get(&user_id)
+            .map(|u| u.username.clone())
+            .ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+        let revoked_count = guard.revoke_user_tokens_locked(user_id);
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "user.sessions_revoke".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: user_id.to_string(),
+            metadata: json!({
+                "username": username,
+                "revoked_count": revoked_count
+            }),
+        })?;
+
+        Ok(RevokeSessionsResponse {
+            user_id,
+            revoked_count,
+        })
+    }
+
+    async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse> {
+        if user_id == actor.id() {
+            return Err(ServerError::Conflict(
+                "self-lockout protection: cannot delete your own account".to_owned(),
+            ));
+        }
+
+        let mut guard = self.write()?;
+        let existing_username = guard
+            .users
+            .get(&user_id)
+            .map(|u| u.username.clone())
+            .ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+
+        let current_admins = guard.count_active_full_admins(None, None, None);
+        if current_admins > 0 && guard.count_active_full_admins(Some(user_id), None, None) == 0 {
+            return Err(ServerError::Conflict(
+                "last-admin protection: cannot delete the last active administrator".to_owned(),
+            ));
+        }
+
+        let revoked = guard.revoke_user_tokens_locked(user_id);
+        guard.users.remove(&user_id);
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "user.delete".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: user_id.to_string(),
+            metadata: json!({
+                "username": existing_username,
+                "revoked_sessions": revoked,
+                "high_risk": true
+            }),
+        })?;
+
+        Ok(DeleteUserResponse {
+            user_id,
+            deleted: true,
+        })
+    }
+
+    async fn list_roles(&self) -> Result<Vec<RoleRecord>> {
+        let guard = self.read()?;
+        let mut roles: Vec<RoleRecord> =
+            guard.roles.values().map(|r| guard.role_record(r)).collect();
+        roles.sort_by(|a, b| {
+            b.built_in
+                .cmp(&a.built_in)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(roles)
+    }
+
+    async fn create_role(&self, actor: &AuthUser, req: CreateRoleRequest) -> Result<RoleRecord> {
+        let slug = req.name.trim();
+        validate_role_slug(slug)?;
+        let display_name = req.display_name.trim();
+        if display_name.is_empty() {
+            return Err(ServerError::Validation(
+                "role display_name must be non-empty".to_owned(),
+            ));
+        }
+        let perms = dedup_permissions(&req.permissions);
+        if perms.is_empty() {
+            return Err(ServerError::Validation(
+                "role must grant at least one permission".to_owned(),
+            ));
+        }
+
+        let mut guard = self.write()?;
+        if guard.roles.values().any(|r| r.name == slug) {
+            return Err(ServerError::Conflict(format!(
+                "role `{slug}` already exists"
+            )));
+        }
+
+        let now = Timestamp::now();
+        let high_risk = perms.iter().any(|p| p.is_high_risk());
+        let stored = StoredRole {
+            id: Uuid::new_v4(),
+            name: slug.to_owned(),
+            display_name: display_name.to_owned(),
+            description: req.description.trim().to_owned(),
+            built_in: false,
+            permissions: perms,
+            created_at: now,
+            updated_at: now,
+        };
+        let record = guard.role_record(&stored);
+        guard.roles.insert(stored.id, stored);
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "role.create".to_owned(),
+            resource_kind: "role".to_owned(),
+            resource_id: record.id.to_string(),
+            metadata: json!({
+                "name": record.name,
+                "permissions": record.permissions,
+                "high_risk": high_risk
+            }),
+        })?;
+        Ok(record)
+    }
+
+    async fn update_role(
+        &self,
+        actor: &AuthUser,
+        role_id: Uuid,
+        req: UpdateRoleRequest,
+    ) -> Result<RoleRecord> {
+        let mut guard = self.write()?;
+        let (role_name, prev_perms) = {
+            let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
+                resource: "role",
+                id: role_id.to_string(),
+            })?;
+            (role.name.clone(), role.permissions.clone())
+        };
+
+        if let Some(ref dn) = req.display_name
+            && dn.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "role display_name must be non-empty".to_owned(),
+            ));
+        }
+
+        let mut revoked_sessions_total: u32 = 0;
+        let mut newly_granted_high_risk = false;
+
+        if let Some(ref raw_perms) = req.permissions {
+            let next_perms = dedup_permissions(raw_perms);
+            if next_perms.is_empty() {
+                return Err(ServerError::Validation(
+                    "role must retain at least one permission".to_owned(),
+                ));
+            }
+            if role_name == Role::Admin.as_str() && !has_full_admin_permissions(&next_perms) {
+                return Err(ServerError::Validation(
+                    "built-in admin role must retain users:manage and roles:manage permissions"
+                        .to_owned(),
+                ));
+            }
+
+            let current_admins = guard.count_active_full_admins(None, None, None);
+            if current_admins > 0
+                && guard.count_active_full_admins(None, None, Some((role_id, &next_perms))) == 0
+            {
+                return Err(ServerError::Conflict(
+                    "last-admin protection: editing this role would leave zero active administrators"
+                        .to_owned(),
+                ));
+            }
+
+            let shrunk = prev_perms.iter().any(|p| !next_perms.contains(p));
+            newly_granted_high_risk = next_perms
+                .iter()
+                .any(|p| p.is_high_risk() && !prev_perms.contains(p));
+
+            if let Some(role) = guard.roles.get_mut(&role_id) {
+                role.permissions = next_perms;
+                role.updated_at = Timestamp::now();
+            }
+
+            if shrunk {
+                let affected_users: Vec<Uuid> = guard
+                    .users
+                    .values()
+                    .filter(|u| u.roles.iter().any(|r| r == &role_name))
+                    .map(|u| u.id)
+                    .collect();
+                for uid in affected_users {
+                    revoked_sessions_total =
+                        revoked_sessions_total.saturating_add(guard.revoke_user_tokens_locked(uid));
+                }
+            }
+        }
+
+        if let Some(role) = guard.roles.get_mut(&role_id) {
+            if let Some(dn) = req.display_name {
+                role.display_name = dn.trim().to_owned();
+                role.updated_at = Timestamp::now();
+            }
+            if let Some(desc) = req.description {
+                role.description = desc.trim().to_owned();
+                role.updated_at = Timestamp::now();
+            }
+        }
+
+        let updated = guard
+            .roles
+            .get(&role_id)
+            .map(|r| guard.role_record(r))
+            .ok_or(ServerError::NotFound {
+                resource: "role",
+                id: role_id.to_string(),
+            })?;
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "role.update".to_owned(),
+            resource_kind: "role".to_owned(),
+            resource_id: role_id.to_string(),
+            metadata: json!({
+                "name": updated.name,
+                "permissions": updated.permissions,
+                "revoked_sessions": revoked_sessions_total,
+                "high_risk": newly_granted_high_risk
+            }),
+        })?;
+        Ok(updated)
+    }
+
+    async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse> {
+        let mut guard = self.write()?;
+        let (role_name, built_in) = {
+            let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
+                resource: "role",
+                id: role_id.to_string(),
+            })?;
+            (role.name.clone(), role.built_in)
+        };
+
+        if built_in {
+            return Err(ServerError::Conflict(format!(
+                "built-in role `{role_name}` cannot be deleted"
+            )));
+        }
+
+        let assigned_count = guard
+            .users
+            .values()
+            .filter(|u| u.roles.iter().any(|r| r == &role_name))
+            .count();
+        if assigned_count > 0 {
+            return Err(ServerError::Conflict(format!(
+                "role `{role_name}` is still assigned to {assigned_count} user(s); reassign them before deleting"
+            )));
+        }
+
+        guard.roles.remove(&role_id);
+
+        guard.append_audit_locked(AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: "role.delete".to_owned(),
+            resource_kind: "role".to_owned(),
+            resource_id: role_id.to_string(),
+            metadata: json!({
+                "name": role_name
+            }),
+        })?;
+
+        Ok(DeleteRoleResponse {
+            role_id,
+            deleted: true,
+        })
+    }
+}
+
+fn dedup_permissions(perms: &[Permission]) -> Vec<Permission> {
+    let set: BTreeSet<Permission> = perms.iter().copied().collect();
+    set.into_iter().collect()
+}
+
+fn validate_unique_overrides(overrides: &[PermissionOverride]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    for ov in overrides {
+        if !seen.insert(ov.permission) {
+            return Err(ServerError::Validation(format!(
+                "duplicate permission override for `{}`",
+                ov.permission.as_str()
+            )));
+        }
+        // Keep clippy aware PermissionEffect variants are validated via serde.
+        let _ = matches!(ov.effect, PermissionEffect::Grant | PermissionEffect::Deny);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

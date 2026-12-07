@@ -146,12 +146,60 @@ fn build_paths() -> Value {
         json!({ "get": op("getOpenApi", "system", "Serve OpenAPI 3.1.0 specification", false, json!([]), None, "200", json!({ "type": "object" })) }),
     );
     add(
+        "/api/crypto/pqc-keys",
+        json!({ "get": op("getPqcKeys", "crypto", "Fetch active and retired NIST PQC public keys (ML-KEM-768 and ML-DSA-65)", false, json!([]), None, "200", ref_schema("PqcPublicKeysResponse")) }),
+    );
+    add(
+        "/api/crypto/pqc-keys/rotate",
+        json!({ "post": op("rotatePqcKeys", "crypto", "Rotate active ML-KEM-768 and/or ML-DSA-65 keypairs (keys:manage)", true, json!([]), Some(req_body("RotatePqcKeysRequest")), "200", ref_schema("PqcPublicKeysResponse")) }),
+    );
+    add(
         "/api/auth/login",
-        json!({ "post": op("login", "auth", "Authenticate with local username/password (Argon2id)", false, json!([]), Some(req_body("LoginRequest")), "200", ref_schema("LoginResponse")) }),
+        json!({ "post": op("login", "auth", "Authenticate with local username and ML-KEM-768 encapsulated password (Argon2id + ML-DSA-65 bearer token)", false, json!([]), Some(req_body("LoginRequest")), "200", ref_schema("LoginResponse")) }),
     );
     add(
         "/api/auth/me",
-        json!({ "get": op("getMe", "auth", "Return current authenticated user profile and roles", true, json!([]), None, "200", ref_schema("UserProfile")) }),
+        json!({ "get": op("getMe", "auth", "Return current authenticated user profile, assigned roles, and effective permissions", true, json!([]), None, "200", ref_schema("UserProfile")) }),
+    );
+    add(
+        "/api/permissions",
+        json!({ "get": op("listPermissions", "rbac", "List all granular control-plane permissions with metadata and risk classification", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("PermissionInfo") })) }),
+    );
+    add(
+        "/api/users",
+        json!({
+            "get": op("listUsers", "users", "List all user accounts, roles, effective permissions, overrides, and session counts (users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("UserProfile") })),
+            "post": op("createUser", "users", "Create a new local user with ML-KEM-768 protected password (users:manage)", true, json!([]), Some(req_body("CreateUserRequest")), "201", ref_schema("UserProfile"))
+        }),
+    );
+    add(
+        "/api/users/{id}",
+        json!({
+            "patch": op("updateUser", "users", "Update user profile, active status, assigned roles, or permission overrides (users:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateUserRequest")), "200", ref_schema("UserProfile")),
+            "delete": op("deleteUser", "users", "Delete a user account (users:manage; self and last-admin deletion blocked)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteUserResponse"))
+        }),
+    );
+    add(
+        "/api/users/{id}/reset-password",
+        json!({ "post": op("resetUserPassword", "users", "Reset a user's password via ML-KEM-768 and immediately revoke active sessions (users:manage)", true, json!([id_param.clone()]), Some(req_body("ResetPasswordRequest")), "200", ref_schema("RevokeSessionsResponse")) }),
+    );
+    add(
+        "/api/users/{id}/revoke-sessions",
+        json!({ "post": op("revokeUserSessions", "users", "Immediately revoke all active bearer tokens for a user (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeSessionsResponse")) }),
+    );
+    add(
+        "/api/roles",
+        json!({
+            "get": op("listRoles", "roles", "List built-in and custom roles with granular permission matrices (users:manage or roles:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("RoleRecord") })),
+            "post": op("createRole", "roles", "Create a custom RBAC role with granular permissions (roles:manage)", true, json!([]), Some(req_body("CreateRoleRequest")), "201", ref_schema("RoleRecord"))
+        }),
+    );
+    add(
+        "/api/roles/{id}",
+        json!({
+            "patch": op("updateRole", "roles", "Update a role's metadata or permission matrix (roles:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateRoleRequest")), "200", ref_schema("RoleRecord")),
+            "delete": op("deleteRole", "roles", "Delete an unassigned custom role (roles:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteRoleResponse"))
+        }),
     );
     add(
         "/api/connections",
@@ -322,7 +370,11 @@ fn build_paths() -> Value {
     );
     add(
         "/api/audit",
-        json!({ "get": op("listAudit", "audit", "List hash-chained audit entries and chain verification status (Admin/Approver)", true, json!([]), None, "200", ref_schema("AuditListResponse")) }),
+        json!({ "get": op("listAudit", "audit", "List hash-chained and ML-DSA-65 signed audit entries (audit:read)", true, json!([]), None, "200", ref_schema("AuditListResponse")) }),
+    );
+    add(
+        "/api/audit/verify",
+        json!({ "get": op("verifyAudit", "audit", "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)", true, json!([]), None, "200", ref_schema("AuditVerifyResponse")) }),
     );
 
     Value::Object(paths)
@@ -351,17 +403,262 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["viewer", "data_steward", "approver", "operator", "admin"] }),
     );
     add(
+        "Permission",
+        json!({
+            "type": "string",
+            "enum": [
+                "catalog:read",
+                "connections:manage",
+                "docs:write",
+                "classifications:review",
+                "samples:view_masked",
+                "samples:unmask",
+                "policies:author",
+                "policies:approve",
+                "pipelines:manage",
+                "pipelines:dry_run",
+                "runs:execute",
+                "keys:read",
+                "keys:manage",
+                "audit:read",
+                "users:manage",
+                "roles:manage"
+            ]
+        }),
+    );
+    add(
+        "PermissionInfo",
+        json!({
+            "type": "object",
+            "required": ["permission", "category", "label", "description", "high_risk"],
+            "properties": {
+                "permission": ref_schema("Permission"),
+                "category": { "type": "string" },
+                "label": { "type": "string" },
+                "description": { "type": "string" },
+                "high_risk": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PermissionEffect",
+        json!({ "type": "string", "enum": ["grant", "deny"] }),
+    );
+    add(
+        "PermissionOverride",
+        json!({
+            "type": "object",
+            "required": ["permission", "effect", "reason"],
+            "properties": {
+                "permission": ref_schema("Permission"),
+                "effect": ref_schema("PermissionEffect"),
+                "reason": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RoleRecord",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "display_name", "description", "built_in", "permissions", "user_count", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "built_in": { "type": "boolean" },
+                "permissions": { "type": "array", "items": ref_schema("Permission") },
+                "user_count": { "type": "integer", "minimum": 0 },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateRoleRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "display_name", "permissions"],
+            "properties": {
+                "name": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "permissions": { "type": "array", "items": ref_schema("Permission") }
+            }
+        }),
+    );
+    add(
+        "UpdateRoleRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "display_name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "permissions": { "type": ["array", "null"], "items": ref_schema("Permission") }
+            }
+        }),
+    );
+    add(
+        "DeleteRoleResponse",
+        json!({
+            "type": "object",
+            "required": ["role_id", "deleted"],
+            "properties": {
+                "role_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PqcEncryptedEnvelope",
+        json!({
+            "type": "object",
+            "required": ["key_id", "algorithm", "kem_ciphertext_b64", "nonce_b64", "ciphertext_b64"],
+            "properties": {
+                "key_id": { "type": "string" },
+                "algorithm": { "type": "string" },
+                "kem_ciphertext_b64": { "type": "string" },
+                "nonce_b64": { "type": "string" },
+                "ciphertext_b64": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PqcKeyPurpose",
+        json!({ "type": "string", "enum": ["credential_kem", "audit_signing", "token_signing", "hybrid_kek"] }),
+    );
+    add(
+        "PqcKeySummary",
+        json!({
+            "type": "object",
+            "required": ["key_id", "purpose", "algorithm", "standard", "public_key_b64", "fingerprint_sha256", "active", "created_at"],
+            "properties": {
+                "key_id": { "type": "string" },
+                "purpose": ref_schema("PqcKeyPurpose"),
+                "algorithm": { "type": "string" },
+                "standard": { "type": "string" },
+                "public_key_b64": { "type": "string" },
+                "fingerprint_sha256": { "type": "string" },
+                "active": { "type": "boolean" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "rotated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PqcPublicKeysResponse",
+        json!({
+            "type": "object",
+            "required": ["credential_kem", "audit_signing", "token_signing", "retired_signing_keys"],
+            "properties": {
+                "credential_kem": ref_schema("PqcKeySummary"),
+                "audit_signing": ref_schema("PqcKeySummary"),
+                "token_signing": ref_schema("PqcKeySummary"),
+                "retired_signing_keys": { "type": "array", "items": ref_schema("PqcKeySummary") }
+            }
+        }),
+    );
+    add(
+        "RotatePqcKeysRequest",
+        json!({
+            "type": "object",
+            "required": ["reason"],
+            "properties": {
+                "reason": { "type": "string" },
+                "rotate_kem": { "type": "boolean" },
+                "rotate_signing": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "AuditVerifyResponse",
+        json!({
+            "type": "object",
+            "required": ["chain_valid", "pqc_signatures_valid", "entries_checked", "signed_entries", "algorithm"],
+            "properties": {
+                "chain_valid": { "type": "boolean" },
+                "pqc_signatures_valid": { "type": "boolean" },
+                "entries_checked": { "type": "integer", "minimum": 0 },
+                "signed_entries": { "type": "integer", "minimum": 0 },
+                "algorithm": { "type": "string" },
+                "error": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "active", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
                 "display_name": { "type": "string" },
-                "roles": { "type": "array", "items": ref_schema("Role") },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "permissions": { "type": "array", "items": ref_schema("Permission") },
+                "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
+                "active_sessions": { "type": "integer", "minimum": 0 },
                 "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateUserRequest",
+        json!({
+            "type": "object",
+            "required": ["username", "display_name", "roles"],
+            "properties": {
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") }
+            }
+        }),
+    );
+    add(
+        "UpdateUserRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "display_name": { "type": ["string", "null"] },
+                "active": { "type": ["boolean", "null"] },
+                "roles": { "type": ["array", "null"], "items": { "type": "string" } },
+                "permission_overrides": { "type": ["array", "null"], "items": ref_schema("PermissionOverride") }
+            }
+        }),
+    );
+    add(
+        "ResetPasswordRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "RevokeSessionsResponse",
+        json!({
+            "type": "object",
+            "required": ["user_id", "revoked_count"],
+            "properties": {
+                "user_id": { "type": "string", "format": "uuid" },
+                "revoked_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "DeleteUserResponse",
+        json!({
+            "type": "object",
+            "required": ["user_id", "deleted"],
+            "properties": {
+                "user_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
             }
         }),
     );
@@ -369,10 +666,11 @@ fn build_schemas() -> Value {
         "LoginRequest",
         json!({
             "type": "object",
-            "required": ["username", "password"],
+            "required": ["username"],
             "properties": {
                 "username": { "type": "string" },
-                "password": { "type": "string", "format": "password" }
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
             }
         }),
     );
@@ -380,11 +678,13 @@ fn build_schemas() -> Value {
         "LoginResponse",
         json!({
             "type": "object",
-            "required": ["access_token", "token_type", "expires_at", "user"],
+            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "user"],
             "properties": {
                 "access_token": { "type": "string" },
                 "token_type": { "type": "string" },
                 "expires_at": { "type": "string", "format": "date-time" },
+                "pqc_transport": { "type": "string" },
+                "token_signature_algorithm": { "type": "string" },
                 "user": ref_schema("UserProfile")
             }
         }),
@@ -1161,7 +1461,10 @@ fn build_schemas() -> Value {
                 "resource_id": { "type": "string" },
                 "metadata": {},
                 "prev_hash": { "type": "string" },
-                "entry_hash": { "type": "string" }
+                "entry_hash": { "type": "string" },
+                "pqc_key_id": { "type": ["string", "null"] },
+                "pqc_algorithm": { "type": ["string", "null"] },
+                "pqc_signature_b64": { "type": ["string", "null"] }
             }
         }),
     );
@@ -1169,9 +1472,10 @@ fn build_schemas() -> Value {
         "AuditListResponse",
         json!({
             "type": "object",
-            "required": ["chain_valid", "entries"],
+            "required": ["chain_valid", "pqc_verified", "entries"],
             "properties": {
                 "chain_valid": { "type": "boolean" },
+                "pqc_verified": { "type": "boolean" },
                 "entries": { "type": "array", "items": ref_schema("AuditEntry") }
             }
         }),
@@ -1194,10 +1498,20 @@ mod tests {
         let paths = spec["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/healthz"));
         assert!(paths.contains_key("/api/openapi.json"));
+        assert!(paths.contains_key("/api/crypto/pqc-keys"));
+        assert!(paths.contains_key("/api/crypto/pqc-keys/rotate"));
+        assert!(paths.contains_key("/api/permissions"));
+        assert!(paths.contains_key("/api/users"));
+        assert!(paths.contains_key("/api/users/{id}"));
+        assert!(paths.contains_key("/api/users/{id}/reset-password"));
+        assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
+        assert!(paths.contains_key("/api/roles"));
+        assert!(paths.contains_key("/api/roles/{id}"));
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/worker/lease"));
         assert!(paths.contains_key("/api/audit"));
+        assert!(paths.contains_key("/api/audit/verify"));
 
         // Recursively verify every $ref resolves to a defined component schema.
         fn check_refs(val: &Value, schemas: &serde_json::Map<String, Value>) {

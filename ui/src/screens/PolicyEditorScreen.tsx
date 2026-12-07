@@ -67,8 +67,8 @@ function asLabel(value: string | null | undefined): ClassificationLabel | null {
 }
 
 export function PolicyEditorScreen() {
-  const { hasAnyRole } = useSession();
-  const canAuthor = hasAnyRole('data_steward', 'admin');
+  const { hasPermission } = useSession();
+  const canAuthor = hasPermission('policies:author');
 
   const policiesQuery = usePolicies();
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
@@ -270,8 +270,8 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
 }
 
 function PolicyVersionEditor({ policy }: { policy: Policy }) {
-  const { hasAnyRole } = useSession();
-  const canAuthor = hasAnyRole('data_steward', 'admin');
+  const { hasPermission } = useSession();
+  const canAuthor = hasPermission('policies:author');
 
   const versionQuery = usePolicyVersion(policy.id, policy.latest_version);
   const latest = versionQuery.data?.version;

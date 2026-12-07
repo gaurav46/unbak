@@ -21,17 +21,22 @@ pub mod store;
 pub mod store_memory;
 
 pub use api::{AppState, build_router};
-pub use audit::{AuditEvent, GENESIS_PREV_HASH, build_entry, compute_entry_hash, verify_chain};
+pub use audit::{
+    AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
+    verify_chain, verify_chain_with_pqc,
+};
 pub use auth::{
-    AuthUser, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash, enforce_four_eyes,
-    generate_bearer_token, hash_bearer_token, hash_password, hash_password_async, secret_string,
-    verify_password, verify_password_async,
+    AuthUser, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash,
+    enforce_four_eyes, generate_bearer_token, hash_bearer_token, hash_password,
+    hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
+    verify_password, verify_password_async, verify_pqc_bearer_token,
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use store::{
-    MetadataStore, NewClassificationSuggestion, NewUser, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition, validate_sql_ident,
+    MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
+    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_role_slug, validate_sql_ident, validate_username,
 };
 pub use store_memory::InMemoryStore;

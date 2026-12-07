@@ -9,7 +9,8 @@ import {
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
-import type { LoginResponse, Role, UserProfile } from '../api/types';
+import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
+import { encapsulatePassword } from '../lib/pqc';
 
 export const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',
@@ -19,6 +20,16 @@ export const ROLE_LABELS: Record<Role, string> = {
   admin: 'Admin',
 };
 
+/** Format any built-in or custom role slug (`compliance_auditor` -> `Compliance Auditor`). */
+export function formatRoleLabel(role: string): string {
+  if (role in ROLE_LABELS) return ROLE_LABELS[role as Role];
+  return role
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((word) => word[0]!.toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
 export interface Session {
   accessToken: string;
   user: UserProfile;
@@ -26,8 +37,12 @@ export interface Session {
 
 interface SessionContextValue {
   user: UserProfile | null;
-  /** True when the signed-in user holds any of the given roles (the server still enforces it). */
-  hasAnyRole: (...roles: Role[]) => boolean;
+  /** True when the signed-in user holds any of the given role slugs (the server still enforces it). */
+  hasAnyRole: (...roles: string[]) => boolean;
+  /** True when the signed-in user's server-resolved effective permissions include `permission`. */
+  hasPermission: (permission: Permission) => boolean;
+  /** True when the signed-in user holds at least one of `permissions`. */
+  hasAnyPermission: (...permissions: Permission[]) => boolean;
   login: (username: string, password: string) => Promise<UserProfile>;
   logout: () => void;
   /** Set when the server rejected the session (401), so the login screen can explain why. */
@@ -71,8 +86,17 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const login = useCallback(
     async (username: string, password: string) => {
+      const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+      const pqcEncryptedPassword = await encapsulatePassword(
+        pqcKeys.credential_kem,
+        `auth.login:${username}`,
+        password,
+      );
       const response: LoginResponse = await apiCall('post', '/auth/login', {
-        body: { username, password },
+        body: {
+          username,
+          pqc_encrypted_password: pqcEncryptedPassword,
+        },
       });
       queryClient.clear();
       setBearerToken(response.access_token);
@@ -86,13 +110,32 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   const logout = useCallback(() => endSession(null), [endSession]);
 
   const hasAnyRole = useCallback(
-    (...roles: Role[]) => Boolean(user && roles.some((role) => user.roles.includes(role))),
+    (...roles: string[]) => Boolean(user && roles.some((role) => user.roles.includes(role))),
+    [user],
+  );
+
+  const hasPermission = useCallback(
+    (permission: Permission) => Boolean(user && user.permissions.includes(permission)),
+    [user],
+  );
+
+  const hasAnyPermission = useCallback(
+    (...permissions: Permission[]) =>
+      Boolean(user && permissions.some((perm) => user.permissions.includes(perm))),
     [user],
   );
 
   const value = useMemo(
-    () => ({ user, hasAnyRole, login, logout, sessionEndedReason }),
-    [user, hasAnyRole, login, logout, sessionEndedReason],
+    () => ({
+      user,
+      hasAnyRole,
+      hasPermission,
+      hasAnyPermission,
+      login,
+      logout,
+      sessionEndedReason,
+    }),
+    [user, hasAnyRole, hasPermission, hasAnyPermission, login, logout, sessionEndedReason],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;

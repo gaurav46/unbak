@@ -58,3 +58,29 @@ export type RunPartition = Schemas['RunPartition'];
 export type PartitionStatus = Schemas['PartitionStatus'];
 export type ComplianceReport = Schemas['ComplianceReport'];
 export type LineageEdge = Schemas['LineageEdge'];
+
+export type Permission = Schemas['Permission'];
+export type PermissionInfo = Schemas['PermissionInfo'];
+export type PermissionEffect = Schemas['PermissionEffect'];
+export type PermissionOverride = Schemas['PermissionOverride'];
+
+export type RoleRecord = Schemas['RoleRecord'];
+export type CreateRoleRequest = Schemas['CreateRoleRequest'];
+export type UpdateRoleRequest = Schemas['UpdateRoleRequest'];
+export type DeleteRoleResponse = Schemas['DeleteRoleResponse'];
+
+export type CreateUserRequest = Schemas['CreateUserRequest'];
+export type UpdateUserRequest = Schemas['UpdateUserRequest'];
+export type ResetPasswordRequest = Schemas['ResetPasswordRequest'];
+export type RevokeSessionsResponse = Schemas['RevokeSessionsResponse'];
+export type DeleteUserResponse = Schemas['DeleteUserResponse'];
+
+export type PqcEncryptedEnvelope = Schemas['PqcEncryptedEnvelope'];
+export type PqcKeyPurpose = Schemas['PqcKeyPurpose'];
+export type PqcKeySummary = Schemas['PqcKeySummary'];
+export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
+export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
+
+export type AuditEntry = Schemas['AuditEntry'];
+export type AuditListResponse = Schemas['AuditListResponse'];
+export type AuditVerifyResponse = Schemas['AuditVerifyResponse'];

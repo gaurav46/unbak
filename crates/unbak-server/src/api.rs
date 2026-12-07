@@ -1,38 +1,44 @@
-//! Axum HTTP router and per-endpoint RBAC handlers for `unbak-server`.
+//! Axum HTTP router and granular permission-enforced RBAC + Post-Quantum Cryptography handlers
+//! for `unbak-server`.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
+use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{AuthUser, generate_bearer_token, hash_bearer_token, secret_string};
-use crate::error::Result;
+use crate::auth::{AuthUser, ZeroizingSecret, hash_password_async, secret_string};
+use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, CatalogResponse,
-    ClassificationRecord, ClassificationSuggestion, CommitRunRequest, CompletePartitionRequest,
-    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest,
-    DocEntry, DryRunResponse, FailPartitionRequest, HealthResponse, HeartbeatRequest,
-    LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    ReviewClassificationRequest, Role, RotateSecretRequest, Run, RunPartition, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, AuditVerifyResponse,
+    CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
+    CompletePartitionRequest, ComplianceReport, Connection, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteRoleResponse,
+    DeleteUserResponse, DocEntry, DryRunResponse, FailPartitionRequest, HealthResponse,
+    HeartbeatRequest, LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest,
+    LoginResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
+    PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest,
+    ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::store::MetadataStore;
+use crate::store::{MetadataStore, validate_password_strength};
 
 const SESSION_TTL_HOURS: i64 = 12;
+const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -75,7 +81,14 @@ impl AppState {
 
 fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
     let base = CorsLayer::new()
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
     if allowed_origins.is_empty() {
         base
@@ -84,15 +97,27 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
     }
 }
 
-/// Build the complete Axum [`Router`] with all control-plane endpoints, RBAC enforcement,
-/// explicit-origin CORS middleware, and structured tracing.
+/// Build the complete Axum [`Router`] with all control-plane endpoints, granular permission RBAC
+/// enforcement, NIST PQC endpoints, explicit-origin CORS middleware, and structured tracing.
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.allowed_origins);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
+        .route("/api/crypto/pqc-keys", get(get_pqc_keys))
+        .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/login", post(login))
         .route("/api/auth/me", get(get_me))
+        .route("/api/permissions", get(list_permissions))
+        .route("/api/users", get(list_users).post(create_user))
+        .route("/api/users/{id}", patch(update_user).delete(delete_user))
+        .route("/api/users/{id}/reset-password", post(reset_user_password))
+        .route(
+            "/api/users/{id}/revoke-sessions",
+            post(revoke_user_sessions),
+        )
+        .route("/api/roles", get(list_roles).post(create_role))
+        .route("/api/roles/{id}", patch(update_role).delete(delete_role))
         .route(
             "/api/connections",
             get(list_connections).post(create_connection),
@@ -150,9 +175,28 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
+        .route("/api/audit/verify", get(verify_audit))
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn resolve_credential_password(
+    state: &AppState,
+    aad: &str,
+    pqc_envelope: Option<&PqcEncryptedEnvelope>,
+    plaintext: Option<&str>,
+) -> Result<(ZeroizingSecret, &'static str)> {
+    if let Some(envelope) = pqc_envelope {
+        let decrypted = state.store.decrypt_pqc_credential(aad, envelope).await?;
+        return Ok((decrypted, PQC_CREDENTIAL_ENVELOPE_ALGORITHM));
+    }
+    if let Some(pw) = plaintext {
+        return Ok((secret_string(pw), PLAINTEXT_TRANSPORT_LABEL));
+    }
+    Err(ServerError::Validation(
+        "either pqc_encrypted_password or password must be provided".to_owned(),
+    ))
 }
 
 async fn healthz() -> Json<HealthResponse> {
@@ -166,28 +210,47 @@ async fn get_openapi() -> Json<serde_json::Value> {
     Json(build_openapi_spec())
 }
 
+async fn get_pqc_keys(State(state): State<AppState>) -> Result<Json<PqcPublicKeysResponse>> {
+    Ok(Json(state.store.pqc_public_keys().await?))
+}
+
+async fn rotate_pqc_keys(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<RotatePqcKeysRequest>,
+) -> Result<Json<PqcPublicKeysResponse>> {
+    user.require_permission(Permission::KeysManage)?;
+    Ok(Json(state.store.rotate_pqc_keys(&user, req).await?))
+}
+
 async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>> {
-    let password = secret_string(req.password);
-    let user = state
+    let aad = format!("auth.login:{}", req.username);
+    let (password, pqc_transport) = resolve_credential_password(
+        &state,
+        &aad,
+        req.pqc_encrypted_password.as_ref(),
+        req.password.as_deref(),
+    )
+    .await?;
+
+    let authenticated = state
         .store
         .authenticate_password(&req.username, password)
         .await?;
-    let token = generate_bearer_token()?;
-    let token_hash = hash_bearer_token(&token);
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
-    state
+    let token = state
         .store
-        .store_token(user.id, "session", token_hash, expires_at)
+        .mint_pqc_session_token(authenticated.id, "session", expires_at)
         .await?;
 
+    let user = state.store.get_user(authenticated.id).await?;
     let primary_role = AuthUser {
         profile: user.clone(),
     }
-    .primary_role_label()
-    .to_owned();
+    .primary_role_label();
     state
         .store
         .append_audit(AuditEvent {
@@ -196,7 +259,11 @@ async fn login(
             action: "auth.login".to_owned(),
             resource_kind: "user".to_owned(),
             resource_id: user.id.to_string(),
-            metadata: json!({"username": user.username}),
+            metadata: json!({
+                "username": user.username,
+                "transport_crypto": pqc_transport,
+                "token_signature_algorithm": PQC_SIG_ALGORITHM
+            }),
         })
         .await?;
 
@@ -204,6 +271,8 @@ async fn login(
         access_token: token.expose_secret().as_str().to_owned(),
         token_type: "Bearer".to_owned(),
         expires_at,
+        pqc_transport: pqc_transport.to_owned(),
+        token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
         user,
     }))
 }
@@ -212,10 +281,146 @@ async fn get_me(user: AuthUser) -> Json<UserProfile> {
     Json(user.profile)
 }
 
+async fn list_permissions(_user: AuthUser) -> Json<Vec<PermissionInfo>> {
+    Json(Permission::ALL.into_iter().map(Permission::info).collect())
+}
+
+async fn list_users(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<UserProfile>>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.list_users().await?))
+}
+
+async fn create_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<CreateUserRequest>,
+) -> Result<(StatusCode, Json<UserProfile>)> {
+    user.require_permission(Permission::UsersManage)?;
+    let aad = format!("users.create:{}", req.username.trim());
+    let (password, pqc_transport) = resolve_credential_password(
+        &state,
+        &aad,
+        req.pqc_encrypted_password.as_ref(),
+        req.password.as_deref(),
+    )
+    .await?;
+    validate_password_strength(&password)?;
+    let password_hash = hash_password_async(password).await?;
+    let created = state
+        .store
+        .create_user_admin(
+            &user,
+            req.username,
+            req.display_name,
+            password_hash,
+            req.roles,
+            req.permission_overrides,
+            pqc_transport,
+        )
+        .await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<UpdateUserRequest>,
+) -> Result<Json<UserProfile>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.update_user(&user, user_id, req).await?))
+}
+
+async fn delete_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<DeleteUserResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.delete_user(&user, user_id).await?))
+}
+
+async fn reset_user_password(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<Uuid>,
+    Json(req): Json<ResetPasswordRequest>,
+) -> Result<Json<RevokeSessionsResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    let aad = format!("users.reset-password:{user_id}");
+    let (password, pqc_transport) = resolve_credential_password(
+        &state,
+        &aad,
+        req.pqc_encrypted_password.as_ref(),
+        req.password.as_deref(),
+    )
+    .await?;
+    validate_password_strength(&password)?;
+    let password_hash = hash_password_async(password).await?;
+    Ok(Json(
+        state
+            .store
+            .reset_user_password(&user, user_id, password_hash, pqc_transport)
+            .await?,
+    ))
+}
+
+async fn revoke_user_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(user_id): Path<Uuid>,
+) -> Result<Json<RevokeSessionsResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(
+        state.store.revoke_user_sessions(&user, user_id).await?,
+    ))
+}
+
+async fn list_roles(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<RoleRecord>>> {
+    user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
+    Ok(Json(state.store.list_roles().await?))
+}
+
+async fn create_role(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Json(req): Json<CreateRoleRequest>,
+) -> Result<(StatusCode, Json<RoleRecord>)> {
+    user.require_permission(Permission::RolesManage)?;
+    let created = state.store.create_role(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_role(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(role_id): Path<Uuid>,
+    Json(req): Json<UpdateRoleRequest>,
+) -> Result<Json<RoleRecord>> {
+    user.require_permission(Permission::RolesManage)?;
+    Ok(Json(state.store.update_role(&user, role_id, req).await?))
+}
+
+async fn delete_role(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(role_id): Path<Uuid>,
+) -> Result<Json<DeleteRoleResponse>> {
+    user.require_permission(Permission::RolesManage)?;
+    Ok(Json(state.store.delete_role(&user, role_id).await?))
+}
+
 async fn list_connections(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Connection>>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_connections().await?))
 }
 
@@ -224,15 +429,16 @@ async fn create_connection(
     State(state): State<AppState>,
     Json(req): Json<CreateConnectionRequest>,
 ) -> Result<(StatusCode, Json<Connection>)> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::ConnectionsManage)?;
     let created = state.store.create_connection(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn list_sinks(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SinkRecord>>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_sinks().await?))
 }
 
@@ -241,24 +447,26 @@ async fn create_sink(
     State(state): State<AppState>,
     Json(req): Json<CreateSinkRequest>,
 ) -> Result<(StatusCode, Json<SinkRecord>)> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::ConnectionsManage)?;
     let created = state.store.create_sink(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 
 async fn list_snapshots(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(connection_id): Path<Uuid>,
 ) -> Result<Json<Vec<SourceSnapshot>>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_snapshots(connection_id).await?))
 }
 
 async fn get_catalog(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(snapshot_id): Path<Uuid>,
 ) -> Result<Json<CatalogResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_catalog(snapshot_id).await?))
 }
 
@@ -267,7 +475,7 @@ async fn upsert_doc(
     State(state): State<AppState>,
     Json(req): Json<UpsertDocRequest>,
 ) -> Result<Json<DocEntry>> {
-    user.require_any_role(&[Role::DataSteward, Role::Admin])?;
+    user.require_permission(Permission::DocsWrite)?;
     Ok(Json(state.store.upsert_doc(&user, req).await?))
 }
 
@@ -276,9 +484,9 @@ async fn list_classifications(
     State(state): State<AppState>,
     Path(snapshot_id): Path<Uuid>,
 ) -> Result<Json<Vec<ClassificationSuggestion>>> {
+    user.require_permission(Permission::CatalogRead)?;
     // Viewers cannot see sample values (docs/plan/01-goals.md).
-    let include_masked_samples =
-        user.has_any_role(&[Role::DataSteward, Role::Approver, Role::Admin]);
+    let include_masked_samples = user.has_permission(Permission::SamplesViewMasked);
     Ok(Json(
         state
             .store
@@ -293,7 +501,7 @@ async fn review_classification(
     Path(suggestion_id): Path<Uuid>,
     Json(req): Json<ReviewClassificationRequest>,
 ) -> Result<Json<ClassificationRecord>> {
-    user.require_any_role(&[Role::DataSteward, Role::Approver, Role::Admin])?;
+    user.require_permission(Permission::ClassificationsReview)?;
     Ok(Json(
         state
             .store
@@ -308,17 +516,15 @@ async fn unmask_sample(
     Path(sample_id): Path<Uuid>,
     Json(req): Json<UnmaskSampleRequest>,
 ) -> Result<Json<UnmaskSampleResponse>> {
-    // Strictly Approver-only! Not even Viewer, DataSteward, Operator, or Admin without Approver.
-    user.require_any_role(&[Role::Approver])?;
+    // Strictly requires `samples:unmask` (Approver by default, never Viewer/Steward/Operator/Admin).
+    user.require_permission(Permission::SamplesUnmask)?;
     Ok(Json(
         state.store.unmask_sample(&user, sample_id, req).await?,
     ))
 }
 
-async fn list_policies(
-    _user: AuthUser,
-    State(state): State<AppState>,
-) -> Result<Json<Vec<Policy>>> {
+async fn list_policies(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<Policy>>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_policies().await?))
 }
 
@@ -327,7 +533,7 @@ async fn create_policy(
     State(state): State<AppState>,
     Json(req): Json<CreatePolicyRequest>,
 ) -> Result<(StatusCode, Json<Policy>)> {
-    user.require_any_role(&[Role::DataSteward, Role::Admin])?;
+    user.require_permission(Permission::PoliciesAuthor)?;
     let created = state.store.create_policy(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -338,7 +544,7 @@ async fn create_policy_version(
     Path(policy_id): Path<Uuid>,
     Json(req): Json<CreatePolicyVersionRequest>,
 ) -> Result<(StatusCode, Json<PolicyVersion>)> {
-    user.require_any_role(&[Role::DataSteward, Role::Admin])?;
+    user.require_permission(Permission::PoliciesAuthor)?;
     let created = state
         .store
         .create_policy_version(&user, policy_id, req)
@@ -351,7 +557,7 @@ async fn submit_policy_version(
     State(state): State<AppState>,
     Path((policy_id, version)): Path<(Uuid, u32)>,
 ) -> Result<Json<PolicyVersion>> {
-    user.require_any_role(&[Role::DataSteward, Role::Admin])?;
+    user.require_permission(Permission::PoliciesAuthor)?;
     Ok(Json(
         state
             .store
@@ -366,7 +572,7 @@ async fn approve_policy_version(
     Path((policy_id, version)): Path<(Uuid, u32)>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<PolicyDecisionResponse>> {
-    user.require_any_role(&[Role::Approver])?;
+    user.require_permission(Permission::PoliciesApprove)?;
     Ok(Json(
         state
             .store
@@ -381,7 +587,7 @@ async fn reject_policy_version(
     Path((policy_id, version)): Path<(Uuid, u32)>,
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<PolicyDecisionResponse>> {
-    user.require_any_role(&[Role::Approver])?;
+    user.require_permission(Permission::PoliciesApprove)?;
     Ok(Json(
         state
             .store
@@ -396,20 +602,22 @@ struct ExportPolicyQuery {
 }
 
 async fn export_policy(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(policy_id): Path<Uuid>,
     Query(query): Query<ExportPolicyQuery>,
 ) -> Result<Json<PolicyExport>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
         state.store.export_policy(policy_id, query.version).await?,
     ))
 }
 
 async fn list_pipelines(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Pipeline>>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_pipelines().await?))
 }
 
@@ -418,7 +626,7 @@ async fn create_pipeline(
     State(state): State<AppState>,
     Json(req): Json<CreatePipelineRequest>,
 ) -> Result<(StatusCode, Json<Pipeline>)> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::PipelinesManage)?;
     let created = state.store.create_pipeline(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -428,7 +636,7 @@ async fn dry_run_pipeline(
     State(state): State<AppState>,
     Path(pipeline_id): Path<Uuid>,
 ) -> Result<Json<DryRunResponse>> {
-    user.require_any_role(&[Role::DataSteward, Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::PipelinesDryRun)?;
     Ok(Json(state.store.dry_run_pipeline(pipeline_id).await?))
 }
 
@@ -438,16 +646,17 @@ async fn start_run(
     Path(pipeline_id): Path<Uuid>,
     Json(req): Json<StartRunRequest>,
 ) -> Result<(StatusCode, Json<Run>)> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     let run = state.store.start_run(&user, pipeline_id, req).await?;
     Ok((StatusCode::CREATED, Json(run)))
 }
 
 async fn get_run(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<Run>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_run(run_id).await?))
 }
 
@@ -457,7 +666,7 @@ async fn commit_run(
     Path(run_id): Path<Uuid>,
     Json(req): Json<CommitRunRequest>,
 ) -> Result<Json<Run>> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     Ok(Json(state.store.commit_run(&user, run_id, req).await?))
 }
 
@@ -467,23 +676,25 @@ async fn abort_run(
     Path(run_id): Path<Uuid>,
     Json(req): Json<AbortRunRequest>,
 ) -> Result<Json<Run>> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     Ok(Json(state.store.abort_run(&user, run_id, req).await?))
 }
 
 async fn get_compliance_report(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<ComplianceReport>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_compliance_report(run_id).await?))
 }
 
 async fn get_run_lineage(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(run_id): Path<Uuid>,
 ) -> Result<Json<Vec<LineageEdge>>> {
+    user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_lineage(run_id).await?))
 }
 
@@ -492,7 +703,7 @@ async fn lease_partition(
     State(state): State<AppState>,
     Json(req): Json<LeasePartitionRequest>,
 ) -> Result<Json<LeasePartitionResponse>> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     let partition = state
         .store
         .lease_next_partition(req, Timestamp::now())
@@ -506,7 +717,7 @@ async fn heartbeat_partition(
     Path(partition_row_id): Path<Uuid>,
     Json(req): Json<HeartbeatRequest>,
 ) -> Result<Json<RunPartition>> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     Ok(Json(
         state
             .store
@@ -521,7 +732,7 @@ async fn complete_partition(
     Path(partition_row_id): Path<Uuid>,
     Json(req): Json<CompletePartitionRequest>,
 ) -> Result<Json<RunPartition>> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     Ok(Json(
         state
             .store
@@ -536,14 +747,14 @@ async fn fail_partition(
     Path(partition_row_id): Path<Uuid>,
     Json(req): Json<FailPartitionRequest>,
 ) -> Result<Json<RunPartition>> {
-    user.require_any_role(&[Role::Operator, Role::Admin])?;
+    user.require_permission(Permission::RunsExecute)?;
     Ok(Json(
         state.store.fail_partition(partition_row_id, req).await?,
     ))
 }
 
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {
-    user.require_any_role(&[Role::Admin, Role::Approver])?;
+    user.require_permission(Permission::KeysRead)?;
     Ok(Json(state.store.list_secrets().await?))
 }
 
@@ -552,7 +763,7 @@ async fn create_key(
     State(state): State<AppState>,
     Json(req): Json<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretRef>)> {
-    user.require_any_role(&[Role::Admin])?;
+    user.require_permission(Permission::KeysManage)?;
     let created = state.store.create_secret(&user, req).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
@@ -563,18 +774,19 @@ async fn rotate_key(
     Path(secret_id): Path<Uuid>,
     Json(req): Json<RotateSecretRequest>,
 ) -> Result<Json<SecretRef>> {
-    // Strictly Admin-only to preserve separation of duties between Approvers and Key Admins.
-    user.require_any_role(&[Role::Admin])?;
+    // Strictly requires `keys:manage` to preserve separation of duties between Approvers and Key Admins.
+    user.require_permission(Permission::KeysManage)?;
     Ok(Json(
         state.store.rotate_secret(&user, secret_id, req).await?,
     ))
 }
 
 async fn get_lake_duckdb_views(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
     Path(sink_ref): Path<String>,
 ) -> Result<Response> {
+    user.require_permission(Permission::CatalogRead)?;
     let sql = state.store.render_duckdb_views(&sink_ref).await?;
     Ok((
         StatusCode::OK,
@@ -591,6 +803,14 @@ async fn list_audit(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<AuditListResponse>> {
-    user.require_any_role(&[Role::Admin, Role::Approver])?;
+    user.require_permission(Permission::AuditRead)?;
     Ok(Json(state.store.list_audit().await?))
+}
+
+async fn verify_audit(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<AuditVerifyResponse>> {
+    user.require_permission(Permission::AuditRead)?;
+    Ok(Json(state.store.verify_audit_log().await?))
 }

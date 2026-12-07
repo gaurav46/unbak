@@ -15,6 +15,7 @@ anyhow.workspace = true
 argon2.workspace = true
 async-trait.workspace = true
 axum.workspace = true
+base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 hex.workspace = true
@@ -31,6 +32,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unbak-core.workspace = true
+unbak-keys.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 

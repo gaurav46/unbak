@@ -44,11 +44,11 @@ function useSessionRunIds() {
 }
 
 export function PipelinesRunsScreen() {
-  const { hasAnyRole } = useSession();
-  // UI hints mirroring the server's RBAC.
-  const canCreate = hasAnyRole('operator', 'admin');
-  const canDryRun = hasAnyRole('data_steward', 'operator', 'admin');
-  const canStart = hasAnyRole('operator', 'admin');
+  const { hasPermission } = useSession();
+  // UI hints mirroring the server's granular RBAC.
+  const canCreate = hasPermission('pipelines:manage');
+  const canDryRun = hasPermission('pipelines:dry_run');
+  const canStart = hasPermission('runs:execute');
 
   const pipelinesQuery = usePipelines();
   const policies = usePolicies().data ?? [];
@@ -379,8 +379,8 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
 }
 
 function RunDetail({ runId }: { runId: string }) {
-  const { hasAnyRole } = useSession();
-  const canAbort = hasAnyRole('operator', 'admin');
+  const { hasPermission } = useSession();
+  const canAbort = hasPermission('runs:execute');
   const runQuery = useRun(runId);
   const run = runQuery.data;
   const committed = run?.status === 'committed';

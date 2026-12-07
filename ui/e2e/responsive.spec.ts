@@ -71,6 +71,7 @@ const SCREENS: readonly { navLabel: RegExp; heading: string }[] = [
   { navLabel: /policy editor/i, heading: 'Policy Editor' },
   { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
   { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
+  { navLabel: /users & access/i, heading: 'Users & Access' },
 ];
 
 async function assertNoHorizontalOverflow(page: Page, context: string) {
@@ -86,7 +87,7 @@ async function assertNoHorizontalOverflow(page: Page, context: string) {
 
 test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', () => {
   for (const device of DEVICES) {
-    test(`${device.name}: zero overflow across login and all 6 screens`, async ({ page }) => {
+    test(`${device.name}: zero overflow across login and all 7 screens`, async ({ page }) => {
       await page.setViewportSize({ width: device.width, height: device.height });
       await page.goto('/');
 

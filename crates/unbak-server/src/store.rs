@@ -13,15 +13,18 @@ use crate::audit::AuditEvent;
 use crate::auth::{AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationSuggestion,
-    ColumnAction, CommitRunRequest, CompletePartitionRequest, ComplianceReport, Connection,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest, DocEntry, DryRunResponse,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    ReviewClassificationRequest, Role, RotateSecretRequest, Run, RunPartition, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
+    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
+    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
+    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
 };
 
@@ -311,14 +314,191 @@ pub trait MetadataStore: Send + Sync {
         req: FailPartitionRequest,
     ) -> Result<RunPartition>;
 
-    /// Append a custom audit event directly into the hash-chained audit log.
+    /// Append a custom audit event directly into the hash-chained & ML-DSA-65 signed audit log.
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;
 
-    /// Return all audit entries in sequence order along with chain verification status.
+    /// Return all audit entries in sequence order along with SHA-256 & ML-DSA-65 verification status.
     async fn list_audit(&self) -> Result<AuditListResponse>;
+
+    /// Perform full SHA-256 hash-chain + NIST FIPS 204 `ML-DSA-65` signature verification across
+    /// the audit log.
+    async fn verify_audit_log(&self) -> Result<AuditVerifyResponse>;
 
     /// Render a DuckDB SQL view script for a lake sink (`docs/plan/02-architecture.md` §2.7).
     async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String>;
+
+    /// Return active and retired public Post-Quantum Cryptography keys (`ML-KEM-768` + `ML-DSA-65`).
+    async fn pqc_public_keys(&self) -> Result<PqcPublicKeysResponse>;
+
+    /// Decapsulate and decrypt a browser-sealed `ML-KEM-768 + AES-256-GCM` credential envelope
+    /// bound to `aad` into a zeroizing secret buffer.
+    async fn decrypt_pqc_credential(
+        &self,
+        aad: &str,
+        envelope: &PqcEncryptedEnvelope,
+    ) -> Result<ZeroizingSecret>;
+
+    /// Mint and persist an `ML-DSA-65` signed bearer token (`unbak_pqt_...`) whose SHA-256 digest
+    /// is recorded for instant revocation.
+    async fn mint_pqc_session_token(
+        &self,
+        user_id: Uuid,
+        name: &str,
+        expires_at: Timestamp,
+    ) -> Result<ZeroizingSecret>;
+
+    /// Cryptographically verify the `ML-DSA-65` signature and expiry of a `unbak_pqt_...` bearer token.
+    async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid>;
+
+    /// Rotate active `ML-KEM-768` and/or `ML-DSA-65` control-plane keypairs (`keys:manage`).
+    ///
+    /// Retired `ML-DSA-65` public verifying keys are preserved so historical audit entries and
+    /// unexpired sessions remain verifiable.
+    async fn rotate_pqc_keys(
+        &self,
+        actor: &AuthUser,
+        req: RotatePqcKeysRequest,
+    ) -> Result<PqcPublicKeysResponse>;
+
+    /// List all local user accounts with their assigned roles, effective permissions, overrides,
+    /// and active session counts.
+    async fn list_users(&self) -> Result<Vec<UserProfile>>;
+
+    /// Fetch a single user profile by ID.
+    async fn get_user(&self, user_id: Uuid) -> Result<UserProfile>;
+
+    /// Create a new local user account via the Admin API with built-in/custom roles and optional
+    /// per-user permission overrides, recording an ML-DSA-65 signed audit entry.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_user_admin(
+        &self,
+        actor: &AuthUser,
+        username: String,
+        display_name: String,
+        password_hash: String,
+        roles: Vec<String>,
+        permission_overrides: Vec<PermissionOverride>,
+        pqc_transport: &str,
+    ) -> Result<UserProfile>;
+
+    /// Update a user's display name, active status, roles, or permission overrides.
+    ///
+    /// Enforces self-lockout and last-active-admin protection and immediately revokes sessions
+    /// whenever the account is deactivated or loses any permission.
+    async fn update_user(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+        req: UpdateUserRequest,
+    ) -> Result<UserProfile>;
+
+    /// Replace a user's Argon2id password hash and immediately revoke all active sessions.
+    async fn reset_user_password(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+        password_hash: String,
+        pqc_transport: &str,
+    ) -> Result<RevokeSessionsResponse>;
+
+    /// Immediately revoke all active bearer tokens for `user_id`.
+    async fn revoke_user_sessions(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+    ) -> Result<RevokeSessionsResponse>;
+
+    /// Permanently delete a local user account (rejects self-deletion and last-active-admin deletion).
+    async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse>;
+
+    /// List all built-in and custom RBAC roles with assigned permissions and user counts.
+    async fn list_roles(&self) -> Result<Vec<RoleRecord>>;
+
+    /// Create a custom RBAC role with granular permissions.
+    async fn create_role(&self, actor: &AuthUser, req: CreateRoleRequest) -> Result<RoleRecord>;
+
+    /// Update a role's display name, description, or permission matrix.
+    ///
+    /// Preserves `users:manage` and `roles:manage` on the built-in `admin` role, prevents removing
+    /// the last active administrator's access, and revokes active sessions for affected users when
+    /// permissions are removed.
+    async fn update_role(
+        &self,
+        actor: &AuthUser,
+        role_id: Uuid,
+        req: UpdateRoleRequest,
+    ) -> Result<RoleRecord>;
+
+    /// Delete an unassigned custom role (built-in roles and roles assigned to users are rejected).
+    async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
+}
+
+/// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `username` violates length or character rules.
+pub fn validate_username(username: &str) -> Result<()> {
+    if !(2..=64).contains(&username.len()) {
+        return Err(ServerError::Validation(
+            "username must be between 2 and 64 characters".to_owned(),
+        ));
+    }
+    if !username
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ServerError::Validation(
+            "username may only contain ASCII letters, digits, `.`, `_`, or `-`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a custom role slug (`^[a-z][a-z0-9_]{1,47}$`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `slug` violates length or character rules.
+pub fn validate_role_slug(slug: &str) -> Result<()> {
+    if !(2..=48).contains(&slug.len()) {
+        return Err(ServerError::Validation(
+            "role slug must be between 2 and 48 characters".to_owned(),
+        ));
+    }
+    let bytes = slug.as_bytes();
+    if !bytes[0].is_ascii_lowercase() {
+        return Err(ServerError::Validation(
+            "role slug must start with a lowercase ASCII letter".to_owned(),
+        ));
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        return Err(ServerError::Validation(
+            "role slug may only contain lowercase ASCII letters, digits, and `_`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate minimum password strength for admin-created/reset local accounts (>= 8 characters).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `password` is shorter than 8 bytes or exceeds 256 bytes.
+pub fn validate_password_strength(password: &ZeroizingSecret) -> Result<()> {
+    let len = password.expose_secret().len();
+    if !(8..=256).contains(&len) {
+        return Err(ServerError::Validation(
+            "password must be between 8 and 256 characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `permissions` grants full administrative governance (`users:manage` AND
+/// `roles:manage`) used for last-active-admin lockout protection.
+pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
+    permissions.contains(&Permission::UsersManage) && permissions.contains(&Permission::RolesManage)
 }
 
 /// Returns `true` when `label` may never be emitted via [`ColumnAction::Keep`] in `lower-env`.
