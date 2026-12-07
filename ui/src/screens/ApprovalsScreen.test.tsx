@@ -1,7 +1,9 @@
+import { http, HttpResponse } from 'msw';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { App } from '../App';
+import { server } from '../mocks/server';
 
 describe('ApprovalsScreen — four-eyes enforcement and version diff viewer', () => {
   it('blocks self-approval when author === currentUser and allows approving peer-authored versions', async () => {
@@ -47,6 +49,51 @@ describe('ApprovalsScreen — four-eyes enforcement and version diff viewer', ()
       within(peerCard).getByText(
         /verified ff3-1 tokenization and featurekeys exclusion predicate/i,
       ),
+    ).toBeInTheDocument();
+  });
+
+  it('requires a review comment, supports rejecting a peer-authored policy, and displays server errors', async () => {
+    const user = userEvent.setup();
+    render(<App initialScreen="approvals" initialRole="Approver" />);
+
+    const peerCard = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    // Submitting without a comment triggers client validation feedback
+    await user.click(within(peerCard).getByRole('button', { name: /reject policy v3/i }));
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /a review comment is required before recording an approval decision/i,
+    );
+
+    // Server error during decision surfaces in alert banner
+    server.use(
+      http.post(
+        '/api/v1/policies/:policyId/versions/:versionId/decisions',
+        () =>
+          HttpResponse.json(
+            {
+              code: 'FOUR_EYES_VIOLATION',
+              message: 'Server four-eyes check failed.',
+            },
+            { status: 403 },
+          ),
+        { once: true },
+      ),
+    );
+
+    const commentBox = within(peerCard).getByLabelText(/approval \/ rejection comment/i);
+    await user.type(commentBox, 'Needs tighter postal_zip generalization');
+    await user.click(within(peerCard).getByRole('button', { name: /reject policy v3/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/server four-eyes check failed/i);
+
+    // Second attempt succeeds with the default MSW handler and records rejection
+    await user.click(within(peerCard).getByRole('button', { name: /reject policy v3/i }));
+    expect(await within(peerCard).findByText('Draft')).toBeInTheDocument();
+    expect(within(peerCard).getByText('rejected')).toBeInTheDocument();
+    expect(
+      within(peerCard).getByText(/needs tighter postal_zip generalization/i),
     ).toBeInTheDocument();
   });
 
