@@ -439,4 +439,160 @@ mod tests {
             "/lake/dbo/orders/metadata/v1.metadata.json"
         );
     }
+
+    #[tokio::test]
+    async fn catalog_validates_inputs_handles_missing_tables_and_lists_deterministically() {
+        assert!(matches!(
+            InMemorySqlCatalog::new(""),
+            Err(CatalogError::InvalidInput {
+                role: "catalog_name",
+                ..
+            })
+        ));
+        assert!(matches!(
+            InMemorySqlCatalog::new("1invalid"),
+            Err(CatalogError::InvalidInput {
+                role: "catalog_name",
+                ..
+            })
+        ));
+
+        let catalog = InMemorySqlCatalog::new("lake_main").expect("catalog");
+        assert_eq!(catalog.catalog_name(), "lake_main");
+
+        // Invalid namespace / table / metadata location errors.
+        assert!(matches!(
+            catalog.load_table("", "orders").await,
+            Err(CatalogError::InvalidInput {
+                role: "namespace",
+                ..
+            })
+        ));
+        assert!(matches!(
+            catalog.load_table("dbo", "bad;table").await,
+            Err(CatalogError::InvalidInput { role: "table", .. })
+        ));
+        assert!(matches!(
+            catalog.create_table("dbo", "orders", "").await,
+            Err(CatalogError::InvalidInput {
+                role: "initial_metadata_location",
+                ..
+            })
+        ));
+        assert!(matches!(
+            catalog
+                .create_table("dbo", "orders", "/lake/v0\n.metadata.json")
+                .await,
+            Err(CatalogError::InvalidInput {
+                role: "initial_metadata_location",
+                ..
+            })
+        ));
+        assert!(matches!(
+            catalog
+                .create_table("dbo", "orders", "/lake/v0\x7f.metadata.json")
+                .await,
+            Err(CatalogError::InvalidInput {
+                role: "initial_metadata_location",
+                ..
+            })
+        ));
+
+        // CAS on missing table returns TableNotFound.
+        let missing = catalog
+            .commit_metadata_cas("dbo", "missing", "/lake/v0.json", "/lake/v1.json")
+            .await
+            .expect_err("missing table must fail");
+        assert!(matches!(missing, CatalogError::TableNotFound { .. }));
+
+        // CAS validates both expected_prev_location and new_location.
+        assert!(matches!(
+            catalog
+                .commit_metadata_cas("dbo", "orders", "", "/lake/v1.json")
+                .await,
+            Err(CatalogError::InvalidInput {
+                role: "expected_prev_location",
+                ..
+            })
+        ));
+        assert!(matches!(
+            catalog
+                .commit_metadata_cas("dbo", "orders", "/lake/v0.json", "/lake/v1\0.json")
+                .await,
+            Err(CatalogError::InvalidInput {
+                role: "new_location",
+                ..
+            })
+        ));
+
+        // Deterministic (namespace, table) ordering in list_tables.
+        catalog
+            .create_table("z_ns", "b_tbl", "/lake/z/b/v0.json")
+            .await
+            .expect("create z.b");
+        catalog
+            .create_table("a_ns", "z_tbl", "/lake/a/z/v0.json")
+            .await
+            .expect("create a.z");
+        catalog
+            .create_table("a_ns", "a_tbl", "/lake/a/a/v0.json")
+            .await
+            .expect("create a.a");
+        let listed = catalog.list_tables().await.expect("list");
+        let names: Vec<(&str, &str)> = listed
+            .iter()
+            .map(|e| (e.namespace.as_str(), e.table_name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("a_ns", "a_tbl"), ("a_ns", "z_tbl"), ("z_ns", "b_tbl")]
+        );
+    }
+
+    #[test]
+    fn catalog_error_converts_to_expected_core_error_kinds() {
+        use unbak_core::ErrorKind;
+
+        let already_exists: Error = CatalogError::TableAlreadyExists {
+            catalog: "c".to_owned(),
+            namespace: "n".to_owned(),
+            table: "t".to_owned(),
+        }
+        .into();
+        assert_eq!(already_exists.kind(), ErrorKind::Data);
+
+        let not_found: Error = CatalogError::TableNotFound {
+            catalog: "c".to_owned(),
+            namespace: "n".to_owned(),
+            table: "t".to_owned(),
+        }
+        .into();
+        assert_eq!(not_found.kind(), ErrorKind::Data);
+
+        let invalid: Error = CatalogError::InvalidInput {
+            role: "table",
+            detail: "bad".to_owned(),
+        }
+        .into();
+        assert_eq!(invalid.kind(), ErrorKind::Data);
+
+        let conflict: Error = CatalogError::CasConflict {
+            catalog: "c".to_owned(),
+            namespace: "n".to_owned(),
+            table: "t".to_owned(),
+            expected_location: "v0".to_owned(),
+            actual_location: "v1".to_owned(),
+        }
+        .into();
+        assert_eq!(conflict.kind(), ErrorKind::Transient);
+
+        let backend: Error = CatalogError::Backend {
+            detail: "connection reset".to_owned(),
+        }
+        .into();
+        assert_eq!(backend.kind(), ErrorKind::Transient);
+
+        let poisoned: Error = CatalogError::LockPoisoned.into();
+        assert_eq!(poisoned.kind(), ErrorKind::Bug);
+    }
 }

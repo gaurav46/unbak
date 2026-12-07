@@ -1837,4 +1837,455 @@ mod tests {
             PgSourceError::Core(CoreError::BudgetExceeded { .. })
         ));
     }
+
+    #[test]
+    fn pgcopy_round_trip_covers_all_19_logical_types_and_nulls_with_multi_batch_flush() {
+        let schema = schema_from_specs(&[
+            ("c_bool", LogicalType::Boolean, true),
+            ("c_i8", LogicalType::Int8, true),
+            ("c_i16", LogicalType::Int16, true),
+            ("c_i32", LogicalType::Int32, true),
+            ("c_i64", LogicalType::Int64, true),
+            ("c_u8", LogicalType::UInt8, true),
+            ("c_f32", LogicalType::Float32, true),
+            ("c_f64", LogicalType::Float64, true),
+            ("c_dec", LogicalType::decimal(18, 4).expect("dec"), true),
+            ("c_utf8", LogicalType::Utf8, true),
+            ("c_lutf8", LogicalType::LargeUtf8, true),
+            ("c_bin", LogicalType::Binary, true),
+            ("c_lbin", LogicalType::LargeBinary, true),
+            (
+                "c_fsb",
+                LogicalType::fixed_size_binary(4).expect("fsb"),
+                true,
+            ),
+            ("c_uuid", LogicalType::Uuid, true),
+            ("c_date", LogicalType::Date32, true),
+            ("c_time", LogicalType::Time64Nanosecond, true),
+            ("c_ts_us", LogicalType::TimestampMicrosecond, true),
+            ("c_ts_ns", LogicalType::TimestampNanosecond, true),
+        ]);
+
+        let mut fsb_b = FixedSizeBinaryBuilder::new(4);
+        fsb_b.append_value(b"ABCD").expect("fsb");
+        fsb_b.append_null();
+
+        let mut uuid_b = FixedSizeBinaryBuilder::new(16);
+        uuid_b.append_value([0x11_u8; 16]).expect("uuid");
+        uuid_b.append_null();
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(BooleanArray::from(vec![Some(false), None])),
+                Arc::new(Int8Array::from(vec![Some(-12), None])),
+                Arc::new(Int16Array::from(vec![Some(1024), None])),
+                Arc::new(Int32Array::from(vec![Some(-42), None])),
+                Arc::new(Int64Array::from(vec![Some(999_999_999), None])),
+                Arc::new(UInt8Array::from(vec![Some(200), None])),
+                Arc::new(Float32Array::from(vec![Some(1.25), None])),
+                Arc::new(Float64Array::from(vec![Some(-2.5), None])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(50_000_i128), None])
+                        .with_precision_and_scale(18, 4)
+                        .expect("dec"),
+                ),
+                Arc::new(StringArray::from(vec![Some("hi"), None])),
+                Arc::new(LargeStringArray::from(vec![Some("large-hi"), None])),
+                Arc::new(BinaryArray::from_opt_vec(vec![Some(b"\x01\x02"), None])),
+                Arc::new(LargeBinaryArray::from_opt_vec(vec![
+                    Some(b"\x03\x04\x05"),
+                    None,
+                ])),
+                Arc::new(fsb_b.finish()),
+                Arc::new(uuid_b.finish()),
+                Arc::new(Date32Array::from(vec![Some(PG_EPOCH_UNIX_DAYS), None])),
+                Arc::new(Time64NanosecondArray::from(vec![Some(1_000_000_000), None])),
+                Arc::new(TimestampMicrosecondArray::from(vec![
+                    Some(PG_EPOCH_UNIX_MICROS),
+                    None,
+                ])),
+                Arc::new(TimestampNanosecondArray::from(vec![
+                    Some(PG_EPOCH_UNIX_MICROS * 1_000),
+                    None,
+                ])),
+            ],
+        )
+        .expect("all 19 batch");
+
+        let wire = encode_copy_binary_batch(&batch).expect("encode all 19");
+        // Tiny target_batch_bytes forces multi-batch flush inside decode_copy_binary loop.
+        let batches = decode_copy_binary(
+            &wire,
+            &schema,
+            CopyBinaryConfig {
+                target_batch_bytes: 1,
+                ..CopyBinaryConfig::default()
+            },
+            &CancellationToken::new(),
+        )
+        .expect("decode all 19");
+        assert_eq!(batches.len(), 2);
+        let combined = arrow_select::concat::concat_batches(&schema, &batches).expect("concat");
+        assert_eq!(combined, batch);
+
+        // Encoding zero batches still emits valid empty PGCOPY stream.
+        let empty_wire = encode_copy_binary(&[]).expect("encode empty");
+        let empty_decoded = decode_copy_binary(
+            &empty_wire,
+            &schema,
+            CopyBinaryConfig::default(),
+            &CancellationToken::new(),
+        )
+        .expect("decode empty");
+        assert_eq!(empty_decoded, []);
+    }
+
+    #[test]
+    fn numeric_header_and_overflow_edge_cases_are_rejected_safely() {
+        // encode_pg_numeric rejects out-of-range scale.
+        assert!(encode_pg_numeric(10, -1).is_err());
+        assert!(encode_pg_numeric(10, 39).is_err());
+
+        // Short header (< 8 bytes).
+        assert!(decode_pg_numeric(&[0u8; 4], 10, 2, 0, 0, "n", 0).is_err());
+
+        // Negative ndigits (-1_i16).
+        let mut neg_nd = Vec::new();
+        neg_nd.extend_from_slice(&(-1_i16).to_be_bytes());
+        neg_nd.extend_from_slice(&[0u8; 6]);
+        assert!(decode_pg_numeric(&neg_nd, 10, 2, 0, 0, "n", 0).is_err());
+
+        // ndigits > MAX_NUMERIC_DIGITS -> LimitExceeded.
+        let mut huge_nd = Vec::new();
+        for w in [MAX_NUMERIC_DIGITS + 1, 0, 0, 0] {
+            huge_nd.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(matches!(
+            decode_pg_numeric(&huge_nd, 10, 2, 0, 0, "n", 0),
+            Err(PgSourceError::LimitExceeded { .. })
+        ));
+
+        // dscale > PG_NUMERIC_DSCALE_MAX.
+        let mut bad_dscale = Vec::new();
+        for w in [0_u16, 0, 0, PG_NUMERIC_DSCALE_MAX + 1] {
+            bad_dscale.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(decode_pg_numeric(&bad_dscale, 10, 2, 0, 0, "n", 0).is_err());
+
+        // Unrecognized sign code.
+        let mut bad_sign = Vec::new();
+        for w in [0_u16, 0, 0x1234, 0] {
+            bad_sign.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(decode_pg_numeric(&bad_sign, 10, 2, 0, 0, "n", 0).is_err());
+
+        // Payload length mismatch vs 8 + 2 * ndigits.
+        let mut bad_len = Vec::new();
+        for w in [2_u16, 0, 0, 0, 1] {
+            bad_len.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(decode_pg_numeric(&bad_len, 10, 0, 0, 0, "n", 0).is_err());
+
+        // Middle zero digit skipped cleanly: [1, 0, 2] with weight=2 => 100000002.
+        let mut with_zero = Vec::new();
+        for w in [3_u16, 2, 0, 0, 1, 0, 2] {
+            with_zero.extend_from_slice(&w.to_be_bytes());
+        }
+        assert_eq!(
+            decode_pg_numeric(&with_zero, 18, 0, 0, 0, "n", 0).expect("mid zero"),
+            100_000_002
+        );
+
+        // exp10 > 38 overflow (weight=20, digit=1).
+        let mut exp_overflow = Vec::new();
+        for w in [1_u16, 20, 0, 0, 1] {
+            exp_overflow.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(decode_pg_numeric(&exp_overflow, 38, 0, 0, 0, "n", 0).is_err());
+
+        // u128 scaling overflow (exp10 = 38, digit = 9999 => 9999 * 10^38 overflows u128).
+        let mut scale_overflow = Vec::new();
+        for w in [1_u16, 9, 0, 2, 9999] {
+            scale_overflow.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(decode_pg_numeric(&scale_overflow, 38, 2, 0, 0, "n", 0).is_err());
+
+        // exp10 <= -4 fractional precision loss (weight=-2, scale=2 => exp10 = -6).
+        let mut deep_frac = Vec::new();
+        deep_frac.extend_from_slice(&1_u16.to_be_bytes());
+        deep_frac.extend_from_slice(&(-2_i16).to_be_bytes());
+        deep_frac.extend_from_slice(&0_u16.to_be_bytes());
+        deep_frac.extend_from_slice(&6_u16.to_be_bytes());
+        deep_frac.extend_from_slice(&1_u16.to_be_bytes());
+        assert!(decode_pg_numeric(&deep_frac, 10, 2, 0, 0, "n", 0).is_err());
+
+        // Invalid precision (0 and 39) & magnitude exceeding Decimal128(3, 0).
+        let mut thousand = Vec::new();
+        for w in [1_u16, 0, 0, 0, 1000] {
+            thousand.extend_from_slice(&w.to_be_bytes());
+        }
+        assert!(decode_pg_numeric(&thousand, 0, 0, 0, 0, "n", 0).is_err());
+        assert!(decode_pg_numeric(&thousand, 39, 0, 0, 0, "n", 0).is_err());
+        assert!(decode_pg_numeric(&thousand, 3, 0, 0, 0, "n", 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn header_tuple_field_framing_per_type_payload_and_encoder_errors() {
+        // 1. Pre-cancelled decode_copy_binary and decode_copy_binary_budgeted.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let simple_schema = schema_from_specs(&[("id", LogicalType::Int32, false)]);
+        let mut empty_stream = Vec::new();
+        write_pgcopy_header(&mut empty_stream);
+        empty_stream.extend_from_slice(&(-1_i16).to_be_bytes());
+        assert!(matches!(
+            decode_copy_binary(
+                &empty_stream,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &cancelled
+            ),
+            Err(PgSourceError::Core(CoreError::Cancelled))
+        ));
+        let budget = ByteBudget::new(64 * 1024).expect("budget");
+        assert!(matches!(
+            decode_copy_binary_budgeted(
+                Arc::from(empty_stream.clone()),
+                Arc::clone(&simple_schema),
+                CopyBinaryConfig::default(),
+                &budget,
+                &cancelled,
+            )
+            .await,
+            Err(PgSourceError::Core(CoreError::Cancelled))
+        ));
+
+        // 2. Header errors: short buffer, ext_len > cap, truncated ext, valid non-empty ext.
+        assert!(matches!(
+            parse_pgcopy_header(b"PGCOPY"),
+            Err(PgSourceError::UnexpectedEof { .. })
+        ));
+        let mut huge_ext = Vec::new();
+        huge_ext.extend_from_slice(PGCOPY_SIGNATURE);
+        huge_ext.extend_from_slice(&0_u32.to_be_bytes());
+        huge_ext.extend_from_slice(
+            &(u32::try_from(MAX_HEADER_EXTENSION_BYTES).unwrap() + 1).to_be_bytes(),
+        );
+        assert!(matches!(
+            parse_pgcopy_header(&huge_ext),
+            Err(PgSourceError::LimitExceeded { .. })
+        ));
+        let mut trunc_ext = Vec::new();
+        trunc_ext.extend_from_slice(PGCOPY_SIGNATURE);
+        trunc_ext.extend_from_slice(&0_u32.to_be_bytes());
+        trunc_ext.extend_from_slice(&16_u32.to_be_bytes());
+        trunc_ext.extend_from_slice(&[0u8; 4]);
+        assert!(matches!(
+            parse_pgcopy_header(&trunc_ext),
+            Err(PgSourceError::UnexpectedEof { .. })
+        ));
+        let mut ok_ext = Vec::new();
+        ok_ext.extend_from_slice(PGCOPY_SIGNATURE);
+        ok_ext.extend_from_slice(&0_u32.to_be_bytes());
+        ok_ext.extend_from_slice(&4_u32.to_be_bytes());
+        ok_ext.extend_from_slice(b"EXT!");
+        assert_eq!(parse_pgcopy_header(&ok_ext).expect("valid ext"), 23);
+    }
+
+    #[test]
+    fn tuple_and_field_framing_errors_are_rejected() {
+        let cancel = CancellationToken::new();
+        let simple_schema = schema_from_specs(&[("id", LogicalType::Int32, false)]);
+
+        // Tuple & field framing errors: negative field count < -1, mismatched col count,
+        // negative field length < -1, truncated payload.
+        let mut neg_cols = Vec::new();
+        write_pgcopy_header(&mut neg_cols);
+        neg_cols.extend_from_slice(&(-2_i16).to_be_bytes());
+        assert!(matches!(
+            decode_copy_binary(
+                &neg_cols,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &cancel
+            ),
+            Err(PgSourceError::MalformedTuple { .. })
+        ));
+
+        let mut wrong_cols = Vec::new();
+        write_pgcopy_header(&mut wrong_cols);
+        wrong_cols.extend_from_slice(&2_i16.to_be_bytes());
+        assert!(matches!(
+            decode_copy_binary(
+                &wrong_cols,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &cancel
+            ),
+            Err(PgSourceError::MalformedTuple { .. })
+        ));
+
+        let mut neg_flen = Vec::new();
+        write_pgcopy_header(&mut neg_flen);
+        neg_flen.extend_from_slice(&1_i16.to_be_bytes());
+        neg_flen.extend_from_slice(&(-2_i32).to_be_bytes());
+        assert!(matches!(
+            decode_copy_binary(
+                &neg_flen,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &cancel
+            ),
+            Err(PgSourceError::MalformedField { .. })
+        ));
+
+        let mut trunc_payload = Vec::new();
+        write_pgcopy_header(&mut trunc_payload);
+        trunc_payload.extend_from_slice(&1_i16.to_be_bytes());
+        trunc_payload.extend_from_slice(&4_i32.to_be_bytes());
+        trunc_payload.extend_from_slice(&[1, 2]);
+        assert!(matches!(
+            decode_copy_binary(
+                &trunc_payload,
+                &simple_schema,
+                CopyBinaryConfig::default(),
+                &cancel
+            ),
+            Err(PgSourceError::UnexpectedEof { .. })
+        ));
+    }
+
+    #[test]
+    fn per_type_malformed_payloads_and_encoder_errors_are_rejected() {
+        let cancel = CancellationToken::new();
+        let simple_schema = schema_from_specs(&[("id", LogicalType::Int32, false)]);
+
+        // Per-type malformed payload checks across every fixed/temporal/utf8 builder.
+        let make_single_field_wire = |payload: &[u8]| -> Vec<u8> {
+            let mut w = Vec::new();
+            write_pgcopy_header(&mut w);
+            w.extend_from_slice(&1_i16.to_be_bytes());
+            w.extend_from_slice(&i32::try_from(payload.len()).unwrap().to_be_bytes());
+            w.extend_from_slice(payload);
+            w.extend_from_slice(&(-1_i16).to_be_bytes());
+            w
+        };
+
+        let bad_payload_cases: Vec<(LogicalType, Vec<u8>)> = vec![
+            (LogicalType::Boolean, vec![]),
+            (LogicalType::Boolean, vec![2]),
+            (LogicalType::Int8, vec![1, 2]),
+            (LogicalType::Int16, vec![1]),
+            (LogicalType::Int32, vec![1, 2]),
+            (LogicalType::Int64, vec![1, 2, 3]),
+            (LogicalType::UInt8, vec![1, 2]),
+            (LogicalType::Float32, vec![1]),
+            (LogicalType::Float64, vec![1]),
+            (LogicalType::LargeUtf8, vec![0xFF, 0xFE]),
+            (LogicalType::fixed_size_binary(4).expect("fsb"), vec![1, 2]),
+            (LogicalType::Uuid, vec![1, 2, 3]),
+            (LogicalType::Date32, vec![1]),
+            (LogicalType::Date32, i32::MAX.to_be_bytes().to_vec()),
+            (LogicalType::Time64Nanosecond, vec![1]),
+            (
+                LogicalType::Time64Nanosecond,
+                (-1_i64).to_be_bytes().to_vec(),
+            ),
+            (
+                LogicalType::Time64Nanosecond,
+                (MAX_PG_TIME_MICROS + 1).to_be_bytes().to_vec(),
+            ),
+            (LogicalType::TimestampMicrosecond, vec![1]),
+            (
+                LogicalType::TimestampMicrosecond,
+                i64::MAX.to_be_bytes().to_vec(),
+            ),
+            (LogicalType::TimestampNanosecond, vec![1]),
+            (
+                LogicalType::TimestampNanosecond,
+                i64::MAX.to_be_bytes().to_vec(),
+            ),
+        ];
+
+        for (lt, bad_payload) in bad_payload_cases {
+            let s = schema_from_specs(&[("c", lt.clone(), true)]);
+            let wire = make_single_field_wire(&bad_payload);
+            assert!(
+                matches!(
+                    decode_copy_binary(&wire, &s, CopyBinaryConfig::default(), &cancel),
+                    Err(PgSourceError::MalformedField { .. })
+                ),
+                "expected MalformedField for {lt:?}"
+            );
+        }
+
+        // Internal builder out-of-bounds col_idx & negative FixedSizeBinary width.
+        let mut builders = ColumnBuilders::new(&simple_schema).expect("builders");
+        assert!(builders.append_null(99, 0, 0).is_err());
+        assert!(builders.append_value(99, b"1234", 0, 0).is_err());
+        assert!(make_builder(&LogicalType::FixedSizeBinary(-1), "bad_fsb").is_err());
+    }
+
+    #[test]
+    fn encoder_rejects_mismatched_schemas_out_of_range_temporals_and_type_mismatches() {
+        let simple_schema = schema_from_specs(&[("id", LogicalType::Int32, false)]);
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&simple_schema),
+            vec![Arc::new(Int32Array::from(vec![1]))],
+        )
+        .expect("b1");
+        let two_col_schema = schema_from_specs(&[
+            ("a", LogicalType::Int32, false),
+            ("b", LogicalType::Int32, false),
+        ]);
+        let b2 = RecordBatch::try_new(
+            two_col_schema,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int32Array::from(vec![2])),
+            ],
+        )
+        .expect("b2");
+        assert!(matches!(
+            encode_copy_binary(&[b1, b2]),
+            Err(PgSourceError::MalformedTuple { .. })
+        ));
+
+        let bad_date = RecordBatch::try_new(
+            schema_from_specs(&[("d", LogicalType::Date32, false)]),
+            vec![Arc::new(Date32Array::from(vec![i32::MIN]))],
+        )
+        .expect("bad date");
+        assert!(encode_copy_binary_batch(&bad_date).is_err());
+
+        let bad_time = RecordBatch::try_new(
+            schema_from_specs(&[("t", LogicalType::Time64Nanosecond, false)]),
+            vec![Arc::new(Time64NanosecondArray::from(vec![-1_000]))],
+        )
+        .expect("bad time");
+        assert!(encode_copy_binary_batch(&bad_time).is_err());
+
+        let bad_ts_us = RecordBatch::try_new(
+            schema_from_specs(&[("ts", LogicalType::TimestampMicrosecond, false)]),
+            vec![Arc::new(TimestampMicrosecondArray::from(vec![i64::MIN]))],
+        )
+        .expect("bad ts_us");
+        assert!(encode_copy_binary_batch(&bad_ts_us).is_err());
+
+        let ts_ns_min = RecordBatch::try_new(
+            schema_from_specs(&[("ts", LogicalType::TimestampNanosecond, false)]),
+            vec![Arc::new(TimestampNanosecondArray::from(vec![i64::MIN]))],
+        )
+        .expect("ts_ns min");
+        assert!(encode_copy_binary_batch(&ts_ns_min).is_ok());
+
+        // encode_cell physical type mismatch triggers UnsupportedArrowType.
+        let mut out = Vec::new();
+        let str_arr = StringArray::from(vec!["oops"]);
+        assert!(matches!(
+            encode_cell(&mut out, &str_arr, &LogicalType::Int64, 0, 0, "id"),
+            Err(PgSourceError::UnsupportedArrowType { .. })
+        ));
+    }
 }

@@ -523,4 +523,225 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn writer_and_reader_handle_errors_float32_nans_and_partial_schema_inspection() {
+        let dir =
+            std::env::temp_dir().join(format!("unbak-iceberg-writer-edges-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).expect("mkdir");
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Float32
+                .to_arrow_field("f32_col", true)
+                .expect("f32"),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(Float32Array::from(vec![
+                    Some(1.5_f32),
+                    Some(f32::NAN),
+                    None,
+                ])),
+            ],
+        )
+        .expect("batch");
+        let target = TargetSchema {
+            table: TableId::new("dbo", "f32_metrics"),
+            arrow_schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_owned()],
+        };
+        let iceberg_schema = IcebergTypeMapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("iceberg schema");
+
+        let sel = Selection::new(
+            TableId::new("dbo", "f32_metrics"),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        let pid = PartitionId::compute(
+            "test",
+            &sel,
+            &PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 3,
+            },
+        );
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+
+        // 1. Cancelled context fails fast.
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_ctx = Ctx::new(RunId::new("cancel-run"), Arc::clone(&budget), cancelled);
+        let opts = ParquetWriteOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+        };
+        assert!(matches!(
+            write_parquet_batch(&cancel_ctx, &dir, &pid, 0, &batch, &iceberg_schema, opts).await,
+            Err(Error::Cancelled)
+        ));
+
+        let ctx = Ctx::new(
+            RunId::new("edge-run"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        // 2. Invalid ZSTD level rejected.
+        let bad_zstd = ParquetWriteOptions {
+            zstd_level: 99,
+            batch_budget_bytes: 1024 * 1024,
+        };
+        assert!(matches!(
+            write_parquet_batch(&ctx, &dir, &pid, 0, &batch, &iceberg_schema, bad_zstd).await,
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // 3. Batch exceeding batch_budget_bytes returns BudgetExceeded.
+        let tiny_opts = ParquetWriteOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 16,
+        };
+        assert!(matches!(
+            write_parquet_batch(&ctx, &dir, &pid, 0, &batch, &iceberg_schema, tiny_opts).await,
+            Err(Error::BudgetExceeded { .. })
+        ));
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 4. Successful write with Float32 NaN counts NaN accurately.
+        let entry = write_parquet_batch(&ctx, &dir, &pid, 0, &batch, &iceberg_schema, opts)
+            .await
+            .expect("write f32");
+        assert_eq!(entry.column_metrics[1].nan_value_count, 1);
+        assert_eq!(entry.column_metrics[1].null_value_count, 1);
+
+        // Inspect with a narrower IcebergSchema exercises the `idx >= num_cols` break branch.
+        let narrow_target = TargetSchema {
+            table: TableId::new("dbo", "f32_metrics"),
+            arrow_schema: Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            ])),
+            primary_key: vec!["id".to_owned()],
+        };
+        let narrow_schema = IcebergTypeMapper
+            .build_iceberg_schema(&narrow_target, WriteMode::Raw)
+            .expect("narrow");
+        let inspected =
+            inspect_parquet_file(Path::new(&entry.file_path), &narrow_schema).expect("inspect");
+        assert_eq!(inspected.column_metrics.len(), 1);
+        assert_eq!(inspected.record_count, 3);
+        assert_eq!(budget.stats().in_use, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn writer_and_reader_reject_corrupt_files_io_failures_and_non_utf8_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-writer-io-edges-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).expect("mkdir");
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1, 2]))],
+        )
+        .expect("batch");
+        let target = TargetSchema {
+            table: TableId::new("dbo", "io_metrics"),
+            arrow_schema: schema,
+            primary_key: vec!["id".to_owned()],
+        };
+        let iceberg_schema = IcebergTypeMapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("iceberg schema");
+        let sel = Selection::new(
+            TableId::new("dbo", "io_metrics"),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        let pid = PartitionId::compute(
+            "test",
+            &sel,
+            &PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 2,
+            },
+        );
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("edge-run"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let opts = ParquetWriteOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+        };
+        let entry = write_parquet_batch(&ctx, &dir, &pid, 0, &batch, &iceberg_schema, opts)
+            .await
+            .expect("write");
+
+        // Corrupt Parquet file rejected by both inspect_parquet_file and read_parquet_batches.
+        let corrupt = dir.join("data").join("corrupt.parquet");
+        fs::write(&corrupt, b"not a parquet file").expect("write corrupt");
+        assert!(matches!(
+            inspect_parquet_file(&corrupt, &iceberg_schema),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            read_parquet_batches(&corrupt),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // 7. Missing data dir triggers tmp-file creation failure cleanup path.
+        let missing_dir = dir.join("missing_warehouse");
+        assert!(matches!(
+            write_parquet_batch(&ctx, &missing_dir, &pid, 0, &batch, &iceberg_schema, opts).await,
+            Err(Error::Io(_))
+        ));
+
+        // 8. Blocking directory at target path triggers rename failure cleanup path.
+        let blocked_path =
+            deterministic_data_file_path(&dir, "edge-run", &pid, 99).expect("blocked path");
+        fs::create_dir_all(&blocked_path).expect("create blocking dir");
+        fs::write(blocked_path.join("keep"), b"1").expect("keep");
+        assert!(matches!(
+            write_parquet_batch(&ctx, &dir, &pid, 99, &batch, &iceberg_schema, opts).await,
+            Err(Error::Io(_))
+        ));
+
+        // 9. Non-UTF-8 paths rejected cleanly on Unix.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let bad_dir = dir.join(OsString::from_vec(vec![0xff, 0xfe]));
+            fs::create_dir_all(bad_dir.join("data")).expect("mkdir non-utf8");
+            assert!(matches!(
+                write_parquet_batch(&ctx, &bad_dir, &pid, 1, &batch, &iceberg_schema, opts).await,
+                Err(Error::InvalidInput { .. })
+            ));
+            let non_utf8_parquet = dir
+                .join("data")
+                .join(OsString::from_vec(vec![0xff, b'.', b'p']));
+            fs::copy(&entry.file_path, &non_utf8_parquet).expect("copy parquet");
+            assert!(matches!(
+                inspect_parquet_file(&non_utf8_parquet, &iceberg_schema),
+                Err(Error::InvalidInput { .. })
+            ));
+        }
+
+        assert_eq!(budget.stats().in_use, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

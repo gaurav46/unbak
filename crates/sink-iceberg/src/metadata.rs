@@ -942,4 +942,179 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn metadata_and_manifest_validation_overflow_and_atomic_write_errors() {
+        let mapper = IcebergTypeMapper;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "events"),
+            arrow_schema,
+            primary_key: vec!["id".to_owned()],
+        };
+        let valid_schema = mapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+
+        // TableMetadataV2::new_empty rejects empty uuid, empty location, and empty fields.
+        assert!(TableMetadataV2::new_empty("", "/wh", valid_schema.clone(), 0).is_err());
+        assert!(TableMetadataV2::new_empty("uuid-1", "", valid_schema.clone(), 0).is_err());
+        let empty_schema = IcebergSchema {
+            schema_type: "struct".to_owned(),
+            schema_id: 0,
+            identifier_field_ids: vec![],
+            fields: vec![],
+        };
+        assert!(TableMetadataV2::new_empty("uuid-1", "/wh", empty_schema, 0).is_err());
+
+        // Sequence number overflow and mismatch.
+        let mut meta = TableMetadataV2::new_empty("uuid-1", "/wh", valid_schema, 1_700_000_000_000)
+            .expect("v0");
+        assert!(meta.current_snapshot().is_none());
+        assert!(meta.load_current_manifest().expect("no snap").is_none());
+
+        let wrong_seq = meta.with_appended_snapshot(&SnapshotCommitParams {
+            previous_metadata_file: "v0.json",
+            snapshot_id: 1,
+            sequence_number: 99,
+            manifest_list_path: "snap-1.manifest.json",
+            added_files: &[],
+            total_files: &[],
+            run_id: "r1",
+            partitions_committed: 0,
+            timestamp_ms: 1_700_000_001_000,
+        });
+        assert!(matches!(wrong_seq, Err(Error::InvalidInput { .. })));
+
+        // Record count and file size overflow in sum_file_stats.
+        let max_rows_file = DataFileEntry {
+            file_path: "a.parquet".to_owned(),
+            file_format: "PARQUET".to_owned(),
+            record_count: u64::MAX,
+            file_size_in_bytes: 10,
+            partition: BTreeMap::new(),
+            column_metrics: vec![],
+        };
+        let one_row_file = DataFileEntry {
+            file_path: "b.parquet".to_owned(),
+            file_format: "PARQUET".to_owned(),
+            record_count: 1,
+            file_size_in_bytes: u64::MAX,
+            partition: BTreeMap::new(),
+            column_metrics: vec![],
+        };
+        assert!(sum_file_stats(&[max_rows_file.clone(), one_row_file.clone()]).is_err());
+        let small_rows_max_bytes = DataFileEntry {
+            record_count: 1,
+            file_size_in_bytes: u64::MAX,
+            ..max_rows_file
+        };
+        assert!(sum_file_stats(&[small_rows_max_bytes, one_row_file]).is_err());
+
+        // Sequence number overflow at i64::MAX.
+        meta.last_sequence_number = i64::MAX;
+        assert!(meta.next_sequence_number().is_err());
+
+        // Missing snapshot ID referenced by current_snapshot_id.
+        meta.last_sequence_number = 1;
+        meta.current_snapshot_id = Some(999_999);
+        assert!(meta.current_snapshot().is_none());
+        assert!(matches!(
+            meta.load_current_manifest(),
+            Err(Error::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn metadata_and_manifest_file_loading_and_atomic_write_reject_corrupt_and_io_errors() {
+        let mapper = IcebergTypeMapper;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "events"),
+            arrow_schema,
+            primary_key: vec!["id".to_owned()],
+        };
+        let valid_schema = mapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+        let meta = TableMetadataV2::new_empty("uuid-1", "/wh", valid_schema, 1_700_000_000_000)
+            .expect("v0");
+
+        // Corrupt JSON & wrong format-version for both metadata and manifest files.
+        let base =
+            std::env::temp_dir().join(format!("unbak-iceberg-meta-errors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+
+        let bad_json = base.join("bad.json");
+        fs::write(&bad_json, b"{not valid json").expect("write bad json");
+        assert!(matches!(
+            TableMetadataV2::load_from_file(&bad_json),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            SnapshotManifest::load_from_file(&bad_json),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let mut v1_meta = meta.clone();
+        v1_meta.format_version = 1;
+        let v1_meta_path = base.join("v1.metadata.json");
+        fs::write(&v1_meta_path, serde_json::to_vec(&v1_meta).expect("json")).expect("write");
+        assert!(matches!(
+            TableMetadataV2::load_from_file(&v1_meta_path),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let v1_manifest = SnapshotManifest {
+            format_version: 1,
+            snapshot_id: 1,
+            sequence_number: 1,
+            schema_id: 0,
+            data_files: vec![],
+        };
+        let v1_manifest_path = base.join("v1.manifest.json");
+        fs::write(
+            &v1_manifest_path,
+            serde_json::to_vec(&v1_manifest).expect("json"),
+        )
+        .expect("write");
+        assert!(matches!(
+            SnapshotManifest::load_from_file(&v1_manifest_path),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        // create_unique_tmp_path rejects root path (no parent/filename) and empty path.
+        assert!(create_unique_tmp_path(Path::new("/")).is_err());
+        assert!(create_unique_tmp_path(Path::new("")).is_err());
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = base.join(OsString::from_vec(vec![0xff, 0xfe]));
+            assert!(create_unique_tmp_path(&non_utf8).is_err());
+        }
+
+        // atomic_write_bytes cleans up on create/write failure (missing parent dir).
+        let missing_dir_target = base.join("nonexistent_dir").join("file.json");
+        assert!(matches!(
+            atomic_write_bytes(&missing_dir_target, b"{}"),
+            Err(Error::Io(_))
+        ));
+
+        // atomic_write_bytes cleans up on rename failure (target is a non-empty directory).
+        let blocking_dir = base.join("blocking_dir");
+        fs::create_dir_all(&blocking_dir).expect("mkdir blocking");
+        fs::write(blocking_dir.join("child"), b"x").expect("write child");
+        assert!(matches!(
+            atomic_write_bytes(&blocking_dir, b"{}"),
+            Err(Error::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
