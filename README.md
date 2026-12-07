@@ -19,15 +19,11 @@
 
 ## Application Walkthrough (Video)
 
+Watch the full end-to-end walkthrough of the React + TypeScript + Vite Governance Console ([ui/](ui/README.md)) — **Data Steward → Approver (Four-Eyes) → Operator → Committed Run & Compliance Report** — recorded directly from the running application against synthetic demo fixtures (zero real PHI/PII):
 
 https://github.com/user-attachments/assets/b380ece3-28f2-493b-baa6-6d3d5c76b6f5
 
-
-Watch the full end-to-end walkthrough of the React + TypeScript + Vite Governance Console ([ui/](ui/README.md)) — **Data Steward → Approver (Four-Eyes) → Operator → Committed Run & Compliance Report** — recorded directly from the running application against synthetic demo fixtures (zero real PHI/PII):
-
-[![Watch the unbak 1080p User Guide Walkthrough](docs/video/user-guide-thumbnail.png)](docs/video/unbak-user-guide.mp4)
-
-**[▶ Watch / Download `docs/video/unbak-user-guide.mp4` (1080p H.264 MP4 · 1m 50s · 6.5 MB)](docs/video/unbak-user-guide.mp4)**
+**[▶ Download `docs/video/unbak-user-guide.mp4` (1080p H.264 MP4 · 1m 50s · 6.5 MB)](docs/video/unbak-user-guide.mp4)**
 
 | Timestamp | Screen / Workflow | What's Shown |
 |---|---|---|
