@@ -17,6 +17,32 @@
 
 ---
 
+## User Guide Video (1m 35s · 1080p)
+
+Watch the full interactive end-to-end walkthrough — **Data Steward → Approver (Four-Eyes) → Operator → Committed Run & Compliance Report** — recorded directly from the running Governance Console against synthetic demo data:
+
+[![Watch the unbak 1080p User Guide Walkthrough](docs/screenshots/user-guide-thumbnail.png)](docs/video/unbak-user-guide.mp4)
+
+**[▶ Watch / Download `docs/video/unbak-user-guide.mp4` (1080p H.264 MP4 · 1m 35s · 7.0 MB)](docs/video/unbak-user-guide.mp4)**
+
+<details>
+<summary>Video Chapters</summary>
+
+| Timestamp | Chapter |
+|---|---|
+| `0:00` | Intro — Direct `.bak` & PostgreSQL extraction without SQL Server |
+| `0:08` | Connections & Snapshots (`mssql-bak`, `postgres`, ClickHouse, Iceberg) |
+| `0:18` | Virtualized 1,040-Column Catalog Explorer (`WideClinicalRegistry`) |
+| `0:28` | Masked-by-Default HIPAA-18 & Secrets Classification Queue |
+| `0:37` | Deny-by-Default Policy Editor, Entity Bindings & Row Rules |
+| `0:47` | Server-Enforced Four-Eyes Approvals & Policy Version Diffs |
+| `1:06` | Dry-Run Plan, Distributed Run, Compliance Report & Column Lineage |
+| `1:30` | Quickstart Commands |
+
+</details>
+
+---
+
 ## Application Tour (Governance Console)
 
 The React + TypeScript + Vite console ([ui/](ui/README.md)) talks to `unbak-server` over its OpenAPI-typed `/api` contract. All screenshots below are captured from the running console against synthetic demo fixtures (zero real PHI/PII).
