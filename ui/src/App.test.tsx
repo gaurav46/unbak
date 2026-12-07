@@ -123,4 +123,16 @@ describe('navigation and Connections screen', () => {
     expect(screen.getByRole('button', { name: /add source/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /add sink/i })).toBeDisabled();
   });
+
+  it('navigates to Catalog Explorer when inspecting a snapshot', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward');
+
+    await user.click(
+      await screen.findByRole('button', {
+        name: /inspect catalog of claims@2026-12-05T02:00:00Z/i,
+      }),
+    );
+    expect(await screen.findByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+  });
 });
