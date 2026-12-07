@@ -245,4 +245,49 @@ mod tests {
             Err(ServerError::AuditIntegrity { seq: 2, .. })
         ));
     }
+
+    #[test]
+    fn anonymous_actor_sequence_gap_and_canonical_json_key_ordering() {
+        let anon = build_entry(
+            1,
+            GENESIS_PREV_HASH,
+            AuditEvent {
+                actor_id: None,
+                actor_role: "anonymous".to_owned(),
+                action: "system.boot".to_owned(),
+                resource_kind: "system".to_owned(),
+                resource_id: "srv-1".to_owned(),
+                metadata: json!({
+                    "b": [1, {"z": 2, "a": 3}],
+                    "a": true
+                }),
+            },
+        )
+        .expect("anon entry");
+        verify_chain(std::slice::from_ref(&anon)).expect("valid anon entry");
+
+        // Reordered keys in metadata hash identically via canonical_json.
+        let h_reordered = compute_entry_hash(
+            anon.seq,
+            anon.id,
+            anon.occurred_at,
+            anon.actor_id,
+            &anon.actor_role,
+            &anon.action,
+            &anon.resource_kind,
+            &anon.resource_id,
+            &json!({"a": true, "b": [1, {"a": 3, "z": 2}]}),
+            &anon.prev_hash,
+        )
+        .expect("recomputed");
+        assert_eq!(h_reordered, anon.entry_hash);
+
+        // Non-contiguous sequence number is rejected.
+        let mut bad_seq = anon;
+        bad_seq.seq = 2;
+        assert!(matches!(
+            verify_chain(&[bad_seq]),
+            Err(ServerError::AuditIntegrity { seq: 2, .. })
+        ));
+    }
 }

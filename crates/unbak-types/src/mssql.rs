@@ -332,5 +332,23 @@ mod tests {
             m.to_logical(&NativeType::new("datetime2").with_scale(8)),
             Err(TypeError::InvalidNativeType { .. })
         ));
+        assert!(matches!(
+            m.to_logical(&NativeType::new("datetime2").with_scale(-1)),
+            Err(TypeError::InvalidNativeType { .. })
+        ));
+        assert!(matches!(
+            m.to_logical(&NativeType::new("time").with_scale(8)),
+            Err(TypeError::InvalidNativeType { .. })
+        ));
+
+        let mut prec_only = NativeType::new("decimal");
+        prec_only.precision = Some(12);
+        assert_eq!(
+            m.to_logical(&prec_only).expect("precision-only decimal"),
+            LogicalType::Decimal {
+                precision: 12,
+                scale: 0,
+            }
+        );
     }
 }

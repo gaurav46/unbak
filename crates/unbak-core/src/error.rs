@@ -247,4 +247,107 @@ mod tests {
         assert!(!format!("{scrubbed:?}").contains("CANARY_VALUE_99999"));
         assert_eq!(format!("{scrubbed}"), "arrow error in decode_batch (parse)");
     }
+
+    #[test]
+    fn arrow_error_maps_all_variants_without_leaking_inner_messages() {
+        let canary = "CANARY_SECRET_12345";
+        let cases: Vec<(ArrowError, &'static str)> = vec![
+            (
+                ArrowError::NotYetImplemented(canary.to_owned()),
+                "not_yet_implemented",
+            ),
+            (
+                ArrowError::ExternalError(Box::new(std::io::Error::other(canary))),
+                "external",
+            ),
+            (ArrowError::CastError(canary.to_owned()), "cast"),
+            (ArrowError::MemoryError(canary.to_owned()), "memory"),
+            (ArrowError::ParseError(canary.to_owned()), "parse"),
+            (ArrowError::SchemaError(canary.to_owned()), "schema"),
+            (ArrowError::ComputeError(canary.to_owned()), "compute"),
+            (ArrowError::DivideByZero, "divide_by_zero"),
+            (
+                ArrowError::ArithmeticOverflow(canary.to_owned()),
+                "arithmetic_overflow",
+            ),
+            (ArrowError::CsvError(canary.to_owned()), "csv"),
+            (ArrowError::JsonError(canary.to_owned()), "json"),
+            (
+                ArrowError::IoError(canary.to_owned(), std::io::Error::other(canary)),
+                "io",
+            ),
+            (
+                ArrowError::InvalidArgumentError(canary.to_owned()),
+                "invalid_argument",
+            ),
+            (ArrowError::ParquetError(canary.to_owned()), "parquet"),
+            (
+                ArrowError::CDataInterface(canary.to_owned()),
+                "c_data_interface",
+            ),
+            (
+                ArrowError::DictionaryKeyOverflowError,
+                "dictionary_key_overflow",
+            ),
+            (
+                ArrowError::RunEndIndexOverflowError,
+                "run_end_index_overflow",
+            ),
+            (ArrowError::OffsetOverflowError(42), "offset_overflow"),
+            (ArrowError::AvroError(canary.to_owned()), "avro"),
+            (ArrowError::IpcError(canary.to_owned()), "other"),
+        ];
+
+        for (raw, expected_kind) in cases {
+            let scrubbed = Error::arrow("ctx", &raw);
+            let rendered = scrubbed.to_string();
+            assert_eq!(rendered, format!("arrow error in ctx ({expected_kind})"));
+            assert!(!rendered.contains(canary));
+            assert_eq!(scrubbed.kind(), ErrorKind::Data);
+            assert!(!scrubbed.is_retryable());
+        }
+    }
+
+    #[test]
+    fn all_error_variants_report_expected_kind_and_retryability() {
+        let data_errors = vec![
+            Error::EmptyProjection {
+                table: "dbo.t".to_owned(),
+            },
+            Error::UnknownColumn {
+                table: "dbo.t".to_owned(),
+                column: "c".to_owned(),
+            },
+            Error::DuplicatePartition {
+                partition_id: "abc".to_owned(),
+            },
+            Error::KeyNotFound {
+                key_id: "k1".to_owned(),
+            },
+            Error::from(unbak_types::TypeError::InvalidFixedSizeBinary { length: 0 }),
+        ];
+        for err in data_errors {
+            assert_eq!(err.kind(), ErrorKind::Data);
+            assert!(!err.is_retryable());
+        }
+
+        assert_eq!(Error::BudgetClosed.kind(), ErrorKind::Transient);
+        assert!(!Error::BudgetClosed.is_retryable());
+
+        let io_err = Error::from(std::io::Error::other("disk hiccup"));
+        assert_eq!(io_err.kind(), ErrorKind::Transient);
+        assert!(io_err.is_retryable());
+
+        for bug_err in [
+            Error::KeyProviderUnavailable,
+            Error::ConnectorNotFound {
+                role: "sink",
+                kind: "missing".to_owned(),
+            },
+            Error::bug("broken invariant"),
+        ] {
+            assert_eq!(bug_err.kind(), ErrorKind::Bug);
+            assert!(!bug_err.is_retryable());
+        }
+    }
 }

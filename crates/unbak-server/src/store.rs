@@ -741,4 +741,70 @@ mod tests {
             assert!(!err.to_string().contains(": \"x\""));
         }
     }
+
+    #[test]
+    fn policy_validation_sql_ident_and_empty_duckdb_views_cover_all_error_paths() {
+        // Empty tables rejected.
+        assert!(
+            validate_policy_definition(
+                PolicyEnvironment::ProdAnalytics,
+                &PolicyDefinition { tables: vec![] }
+            )
+            .is_err()
+        );
+
+        // Empty schema/table name rejected.
+        let mut empty_table_name =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        empty_table_name.tables[0].table_name = "  ".to_owned();
+        assert!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &empty_table_name)
+                .is_err()
+        );
+
+        // Duplicate tables rejected.
+        let mut dup_tables =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        dup_tables.tables.push(dup_tables.tables[0].clone());
+        assert!(validate_policy_definition(PolicyEnvironment::ProdAnalytics, &dup_tables).is_err());
+
+        // Empty columns rejected.
+        let mut empty_cols =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        empty_cols.tables[0].columns.clear();
+        assert!(validate_policy_definition(PolicyEnvironment::ProdAnalytics, &empty_cols).is_err());
+
+        // Empty column name rejected.
+        let mut empty_col_name =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        empty_col_name.tables[0].columns[0].column = " ".to_owned();
+        assert!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &empty_col_name).is_err()
+        );
+
+        // Duplicate columns rejected.
+        let mut dup_cols = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        let dup_col = dup_cols.tables[0].columns[0].clone();
+        dup_cols.tables[0].columns.push(dup_col);
+        assert!(validate_policy_definition(PolicyEnvironment::ProdAnalytics, &dup_cols).is_err());
+
+        // validate_sql_ident error paths: empty, >128 chars, leading digit, disallowed symbol.
+        assert!(validate_sql_ident("table", "").is_err());
+        assert!(validate_sql_ident("table", &"a".repeat(129)).is_err());
+        assert!(validate_sql_ident("table", "9patients").is_err());
+        assert!(validate_sql_ident("table", "bad-name").is_err());
+        validate_sql_ident("table", "_valid_9").expect("valid ident");
+
+        // validate_object_store_url error paths: empty, SQL delimiters.
+        assert!(validate_object_store_url("   ").is_err());
+        assert!(validate_object_store_url("s3://bucket/wh--comment").is_err());
+        assert!(validate_object_store_url("s3://bucket/wh/*comment*/").is_err());
+
+        // Empty tables list renders friendly comment in DuckDB SQL.
+        let empty_sql = render_duckdb_views_sql("lake-empty", "s3://synthetic-lake/warehouse", &[])
+            .expect("empty views sql");
+        assert!(
+            empty_sql.contains("No published Iceberg tables registered yet for sink `lake-empty`")
+        );
+    }
 }

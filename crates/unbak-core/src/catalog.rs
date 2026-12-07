@@ -152,3 +152,70 @@ pub struct SourceCaps {
     /// Whether the source supports incremental or CDC change streams.
     pub incremental: bool,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_table() -> TableMeta {
+        TableMeta {
+            id: TableId::new("dbo", "patients"),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("bigint"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "patient_uuid".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("uniqueidentifier"),
+                    logical_type: LogicalType::Uuid,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(100),
+            estimated_bytes: Some(4096),
+        }
+    }
+
+    #[test]
+    fn table_meta_builds_full_and_projected_arrow_schemas_and_rejects_unknown_column() {
+        let table = sample_table();
+        let full = table.to_arrow_schema().expect("full schema");
+        assert_eq!(full.fields().len(), 2);
+        assert_eq!(full.field(0).name(), "patient_id");
+        assert_eq!(full.field(1).name(), "patient_uuid");
+
+        let proj = Projection::new(vec!["patient_uuid".to_owned()]).expect("proj");
+        let projected = table
+            .projected_arrow_schema(&proj)
+            .expect("projected schema");
+        assert_eq!(projected.fields().len(), 1);
+        assert_eq!(projected.field(0).name(), "patient_uuid");
+
+        let bad_proj = Projection::new(vec!["missing_col".to_owned()]).expect("bad proj");
+        let err = table
+            .projected_arrow_schema(&bad_proj)
+            .expect_err("unknown column must fail");
+        assert!(matches!(
+            err,
+            Error::UnknownColumn { ref column, .. } if column == "missing_col"
+        ));
+
+        let catalog = Catalog {
+            source_kind: "mssql-bak".to_owned(),
+            database_name: Some("SynthDb".to_owned()),
+            snapshot_id: Some("snap-1".to_owned()),
+            tables: vec![table],
+        };
+        assert!(catalog.table(&TableId::new("dbo", "patients")).is_some());
+        assert!(catalog.table(&TableId::new("dbo", "other")).is_none());
+    }
+}

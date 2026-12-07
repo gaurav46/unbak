@@ -512,4 +512,83 @@ mod tests {
         let ok = SampleRequest::new(table, proj, 100).expect("positive max_rows");
         assert_eq!(ok.max_rows, 100);
     }
+
+    #[test]
+    fn projection_with_indices_resolve_and_accessors() {
+        let proj = Projection::with_indices(vec!["b".to_owned(), "a".to_owned()], vec![1, 0])
+            .expect("valid with_indices");
+        assert_eq!(proj.indices(), Some(&[1, 0][..]));
+        assert_eq!(proj.len(), 2);
+        assert!(!proj.is_empty());
+        assert!(proj.contains("a"));
+        assert!(!proj.contains("z"));
+
+        assert!(matches!(
+            Projection::with_indices(vec!["a".to_owned()], vec![0, 1]),
+            Err(Error::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            Projection::with_indices(vec!["a".to_owned(), "b".to_owned()], vec![0, 0]),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let table = TableMeta {
+            id: TableId::new("dbo", "orders"),
+            columns: vec![crate::catalog::ColumnMeta {
+                name: "a".to_owned(),
+                ordinal: 0,
+                native_type: unbak_types::NativeType::new("int"),
+                logical_type: unbak_types::LogicalType::Int32,
+                nullable: false,
+                is_primary_key: true,
+            }],
+            primary_key: vec!["a".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let resolved = Projection::new(vec!["a".to_owned()])
+            .expect("proj")
+            .resolve(&table)
+            .expect("resolve");
+        assert_eq!(resolved.indices(), Some(&[0][..]));
+
+        let err = Projection::new(vec!["missing".to_owned()])
+            .expect("proj")
+            .resolve(&table)
+            .expect_err("unknown col must fail");
+        assert!(matches!(err, Error::UnknownColumn { .. }));
+    }
+
+    #[test]
+    fn partition_id_covers_all_specs_bytes_display_and_debug() {
+        let sel = Selection::new(
+            TableId::new("dbo", "orders"),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        let id_sel = PartitionId::compute(
+            "mssql-bak",
+            &sel,
+            &PartitionSpec::Selective {
+                file_id: 1,
+                start_extent: 0,
+                end_extent: 64,
+            },
+        );
+        let id_cs = PartitionId::compute(
+            "mssql-bak",
+            &sel,
+            &PartitionSpec::Columnstore {
+                start_rowgroup: 0,
+                end_rowgroup: 4,
+            },
+        );
+        assert_ne!(id_sel, id_cs);
+        assert_eq!(id_cs.as_bytes().len(), 32);
+        assert_eq!(id_cs.to_string(), id_cs.to_hex());
+        assert_eq!(
+            format!("{id_cs:?}"),
+            format!("PartitionId({})", id_cs.to_hex())
+        );
+    }
 }

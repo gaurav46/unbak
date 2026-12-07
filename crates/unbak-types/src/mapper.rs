@@ -165,4 +165,49 @@ mod tests {
             Err(TypeError::UnsupportedSinkType { .. })
         ));
     }
+
+    struct SinkOnlyMapper;
+
+    impl TypeMapper for SinkOnlyMapper {
+        fn kind(&self) -> &'static str {
+            "sink-only"
+        }
+
+        fn to_sink_ddl(&self, logical: &LogicalType, nullable: bool) -> Result<String, TypeError> {
+            Ok(format!("{logical}:{nullable}"))
+        }
+    }
+
+    #[test]
+    fn default_to_logical_returns_unsupported_and_registry_debug_and_kinds_work() {
+        let mut reg = TypeMapperRegistry::with_builtins();
+        assert!(reg.register(Arc::new(SinkOnlyMapper)).is_none());
+        // Replacing an existing mapper returns the previous one.
+        assert!(reg.register(Arc::new(SinkOnlyMapper)).is_some());
+
+        let kinds: Vec<&str> = reg.kinds().collect();
+        assert_eq!(kinds, vec!["mssql", "sink-only"]);
+
+        let dbg = format!("{reg:?}");
+        assert!(dbg.contains("TypeMapperRegistry"));
+        assert!(dbg.contains("mssql"));
+        assert!(dbg.contains("sink-only"));
+
+        let sink_mapper = reg.get("sink-only").expect("sink-only registered");
+        let native = NativeType::new("int").with_nullable(true);
+        assert!(native.nullable);
+        assert!(matches!(
+            sink_mapper.to_logical(&native),
+            Err(TypeError::Unsupported {
+                source_kind: "sink-only",
+                ..
+            })
+        ));
+        assert_eq!(
+            sink_mapper
+                .to_sink_ddl(&LogicalType::Int64, true)
+                .expect("ddl"),
+            "int64:true"
+        );
+    }
 }

@@ -386,6 +386,130 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn factory_cache_accessors_from_env_and_manifest_validation_errors() {
+        // Resolve cache dir & script path from active environment.
+        let env_dir = factory_cache_dir().expect("env or home cache dir");
+        assert!(env_dir.ends_with("p0"));
+        let env_cache = FactoryCache::from_env().expect("from_env");
+        assert_eq!(env_cache.root(), env_dir.as_path());
+        assert!(workspace_factory_script_path().ends_with("generate.py"));
+
+        // Exercise non_blank_os_path with empty OsStr and (on Unix) non-UTF-8 OsStr.
+        assert!(non_blank_os_path(Some(OsStr::new(""))).is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let non_utf8 = OsStr::from_bytes(b"\xff\xfe");
+            assert!(non_blank_os_path(Some(non_utf8)).is_some());
+        }
+
+        let dir = env::temp_dir().join(format!("unbak-testkit-fac-err-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let cache = FactoryCache::new(&dir);
+
+        assert_eq!(cache.root(), dir.as_path());
+        assert!(cache.none_bak().ends_with(P0_NONE_BAK_FILENAME));
+        assert!(cache.xpress_bak().ends_with(P0_XPRESS_BAK_FILENAME));
+        assert!(
+            cache
+                .catalog_diagnostics_path()
+                .ends_with(CATALOG_DIAGNOSTICS_FILENAME)
+        );
+        assert!(
+            cache
+                .types_matrix_oracle_path()
+                .ends_with("p0_types_matrix.oracle.json")
+        );
+        assert!(
+            cache
+                .synthetic_patients_oracle_path()
+                .ends_with("p0_synthetic_patients.oracle.json")
+        );
+        assert!(cache.canaries_path().ends_with("canaries.json"));
+        assert!(!cache.is_populated());
+
+        // Missing manifest -> Io error.
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::Io { .. })
+        ));
+
+        // Invalid JSON -> Json error.
+        fs::write(cache.manifest_path(), "{bad json").expect("write");
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::Json { .. })
+        ));
+
+        // Unsupported format_version.
+        fs::write(
+            cache.manifest_path(),
+            r#"{"format_version":99,"factory_version":"p0","image":"x","image_digest":null,"canary_count":0,"artifacts":{}}"#,
+        )
+        .expect("write");
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::UnsupportedFormatVersion { .. })
+        ));
+
+        // Empty artifacts map -> InvalidFixture.
+        fs::write(
+            cache.manifest_path(),
+            r#"{"format_version":1,"factory_version":"p0","image":"x","image_digest":null,"canary_count":0,"artifacts":{}}"#,
+        )
+        .expect("write");
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+
+        // Unsafe / mismatched artifact filename -> InvalidFixture.
+        fs::write(
+            cache.manifest_path(),
+            r#"{"format_version":1,"factory_version":"p0","image":"x","image_digest":null,"canary_count":0,"artifacts":{"../evil.bak":{"filename":"../evil.bak","size_bytes":1,"sha256":"00"}}}"#,
+        )
+        .expect("write");
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+
+        // Missing artifact file -> Io error.
+        fs::write(
+            cache.manifest_path(),
+            r#"{"format_version":1,"factory_version":"p0","image":"x","image_digest":null,"canary_count":0,"artifacts":{"missing.bak":{"filename":"missing.bak","size_bytes":1,"sha256":"00"}}}"#,
+        )
+        .expect("write");
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::Io { .. })
+        ));
+
+        // Size mismatch -> InvalidFixture.
+        fs::write(cache.none_bak(), b"short").expect("write none");
+        fs::write(cache.xpress_bak(), b"short").expect("write xpress");
+        assert!(cache.is_populated());
+        fs::write(
+            cache.manifest_path(),
+            r#"{"format_version":1,"factory_version":"p0","image":"x","image_digest":null,"canary_count":0,"artifacts":{"p0_none.bak":{"filename":"p0_none.bak","size_bytes":999,"sha256":"00"}}}"#,
+        )
+        .expect("write");
+        assert!(matches!(
+            cache.verify_manifest(),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+
+        // sha256_file_hex on missing path returns Io error.
+        assert!(matches!(
+            sha256_file_hex(&dir.join("does-not-exist.bin")),
+            Err(TestkitError::Io { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Docker integration smoke test: verifies the P0 factory cache exists and passes SHA-256
     /// manifest verification, invoking `testdata/factory/generate.py` if the cache is absent.
     #[test]

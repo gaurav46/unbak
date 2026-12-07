@@ -121,3 +121,72 @@ impl IntoResponse for ServerError {
 
 /// Convenience result alias for `unbak-server`.
 pub type Result<T> = std::result::Result<T, ServerError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_server_error_variants_map_status_code_and_envelope() {
+        let cases: Vec<(ServerError, StatusCode, &'static str)> = vec![
+            (
+                ServerError::Unauthorized("bad auth".to_owned()),
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+            ),
+            (
+                ServerError::Forbidden("denied".to_owned()),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                ServerError::FourEyesViolation,
+                StatusCode::FORBIDDEN,
+                "four_eyes_violation",
+            ),
+            (
+                ServerError::NotFound {
+                    resource: "run",
+                    id: "r1".to_owned(),
+                },
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                ServerError::Conflict("duplicate".to_owned()),
+                StatusCode::CONFLICT,
+                "conflict",
+            ),
+            (
+                ServerError::Validation("bad field".to_owned()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation_error",
+            ),
+            (
+                ServerError::AuditIntegrity {
+                    seq: 2,
+                    detail: "broken".to_owned(),
+                },
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "audit_integrity_error",
+            ),
+            (
+                ServerError::Crypto("rng fail".to_owned()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "crypto_error",
+            ),
+            (
+                ServerError::Internal("oops".to_owned()),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+        ];
+
+        for (err, expected_status, expected_code) in cases {
+            assert_eq!(err.status_code(), expected_status);
+            assert_eq!(err.code(), expected_code);
+            let resp = err.into_response();
+            assert_eq!(resp.status(), expected_status);
+        }
+    }
+}

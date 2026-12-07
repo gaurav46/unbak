@@ -1175,4 +1175,127 @@ mod tests {
             .expect_err("empty canaries.json must fail closed");
         assert!(matches!(err, TestkitError::InvalidFixture { .. }));
     }
+
+    #[test]
+    fn canary_registry_validation_errors_from_entries_and_large_binary_scanning() {
+        // Empty canary value rejected.
+        assert!(matches!(
+            CanaryEntry::new("id", "dbo.t", 1, "c", "ssn", ""),
+            Err(TestkitError::InvalidConfig { .. })
+        ));
+
+        // Empty from_entries rejected; non-empty works + Debug redacts.
+        assert!(matches!(
+            CanaryRegistry::from_entries(vec![]),
+            Err(TestkitError::InvalidConfig { .. })
+        ));
+        let entry = CanaryEntry::new("id1", "dbo.t", 1, "c", "ssn", "900-00-0001").expect("entry");
+        let reg = CanaryRegistry::from_entries(vec![entry]).expect("reg");
+        assert!(!reg.is_empty());
+        let reg_dbg = format!("{reg:?}");
+        assert!(reg_dbg.contains("CanaryRegistry"));
+        assert!(!reg_dbg.contains("900-00-0001"));
+
+        // Missing file -> Io error.
+        assert!(matches!(
+            CanaryRegistry::from_file(std::env::temp_dir().join("nonexistent-canaries-file.json")),
+            Err(TestkitError::Io { .. })
+        ));
+
+        // Invalid JSON -> Json error.
+        assert!(matches!(
+            CanaryRegistry::from_json("{bad json"),
+            Err(TestkitError::Json { .. })
+        ));
+
+        // Wrong format_version -> UnsupportedFormatVersion.
+        assert!(matches!(
+            CanaryRegistry::from_json(
+                r#"{"format_version":9,"canary_count":0,"exact_values":[],"entries":[]}"#
+            ),
+            Err(TestkitError::UnsupportedFormatVersion { .. })
+        ));
+
+        // canary_count != entries.len() -> CountMismatch.
+        assert!(matches!(
+            CanaryRegistry::from_json(
+                r#"{"format_version":1,"canary_count":2,"exact_values":["a","b"],"entries":[]}"#
+            ),
+            Err(TestkitError::CountMismatch { .. })
+        ));
+
+        // canary_count != exact_values.len() -> CountMismatch.
+        assert!(matches!(
+            CanaryRegistry::from_json(
+                r#"{"format_version":1,"canary_count":1,"exact_values":[],"entries":[{"table":"dbo.t","patient_id":1,"column":"c","kind":"ssn","value":"900-00-0001"}]}"#
+            ),
+            Err(TestkitError::CountMismatch { .. })
+        ));
+
+        // Entry value missing from exact_values -> InvalidFixture.
+        assert!(matches!(
+            CanaryRegistry::from_json(
+                r#"{"format_version":1,"canary_count":1,"exact_values":["other"],"entries":[{"table":"dbo.t","patient_id":1,"column":"c","kind":"ssn","value":"900-00-0001"}]}"#
+            ),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+
+        // Duplicate entry value while exact_values has 2 distinct values -> set mismatch InvalidFixture.
+        assert!(matches!(
+            CanaryRegistry::from_json(
+                r#"{"format_version":1,"canary_count":2,"exact_values":["900-00-0001","900-00-0002"],"entries":[{"table":"dbo.t","patient_id":1,"column":"c","kind":"ssn","value":"900-00-0001"},{"table":"dbo.t","patient_id":2,"column":"c","kind":"ssn","value":"900-00-0001"}]}"#
+            ),
+            Err(TestkitError::InvalidFixture { .. })
+        ));
+
+        // LargeBinary scanning + assert_clean_{bytes,text,batches} failure & Display formatting.
+        let scanner = CanaryScanner::new(reg);
+        assert!(scanner.scan_bytes("tiny", b"x").is_empty());
+
+        let err_bytes = scanner
+            .assert_clean_bytes("buf", b"xx900-00-0001yy")
+            .expect_err("bytes leak");
+        assert!(err_bytes.to_string().contains("bytes `buf` at offset 2"));
+
+        let err_text = scanner
+            .assert_clean_text("log", "found 900-00-0001 here")
+            .expect_err("text leak");
+        assert!(err_text.to_string().contains("text `log` at offset 6"));
+
+        let lbin_schema = Arc::new(Schema::new(vec![
+            LogicalType::LargeBinary
+                .to_arrow_field("blob", true)
+                .expect("blob"),
+        ]));
+        let clean_batch = RecordBatch::try_new(
+            Arc::clone(&lbin_schema),
+            vec![Arc::new(LargeBinaryArray::from(vec![
+                None,
+                Some(b"safe-bytes".as_slice()),
+            ]))],
+        )
+        .expect("clean");
+        let leaky_batch = RecordBatch::try_new(
+            lbin_schema,
+            vec![Arc::new(LargeBinaryArray::from(vec![Some(
+                b"prefix|900-00-0001|suffix".as_slice(),
+            )]))],
+        )
+        .expect("leaky");
+
+        scanner
+            .assert_clean_batches(std::slice::from_ref(&clean_batch))
+            .expect("clean slice passes");
+        let err_slice = scanner
+            .assert_clean_batches(&[clean_batch, leaky_batch])
+            .expect_err("leaky slice fails");
+        assert!(
+            err_slice
+                .to_string()
+                .contains("batch[1] row 0, column `blob`")
+        );
+
+        let empty_leak = CanaryLeakError { hits: vec![] };
+        assert_eq!(empty_leak.to_string(), "canary leak detected: 0 hit(s)");
+    }
 }

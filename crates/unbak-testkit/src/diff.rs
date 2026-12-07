@@ -1004,4 +1004,250 @@ mod tests {
             Err(OracleDiff::UnknownSortKey { .. })
         ));
     }
+
+    #[test]
+    fn compare_batch_slices_covers_empty_inconsistent_unsupported_null_direction_and_cap() {
+        // 1. Both empty -> Ok.
+        compare_batch_slices(&[], &[], CompareOrder::Exact).expect("both empty ok");
+
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int32.to_arrow_field("id", true).expect("id"),
+        ]));
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let one_row = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![Some(1)]))],
+        )
+        .expect("one row");
+        let null_row = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(vec![None]))],
+        )
+        .expect("null row");
+
+        // 2. Empty vs non-empty (rows vs empty-schema).
+        assert!(matches!(
+            compare_batch_slices(&[], std::slice::from_ref(&one_row), CompareOrder::Exact),
+            Err(OracleDiff::RowCountMismatch {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        assert!(matches!(
+            compare_batch_slices(&[], std::slice::from_ref(&empty_batch), CompareOrder::Exact),
+            Err(OracleDiff::MissingSliceSchema { side: "expected" })
+        ));
+        assert!(matches!(
+            compare_batch_slices(std::slice::from_ref(&one_row), &[], CompareOrder::Exact),
+            Err(OracleDiff::RowCountMismatch {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            compare_batch_slices(std::slice::from_ref(&empty_batch), &[], CompareOrder::Exact),
+            Err(OracleDiff::MissingSliceSchema { side: "actual" })
+        ));
+
+        // 3. Inconsistent slice schema.
+        let other_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", true).expect("id"),
+        ]));
+        let other_batch = RecordBatch::new_empty(other_schema);
+        assert!(matches!(
+            compare_batch_slices(
+                &[empty_batch.clone(), other_batch],
+                &[empty_batch],
+                CompareOrder::Exact
+            ),
+            Err(OracleDiff::InconsistentSliceSchema {
+                side: "expected",
+                batch_idx: 1,
+                ..
+            })
+        ));
+
+        // 4. Unsupported Arrow DataType (Float16).
+        let f16_schema = Arc::new(Schema::new(vec![Field::new("h", DataType::Float16, true)]));
+        let f16_batch = RecordBatch::new_empty(f16_schema);
+        assert!(matches!(
+            compare_batches(&f16_batch, &f16_batch),
+            Err(OracleDiff::UnsupportedDataType { .. })
+        ));
+
+        // 5. ExpectedValueFoundNull + CellMismatch & CellMismatchReason Display.
+        let diff = compare_batches(&one_row, &null_row).expect_err("value vs null");
+        match diff {
+            OracleDiff::CellMismatch { first, .. } => {
+                assert_eq!(first.reason, CellMismatchReason::ExpectedValueFoundNull);
+                assert!(first.to_string().contains("expected non-NULL, actual NULL"));
+            }
+            other => panic!("unexpected diff: {other:?}"),
+        }
+        assert!(
+            CellMismatchReason::ExpectedNullFoundValue
+                .to_string()
+                .contains("expected NULL, actual non-NULL")
+        );
+
+        // 6. > MAX_REPORTED_MISMATCHES caps reported vec at 32 while counting total_mismatches.
+        let exp_many = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int32Array::from(
+                (0..40).map(Some).collect::<Vec<_>>(),
+            ))],
+        )
+        .expect("exp many");
+        let act_many = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int32Array::from(
+                (100..140).map(Some).collect::<Vec<_>>(),
+            ))],
+        )
+        .expect("act many");
+        match compare_batches(&exp_many, &act_many).expect_err("40 mismatches") {
+            OracleDiff::CellMismatch {
+                total_mismatches,
+                mismatches,
+                ..
+            } => {
+                assert_eq!(total_mismatches, 40);
+                assert_eq!(mismatches.len(), MAX_REPORTED_MISMATCHES);
+            }
+            other => panic!("unexpected diff: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn sort_by_keys_orders_every_canonical_arrow_type_including_nulls_and_nans() {
+        let fields = vec![
+            LogicalType::Boolean.to_arrow_field("b", true).expect("b"),
+            LogicalType::Int8.to_arrow_field("i8", true).expect("i8"),
+            LogicalType::Int16.to_arrow_field("i16", true).expect("i16"),
+            LogicalType::Int32.to_arrow_field("i32", true).expect("i32"),
+            LogicalType::Int64.to_arrow_field("i64", true).expect("i64"),
+            LogicalType::UInt8.to_arrow_field("u8", true).expect("u8"),
+            LogicalType::Float32
+                .to_arrow_field("f32", true)
+                .expect("f32"),
+            LogicalType::Float64
+                .to_arrow_field("f64", true)
+                .expect("f64"),
+            LogicalType::decimal(10, 2)
+                .expect("dec")
+                .to_arrow_field("dec", true)
+                .expect("dec field"),
+            LogicalType::Utf8.to_arrow_field("s", true).expect("s"),
+            LogicalType::LargeUtf8
+                .to_arrow_field("ls", true)
+                .expect("ls"),
+            LogicalType::Binary
+                .to_arrow_field("bin", true)
+                .expect("bin"),
+            LogicalType::LargeBinary
+                .to_arrow_field("lbin", true)
+                .expect("lbin"),
+            LogicalType::FixedSizeBinary(2)
+                .to_arrow_field("fbin", true)
+                .expect("fbin"),
+            LogicalType::Date32.to_arrow_field("d", true).expect("d"),
+            LogicalType::Time64Nanosecond
+                .to_arrow_field("t", true)
+                .expect("t"),
+            LogicalType::TimestampMicrosecond
+                .to_arrow_field("ts_us", true)
+                .expect("ts_us"),
+            LogicalType::TimestampNanosecond
+                .to_arrow_field("ts_ns", true)
+                .expect("ts_ns"),
+        ];
+        let schema = Arc::new(Schema::new(fields));
+
+        let build = |rev: bool| -> RecordBatch {
+            let idx = if rev { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
+            let pick = |arr: [Option<i32>; 4]| idx.map(|i| arr[i]).to_vec();
+            let dec =
+                Decimal128Array::from(idx.map(|i| [None, Some(10), Some(20), None][i]).to_vec())
+                    .with_precision_and_scale(10, 2)
+                    .expect("dec");
+            let fbin_vals: [Option<&[u8]>; 4] = [None, Some(b"aa"), Some(b"bb"), None];
+            let fbin = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                idx.into_iter().map(|i| fbin_vals[i]),
+                2,
+            )
+            .expect("fbin");
+
+            let cols: Vec<ArrayRef> = vec![
+                Arc::new(BooleanArray::from(
+                    idx.map(|i| [None, Some(false), Some(true), None][i])
+                        .to_vec(),
+                )),
+                Arc::new(Int8Array::from(
+                    idx.map(|i| [None, Some(-1), Some(2), None][i]).to_vec(),
+                )),
+                Arc::new(Int16Array::from(
+                    idx.map(|i| [None, Some(10), Some(20), None][i]).to_vec(),
+                )),
+                Arc::new(Int32Array::from(pick([None, Some(1), Some(2), None]))),
+                Arc::new(Int64Array::from(
+                    idx.map(|i| [None, Some(100), Some(200), None][i]).to_vec(),
+                )),
+                Arc::new(UInt8Array::from(
+                    idx.map(|i| [None, Some(1), Some(2), None][i]).to_vec(),
+                )),
+                Arc::new(Float32Array::from(
+                    idx.map(|i| [Some(f32::NAN), Some(1.0), Some(2.0), Some(f32::NAN)][i])
+                        .to_vec(),
+                )),
+                Arc::new(Float64Array::from(
+                    idx.map(|i| [Some(f64::NAN), Some(1.0), Some(2.0), Some(f64::NAN)][i])
+                        .to_vec(),
+                )),
+                Arc::new(dec),
+                Arc::new(StringArray::from(
+                    idx.map(|i| [None, Some("a"), Some("b"), None][i]).to_vec(),
+                )),
+                Arc::new(LargeStringArray::from(
+                    idx.map(|i| [None, Some("la"), Some("lb"), None][i])
+                        .to_vec(),
+                )),
+                Arc::new(BinaryArray::from(
+                    idx.map(|i| [None, Some(b"x".as_slice()), Some(b"y".as_slice()), None][i])
+                        .to_vec(),
+                )),
+                Arc::new(LargeBinaryArray::from(
+                    idx.map(|i| [None, Some(b"lx".as_slice()), Some(b"ly".as_slice()), None][i])
+                        .to_vec(),
+                )),
+                Arc::new(fbin),
+                Arc::new(Date32Array::from(pick([None, Some(10), Some(20), None]))),
+                Arc::new(Time64NanosecondArray::from(
+                    idx.map(|i| [None, Some(10), Some(20), None][i]).to_vec(),
+                )),
+                Arc::new(TimestampMicrosecondArray::from(
+                    idx.map(|i| [None, Some(10), Some(20), None][i]).to_vec(),
+                )),
+                Arc::new(TimestampNanosecondArray::from(
+                    idx.map(|i| [None, Some(10), Some(20), None][i]).to_vec(),
+                )),
+            ];
+            RecordBatch::try_new(Arc::clone(&schema), cols).expect("batch")
+        };
+
+        let forward = build(false);
+        let reversed = build(true);
+
+        // Sorting by each column type exercises every compare_cell_order arm, NULL ordering, NaN equality, and tie-breaking.
+        for key in [
+            "b", "i8", "i16", "i32", "i64", "u8", "f32", "f64", "dec", "s", "ls", "bin", "lbin",
+            "fbin", "d", "t", "ts_us", "ts_ns",
+        ] {
+            compare_batch_slices(
+                std::slice::from_ref(&forward),
+                std::slice::from_ref(&reversed),
+                CompareOrder::SortByKeys(&[key, "i32"]),
+            )
+            .unwrap_or_else(|e| panic!("SortByKeys({key}) failed: {e}"));
+        }
+    }
 }

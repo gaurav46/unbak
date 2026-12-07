@@ -242,5 +242,137 @@ async fn verify_validates_audit_chain_and_rejects_bad_lower_env_policy() {
         "lower-env policy keeping phi.direct must fail verify"
     );
 
+    // 1. Verify with AuditListResponse wrapper object (`{"entries": [...]}`) and prod-analytics env.
+    let wrapped_audit_path = tmp.join("audit_wrapped.json");
+    let raw_entries: Value =
+        serde_json::from_str(&std::fs::read_to_string(&audit_path).expect("read")).expect("json");
+    std::fs::write(
+        &wrapped_audit_path,
+        json!({ "chain_valid": true, "entries": raw_entries }).to_string(),
+    )
+    .expect("write wrapped audit");
+
+    let prod_ok = run_json(&[
+        "verify",
+        "--audit-file",
+        wrapped_audit_path.to_str().expect("str"),
+        "--policy-file",
+        bad_policy_path.to_str().expect("str"),
+        "--environment",
+        "prod-analytics",
+    ])
+    .await;
+    assert_eq!(prod_ok["data"]["verified"], true);
+    assert_eq!(prod_ok["data"]["checks"]["audit_chain"]["entry_count"], 2);
+    assert_eq!(
+        prod_ok["data"]["checks"]["policy"]["environment"],
+        "prod-analytics"
+    );
+
+    // 2. Verify error paths: neither flag, bad audit JSON shape, missing files, unsupported env.
+    assert!(execute(Cli::parse_from(["unbak", "verify"])).await.is_err());
+    let bad_audit_shape = tmp.join("audit_bad.json");
+    std::fs::write(&bad_audit_shape, r#"{"unexpected": 1}"#).expect("write");
+    assert!(
+        execute(Cli::parse_from([
+            "unbak",
+            "verify",
+            "--audit-file",
+            bad_audit_shape.to_str().expect("str"),
+        ]))
+        .await
+        .is_err()
+    );
+    assert!(
+        execute(Cli::parse_from([
+            "unbak",
+            "verify",
+            "--audit-file",
+            tmp.join("does_not_exist.json").to_str().expect("str"),
+        ]))
+        .await
+        .is_err()
+    );
+    assert!(
+        execute(Cli::parse_from([
+            "unbak",
+            "verify",
+            "--policy-file",
+            tmp.join("does_not_exist_policy.json")
+                .to_str()
+                .expect("str"),
+        ]))
+        .await
+        .is_err()
+    );
+    assert!(
+        execute(Cli::parse_from([
+            "unbak",
+            "verify",
+            "--policy-file",
+            valid_policy_path.to_str().expect("str"),
+            "--environment",
+            "staging",
+        ]))
+        .await
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn openapi_output_file_error_arguments_and_binary_invocation() {
+    let tmp = std::env::temp_dir().join(format!("unbak-cli-out-{}", Uuid::new_v4()));
+    let nested_out = tmp.join("nested").join("openapi.json");
+
+    // OpenAPI export to file creates parent directories and writes valid JSON.
+    let out = run_json(&["openapi", "--output", nested_out.to_str().expect("str")]).await;
+    assert_eq!(out["command"], "openapi");
+    assert_eq!(out["data"]["openapi"], "3.1.0");
+    assert!(nested_out.is_file());
+    let written = std::fs::read_to_string(&nested_out).expect("read openapi");
+    assert!(written.contains("\"3.1.0\""));
+
+    // Invalid plan & run argument paths.
+    assert!(
+        execute(Cli::parse_from(["unbak", "plan", "--partitions", "0"]))
+            .await
+            .is_err()
+    );
+    assert!(
+        execute(Cli::parse_from(["unbak", "run", "--workers", "0"]))
+            .await
+            .is_err()
+    );
+    assert!(
+        execute(Cli::parse_from(["unbak", "run", "--partitions", "0"]))
+            .await
+            .is_err()
+    );
+
+    // Bare table name in plan & lake views defaults schema to `dbo`.
+    let bare_plan = run_json(&["plan", "--table", "patients", "--partitions", "2"]).await;
+    assert_eq!(bare_plan["data"]["table"], "dbo.patients");
+
+    // Exercise real `unbak` binary in both human and `--json` modes.
+    let bin = env!("CARGO_BIN_EXE_unbak");
+    let json_run = std::process::Command::new(bin)
+        .args(["--json", "catalog", "--database", "BinSynthDb"])
+        .output()
+        .expect("run unbak --json catalog");
+    assert!(json_run.status.success());
+    let parsed: Value = serde_json::from_slice(&json_run.stdout).expect("valid json stdout");
+    assert_eq!(parsed["command"], "catalog");
+    assert_eq!(parsed["data"]["database_name"], "BinSynthDb");
+
+    let human_run = std::process::Command::new(bin)
+        .args(["catalog", "--database", "BinSynthDb"])
+        .output()
+        .expect("run unbak catalog");
+    assert!(human_run.status.success());
+    let stdout = String::from_utf8(human_run.stdout).expect("utf8");
+    assert!(stdout.contains("Catalog BinSynthDb"));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

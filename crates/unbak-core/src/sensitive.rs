@@ -165,5 +165,14 @@ mod tests {
         let empty = secret_bytes(Vec::new());
         assert!(empty.is_empty());
         assert_eq!(empty.len(), 0);
+
+        // Exact-capacity Vec takes the zero-copy boxed-slice branch.
+        let exact = SecretBytes::new(vec![9_u8, 8, 7]);
+        assert_eq!(exact.expose_secret(), &[9, 8, 7]);
+
+        // Sensitive::from, expose_secret_mut, and into_inner.
+        let mut wrapped: Sensitive<String> = Sensitive::from("initial".to_owned());
+        wrapped.expose_secret_mut().push_str("-mutated");
+        assert_eq!(wrapped.into_inner(), "initial-mutated");
     }
 }
