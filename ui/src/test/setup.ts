@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup, configure } from '@testing-library/react';
 import { afterAll, afterEach, beforeAll } from 'vitest';
+import { resetMockRealtimeBus } from '../lib/realtime/mockRealtimeBus';
 import { resetMockState } from '../mocks/handlers';
 import { server } from '../mocks/server';
 
@@ -13,6 +14,7 @@ beforeAll(() => {
 afterEach(() => {
   cleanup();
   server.resetHandlers();
+  resetMockRealtimeBus();
   resetMockState();
 });
 

@@ -1,0 +1,327 @@
+import { useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  Bell,
+  CheckCheck,
+  CheckCircle2,
+  Info,
+  Radio,
+  Trash2,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import type { EventSeverity, RealtimeEvent } from '../api/types';
+import { useRealtime } from '../context/RealtimeContext';
+import { formatTimestamp } from '../lib/format';
+import type { RealtimeTransportKind } from '../lib/realtime/types';
+import type { ScreenId } from './AppShell';
+
+const VALID_SCREENS = new Set<ScreenId>([
+  'connections',
+  'catalog',
+  'classifications',
+  'policies',
+  'approvals',
+  'pipelines',
+  'users',
+]);
+
+const SCREEN_LABELS: Record<ScreenId, string> = {
+  connections: 'Connections',
+  catalog: 'Catalog',
+  classifications: 'Classification',
+  policies: 'Policy Editor',
+  approvals: 'Approvals',
+  pipelines: 'Pipelines & Runs',
+  users: 'Users & Access',
+};
+
+function toScreenId(raw: string): ScreenId | null {
+  return VALID_SCREENS.has(raw as ScreenId) ? (raw as ScreenId) : null;
+}
+
+function transportLabel(kind: RealtimeTransportKind): string {
+  switch (kind) {
+    case 'shared-worker':
+      return 'SharedWorker WS';
+    case 'direct-ws':
+      return 'Direct WS';
+    case 'mock-bus':
+      return 'Live Sync';
+  }
+}
+
+function severityStyles(severity: EventSeverity): {
+  border: string;
+  bg: string;
+  text: string;
+  Icon: typeof Info;
+} {
+  switch (severity) {
+    case 'success':
+      return {
+        border: 'border-emerald-200',
+        bg: 'bg-emerald-50',
+        text: 'text-emerald-900',
+        Icon: CheckCircle2,
+      };
+    case 'warning':
+      return {
+        border: 'border-amber-300',
+        bg: 'bg-amber-50',
+        text: 'text-amber-900',
+        Icon: AlertTriangle,
+      };
+    default:
+      return {
+        border: 'border-indigo-200',
+        bg: 'bg-indigo-50',
+        text: 'text-indigo-950',
+        Icon: Info,
+      };
+  }
+}
+
+interface RealtimeHeaderControlsProps {
+  onNavigate: (screen: ScreenId) => void;
+}
+
+/**
+ * Compact header controls showing real-time WebSocket / SharedWorker sync posture and the
+ * interactive Live Activity Feed bell & popover. Responsive from 375px iPhone SE to 4K Apple TV.
+ */
+export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsProps) {
+  const { connectionState, transportKind, feed, unreadCount, markAllRead, clearFeed } =
+    useRealtime();
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (ev: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [open]);
+
+  const isLive = connectionState === 'connected';
+  const isReconnecting = connectionState === 'reconnecting' || connectionState === 'connecting';
+
+  const handleJump = (event: RealtimeEvent) => {
+    const target = toScreenId(event.screen);
+    if (target) {
+      onNavigate(target);
+      setOpen(false);
+    }
+  };
+
+  return (
+    <div ref={containerRef} className="relative flex items-center gap-1.5">
+      <span
+        aria-label={`Live sync status: ${connectionState} via ${transportLabel(transportKind)}`}
+        title={`Real-time updates: ${connectionState} (${transportLabel(transportKind)})`}
+        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+          isLive
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+            : isReconnecting
+              ? 'border-amber-200 bg-amber-50 text-amber-800'
+              : 'border-slate-200 bg-slate-100 text-slate-600'
+        }`}
+      >
+        {isLive ? (
+          <Radio className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+        ) : (
+          <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+        <span className="hidden md:inline">
+          {isLive ? transportLabel(transportKind) : isReconnecting ? 'Reconnecting…' : 'Offline'}
+        </span>
+        <span className="md:hidden">{isLive ? 'Live' : isReconnecting ? 'Sync…' : 'Off'}</span>
+      </span>
+
+      <button
+        type="button"
+        aria-label={
+          unreadCount > 0 ? `Live notifications (${unreadCount} unread)` : 'Live notifications'
+        }
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => {
+          setOpen((prev) => {
+            const next = !prev;
+            if (next && unreadCount > 0) markAllRead();
+            return next;
+          });
+        }}
+        className="relative inline-flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+      >
+        <Bell className="h-4 w-4" aria-hidden="true" />
+        {unreadCount > 0 && (
+          <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-bold text-white">
+            {unreadCount > 99 ? '99+' : unreadCount}
+          </span>
+        )}
+      </button>
+
+      {open && (
+        <div
+          role="dialog"
+          aria-label="Live activity notifications"
+          className="fixed left-3 right-3 top-16 z-50 sm:absolute sm:left-auto sm:right-0 sm:top-10 sm:w-96 max-h-[70vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-xl"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+            <div>
+              <div className="text-sm font-semibold text-slate-900">Live Activity</div>
+              <div className="text-[11px] text-slate-500">
+                {transportLabel(transportKind)} · {connectionState}
+              </div>
+            </div>
+            <div className="flex items-center gap-1">
+              {feed.length > 0 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={markAllRead}
+                    title="Mark all read"
+                    aria-label="Mark all notifications read"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+                  >
+                    <CheckCheck className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={clearFeed}
+                    title="Clear activity"
+                    aria-label="Clear live activity"
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+                  >
+                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setOpen(false)}
+                aria-label="Close notifications"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-y-auto divide-y divide-slate-100">
+            {feed.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-slate-500">
+                Connected and listening for live updates across all screens.
+              </div>
+            ) : (
+              feed.map(({ event, read }) => {
+                const { Icon, text } = severityStyles(event.severity);
+                const screenId = toScreenId(event.screen);
+                return (
+                  <div
+                    key={event.id}
+                    className={`px-4 py-3 text-xs space-y-1.5 ${read ? 'bg-white' : 'bg-indigo-50/40'}`}
+                  >
+                    <div className="flex items-start gap-2">
+                      <Icon className={`h-4 w-4 shrink-0 mt-0.5 ${text}`} aria-hidden="true" />
+                      <div className="min-w-0 flex-1">
+                        <p className="text-slate-900 font-medium break-words">{event.summary}</p>
+                        <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                          <span>{formatTimestamp(event.occurred_at)}</span>
+                          {screenId && (
+                            <button
+                              type="button"
+                              onClick={() => handleJump(event)}
+                              className="inline-flex items-center gap-0.5 font-semibold text-indigo-700 hover:underline"
+                            >
+                              Open {SCREEN_LABELS[screenId]}
+                              <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface RealtimeToastStackProps {
+  onNavigate: (screen: ScreenId) => void;
+}
+
+/**
+ * Accessible live toast stack (`aria-live="polite"`) displaying incoming concurrent-user updates
+ * without colliding with form-level `role="status"` feedback banners.
+ */
+export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
+  const { toasts, dismissToast } = useRealtime();
+  if (toasts.length === 0) return null;
+
+  return (
+    <section
+      aria-label="Live update notifications"
+      aria-live="polite"
+      aria-atomic="false"
+      className="fixed bottom-4 left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-40 flex flex-col gap-2 pointer-events-none"
+    >
+      {toasts.map((event) => {
+        const { border, bg, text, Icon } = severityStyles(event.severity);
+        const screenId = toScreenId(event.screen);
+        return (
+          <div
+            key={event.id}
+            role="region"
+            aria-label={`Live update: ${event.summary}`}
+            className={`pointer-events-auto rounded-2xl border ${border} ${bg} ${text} px-3.5 py-3 shadow-lg flex items-start gap-2.5 text-xs`}
+          >
+            <Icon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-1">
+              <div className="font-semibold break-words">{event.summary}</div>
+              {screenId && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onNavigate(screenId);
+                    dismissToast(event.id);
+                  }}
+                  className="inline-flex items-center gap-0.5 font-semibold underline underline-offset-2"
+                >
+                  View in {SCREEN_LABELS[screenId]}
+                  <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+            <button
+              type="button"
+              aria-label={`Dismiss notification: ${event.summary}`}
+              onClick={() => dismissToast(event.id)}
+              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-slate-900/10"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        );
+      })}
+    </section>
+  );
+}

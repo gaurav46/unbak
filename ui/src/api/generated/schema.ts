@@ -175,6 +175,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/events/ws": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL) */
+        get: operations["streamRealtimeEvents"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/keys": {
         parameters: {
             query?: never;
@@ -1047,6 +1064,8 @@ export interface components {
         ErrorEnvelope: {
             error: components["schemas"]["ErrorBody"];
         };
+        /** @enum {string} */
+        EventSeverity: "info" | "success" | "warning";
         FailPartitionRequest: {
             error_detail: string;
             error_kind: string;
@@ -1248,6 +1267,27 @@ export interface components {
             retired_signing_keys: components["schemas"]["PqcKeySummary"][];
             token_signing: components["schemas"]["PqcKeySummary"];
         };
+        RealtimeEvent: {
+            /** Format: uuid */
+            actor_id: string | null;
+            actor_role: string;
+            actor_username: string;
+            affected_user_ids?: string[] | null;
+            /** Format: uuid */
+            id: string;
+            kind: components["schemas"]["RealtimeEventKind"];
+            /** Format: date-time */
+            occurred_at: string;
+            parent_id?: string | null;
+            resource_id: string;
+            resource_kind: string;
+            screen: string;
+            seq: number;
+            severity: components["schemas"]["EventSeverity"];
+            summary: string;
+        };
+        /** @enum {string} */
+        RealtimeEventKind: "connection_created" | "sink_created" | "snapshot_discovered" | "catalog_doc_updated" | "classification_reviewed" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
         ReportedLineageEdge: {
             dest_column: string;
             dest_table: string;
@@ -2180,6 +2220,35 @@ export interface operations {
             };
             /** @description Validation error */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    streamRealtimeEvents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth) */
+            101: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RealtimeEvent"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
                 headers: {
                     [name: string]: unknown;
                 };

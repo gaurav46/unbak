@@ -11,6 +11,7 @@ import {
   UserCog,
 } from 'lucide-react';
 import type { ReactNode } from 'react';
+import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 
@@ -170,6 +171,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+              <RealtimeHeaderControls onNavigate={onSelectScreen} />
               <ThemeSwitcher />
               <div
                 role="region"
@@ -215,6 +217,8 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
           {children}
         </main>
       </div>
+
+      <RealtimeToastStack onNavigate={onSelectScreen} />
     </div>
   );
 }

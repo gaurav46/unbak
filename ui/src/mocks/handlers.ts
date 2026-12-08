@@ -24,10 +24,13 @@ import type {
   CreateRoleRequest,
   CreateSinkRequest,
   CreateUserRequest,
+  EventSeverity,
   LoginRequest,
   Permission,
   PermissionOverride,
   PqcEncryptedEnvelope,
+  RealtimeEvent,
+  RealtimeEventKind,
   ResetPasswordRequest,
   ReviewClassificationRequest,
   RoleRecord,
@@ -49,6 +52,7 @@ import {
   PQC_SIG_ALGORITHM,
   verifyAuditEntrySignature,
 } from '../lib/pqc';
+import { publishMockRealtimePacket, subscribeMockStateSync } from '../lib/realtime/mockRealtimeBus';
 import {
   appendMockAuditEntry,
   createInitialMockState,
@@ -64,13 +68,181 @@ import {
   resolveEffectivePermissions,
   toProfile,
   validatePolicyDefinition,
+  type MockPqcKeyRuntime,
   type MockState,
 } from './data';
 
 let state: MockState = createInitialMockState();
+let mockEventSeq = 0;
+
+interface MockStateSyncSnapshot {
+  users: MockState['users'];
+  roles: MockState['roles'];
+  pqc: MockPqcKeyRuntime | null;
+  auditEntries: MockState['auditEntries'];
+  auditCount: number;
+  connections: MockState['connections'];
+  sinks: MockState['sinks'];
+  snapshots: MockState['snapshots'];
+  catalogs: [string, NonNullable<ReturnType<MockState['catalogs']['get']>>][];
+  suggestions: MockState['suggestions'];
+  policies: MockState['policies'];
+  policyVersions: MockState['policyVersions'];
+  approvals: MockState['approvals'];
+  pipelines: MockState['pipelines'];
+  runs: MockState['runs'];
+  reports: MockState['reports'];
+  lineage: MockState['lineage'];
+}
+
+function serializeStateSync(): MockStateSyncSnapshot {
+  return {
+    users: state.users.map((u) => ({
+      ...u,
+      roles: [...u.roles],
+      permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
+    })),
+    roles: state.roles.map((r) => ({ ...r, permissions: [...r.permissions] })),
+    pqc: state.pqc
+      ? {
+          ...state.pqc,
+          kemSummary: { ...state.pqc.kemSummary },
+          auditSummary: { ...state.pqc.auditSummary },
+          tokenSummary: { ...state.pqc.tokenSummary },
+          retiredSigningKeys: state.pqc.retiredSigningKeys.map((k) => ({ ...k })),
+        }
+      : null,
+    auditEntries: state.auditEntries.map((e) => ({ ...e })),
+    auditCount: state.auditCount,
+    connections: state.connections.map((c) => ({ ...c })),
+    sinks: state.sinks.map((s) => ({ ...s })),
+    snapshots: state.snapshots.map((s) => ({ ...s })),
+    catalogs: [...state.catalogs.entries()].map(([id, cat]) => [
+      id,
+      {
+        ...cat,
+        tables: cat.tables.map((t) => ({
+          ...t,
+          columns: t.columns.map((col) => ({ ...col })),
+          foreign_keys: t.foreign_keys.map((fk) => ({ ...fk })),
+        })),
+      },
+    ]),
+    suggestions: state.suggestions.map((s) => ({ ...s })),
+    policies: state.policies.map((p) => ({ ...p })),
+    policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
+    approvals: state.approvals.map((a) => ({ ...a })),
+    pipelines: state.pipelines.map((p) => ({ ...p })),
+    runs: state.runs.map((r) => ({ ...r, partitions: r.partitions.map((p) => ({ ...p })) })),
+    reports: state.reports.map((r) => ({ ...r })),
+    lineage: state.lineage.map((l) => ({ ...l })),
+  };
+}
+
+function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
+  if (!raw || typeof raw !== 'object') return;
+  const snap = raw as MockStateSyncSnapshot;
+  state.users = snap.users;
+  state.roles = snap.roles;
+  if (snap.pqc) {
+    state.pqc = snap.pqc;
+    state.pqcInit = Promise.resolve(snap.pqc);
+  }
+  state.auditEntries = snap.auditEntries;
+  state.auditCount = snap.auditCount;
+  state.connections = snap.connections;
+  state.sinks = snap.sinks;
+  state.snapshots = snap.snapshots;
+  if (Array.isArray(snap.catalogs)) {
+    state.catalogs = new Map(snap.catalogs);
+  }
+  state.suggestions = snap.suggestions;
+  state.policies = snap.policies;
+  state.policyVersions = snap.policyVersions;
+  state.approvals = snap.approvals;
+  state.pipelines = snap.pipelines;
+  state.runs = snap.runs;
+  state.reports = snap.reports;
+  state.lineage = snap.lineage;
+  for (const uid of revokedUserIds) {
+    revokeUserTokens(uid);
+  }
+}
+
+subscribeMockStateSync(applyStateSync);
+
+const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
+  connection_created: 'connections',
+  sink_created: 'connections',
+  snapshot_discovered: 'connections',
+  catalog_doc_updated: 'catalog',
+  classification_reviewed: 'classifications',
+  sample_unmasked: 'classifications',
+  policy_created: 'policies',
+  policy_version_created: 'policies',
+  policy_version_submitted: 'approvals',
+  policy_version_approved: 'approvals',
+  policy_version_rejected: 'approvals',
+  pipeline_created: 'pipelines',
+  run_started: 'pipelines',
+  run_updated: 'pipelines',
+  run_committed: 'pipelines',
+  run_aborted: 'pipelines',
+  user_created: 'users',
+  user_updated: 'users',
+  user_deleted: 'users',
+  user_password_reset: 'users',
+  user_sessions_revoked: 'users',
+  role_created: 'users',
+  role_updated: 'users',
+  role_deleted: 'users',
+  key_created: 'users',
+  key_rotated: 'users',
+  pqc_keys_rotated: 'users',
+};
+
+function emitMockEvent(
+  caller: UserProfile,
+  opts: {
+    kind: RealtimeEventKind;
+    resourceKind: string;
+    resourceId: string;
+    parentId?: string | null;
+    summary: string;
+    severity: EventSeverity;
+    affectedUserIds?: readonly string[];
+    revokedUserIds?: readonly string[];
+    updatedProfiles?: readonly UserProfile[];
+  },
+): void {
+  mockEventSeq += 1;
+  const event: RealtimeEvent = {
+    id: `00000000-0000-4000-8fff-${mockEventSeq.toString(16).padStart(12, '0')}`,
+    seq: mockEventSeq,
+    occurred_at: new Date().toISOString(),
+    kind: opts.kind,
+    screen: EVENT_SCREEN[opts.kind],
+    actor_id: caller.id,
+    actor_username: caller.username,
+    actor_role: primaryRoleOf(caller),
+    resource_kind: opts.resourceKind,
+    resource_id: opts.resourceId,
+    parent_id: opts.parentId ?? null,
+    summary: opts.summary,
+    affected_user_ids: opts.affectedUserIds ? [...opts.affectedUserIds] : null,
+    severity: opts.severity,
+  };
+  publishMockRealtimePacket({
+    event,
+    stateSync: serializeStateSync(),
+    revokedUserIds: opts.revokedUserIds,
+    updatedProfiles: opts.updatedProfiles,
+  });
+}
 
 export function resetMockState(): void {
   state = createInitialMockState();
+  mockEventSeq = 0;
 }
 
 /** Issue a mock bearer token without going through the login form (tests only). */
@@ -345,16 +517,24 @@ async function decide(
     resource_id: pv.id,
     metadata: { policy_id: policyId, version: pv.version },
   });
+  emitMockEvent(ctx.caller, {
+    kind: decision === 'approved' ? 'policy_version_approved' : 'policy_version_rejected',
+    resourceKind: 'policy_version',
+    resourceId: pv.id,
+    parentId: policyId,
+    summary: `${ctx.caller.username} ${decision} policy v${pv.version}`,
+    severity: decision === 'approved' ? 'success' : 'warning',
+  });
   return { approval, policy_version: pv };
 }
 
 /** Advance a mock run one step per poll, standing in for workers and the commit step. */
-function advanceRun(run: Run): void {
+function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   if (run.status === 'planned') {
     run.status = 'running';
-    return;
+    return 'progressed';
   }
-  if (run.status !== 'running') return;
+  if (run.status !== 'running') return 'unchanged';
   const next = run.partitions.find((p) => p.status !== 'completed');
   if (next) {
     const rows = 25_000 + run.partitions.indexOf(next) * 1_250;
@@ -370,14 +550,14 @@ function advanceRun(run: Run): void {
     run.rows_in += rows;
     run.rows_out += rows - 40;
     run.bytes_written += rows * 96;
-    return;
+    return 'progressed';
   }
   run.status = 'committed';
   run.commit_id = `commit-${run.id.slice(-6)}`;
   run.finished_at = new Date().toISOString();
   const pipeline = state.pipelines.find((p) => p.id === run.pipeline_id);
   const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
-  if (!pipeline || !pv) return;
+  if (!pipeline || !pv) return 'committed';
   const report: ComplianceReport = {
     id: nextMockId(MOCK_ID_KIND.report),
     run_id: run.id,
@@ -423,6 +603,7 @@ function advanceRun(run: Run): void {
       });
     }
   }
+  return 'committed';
 }
 
 function partitionsFor(pipelineId: string, partitionCount: number) {
@@ -588,6 +769,13 @@ export const handlers: HttpHandler[] = [
         high_risk: true,
       },
     });
+    emitMockEvent(caller, {
+      kind: 'pqc_keys_rotated',
+      resourceKind: 'pqc_key',
+      resourceId: pqc.kemKeyId,
+      summary: `${caller.username} rotated NIST PQC keys (KEM ${pqc.kemKeyId}, Audit ${pqc.auditKeyId})`,
+      severity: 'warning',
+    });
     return pqcPublicKeysDto(pqc);
   }),
 
@@ -692,6 +880,14 @@ export const handlers: HttpHandler[] = [
           transport_crypto: transport,
         },
       });
+      emitMockEvent(caller, {
+        kind: 'user_created',
+        resourceKind: 'user',
+        resourceId: profile.id,
+        summary: `${caller.username} created user ${profile.username}`,
+        severity: 'success',
+        affectedUserIds: [profile.id],
+      });
       return profile;
     },
     { status: 201 },
@@ -767,6 +963,16 @@ export const handlers: HttpHandler[] = [
         revoked_sessions: revokedSessions,
       },
     });
+    emitMockEvent(caller, {
+      kind: 'user_updated',
+      resourceKind: 'user',
+      resourceId: userId,
+      summary: `${caller.username} updated access for ${updated.username}${updated.active ? '' : ' (deactivated)'}`,
+      severity: updated.active ? 'info' : 'warning',
+      affectedUserIds: [userId],
+      revokedUserIds: downgraded ? [userId] : [],
+      updatedProfiles: downgraded ? [] : [updated],
+    });
     return updated;
   }),
   route('delete', '/users/{id}', async ({ params, caller }) => {
@@ -789,6 +995,15 @@ export const handlers: HttpHandler[] = [
       resource_kind: 'user',
       resource_id: userId,
       metadata: { username: removed?.username, revoked_sessions: revoked, high_risk: true },
+    });
+    emitMockEvent(caller, {
+      kind: 'user_deleted',
+      resourceKind: 'user',
+      resourceId: userId,
+      summary: `${caller.username} deleted user ${removed?.username ?? userId}`,
+      severity: 'warning',
+      affectedUserIds: [userId],
+      revokedUserIds: [userId],
     });
     return { user_id: userId, deleted: true };
   }),
@@ -821,6 +1036,15 @@ export const handlers: HttpHandler[] = [
         high_risk: true,
       },
     });
+    emitMockEvent(caller, {
+      kind: 'user_password_reset',
+      resourceKind: 'user',
+      resourceId: userId,
+      summary: `${caller.username} reset password for ${existing.username} and revoked sessions`,
+      severity: 'warning',
+      affectedUserIds: [userId],
+      revokedUserIds: [userId],
+    });
     return { user_id: userId, revoked_count: revoked };
   }),
   route('post', '/users/{id}/revoke-sessions', async ({ params, caller }) => {
@@ -836,6 +1060,15 @@ export const handlers: HttpHandler[] = [
       resource_kind: 'user',
       resource_id: userId,
       metadata: { username: existing.username, revoked_count: revoked },
+    });
+    emitMockEvent(caller, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'user',
+      resourceId: userId,
+      summary: `${caller.username} revoked active sessions for ${existing.username}`,
+      severity: 'warning',
+      affectedUserIds: [userId],
+      revokedUserIds: [userId],
     });
     return { user_id: userId, revoked_count: revoked };
   }),
@@ -883,6 +1116,13 @@ export const handlers: HttpHandler[] = [
         resource_id: created.id,
         metadata: { name: created.name, permissions: created.permissions },
       });
+      emitMockEvent(caller, {
+        kind: 'role_created',
+        resourceKind: 'role',
+        resourceId: created.id,
+        summary: `${caller.username} created custom role "${created.display_name}"`,
+        severity: 'success',
+      });
       return roleRecordWithCounts(created);
     },
     { status: 201 },
@@ -895,6 +1135,7 @@ export const handlers: HttpHandler[] = [
     const body = await jsonBody<UpdateRoleRequest>(request);
 
     let revokedTotal = 0;
+    const revokedUserIds: string[] = [];
     if (body.permissions !== undefined && body.permissions !== null) {
       const nextPerms = [...new Set(body.permissions)];
       if (nextPerms.length === 0) throw validation('role must retain at least one permission');
@@ -916,7 +1157,10 @@ export const handlers: HttpHandler[] = [
       role.updated_at = new Date().toISOString();
       if (shrunk) {
         for (const u of state.users) {
-          if (u.roles.includes(role.name)) revokedTotal += revokeUserTokens(u.id);
+          if (u.roles.includes(role.name)) {
+            revokedTotal += revokeUserTokens(u.id);
+            revokedUserIds.push(u.id);
+          }
         }
       }
     }
@@ -930,6 +1174,10 @@ export const handlers: HttpHandler[] = [
       role.updated_at = new Date().toISOString();
     }
     const updated = roleRecordWithCounts(role);
+    const affectedProfiles =
+      revokedUserIds.length === 0
+        ? state.users.filter((u) => u.roles.includes(role.name)).map((u) => toProfile(u, state))
+        : [];
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
@@ -941,6 +1189,15 @@ export const handlers: HttpHandler[] = [
         permissions: updated.permissions,
         revoked_sessions: revokedTotal,
       },
+    });
+    emitMockEvent(caller, {
+      kind: 'role_updated',
+      resourceKind: 'role',
+      resourceId: roleId,
+      summary: `${caller.username} updated permissions for role "${updated.display_name}"`,
+      severity: 'warning',
+      revokedUserIds,
+      updatedProfiles: affectedProfiles,
     });
     return updated;
   }),
@@ -965,6 +1222,13 @@ export const handlers: HttpHandler[] = [
       resource_kind: 'role',
       resource_id: roleId,
       metadata: { name: role.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'role_deleted',
+      resourceKind: 'role',
+      resourceId: roleId,
+      summary: `${caller.username} deleted custom role "${role.display_name}"`,
+      severity: 'warning',
     });
     return { role_id: roleId, deleted: true };
   }),
@@ -1008,6 +1272,13 @@ export const handlers: HttpHandler[] = [
         created_at: new Date().toISOString(),
       };
       state.connections.push(created);
+      emitMockEvent(caller, {
+        kind: 'connection_created',
+        resourceKind: 'connection',
+        resourceId: created.id,
+        summary: `${caller.username} registered source connection "${created.name}"`,
+        severity: 'success',
+      });
       return created;
     },
     { status: 201 },
@@ -1039,6 +1310,13 @@ export const handlers: HttpHandler[] = [
         created_at: new Date().toISOString(),
       };
       state.sinks.push(created);
+      emitMockEvent(caller, {
+        kind: 'sink_created',
+        resourceKind: 'sink',
+        resourceId: created.id,
+        summary: `${caller.username} registered target sink "${created.name}"`,
+        severity: 'success',
+      });
       return created;
     },
     { status: 201 },
@@ -1101,6 +1379,14 @@ export const handlers: HttpHandler[] = [
         .find((c) => c.id === suggestion.column_id);
       if (column) column.classification_label = label;
     }
+    emitMockEvent(caller, {
+      kind: 'classification_reviewed',
+      resourceKind: 'classification',
+      resourceId: record.id,
+      parentId: suggestion.snapshot_id,
+      summary: `${caller.username} ${suggestion.status} ${suggestion.table_ref}.${suggestion.column_name} (${label})`,
+      severity: 'info',
+    });
     return record;
   }),
   route('post', '/samples/{id}/unmask', async ({ request, params, caller }) => {
@@ -1109,6 +1395,14 @@ export const handlers: HttpHandler[] = [
     if (!body.reason?.trim()) throw validation('unmasking samples requires a non-empty reason');
     const samples = state.unmaskedSamples.get(params.id ?? '');
     if (!samples) throw notFound('sample', params.id ?? '');
+    // SECURITY: never broadcast unmasked sample values — metadata only.
+    emitMockEvent(caller, {
+      kind: 'sample_unmasked',
+      resourceKind: 'sample',
+      resourceId: params.id ?? '',
+      summary: `${caller.username} performed an audited sample unmask`,
+      severity: 'warning',
+    });
     return {
       sample_id: params.id ?? '',
       unmasked_samples: [...samples],
@@ -1149,6 +1443,13 @@ export const handlers: HttpHandler[] = [
         created_at: new Date().toISOString(),
       };
       state.policies.push(created);
+      emitMockEvent(caller, {
+        kind: 'policy_created',
+        resourceKind: 'policy',
+        resourceId: created.id,
+        summary: `${caller.username} created policy "${created.name}"`,
+        severity: 'success',
+      });
       return created;
     },
     { status: 201 },
@@ -1176,13 +1477,21 @@ export const handlers: HttpHandler[] = [
         finalized_at: null,
       };
       state.policyVersions.push(created);
+      emitMockEvent(caller, {
+        kind: 'policy_version_created',
+        resourceKind: 'policy_version',
+        resourceId: created.id,
+        parentId: policy.id,
+        summary: `${caller.username} saved draft ${policy.name} v${created.version}`,
+        severity: 'info',
+      });
       return created;
     },
     { status: 201 },
   ),
   route('post', '/policies/{id}/versions/{v}/submit', ({ params, caller }) => {
     requirePermission(caller, 'policies:author');
-    findPolicy(params.id ?? '');
+    const policy = findPolicy(params.id ?? '');
     const v = parseVersion(params.v);
     const pv = findVersion(params.id ?? '', v);
     if (pv.state !== 'draft') {
@@ -1190,6 +1499,14 @@ export const handlers: HttpHandler[] = [
     }
     pv.state = 'in_review';
     pv.submitted_at = new Date().toISOString();
+    emitMockEvent(caller, {
+      kind: 'policy_version_submitted',
+      resourceKind: 'policy_version',
+      resourceId: pv.id,
+      parentId: policy.id,
+      summary: `${caller.username} submitted ${policy.name} v${pv.version} for four-eyes approval`,
+      severity: 'info',
+    });
     return pv;
   }),
   route('post', '/policies/{id}/versions/{v}/approve', async (ctx) =>
@@ -1252,6 +1569,13 @@ export const handlers: HttpHandler[] = [
         created_at: new Date().toISOString(),
       };
       state.pipelines.push(created);
+      emitMockEvent(caller, {
+        kind: 'pipeline_created',
+        resourceKind: 'pipeline',
+        resourceId: created.id,
+        summary: `${caller.username} created pipeline "${created.name}"`,
+        severity: 'success',
+      });
       return created;
     },
     { status: 201 },
@@ -1321,6 +1645,14 @@ export const handlers: HttpHandler[] = [
         stage_id: `stage-${runId.slice(-6)}`,
       };
       state.runs.push(run);
+      emitMockEvent(caller, {
+        kind: 'run_started',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: pipeline.id,
+        summary: `${caller.username} started run ${run.id.slice(-8)} on ${pipeline.name}`,
+        severity: 'info',
+      });
       return run;
     },
     { status: 201 },
@@ -1328,7 +1660,17 @@ export const handlers: HttpHandler[] = [
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
-    advanceRun(run);
+    const transition = advanceRun(run);
+    if (transition === 'committed') {
+      emitMockEvent(caller, {
+        kind: 'run_committed',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: run.pipeline_id,
+        summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
+        severity: 'success',
+      });
+    }
     return run;
   }),
   route('post', '/runs/{id}/abort', async ({ request, params, caller }) => {
@@ -1341,6 +1683,14 @@ export const handlers: HttpHandler[] = [
     }
     run.status = 'aborted';
     run.finished_at = new Date().toISOString();
+    emitMockEvent(caller, {
+      kind: 'run_aborted',
+      resourceKind: 'run',
+      resourceId: run.id,
+      parentId: run.pipeline_id,
+      summary: `${caller.username} aborted run ${run.id.slice(-8)}`,
+      severity: 'warning',
+    });
     return run;
   }),
   route('get', '/runs/{id}/compliance-report', ({ params, caller }) => {

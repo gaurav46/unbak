@@ -14,6 +14,7 @@ pub mod api;
 pub mod audit;
 pub mod auth;
 pub mod error;
+pub mod events;
 pub mod models;
 pub mod openapi;
 pub mod sql;
@@ -26,12 +27,16 @@ pub use audit::{
     verify_chain, verify_chain_with_pqc,
 };
 pub use auth::{
-    AuthUser, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash,
-    enforce_four_eyes, generate_bearer_token, hash_bearer_token, hash_password,
-    hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
-    verify_password, verify_password_async, verify_pqc_bearer_token,
+    AuthUser, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret, authenticate_bearer_token,
+    dummy_password_hash, enforce_four_eyes, generate_bearer_token, hash_bearer_token,
+    hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, verify_password, verify_password_async, verify_pqc_bearer_token,
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
+pub use events::{
+    EventHub, EventSeverity, RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, WS_AUTH_TIMEOUT,
+    WS_CLOSE_UNAUTHORIZED, WsClientFrame, WsServerFrame, can_receive_event,
+};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use store::{
     MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,

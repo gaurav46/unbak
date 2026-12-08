@@ -1,6 +1,6 @@
 # unbak-server
 
-Axum control-plane REST API, granular permission RBAC & custom role management, end-to-end NIST post-quantum cryptography (FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65`), four-eyes policy approval workflow, tamper-evident audit log, partition lease queue, and OpenAPI 3.1 specification publisher for unbak ([ADR 0012](../../docs/adr/0012-rbac-permissions-and-pqc.md)).
+Axum control-plane REST & WebSocket API, granular permission RBAC & custom role management, end-to-end NIST post-quantum cryptography (FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65`), four-eyes policy approval workflow, tamper-evident audit log, partition lease queue, and OpenAPI 3.1 specification publisher for unbak ([ADR 0012](../../docs/adr/0012-rbac-permissions-and-pqc.md), [ADR 0013](../../docs/adr/0013-realtime-websockets-sharedworker.md)).
 
 ## Owner
 
@@ -30,6 +30,14 @@ Axum control-plane REST API, granular permission RBAC & custom role management, 
   - **Four-eyes enforcement:** a policy version author (`author_id`) can never approve their own
     policy version (`author_id != approver_id`), even if a custom role or override grants both
     `policies:author` and `policies:approve`.
+- **Real-time WebSocket event stream (`GET /api/events/ws`, ADR 0013):**
+  - **In-band `ML-DSA-65` authentication:** clients authenticate on the first WebSocket JSON frame
+    within 5 seconds (`WS_AUTH_TIMEOUT`); bearer tokens never appear in URL query strings. Invalid,
+    revoked, or timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`).
+  - **Deny-by-default RBAC filtering & metadata-only payloads:** `EventHub` (`tokio::sync::broadcast`)
+    filters all 27 event kinds per subscriber's effective permissions, never emits sample values or
+    secrets, pushes live `profile_updated` frames on permission expansion, and pushes immediate
+    `session_revoked` + close `4401` on revocation/deactivation/downgrade.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.

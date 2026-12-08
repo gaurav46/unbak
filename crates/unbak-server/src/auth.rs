@@ -168,6 +168,37 @@ impl AuthUser {
     }
 }
 
+/// Verify a raw bearer token (both FIPS 204 `ML-DSA-65` signature when prefixed with
+/// [`PQC_TOKEN_PREFIX`] and SHA-256 hash revocation state in [`crate::store::MetadataStore`]).
+///
+/// Shared between REST [`AuthUser`] extraction and the in-band WebSocket auth handshake so both
+/// transports enforce identical cryptographic and revocation invariants.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token is empty, fails signature verification,
+/// has been revoked/expired, or belongs to a deactivated user.
+pub async fn authenticate_bearer_token(
+    store: &dyn crate::store::MetadataStore,
+    raw_token: &str,
+) -> Result<AuthUser> {
+    if raw_token.is_empty() {
+        return Err(ServerError::Unauthorized("empty bearer token".to_owned()));
+    }
+
+    let token = secret_string(raw_token);
+    if raw_token.starts_with(PQC_TOKEN_PREFIX) {
+        store.verify_pqc_token(&token).await?;
+    }
+    let token_hash = hash_bearer_token(&token);
+    let profile = store.authenticate_token(&token_hash).await?;
+    if !profile.active {
+        return Err(ServerError::Unauthorized(
+            "invalid or expired bearer token".to_owned(),
+        ));
+    }
+    Ok(AuthUser { profile })
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ServerError;
 
@@ -184,22 +215,7 @@ impl FromRequestParts<AppState> for AuthUser {
             ServerError::Unauthorized("Authorization header must use Bearer scheme".to_owned())
         })?;
 
-        if raw_token.is_empty() {
-            return Err(ServerError::Unauthorized("empty bearer token".to_owned()));
-        }
-
-        let token = secret_string(raw_token);
-        if raw_token.starts_with(PQC_TOKEN_PREFIX) {
-            state.store.verify_pqc_token(&token).await?;
-        }
-        let token_hash = hash_bearer_token(&token);
-        let profile = state.store.authenticate_token(&token_hash).await?;
-        if !profile.active {
-            return Err(ServerError::Unauthorized(
-                "invalid or expired bearer token".to_owned(),
-            ));
-        }
-        Ok(Self { profile })
+        authenticate_bearer_token(state.store.as_ref(), raw_token).await
     }
 }
 

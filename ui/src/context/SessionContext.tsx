@@ -45,6 +45,10 @@ interface SessionContextValue {
   hasAnyPermission: (...permissions: Permission[]) => boolean;
   login: (username: string, password: string) => Promise<UserProfile>;
   logout: () => void;
+  /** Apply a live server-pushed profile update (new roles/permissions) without signing out. */
+  applyLiveProfileUpdate: (updated: UserProfile) => void;
+  /** Immediately terminate the active session (e.g. server WebSocket `session_revoked` / `4401`). */
+  revokeSession: (reason: string) => void;
   /** Set when the server rejected the session (401), so the login screen can explain why. */
   sessionEndedReason: string | null;
 }
@@ -109,6 +113,12 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const logout = useCallback(() => endSession(null), [endSession]);
 
+  const revokeSession = useCallback((reason: string) => endSession(reason), [endSession]);
+
+  const applyLiveProfileUpdate = useCallback((updated: UserProfile) => {
+    setUser((prev) => (prev && prev.id === updated.id ? updated : prev));
+  }, []);
+
   const hasAnyRole = useCallback(
     (...roles: string[]) => Boolean(user && roles.some((role) => user.roles.includes(role))),
     [user],
@@ -133,9 +143,21 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       hasAnyPermission,
       login,
       logout,
+      applyLiveProfileUpdate,
+      revokeSession,
       sessionEndedReason,
     }),
-    [user, hasAnyRole, hasPermission, hasAnyPermission, login, logout, sessionEndedReason],
+    [
+      user,
+      hasAnyRole,
+      hasPermission,
+      hasAnyPermission,
+      login,
+      logout,
+      applyLiveProfileUpdate,
+      revokeSession,
+      sessionEndedReason,
+    ],
   );
 
   return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
