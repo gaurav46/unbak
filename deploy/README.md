@@ -222,8 +222,10 @@ networkPolicy:
       cidrs:
         - cidr: "0.0.0.0/0"
           except:
-            - "169.254.169.254/32"
-            - "169.254.170.2/32"
+            - "10.0.0.0/8"
+            - "172.16.0.0/12"
+            - "192.168.0.0/16"
+            - "169.254.0.0/16"
   worker:
     allowPostgresEgress: true
     clickhouse:
@@ -233,13 +235,16 @@ networkPolicy:
     objectStore:
       enabled: true
       ports: [443]
-      # Chart default explicitly blocks cloud IMDS (169.254.169.254/32) and
-      # ECS/EKS task metadata (169.254.170.2/32); narrow to VPC endpoints in prod.
+      # Chart default excludes RFC1918 private networks and link-local / cloud
+      # metadata ranges (169.254.0.0/16). Replace with or add explicit VPC
+      # endpoint CIDRs (e.g. 10.20.16.0/24) when using private endpoints.
       cidrs:
         - cidr: "0.0.0.0/0"
           except:
-            - "169.254.169.254/32"
-            - "169.254.170.2/32"
+            - "10.0.0.0/8"
+            - "172.16.0.0/12"
+            - "192.168.0.0/16"
+            - "169.254.0.0/16"
 
 serviceMonitor:
   enabled: true
@@ -257,7 +262,7 @@ helm upgrade --install unbak deploy/helm/unbak \
   --wait
 ```
 
-The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, or `worker.auth.existingSecretName` is omitted, or if any of those Secret names collide (enforcing Risk R7 blast-radius separation at render time).
+The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, or `worker.auth.existingSecretName` is omitted, or if any of those Secret names collide (enforcing Risk R7 blast-radius separation at render time). Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
 
 > **Transport security (mTLS / TLS):** By default, `unbak-worker` reaches `unbak-server` over the cluster-internal `ClusterIP` Service carrying its bearer token (`--token-file /run/secrets/unbak/worker/token`). Production clusters **must** enforce CNI/service-mesh mTLS (Cilium, Istio, or Linkerd) or enable TLS on `unbak-server` so worker bearer tokens and wrapped-secret responses are encrypted in transit.
 
@@ -271,7 +276,7 @@ The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName
 | Seccomp profile | `RuntimeDefault` | `RuntimeDefault` |
 | Dedicated ServiceAccount & token mount | Own SA, `automountServiceAccountToken: false` | Own SA (cloud workload identity), `automountServiceAccountToken: false` |
 | Inbound ports / `Service` | Port `8080` only (`ClusterIP`) | **None** (zero `containerPorts`, no `Service`) |
-| `NetworkPolicy` ingress | Port `8080` from workers + configured UI/Ingress/metrics peers | **Default-deny all ingress (`ingress: []`)**; object-store egress blocks cloud IMDS (`169.254.169.254/32`, `169.254.170.2/32`) by default |
+| `NetworkPolicy` ingress / egress | Port `8080` from workers + configured UI/Ingress/metrics peers; fail-closed egress peers for Postgres and OIDC | **Default-deny all ingress (`ingress: []`)**; fail-closed egress peers; default object-store egress excludes RFC1918 and link-local/IMDS (`169.254.0.0/16`) |
 | Ephemeral disk | Bounded `/tmp` (`64Mi`) | Bounded encrypted-spill `emptyDir` (`10Gi` `sizeLimit`) |
 | KEK mount | Read-only `/run/secrets/unbak/kek` (`288` / `0440`, no `subPath`) | Read-only `/run/secrets/unbak/kek` (`288` / `0440`, no `subPath`) |
 | Worker auth token | N/A | Dedicated read-only `/run/secrets/unbak/worker/token` (`288` / `0440`, `--token-file`, no `subPath`) |
