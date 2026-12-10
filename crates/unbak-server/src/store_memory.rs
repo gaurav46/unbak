@@ -2339,8 +2339,10 @@ impl MetadataStore for InMemoryStore {
             .filter_map(|p| {
                 guard
                     .policy_versions
-                    .get(&(p.id, p.latest_version))
-                    .map(|pv| {
+                    .range((p.id, 0)..=(p.id, u32::MAX))
+                    .filter(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .max_by_key(|((_, v), _)| *v)
+                    .map(|(_, pv)| {
                         pv.definition
                             .tables
                             .iter()
@@ -3304,5 +3306,273 @@ mod tests {
         assert!(store.list_audit().await.expect("audit").chain_valid);
         store.tamper_audit_for_test(0, "tampered.action");
         assert!(!store.list_audit().await.expect("audit").chain_valid);
+    }
+
+    fn mk_table_policy_def(tables: &[(&str, &str)]) -> PolicyDefinition {
+        PolicyDefinition {
+            tables: tables
+                .iter()
+                .map(|(schema, table)| PolicyTableRule {
+                    schema_name: (*schema).to_owned(),
+                    table_name: (*table).to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                    }],
+                    rows: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    async fn setup_lake_policy(
+        store: &InMemoryStore,
+        sink_name: &str,
+    ) -> (AuthUser, AuthUser, Policy) {
+        let op = mk_user(store, "op-duckdb", vec![Role::Operator]).await;
+        let steward = mk_user(store, "steward-duckdb", vec![Role::DataSteward]).await;
+        let approver = mk_user(store, "approver-duckdb", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: format!("src-{sink_name}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: sink_name.to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: format!("policy-{sink_name}"),
+                    description: "lake policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("policy");
+
+        (steward, approver, policy)
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_omit_unapproved_only_policy() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-unapproved").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "draft_only_tbl")]),
+                },
+            )
+            .await
+            .expect("v1 draft");
+
+        // Draft v1 must not appear in DuckDB views.
+        let sql_draft = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render draft");
+        assert!(!sql_draft.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_draft.contains("dbo_draft_only_tbl"));
+        assert!(sql_draft.contains("No published Iceberg tables registered yet"));
+
+        // InReview v1 must not appear in DuckDB views.
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        let sql_review = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render in_review");
+        assert!(!sql_review.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_review.contains("dbo_draft_only_tbl"));
+
+        // Rejected v1 must not appear in DuckDB views.
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "rejected".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v1");
+        let sql_rejected = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render rejected");
+        assert!(!sql_rejected.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_rejected.contains("dbo_draft_only_tbl"));
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_keep_approved_v1_when_newer_version_is_unapproved() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-v1-fallback").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v1_approved_tbl")]),
+                },
+            )
+            .await
+            .expect("v1");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        // Create v2 in Draft state; views must still reflect approved v1 only.
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v2_unapproved_tbl")]),
+                },
+            )
+            .await
+            .expect("v2");
+        let sql_with_draft = store
+            .render_duckdb_views("lake-v1-fallback")
+            .await
+            .expect("render with draft v2");
+        assert!(sql_with_draft.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
+        assert!(!sql_with_draft.contains("dbo_v2_unapproved_tbl"));
+
+        // Submit and reject v2; views must still reflect approved v1 only.
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "reject v2".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v2");
+        let sql_with_rejected = store
+            .render_duckdb_views("lake-v1-fallback")
+            .await
+            .expect("render with rejected v2");
+        assert!(sql_with_rejected.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
+        assert!(!sql_with_rejected.contains("dbo_v2_unapproved_tbl"));
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_use_highest_approved_version() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-v2-supersedes").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v1_old_tbl")]),
+                },
+            )
+            .await
+            .expect("v1");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v2_current_tbl")]),
+                },
+            )
+            .await
+            .expect("v2");
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v2");
+
+        let sql = store
+            .render_duckdb_views("lake-v2-supersedes")
+            .await
+            .expect("render v2");
+        assert!(sql.contains("CREATE OR REPLACE VIEW \"dbo_v2_current_tbl\""));
+        assert!(!sql.contains("dbo_v1_old_tbl"));
     }
 }
