@@ -2548,7 +2548,7 @@ impl MetadataStore for InMemoryStore {
         let (chain_valid, pqc_verified) = if suffix.is_empty() {
             (checkpoint.chain_valid, checkpoint.pqc_verified)
         } else {
-            let _permit = self.acquire_audit_verify_permit().await?;
+            let permit = self.acquire_audit_verify_permit().await?;
             let start_seq = u64::try_from(checkpoint.verified_len)
                 .ok()
                 .and_then(|n| n.checked_add(1))
@@ -2563,6 +2563,9 @@ impl MetadataStore for InMemoryStore {
             #[cfg(test)]
             let verify_hook = self.audit_verify_hook.clone();
             let verify = tokio::task::spawn_blocking(move || {
+                // Hold the permit inside the blocking closure so cancelling the async request
+                // future mid-verification cannot free the slot while O(N) ML-DSA-65 work runs.
+                let _permit = permit;
                 #[cfg(test)]
                 if let Some(hook) = verify_hook {
                     hook.pause_in_blocking();
@@ -2608,7 +2611,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
-        let _permit = self.acquire_audit_verify_permit().await?;
+        let permit = self.acquire_audit_verify_permit().await?;
         let (entries, keys_map, captured_epoch) = {
             let guard = self.read()?;
             (
@@ -2627,6 +2630,9 @@ impl MetadataStore for InMemoryStore {
         #[cfg(test)]
         let verify_hook = self.audit_verify_hook.clone();
         let verify = tokio::task::spawn_blocking(move || {
+            // Hold the permit inside the blocking closure so cancelling the async request
+            // future mid-verification cannot free the slot while O(N) ML-DSA-65 work runs.
+            let _permit = permit;
             #[cfg(test)]
             if let Some(hook) = verify_hook {
                 hook.pause_in_blocking();
@@ -3816,6 +3822,114 @@ mod tests {
         let verify_ok = store.verify_audit_log().await.expect("verify after drop");
         assert!(verify_ok.chain_valid);
         assert!(verify_ok.pqc_signatures_valid);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_verify_permit_stays_held_when_future_cancelled_mid_verification() {
+        let all_permits =
+            u32::try_from(MAX_CONCURRENT_AUDIT_VERIFICATIONS).expect("max concurrent fits u32");
+
+        // 1. Cancellation safety for verify_audit_log
+        let verify_hook = Arc::new(AuditVerifyTestHook::default());
+        let store = InMemoryStore::with_audit_verify_hook_for_test(Arc::clone(&verify_hook));
+        let steward = mk_user(&store, "steward.cancel.verify", vec![Role::DataSteward]).await;
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.cancel_verify_test".to_owned(),
+                    description: "Cancel verify test".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("upsert doc");
+
+        let store_verify = store.clone();
+        let verify_handle = tokio::spawn(async move { store_verify.verify_audit_log().await });
+        verify_hook.wait_until_entered().await;
+
+        assert_eq!(
+            store.audit_verify_semaphore.available_permits(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS - 1
+        );
+
+        // Simulate client disconnect cancelling the async handler future mid-verification.
+        verify_handle.abort();
+        let _ = verify_handle.await;
+
+        // Permit must remain held by the still-running spawn_blocking closure.
+        assert_eq!(
+            store.audit_verify_semaphore.available_permits(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS - 1,
+            "verify_audit_log permit must not be released while spawn_blocking is still running"
+        );
+
+        verify_hook.release();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(5),
+            store
+                .audit_verify_semaphore
+                .clone()
+                .acquire_many_owned(all_permits),
+        )
+        .await
+        .expect("permit must be released once spawn_blocking finishes")
+        .expect("semaphore open");
+        drop(drained);
+
+        // 2. Cancellation safety for cold list_audit
+        let list_hook = Arc::new(AuditVerifyTestHook::default());
+        let cold_store = InMemoryStore::with_audit_verify_hook_for_test(Arc::clone(&list_hook));
+        let cold_steward =
+            mk_user(&cold_store, "steward.cancel.list", vec![Role::DataSteward]).await;
+        cold_store
+            .upsert_doc(
+                &cold_steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.cancel_list_test".to_owned(),
+                    description: "Cancel list test".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("upsert cold doc");
+
+        let store_list = cold_store.clone();
+        let list_handle =
+            tokio::spawn(async move { store_list.list_audit(AuditListParams::default()).await });
+        list_hook.wait_until_entered().await;
+
+        assert_eq!(
+            cold_store.audit_verify_semaphore.available_permits(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS - 1
+        );
+
+        list_handle.abort();
+        let _ = list_handle.await;
+
+        assert_eq!(
+            cold_store.audit_verify_semaphore.available_permits(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS - 1,
+            "list_audit permit must not be released while spawn_blocking is still running"
+        );
+
+        list_hook.release();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(5),
+            cold_store
+                .audit_verify_semaphore
+                .clone()
+                .acquire_many_owned(all_permits),
+        )
+        .await
+        .expect("permit must be released once spawn_blocking finishes")
+        .expect("semaphore open");
+        drop(drained);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
