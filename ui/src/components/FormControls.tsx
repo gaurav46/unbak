@@ -1,10 +1,10 @@
-import type { ComponentPropsWithoutRef } from 'react';
+import type { ComponentPropsWithRef } from 'react';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
 }
 
-export type TextInputProps = ComponentPropsWithoutRef<'input'>;
+export type TextInputProps = ComponentPropsWithRef<'input'>;
 
 /**
  * Shared text/search/password/number input using the Material 3 `--md-outline` border token
@@ -22,7 +22,7 @@ export function TextInput({ className, ...props }: TextInputProps) {
   );
 }
 
-export type SelectProps = ComponentPropsWithoutRef<'select'>;
+export type SelectProps = ComponentPropsWithRef<'select'>;
 
 /**
  * Shared native `<select>` using the Material 3 `--md-outline` border token (`border-outline`)
@@ -40,7 +40,7 @@ export function Select({ className, ...props }: SelectProps) {
   );
 }
 
-export type TextAreaProps = ComponentPropsWithoutRef<'textarea'>;
+export type TextAreaProps = ComponentPropsWithRef<'textarea'>;
 
 /**
  * Shared native `<textarea>` using the Material 3 `--md-outline` border token (`border-outline`)
@@ -58,7 +58,7 @@ export function TextArea({ className, ...props }: TextAreaProps) {
   );
 }
 
-export type CheckboxProps = Omit<ComponentPropsWithoutRef<'input'>, 'type'>;
+export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
 
 /**
  * Shared native checkbox that preserves `appearance: auto` and the global
@@ -76,7 +76,7 @@ export function Checkbox({ className, ...props }: CheckboxProps) {
 
 export type OutlinedButtonTone = 'neutral' | 'primary' | 'danger';
 
-export interface OutlinedButtonProps extends ComponentPropsWithoutRef<'button'> {
+export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
   tone?: OutlinedButtonTone;
 }
 

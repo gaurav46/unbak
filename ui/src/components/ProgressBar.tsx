@@ -32,8 +32,9 @@ export function ProgressBar({
   tone = 'primary',
   className,
 }: ProgressBarProps) {
-  const safeMax = max > 0 ? max : 100;
-  const clamped = Math.min(Math.max(value, 0), safeMax);
+  const safeMax = Number.isFinite(max) && max > 0 ? max : 100;
+  const safeValue = Number.isFinite(value) ? value : 0;
+  const clamped = Math.min(Math.max(safeValue, 0), safeMax);
   const pct = Math.round((clamped / safeMax) * 100);
 
   return (

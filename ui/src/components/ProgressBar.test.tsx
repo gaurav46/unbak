@@ -33,6 +33,21 @@ describe('ProgressBar', () => {
     });
   });
 
+  it('guards non-finite value and max inputs safely', () => {
+    const { rerender } = render(<ProgressBar value={Number.NaN} ariaLabel="NaN progress" />);
+    const bar = screen.getByRole('progressbar', { name: 'NaN progress' });
+    expect(bar).toHaveAttribute('aria-valuenow', '0');
+    expect(bar).toHaveAttribute('aria-valuemax', '100');
+    expect(bar.firstElementChild).toHaveStyle({ width: '0%' });
+
+    rerender(
+      <ProgressBar value={Number.POSITIVE_INFINITY} max={Number.NaN} ariaLabel="NaN progress" />,
+    );
+    expect(bar).toHaveAttribute('aria-valuenow', '0');
+    expect(bar).toHaveAttribute('aria-valuemax', '100');
+    expect(bar.firstElementChild).toHaveStyle({ width: '0%' });
+  });
+
   it.each<[ProgressBarTone, string]>([
     ['primary', 'bg-indigo-600'],
     ['success', 'bg-emerald-600'],

@@ -1,3 +1,4 @@
+import { createRef } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { Checkbox, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
@@ -100,5 +101,31 @@ describe('FormControls', () => {
       </OutlinedButton>,
     );
     expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('border', 'border-rose-600');
+  });
+
+  it('forwards refs directly to native elements in React 19', () => {
+    const inputRef = createRef<HTMLInputElement>();
+    const selectRef = createRef<HTMLSelectElement>();
+    const textareaRef = createRef<HTMLTextAreaElement>();
+    const checkboxRef = createRef<HTMLInputElement>();
+    const buttonRef = createRef<HTMLButtonElement>();
+
+    render(
+      <div>
+        <TextInput ref={inputRef} aria-label="Ref input" />
+        <Select ref={selectRef} aria-label="Ref select">
+          <option value="a">A</option>
+        </Select>
+        <TextArea ref={textareaRef} aria-label="Ref textarea" />
+        <Checkbox ref={checkboxRef} aria-label="Ref checkbox" />
+        <OutlinedButton ref={buttonRef}>Ref button</OutlinedButton>
+      </div>,
+    );
+
+    expect(inputRef.current).toBe(screen.getByLabelText('Ref input'));
+    expect(selectRef.current).toBe(screen.getByLabelText('Ref select'));
+    expect(textareaRef.current).toBe(screen.getByLabelText('Ref textarea'));
+    expect(checkboxRef.current).toBe(screen.getByRole('checkbox', { name: 'Ref checkbox' }));
+    expect(buttonRef.current).toBe(screen.getByRole('button', { name: 'Ref button' }));
   });
 });
