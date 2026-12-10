@@ -57,6 +57,10 @@ pub enum ServerError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    /// Concurrency or rate limit exceeded; caller should retry later.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     /// Audit log hash chain integrity failure.
     #[error("audit chain integrity error at sequence {seq}: {detail}")]
     AuditIntegrity {
@@ -84,6 +88,7 @@ impl ServerError {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::AuditIntegrity { .. } | Self::Crypto(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -99,6 +104,7 @@ impl ServerError {
             Self::NotFound { .. } => "not_found",
             Self::Conflict(_) => "conflict",
             Self::Validation(_) => "validation_error",
+            Self::TooManyRequests(_) => "too_many_requests",
             Self::AuditIntegrity { .. } => "audit_integrity_error",
             Self::Crypto(_) => "crypto_error",
             Self::Internal(_) => "internal_error",
@@ -161,6 +167,11 @@ mod tests {
                 ServerError::Validation("bad field".to_owned()),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation_error",
+            ),
+            (
+                ServerError::TooManyRequests("busy".to_owned()),
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
             ),
             (
                 ServerError::AuditIntegrity {

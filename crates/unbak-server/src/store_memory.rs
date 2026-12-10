@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use unbak_core::{
     PartitionId, PartitionSpec, Projection, Selection, Sensitive, TableId, Zeroizing,
 };
@@ -17,7 +19,10 @@ use unbak_keys::{
 };
 use uuid::Uuid;
 
-use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
+use crate::audit::{
+    AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc,
+    verify_chain_with_pqc,
+};
 use crate::auth::{
     AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
     mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
@@ -41,15 +46,18 @@ use crate::models::{
     UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
-    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    validate_object_store_url, validate_policy_definition, validate_role_slug, validate_username,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
+    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
+    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
+    validate_policy_definition, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
+const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct StoredUser {
     id: Uuid,
@@ -210,6 +218,25 @@ impl PqcKeyState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AuditVerifyCheckpoint {
+    verified_len: usize,
+    last_entry_hash: String,
+    chain_valid: bool,
+    pqc_verified: bool,
+}
+
+impl Default for AuditVerifyCheckpoint {
+    fn default() -> Self {
+        Self {
+            verified_len: 0,
+            last_entry_hash: GENESIS_PREV_HASH.to_owned(),
+            chain_valid: true,
+            pqc_verified: true,
+        }
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -235,6 +262,8 @@ struct StoreInner {
     lineage: BTreeMap<Uuid, Vec<LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     audit_log: Vec<AuditEntry>,
+    audit_checkpoint: AuditVerifyCheckpoint,
+    audit_mutation_epoch: u64,
 }
 
 impl StoreInner {
@@ -298,6 +327,8 @@ impl StoreInner {
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
             audit_log: Vec::new(),
+            audit_checkpoint: AuditVerifyCheckpoint::default(),
+            audit_mutation_epoch: 0,
         }
     }
 
@@ -469,6 +500,8 @@ impl StoreInner {
 #[derive(Clone)]
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
+    audit_verify_semaphore: Arc<Semaphore>,
+    audit_verify_timeout: Duration,
 }
 
 impl Default for InMemoryStore {
@@ -483,6 +516,21 @@ impl InMemoryStore {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
+            audit_verify_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIT_VERIFICATIONS)),
+            audit_verify_timeout: AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+        }
+    }
+
+    /// Test helper: create a store with custom audit verification concurrency limits.
+    #[cfg(test)]
+    pub(crate) fn with_audit_verify_limits_for_test(
+        max_concurrent: usize,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(StoreInner::new())),
+            audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            audit_verify_timeout: timeout,
         }
     }
 
@@ -499,6 +547,25 @@ impl InMemoryStore {
             && let Some(entry) = guard.audit_log.get_mut(index)
         {
             entry.action = new_action.to_owned();
+            guard.audit_checkpoint = AuditVerifyCheckpoint::default();
+            guard.audit_mutation_epoch = guard.audit_mutation_epoch.wrapping_add(1);
+        }
+    }
+
+    async fn acquire_audit_verify_permit(&self) -> Result<OwnedSemaphorePermit> {
+        match tokio::time::timeout(
+            self.audit_verify_timeout,
+            self.audit_verify_semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(ServerError::Internal(
+                "audit verification semaphore closed".to_owned(),
+            )),
+            Err(_) => Err(ServerError::TooManyRequests(
+                "audit verification concurrency limit reached; retry shortly".to_owned(),
+            )),
         }
     }
 
@@ -2298,22 +2365,143 @@ impl MetadataStore for InMemoryStore {
         guard.append_audit_locked(event)
     }
 
-    async fn list_audit(&self) -> Result<AuditListResponse> {
-        let guard = self.read()?;
-        let entries = guard.audit_log.clone();
-        let keys_map = guard.pqc.audit_verifying_keys_map();
-        let verify = verify_chain_with_pqc(&entries, &keys_map);
+    async fn list_audit(&self, params: AuditListParams) -> Result<AuditListResponse> {
+        let effective_limit = params
+            .limit
+            .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+            .clamp(1, MAX_AUDIT_PAGE_LIMIT);
+        let effective_offset = params.offset.unwrap_or(0);
+
+        let (total, page_entries, checkpoint, captured_epoch, suffix, keys_map) = {
+            let guard = self.read()?;
+            let total = guard.audit_log.len();
+            let start = effective_offset.min(total);
+            let end = start.saturating_add(effective_limit).min(total);
+            let page_entries = guard.audit_log[start..end].to_vec();
+
+            let checkpoint = if guard.audit_checkpoint.verified_len <= total {
+                guard.audit_checkpoint.clone()
+            } else {
+                AuditVerifyCheckpoint::default()
+            };
+            let captured_epoch = guard.audit_mutation_epoch;
+
+            let (suffix, keys_map) = if checkpoint.verified_len < total {
+                (
+                    guard.audit_log[checkpoint.verified_len..total].to_vec(),
+                    guard.pqc.audit_verifying_keys_map(),
+                )
+            } else {
+                (Vec::new(), BTreeMap::new())
+            };
+
+            (
+                total,
+                page_entries,
+                checkpoint,
+                captured_epoch,
+                suffix,
+                keys_map,
+            )
+        };
+
+        let (chain_valid, pqc_verified) = if suffix.is_empty() {
+            (checkpoint.chain_valid, checkpoint.pqc_verified)
+        } else {
+            let _permit = self.acquire_audit_verify_permit().await?;
+            let start_seq = u64::try_from(checkpoint.verified_len)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
+            let start_prev_hash = checkpoint.last_entry_hash.clone();
+            let new_last_hash = suffix
+                .last()
+                .map(|e| e.entry_hash.clone())
+                .unwrap_or_else(|| start_prev_hash.clone());
+            let new_verified_len = checkpoint.verified_len.saturating_add(suffix.len());
+
+            let verify = tokio::task::spawn_blocking(move || {
+                verify_chain_segment_with_pqc(&suffix, start_seq, &start_prev_hash, &keys_map)
+            })
+            .await
+            .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
+
+            let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
+            let combined_pqc_verified =
+                combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
+
+            {
+                let mut guard = self.write()?;
+                if guard.audit_mutation_epoch == captured_epoch
+                    && guard.audit_log.len() >= new_verified_len
+                    && (guard.audit_checkpoint.verified_len > guard.audit_log.len()
+                        || guard.audit_checkpoint.verified_len < new_verified_len)
+                {
+                    guard.audit_checkpoint = AuditVerifyCheckpoint {
+                        verified_len: new_verified_len,
+                        last_entry_hash: new_last_hash,
+                        chain_valid: combined_chain_valid,
+                        pqc_verified: combined_pqc_verified,
+                    };
+                }
+            }
+
+            (combined_chain_valid, combined_pqc_verified)
+        };
+
+        let has_more = effective_offset.saturating_add(page_entries.len()) < total;
         Ok(AuditListResponse {
-            chain_valid: verify.chain_valid,
-            pqc_verified: verify.pqc_signatures_valid,
-            entries,
+            chain_valid,
+            pqc_verified,
+            entries: page_entries,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+            limit: u64::try_from(effective_limit).unwrap_or(u64::MAX),
+            offset: u64::try_from(effective_offset).unwrap_or(u64::MAX),
+            has_more,
         })
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
-        let guard = self.read()?;
-        let keys_map = guard.pqc.audit_verifying_keys_map();
-        Ok(verify_chain_with_pqc(&guard.audit_log, &keys_map))
+        let _permit = self.acquire_audit_verify_permit().await?;
+        let (entries, keys_map, captured_epoch) = {
+            let guard = self.read()?;
+            (
+                guard.audit_log.clone(),
+                guard.pqc.audit_verifying_keys_map(),
+                guard.audit_mutation_epoch,
+            )
+        };
+
+        let checked_len = entries.len();
+        let last_hash = entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
+
+        let verify =
+            tokio::task::spawn_blocking(move || verify_chain_with_pqc(&entries, &keys_map))
+                .await
+                .map_err(|e| {
+                    ServerError::Internal(format!("audit verification task failed: {e}"))
+                })?;
+
+        {
+            let mut guard = self.write()?;
+            if guard.audit_mutation_epoch == captured_epoch
+                && guard.audit_log.len() >= checked_len
+                && (guard.audit_checkpoint.verified_len > guard.audit_log.len()
+                    || guard.audit_checkpoint.verified_len < checked_len)
+            {
+                guard.audit_checkpoint = AuditVerifyCheckpoint {
+                    verified_len: checked_len,
+                    last_entry_hash: last_hash,
+                    chain_valid: verify.chain_valid,
+                    pqc_verified: verify.pqc_signatures_valid,
+                };
+            }
+        }
+
+        Ok(verify)
     }
 
     async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String> {
@@ -3301,8 +3489,304 @@ mod tests {
             .await
             .expect("conn");
 
-        assert!(store.list_audit().await.expect("audit").chain_valid);
+        assert!(
+            store
+                .list_audit(AuditListParams::default())
+                .await
+                .expect("audit")
+                .chain_valid
+        );
         store.tamper_audit_for_test(0, "tampered.action");
-        assert!(!store.list_audit().await.expect("audit").chain_valid);
+        assert!(
+            !store
+                .list_audit(AuditListParams::default())
+                .await
+                .expect("audit")
+                .chain_valid
+        );
+    }
+
+    #[tokio::test]
+    async fn list_audit_pagination_clamping_and_incremental_checkpoint() {
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "steward.page", vec![Role::DataSteward]).await;
+
+        for idx in 0..12 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.page_table_{idx}"),
+                        description: format!("Page table {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+
+        let page1 = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(0),
+            })
+            .await
+            .expect("page 1");
+        assert!(page1.chain_valid);
+        assert!(page1.pqc_verified);
+        assert_eq!(page1.total, 12);
+        assert_eq!(page1.limit, 5);
+        assert_eq!(page1.offset, 0);
+        assert!(page1.has_more);
+        assert_eq!(page1.entries.len(), 5);
+        assert_eq!(page1.entries[0].seq, 1);
+        assert_eq!(page1.entries[4].seq, 5);
+
+        let page3 = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(10),
+            })
+            .await
+            .expect("page 3");
+        assert!(page3.chain_valid);
+        assert!(page3.pqc_verified);
+        assert_eq!(page3.total, 12);
+        assert!(!page3.has_more);
+        assert_eq!(page3.entries.len(), 2);
+        assert_eq!(page3.entries[0].seq, 11);
+        assert_eq!(page3.entries[1].seq, 12);
+
+        // Out-of-bounds offset and clamped limit bounds.
+        let clamped_low = store
+            .list_audit(AuditListParams {
+                limit: Some(0),
+                offset: Some(999),
+            })
+            .await
+            .expect("clamped low");
+        assert_eq!(clamped_low.limit, 1);
+        assert!(clamped_low.entries.is_empty());
+        assert!(!clamped_low.has_more);
+
+        let clamped_high = store
+            .list_audit(AuditListParams {
+                limit: Some(MAX_AUDIT_PAGE_LIMIT + 100),
+                offset: Some(0),
+            })
+            .await
+            .expect("clamped high");
+        assert_eq!(
+            clamped_high.limit,
+            u64::try_from(MAX_AUDIT_PAGE_LIMIT).unwrap_or(u64::MAX)
+        );
+        assert_eq!(clamped_high.entries.len(), 12);
+
+        // Appending new entries advances the checkpoint incrementally.
+        for idx in 12..14 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.page_table_{idx}"),
+                        description: format!("Page table {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+        let after_append = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(10),
+            })
+            .await
+            .expect("after append");
+        assert!(after_append.chain_valid);
+        assert!(after_append.pqc_verified);
+        assert_eq!(after_append.total, 14);
+        assert_eq!(after_append.entries.len(), 4);
+
+        // Tampering an already-checkpointed entry invalidates the checkpoint.
+        store.tamper_audit_for_test(0, "tampered.action");
+        let tampered = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(0),
+            })
+            .await
+            .expect("after tamper");
+        assert!(!tampered.chain_valid);
+        assert!(!tampered.pqc_verified);
+    }
+
+    #[tokio::test]
+    async fn audit_verify_semaphore_returns_too_many_requests_when_saturated() {
+        let store = InMemoryStore::with_audit_verify_limits_for_test(1, Duration::from_millis(25));
+        let steward = mk_user(&store, "steward.limit", vec![Role::DataSteward]).await;
+
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.limit_test".to_owned(),
+                    description: "Limit test".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("upsert doc");
+
+        let held_permit = store
+            .audit_verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("acquire test permit");
+
+        let verify_err = store
+            .verify_audit_log()
+            .await
+            .expect_err("saturated verify must return 429");
+        assert!(matches!(verify_err, ServerError::TooManyRequests(_)));
+
+        let list_err = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect_err("saturated cold list_audit must return 429");
+        assert!(matches!(list_err, ServerError::TooManyRequests(_)));
+
+        drop(held_permit);
+
+        let verify_ok = store.verify_audit_log().await.expect("verify after drop");
+        assert!(verify_ok.chain_valid);
+        assert!(verify_ok.pqc_signatures_valid);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_upsert_doc_completes_while_audit_verification_runs() {
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "steward.conc", vec![Role::DataSteward]).await;
+
+        for idx in 0..25 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.conc_table_{idx}"),
+                        description: format!("Concurrent test {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("seed doc");
+        }
+
+        // Start full audit verification on another task, then concurrently run upsert_doc.
+        let store_verify = store.clone();
+        let verify_handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let res = store_verify.verify_audit_log().await;
+            (res, started.elapsed())
+        });
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let write_started = std::time::Instant::now();
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.conc_write_during_verify".to_owned(),
+                    description: "Must not block behind verify_audit_log".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("concurrent upsert_doc during verify");
+        let write_during_verify = write_started.elapsed();
+
+        let (verify_res, verify_dur) = verify_handle.await.expect("join verify");
+        let verify_report = verify_res.expect("verify_audit_log ok");
+        assert!(verify_report.chain_valid);
+        assert!(verify_report.pqc_signatures_valid);
+        if verify_dur >= Duration::from_millis(100) {
+            assert!(
+                write_during_verify < verify_dur,
+                "concurrent write ({write_during_verify:?}) should not wait for full verification ({verify_dur:?})"
+            );
+        }
+
+        // Also test cold list_audit running concurrently with upsert_doc.
+        let cold_store = InMemoryStore::new();
+        let cold_steward = mk_user(&cold_store, "steward.cold", vec![Role::DataSteward]).await;
+        for idx in 0..25 {
+            cold_store
+                .upsert_doc(
+                    &cold_steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.cold_table_{idx}"),
+                        description: format!("Cold list test {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("seed cold doc");
+        }
+
+        let store_list = cold_store.clone();
+        let list_handle = tokio::spawn(async move {
+            let started = std::time::Instant::now();
+            let res = store_list
+                .list_audit(AuditListParams {
+                    limit: Some(10),
+                    offset: Some(0),
+                })
+                .await;
+            (res, started.elapsed())
+        });
+
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let list_write_started = std::time::Instant::now();
+        cold_store
+            .upsert_doc(
+                &cold_steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.conc_write_during_list".to_owned(),
+                    description: "Must not block behind list_audit".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("concurrent upsert_doc during list");
+        let write_during_list = list_write_started.elapsed();
+
+        let (list_res, list_dur) = list_handle.await.expect("join list");
+        let list_report = list_res.expect("list_audit ok");
+        assert!(list_report.chain_valid);
+        assert!(list_report.pqc_verified);
+        assert_eq!(list_report.entries.len(), 10);
+        if list_dur >= Duration::from_millis(100) {
+            assert!(
+                write_during_list < list_dur,
+                "concurrent write ({write_during_list:?}) should not wait for list_audit verification ({list_dur:?})"
+            );
+        }
     }
 }

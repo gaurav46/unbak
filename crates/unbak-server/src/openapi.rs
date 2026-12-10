@@ -370,7 +370,33 @@ fn build_paths() -> Value {
     );
     add(
         "/api/audit",
-        json!({ "get": op("listAudit", "audit", "List hash-chained and ML-DSA-65 signed audit entries (audit:read)", true, json!([]), None, "200", ref_schema("AuditListResponse")) }),
+        json!({
+            "get": op(
+                "listAudit",
+                "audit",
+                "List hash-chained and ML-DSA-65 signed audit entries (audit:read)",
+                true,
+                json!([
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of entries to return (default 100, max 500)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based starting offset into the ordered audit log (default 0)",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("AuditListResponse")
+            )
+        }),
     );
     add(
         "/api/audit/verify",
@@ -1476,7 +1502,11 @@ fn build_schemas() -> Value {
             "properties": {
                 "chain_valid": { "type": "boolean" },
                 "pqc_verified": { "type": "boolean" },
-                "entries": { "type": "array", "items": ref_schema("AuditEntry") }
+                "entries": { "type": "array", "items": ref_schema("AuditEntry") },
+                "total": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
             }
         }),
     );

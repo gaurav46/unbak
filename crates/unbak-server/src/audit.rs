@@ -142,17 +142,24 @@ pub fn build_signed_entry(
     Ok(entry)
 }
 
-/// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain.
+/// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain
+/// starting at `start_seq` with predecessor digest `start_prev_hash`.
+///
+/// Returns the final entry's `entry_hash` (or `start_prev_hash` when `entries` is empty).
 ///
 /// # Errors
 /// Returns [`ServerError::AuditIntegrity`] if sequence numbers are non-contiguous, `prev_hash`
 /// links break, or any entry's recomputed digest does not match `entry_hash`.
-pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
-    let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+pub fn verify_chain_from(
+    entries: &[AuditEntry],
+    start_seq: u64,
+    start_prev_hash: &str,
+) -> Result<String> {
+    let mut expected_prev = start_prev_hash.to_owned();
     for (idx, entry) in entries.iter().enumerate() {
         let expected_seq = u64::try_from(idx)
             .ok()
-            .and_then(|n| n.checked_add(1))
+            .and_then(|n| start_seq.checked_add(n))
             .ok_or_else(|| ServerError::AuditIntegrity {
                 seq: entry.seq,
                 detail: "audit sequence overflow".to_owned(),
@@ -194,19 +201,30 @@ pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
 
         expected_prev = entry.entry_hash.clone();
     }
-    Ok(())
+    Ok(expected_prev)
+}
+
+/// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain.
+///
+/// # Errors
+/// Returns [`ServerError::AuditIntegrity`] if sequence numbers are non-contiguous, `prev_hash`
+/// links break, or any entry's recomputed digest does not match `entry_hash`.
+pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
+    verify_chain_from(entries, 1, GENESIS_PREV_HASH).map(|_| ())
 }
 
 /// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
-/// across `entries`, resolving historical verifying keys by `pqc_key_id`.
-pub fn verify_chain_with_pqc(
+/// across a contiguous segment of `entries` starting at `start_seq` and `start_prev_hash`.
+pub fn verify_chain_segment_with_pqc(
     entries: &[AuditEntry],
+    start_seq: u64,
+    start_prev_hash: &str,
     verifying_keys_b64: &BTreeMap<String, String>,
 ) -> AuditVerifyResponse {
     let entries_checked = u64::try_from(entries.len()).unwrap_or(u64::MAX);
     let mut chain_error: Option<String> = None;
-    let chain_valid = match verify_chain(entries) {
-        Ok(()) => true,
+    let chain_valid = match verify_chain_from(entries, start_seq, start_prev_hash) {
+        Ok(_) => true,
         Err(err) => {
             chain_error = Some(err.to_string());
             false
@@ -269,6 +287,15 @@ pub fn verify_chain_with_pqc(
         algorithm: PQC_SIG_ALGORITHM.to_owned(),
         error: chain_error.or(pqc_error),
     }
+}
+
+/// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
+/// across `entries`, resolving historical verifying keys by `pqc_key_id`.
+pub fn verify_chain_with_pqc(
+    entries: &[AuditEntry],
+    verifying_keys_b64: &BTreeMap<String, String>,
+) -> AuditVerifyResponse {
+    verify_chain_segment_with_pqc(entries, 1, GENESIS_PREV_HASH, verifying_keys_b64)
 }
 
 fn hash_str(hasher: &mut Sha256, value: &str) {

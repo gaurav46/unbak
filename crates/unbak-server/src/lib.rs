@@ -23,7 +23,7 @@ pub mod store_memory;
 pub use api::{AppState, build_router};
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
-    verify_chain, verify_chain_with_pqc,
+    verify_chain, verify_chain_from, verify_chain_segment_with_pqc, verify_chain_with_pqc,
 };
 pub use auth::{
     AuthUser, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash,
@@ -34,9 +34,10 @@ pub use auth::{
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use store::{
-    MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
-    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_role_slug, validate_sql_ident, validate_username,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
+    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
+    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
+    validate_password_strength, validate_policy_definition, validate_role_slug, validate_sql_ident,
+    validate_username,
 };
 pub use store_memory::InMemoryStore;
