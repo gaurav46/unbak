@@ -36,6 +36,40 @@ struct ServerArgs {
     /// Path to a file containing the bootstrap admin password (preferred over CLI flags/env).
     #[arg(long)]
     bootstrap_admin_password_file: Option<std::path::PathBuf>,
+
+    /// Optional bootstrap approver username (provisions initial `approver` role under strict SoD).
+    #[arg(long)]
+    bootstrap_approver_user: Option<String>,
+
+    /// Path to a file containing the bootstrap approver password.
+    #[arg(long)]
+    bootstrap_approver_password_file: Option<std::path::PathBuf>,
+}
+
+async fn bootstrap_account(
+    store: &InMemoryStore,
+    username: &str,
+    display_name: &str,
+    pw_path: &std::path::Path,
+    roles: Vec<Role>,
+) -> anyhow::Result<()> {
+    let raw_pw = std::fs::read_to_string(pw_path).with_context(|| {
+        format!(
+            "failed to read bootstrap password file `{}`",
+            pw_path.display()
+        )
+    })?;
+    let trimmed = secret_string(raw_pw.trim_end_matches(&['\r', '\n'][..]));
+    let password_hash = hash_password_async(trimmed).await?;
+    store
+        .create_user(NewUser {
+            username: username.to_owned(),
+            display_name: display_name.to_owned(),
+            password_hash,
+            roles,
+        })
+        .await?;
+    Ok(())
 }
 
 async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
@@ -45,23 +79,30 @@ async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
         args.bootstrap_admin_user.as_ref(),
         args.bootstrap_admin_password_file.as_ref(),
     ) {
-        let raw_pw = std::fs::read_to_string(pw_path).with_context(|| {
-            format!(
-                "failed to read bootstrap password file `{}`",
-                pw_path.display()
-            )
-        })?;
-        let trimmed = secret_string(raw_pw.trim_end_matches(&['\r', '\n'][..]));
-        let password_hash = hash_password_async(trimmed).await?;
-        store
-            .create_user(NewUser {
-                username: username.clone(),
-                display_name: "Bootstrap Administrator".to_owned(),
-                password_hash,
-                roles: vec![Role::Admin, Role::Operator, Role::DataSteward],
-            })
-            .await?;
+        bootstrap_account(
+            &store,
+            username,
+            "Bootstrap Administrator",
+            pw_path,
+            vec![Role::Admin, Role::Operator, Role::DataSteward],
+        )
+        .await?;
         tracing::info!(username = %username, "bootstrapped local admin user");
+    }
+
+    if let (Some(username), Some(pw_path)) = (
+        args.bootstrap_approver_user.as_ref(),
+        args.bootstrap_approver_password_file.as_ref(),
+    ) {
+        bootstrap_account(
+            &store,
+            username,
+            "Bootstrap Approver",
+            pw_path,
+            vec![Role::Approver],
+        )
+        .await?;
+        tracing::info!(username = %username, "bootstrapped local approver user");
     }
 
     Ok(build_router(
@@ -124,9 +165,11 @@ mod tests {
         .expect("parse args");
         assert!(build_app(&bad_args).await.is_err());
 
-        // Valid bootstrap password file + CORS origin builds router and serves until shutdown.
+        // Valid bootstrap password files + CORS origin builds router and serves until shutdown.
         let pw_path = tmp.join("admin.pw");
+        let approver_pw_path = tmp.join("approver.pw");
         std::fs::write(&pw_path, "synthetic-bootstrap-pass-1\n").expect("write pw");
+        std::fs::write(&approver_pw_path, "synthetic-approver-pass-1\n").expect("write pw");
         let args = ServerArgs::try_parse_from([
             "unbak-server",
             "--bind",
@@ -137,6 +180,10 @@ mod tests {
             "bootadmin",
             "--bootstrap-admin-password-file",
             pw_path.to_str().expect("str"),
+            "--bootstrap-approver-user",
+            "bootapprover",
+            "--bootstrap-approver-password-file",
+            approver_pw_path.to_str().expect("str"),
         ])
         .expect("parse args");
         let app = build_app(&args).await.expect("build_app");

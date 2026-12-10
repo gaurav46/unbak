@@ -301,6 +301,24 @@ impl StoreInner {
         }
     }
 
+    fn actor_effective_state(&self, actor: &AuthUser) -> Result<(Vec<String>, Vec<Permission>)> {
+        if let Some(stored) = self.users.get(&actor.id()) {
+            if !stored.active {
+                return Err(ServerError::Unauthorized(
+                    "invalid or expired bearer token".to_owned(),
+                ));
+            }
+            let perms =
+                self.effective_permissions_for(&stored.roles, &stored.permission_overrides, None);
+            Ok((stored.roles.clone(), perms))
+        } else {
+            Ok((
+                actor.profile.roles.clone(),
+                actor.profile.permissions.clone(),
+            ))
+        }
+    }
+
     fn effective_permissions_for(
         &self,
         role_names: &[String],
@@ -2528,12 +2546,20 @@ impl MetadataStore for InMemoryStore {
         validate_unique_overrides(&permission_overrides)?;
 
         let mut guard = self.write()?;
+        let (_, actor_perms) = guard.actor_effective_state(actor)?;
         if guard.users.values().any(|u| u.username == trimmed_user) {
             return Err(ServerError::Conflict(format!(
                 "username `{trimmed_user}` already exists"
             )));
         }
         let validated_roles = guard.validate_roles_exist(&roles)?;
+        let granted_perms =
+            guard.effective_permissions_for(&validated_roles, &permission_overrides, None);
+        require_permission_subset(
+            &actor_perms,
+            &granted_perms,
+            "privilege escalation blocked: cannot grant permissions you do not hold",
+        )?;
 
         let stored = StoredUser {
             id: Uuid::new_v4(),
@@ -2577,6 +2603,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
+        let (_, actor_perms) = guard.actor_effective_state(actor)?;
         let (prev_active, prev_roles, prev_overrides, prev_perms, username) = {
             let existing = guard.users.get(&user_id).ok_or(ServerError::NotFound {
                 resource: "user",
@@ -2603,6 +2630,32 @@ impl MetadataStore for InMemoryStore {
         };
         let next_overrides = req.permission_overrides.unwrap_or(prev_overrides);
         let next_perms = guard.effective_permissions_for(&next_roles, &next_overrides, None);
+
+        // Privilege-escalation guardrails (evaluated atomically under the store write lock).
+        if user_id == actor.id() {
+            let escalated: Vec<&'static str> = next_perms
+                .iter()
+                .filter(|p| !prev_perms.contains(p))
+                .map(|p| p.as_str())
+                .collect();
+            if !escalated.is_empty() {
+                return Err(ServerError::Forbidden(format!(
+                    "self-escalation blocked: cannot grant yourself new permission(s) [{}]",
+                    escalated.join(", ")
+                )));
+            }
+        } else {
+            require_permission_subset(
+                &actor_perms,
+                &prev_perms,
+                "target-dominance violation: cannot modify a user with permissions you do not hold",
+            )?;
+        }
+        require_permission_subset(
+            &actor_perms,
+            &next_perms,
+            "privilege escalation blocked: cannot grant permissions you do not hold",
+        )?;
 
         // Guardrail 1: Self-lockout protection.
         if user_id == actor.id() {
@@ -2696,6 +2749,20 @@ impl MetadataStore for InMemoryStore {
         pqc_transport: &str,
     ) -> Result<RevokeSessionsResponse> {
         let mut guard = self.write()?;
+        let (_, actor_perms) = guard.actor_effective_state(actor)?;
+        let target_prev_perms = {
+            let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            guard.effective_permissions_for(&user.roles, &user.permission_overrides, None)
+        };
+        require_permission_subset(
+            &actor_perms,
+            &target_prev_perms,
+            "target-dominance violation: cannot reset password for a user with permissions you do not hold",
+        )?;
+
         let username = {
             let user = guard.users.get_mut(&user_id).ok_or(ServerError::NotFound {
                 resource: "user",
@@ -2768,14 +2835,21 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
-        let existing_username = guard
-            .users
-            .get(&user_id)
-            .map(|u| u.username.clone())
-            .ok_or(ServerError::NotFound {
+        let (_, actor_perms) = guard.actor_effective_state(actor)?;
+        let (existing_username, target_prev_perms) = {
+            let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
                 resource: "user",
                 id: user_id.to_string(),
             })?;
+            let perms =
+                guard.effective_permissions_for(&user.roles, &user.permission_overrides, None);
+            (user.username.clone(), perms)
+        };
+        require_permission_subset(
+            &actor_perms,
+            &target_prev_perms,
+            "target-dominance violation: cannot delete a user with permissions you do not hold",
+        )?;
 
         let current_admins = guard.count_active_full_admins(None, None, None);
         if current_admins > 0 && guard.count_active_full_admins(Some(user_id), None, None) == 0 {
@@ -2835,6 +2909,12 @@ impl MetadataStore for InMemoryStore {
         }
 
         let mut guard = self.write()?;
+        let (_, actor_perms) = guard.actor_effective_state(actor)?;
+        require_permission_subset(
+            &actor_perms,
+            &perms,
+            "privilege escalation blocked: cannot create a role with permissions you do not hold",
+        )?;
         if guard.roles.values().any(|r| r.name == slug) {
             return Err(ServerError::Conflict(format!(
                 "role `{slug}` already exists"
@@ -2878,6 +2958,7 @@ impl MetadataStore for InMemoryStore {
         req: UpdateRoleRequest,
     ) -> Result<RoleRecord> {
         let mut guard = self.write()?;
+        let (actor_roles, actor_perms) = guard.actor_effective_state(actor)?;
         let (role_name, prev_perms) = {
             let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
                 resource: "role",
@@ -2904,6 +2985,24 @@ impl MetadataStore for InMemoryStore {
                     "role must retain at least one permission".to_owned(),
                 ));
             }
+            if actor_roles.iter().any(|r| r == &role_name) {
+                let added: Vec<&'static str> = next_perms
+                    .iter()
+                    .filter(|p| !prev_perms.contains(p))
+                    .map(|p| p.as_str())
+                    .collect();
+                if !added.is_empty() {
+                    return Err(ServerError::Forbidden(format!(
+                        "self-escalation blocked: cannot add permission(s) [{}] to a role assigned to your own account",
+                        added.join(", ")
+                    )));
+                }
+            }
+            require_permission_subset(
+                &actor_perms,
+                &next_perms,
+                "privilege escalation blocked: cannot assign permissions you do not hold to a role",
+            )?;
             if role_name == Role::Admin.as_str() && !has_full_admin_permissions(&next_perms) {
                 return Err(ServerError::Validation(
                     "built-in admin role must retain users:manage and roles:manage permissions"
@@ -3025,6 +3124,29 @@ impl MetadataStore for InMemoryStore {
             role_id,
             deleted: true,
         })
+    }
+}
+
+fn require_permission_subset(
+    actor_perms: &[Permission],
+    required_subset: &[Permission],
+    context: &str,
+) -> Result<()> {
+    let missing: Vec<&'static str> = required_subset
+        .iter()
+        .copied()
+        .filter(|p| !actor_perms.contains(p))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(Permission::as_str)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(ServerError::Forbidden(format!(
+            "{context}: caller lacks permission(s) [{}]",
+            missing.join(", ")
+        )))
     }
 }
 
