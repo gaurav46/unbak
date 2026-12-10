@@ -219,6 +219,58 @@ pub fn hmac_sha256_delimited(key: &SecretBytes, parts: &[&[u8]]) -> [u8; 32] {
     out
 }
 
+/// Pre-keyed, domain-separated `HMAC-SHA256` prefix state with canonical `u32` big-endian
+/// length-prefixed framing.
+///
+/// Cloning `FramedHmacPrefix` copies the midstate after hashing the key and invariant prefix
+/// parts, avoiding repeated `HmacSha256::new_from_slice` key-schedule setup and prefix hashing
+/// across rows. The underlying `Hmac<Sha256>` state zeroizes on drop via the `hmac/zeroize`
+/// feature, and `Debug` is redacted.
+#[derive(Clone)]
+pub(crate) struct FramedHmacPrefix {
+    mac: HmacSha256,
+}
+
+impl fmt::Debug for FramedHmacPrefix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FramedHmacPrefix(<redacted>)")
+    }
+}
+
+impl FramedHmacPrefix {
+    /// Initialize a length-prefixed HMAC-SHA256 state keyed by `key` with `domain` already hashed.
+    #[must_use]
+    pub(crate) fn new(key: &SecretBytes, domain: &[u8]) -> Self {
+        // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
+        #[allow(clippy::expect_used)]
+        let mut mac = HmacSha256::new_from_slice(key.expose_secret())
+            .expect("HMAC-SHA256 accepts any key size");
+        update_len_prefixed(&mut mac, domain);
+        Self { mac }
+    }
+
+    /// Clone this prefix state and append one additional length-prefixed `part`.
+    #[must_use]
+    pub(crate) fn with_part(&self, part: &[u8]) -> Self {
+        let mut mac = self.mac.clone();
+        update_len_prefixed(&mut mac, part);
+        Self { mac }
+    }
+
+    /// Clone this prefix state, append all length-prefixed `parts`, and finalize to a 32-byte MAC.
+    #[must_use]
+    pub(crate) fn finalize_with(&self, parts: &[&[u8]]) -> [u8; 32] {
+        let mut mac = self.mac.clone();
+        for part in parts {
+            update_len_prefixed(&mut mac, part);
+        }
+        let result = mac.finalize().into_bytes();
+        let mut out = [0_u8; 32];
+        out.copy_from_slice(&result);
+        out
+    }
+}
+
 fn update_len_prefixed(mac: &mut HmacSha256, bytes: &[u8]) {
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     mac.update(&len.to_be_bytes());
@@ -311,13 +363,19 @@ pub fn extract_entity_keys(
 /// Encode bytes as lowercase hexadecimal.
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(char::from(HEX[usize::from(b >> 4)]));
-        s.push(char::from(HEX[usize::from(b & 0x0f)]));
-    }
+    write_hex_lower(bytes, &mut s);
     s
+}
+
+/// Append lowercase hexadecimal encoding of `bytes` directly into an existing `String` buffer.
+pub(crate) fn write_hex_lower(bytes: &[u8], out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(HEX[usize::from(b >> 4)]));
+        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+    }
 }
 
 fn downcast<'a, T: 'static>(
@@ -332,4 +390,57 @@ fn downcast<'a, T: 'static>(
             operation,
             data_type: format!("{:?}", arr.data_type()),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framed_hmac_prefix_matches_hmac_sha256_framed_all_domains() {
+        let key = SecretBytes::new(
+            (0_u8..32)
+                .map(|i| i.wrapping_mul(29).wrapping_add(7))
+                .collect::<Vec<_>>(),
+        );
+
+        for domain in [DOMAIN_TOKENIZE, DOMAIN_FPE, DOMAIN_FAKE, DOMAIN_DATE_SHIFT] {
+            let base = FramedHmacPrefix::new(&key, domain);
+            assert_eq!(
+                base.finalize_with(&[]),
+                hmac_sha256_framed(&key, domain, &[])
+            );
+            assert_eq!(
+                base.finalize_with(&[b"patient", b"row-42"]),
+                hmac_sha256_framed(&key, domain, &[b"patient", b"row-42"])
+            );
+
+            let chained = base.with_part(b"patient").with_part(ENTITY_KEY_PRESENT_TAG);
+            assert_eq!(
+                chained.finalize_with(&[b"pat-123", b"email"]),
+                hmac_sha256_framed(
+                    &key,
+                    domain,
+                    &[b"patient", ENTITY_KEY_PRESENT_TAG, b"pat-123", b"email"]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn framed_hmac_prefix_debug_is_redacted() {
+        let key = SecretBytes::new(b"super-secret-key-material-123456".to_vec());
+        let prefix = FramedHmacPrefix::new(&key, DOMAIN_TOKENIZE);
+        let dbg = format!("{prefix:?}");
+        assert_eq!(dbg, "FramedHmacPrefix(<redacted>)");
+        assert!(!dbg.contains("super-secret"));
+    }
+
+    #[test]
+    fn write_hex_lower_matches_encode_hex_lower() {
+        let input = [0x00_u8, 0x0f, 0x10, 0xab, 0xcd, 0xef, 0xff];
+        let mut buf = String::from("tok_");
+        write_hex_lower(&input, &mut buf);
+        assert_eq!(buf, format!("tok_{}", encode_hex_lower(&input)));
+    }
 }

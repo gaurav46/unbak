@@ -29,14 +29,12 @@ import type {
   SourceSnapshot,
   UserProfile,
 } from '../api/types';
+import { PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, sha256Hex } from '../lib/pqcCommon';
 import {
   generateMlDsa65Keypair,
   generateMlKem768Keypair,
-  PQC_KEM_ALGORITHM,
-  PQC_SIG_ALGORITHM,
-  sha256Hex,
   signAuditEntryHash,
-} from '../lib/pqc';
+} from '../lib/pqcMock';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
 export function mockId(kind: number, n: number): string {

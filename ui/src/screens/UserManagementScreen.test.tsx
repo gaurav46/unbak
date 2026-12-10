@@ -1,6 +1,7 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
+import { App } from '../App';
 import { formatTimestamp } from '../lib/format';
 import { renderAppAs } from '../test/renderApp';
 
@@ -233,5 +234,106 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     // Format timestamp fallback edge case coverage.
     expect(formatTimestamp('not-a-date')).toBe('not-a-date');
     expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+
+  it('supports keyboard tab switching, valid heading order, and semantic container roles for Admin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const usersTab = await screen.findByRole('tab', { name: /^users$/i });
+    const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });
+    const pqcTab = screen.getByRole('tab', { name: /post-quantum security & audit/i });
+
+    expect(usersTab).toHaveAttribute('aria-selected', 'true');
+    expect(usersTab).toHaveAttribute('tabindex', '0');
+    expect(rolesTab).toHaveAttribute('tabindex', '-1');
+    expect(pqcTab).toHaveAttribute('tabindex', '-1');
+
+    // UsersTab: sr-only h2 precedes card h3 and CreateUserForm h3, and User accounts is a region.
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    const usersPanel = screen.getByRole('tabpanel', { name: /^users$/i });
+    expect(usersPanel).toHaveAttribute('tabindex', '0');
+    const userAccountsRegion = within(usersPanel).getByRole('region', { name: /user accounts/i });
+    expect(userAccountsRegion).toBeInTheDocument();
+
+    await user.click(within(usersPanel).getByRole('button', { name: /new user/i }));
+    const usersHeadings = within(usersPanel).getAllByRole('heading');
+    expect(usersHeadings[0]?.tagName).toBe('H2');
+    expect(usersHeadings[0]).toHaveTextContent('User accounts');
+    expect(usersHeadings.some((h) => h.tagName === 'H3')).toBe(true);
+    const firstH3Index = usersHeadings.findIndex((h) => h.tagName === 'H3');
+    expect(firstH3Index).toBeGreaterThan(0);
+
+    // ArrowRight switches to Roles & Permissions and moves focus.
+    usersTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(rolesTab).toHaveFocus();
+    expect(rolesTab).toHaveAttribute('aria-selected', 'true');
+    expect(rolesTab).toHaveAttribute('tabindex', '0');
+    expect(usersTab).toHaveAttribute('tabindex', '-1');
+
+    const rolesPanel = await screen.findByRole('tabpanel', { name: /roles & permissions/i });
+    expect(
+      await within(rolesPanel).findByRole('group', { name: /role list/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(rolesPanel).getByRole('group', { name: /permission matrix/i }),
+    ).toBeInTheDocument();
+
+    // ArrowRight switches to Post-Quantum Security & Audit, where section headings are h2.
+    await user.keyboard('{ArrowRight}');
+    expect(pqcTab).toHaveFocus();
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+
+    const pqcPanel = await screen.findByRole('tabpanel', {
+      name: /post-quantum security & audit/i,
+    });
+    expect(
+      await within(pqcPanel).findByRole('heading', { level: 2, name: /rotate post-quantum keys/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(pqcPanel).getByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
+    ).toBeInTheDocument();
+
+    // ArrowRight wraps around to Users; End jumps to last tab; Home jumps back to first tab.
+    await user.keyboard('{ArrowRight}');
+    expect(usersTab).toHaveFocus();
+    expect(usersTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{End}');
+    expect(pqcTab).toHaveFocus();
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(usersTab).toHaveFocus();
+    expect(usersTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('keeps focus on the single tab for Approver on arrow, Home, and End keys', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'users');
+
+    const pqcTab = await screen.findByRole('tab', { name: /post-quantum security & audit/i });
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+    expect(pqcTab).toHaveAttribute('tabindex', '0');
+
+    pqcTab.focus();
+    for (const key of ['{ArrowRight}', '{ArrowLeft}', '{Home}', '{End}']) {
+      await user.keyboard(key);
+      expect(pqcTab).toHaveFocus();
+      expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+    }
+
+    const pqcPanel = screen.getByRole('tabpanel', { name: /post-quantum security & audit/i });
+    expect(
+      await within(pqcPanel).findByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders Post-quantum transport status on LoginScreen as a semantic region', async () => {
+    render(<App />);
+    expect(
+      await screen.findByRole('region', { name: /post-quantum transport status/i }),
+    ).toBeInTheDocument();
   });
 });

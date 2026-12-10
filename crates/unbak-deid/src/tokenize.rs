@@ -1,6 +1,7 @@
 //! Deterministic HMAC-SHA256 tokenization and joint mixed-radix Feistel format-preserving
 //! encryption (FPE).
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -15,12 +16,30 @@ use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 use unbak_types::LogicalType;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::entity::{DOMAIN_FPE, DOMAIN_TOKENIZE, encode_hex_lower, hmac_sha256_framed};
+use crate::entity::{DOMAIN_FPE, DOMAIN_TOKENIZE, FramedHmacPrefix, write_hex_lower};
 use crate::error::{DeidError, Result};
 
 /// Number of Feistel rounds used for format-preserving mixed-radix permutations.
 const FEISTEL_ROUNDS: u8 = 8;
+
+/// Reusable scratch buffers for format-preserving Feistel tokenization.
+///
+/// All buffers holding plaintext-derived symbols, skeletons, or PRF masks are automatically
+/// zeroized on drop.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+struct FpeScratch {
+    sym_vals: Vec<u8>,
+    sym_radices: Vec<u8>,
+    skeleton: String,
+    left_vals: Vec<u8>,
+    left_radices: Vec<u8>,
+    right_vals: Vec<u8>,
+    right_radices: Vec<u8>,
+    prf_buf: Vec<u8>,
+    out: String,
+}
 
 /// Deterministically tokenize an Arrow array using length-prefixed, domain-separated
 /// `HMAC-SHA256(key, DOMAIN_TOKENIZE, [entity_type, value])`.
@@ -43,19 +62,39 @@ pub fn tokenize_array(
 ) -> Result<ArrayRef> {
     let n = array.len();
     let entity_tag = entity_type.domain_tag().as_bytes();
+    let tok_prefix = FramedHmacPrefix::new(key, DOMAIN_TOKENIZE).with_part(entity_tag);
 
     match array.data_type() {
         DataType::Utf8 => {
             let typed = downcast::<StringArray>(array, column)?;
             let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(28));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    let out =
-                        tokenize_str(val.expose_secret(), entity_type, key, format_preserving);
-                    builder.append_value(out);
+            if format_preserving {
+                let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
+                let mut scratch = FpeScratch::default();
+                for i in 0..n {
+                    if typed.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let val = Sensitive::new(typed.value(i));
+                        fpe_tokenize_str_into(
+                            val.expose_secret(),
+                            &tok_prefix,
+                            &fpe_prefix,
+                            &mut scratch,
+                        );
+                        builder.append_value(&scratch.out);
+                    }
+                }
+            } else {
+                let mut out_buf = String::with_capacity(28);
+                for i in 0..n {
+                    if typed.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let val = Sensitive::new(typed.value(i));
+                        tokenize_str_into(val.expose_secret(), &tok_prefix, &mut out_buf);
+                        builder.append_value(&out_buf);
+                    }
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -63,14 +102,33 @@ pub fn tokenize_array(
         DataType::LargeUtf8 => {
             let typed = downcast::<LargeStringArray>(array, column)?;
             let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(28));
-            for i in 0..n {
-                if typed.is_null(i) {
-                    builder.append_null();
-                } else {
-                    let val = Sensitive::new(typed.value(i));
-                    let out =
-                        tokenize_str(val.expose_secret(), entity_type, key, format_preserving);
-                    builder.append_value(out);
+            if format_preserving {
+                let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
+                let mut scratch = FpeScratch::default();
+                for i in 0..n {
+                    if typed.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let val = Sensitive::new(typed.value(i));
+                        fpe_tokenize_str_into(
+                            val.expose_secret(),
+                            &tok_prefix,
+                            &fpe_prefix,
+                            &mut scratch,
+                        );
+                        builder.append_value(&scratch.out);
+                    }
+                }
+            } else {
+                let mut out_buf = String::with_capacity(28);
+                for i in 0..n {
+                    if typed.is_null(i) {
+                        builder.append_null();
+                    } else {
+                        let val = Sensitive::new(typed.value(i));
+                        tokenize_str_into(val.expose_secret(), &tok_prefix, &mut out_buf);
+                        builder.append_value(&out_buf);
+                    }
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -78,16 +136,14 @@ pub fn tokenize_array(
         DataType::Int32 => {
             let typed = downcast::<Int32Array>(array, column)?;
             let mut builder = Int32Builder::with_capacity(n);
+            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let norm = Sensitive::new(typed.value(i).to_string());
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, norm.expose_secret().as_bytes()],
-                    );
+                    norm_buf.clear();
+                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
+                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
                     builder.append_value(digest_to_positive_i32(&digest));
                 }
             }
@@ -96,16 +152,14 @@ pub fn tokenize_array(
         DataType::Int64 => {
             let typed = downcast::<Int64Array>(array, column)?;
             let mut builder = Int64Builder::with_capacity(n);
+            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let norm = Sensitive::new(typed.value(i).to_string());
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, norm.expose_secret().as_bytes()],
-                    );
+                    norm_buf.clear();
+                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
+                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
                     builder.append_value(digest_to_positive_i64(&digest));
                 }
             }
@@ -114,16 +168,14 @@ pub fn tokenize_array(
         DataType::Int16 => {
             let typed = downcast::<Int16Array>(array, column)?;
             let mut builder = Int16Builder::with_capacity(n);
+            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let norm = Sensitive::new(typed.value(i).to_string());
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, norm.expose_secret().as_bytes()],
-                    );
+                    norm_buf.clear();
+                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
+                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
                     let raw = u16::from_be_bytes([digest[0], digest[1]]) & 0x7FFF;
                     let tok = i16::try_from(raw).unwrap_or(1).max(1);
                     builder.append_value(tok);
@@ -134,16 +186,14 @@ pub fn tokenize_array(
         DataType::Int8 => {
             let typed = downcast::<Int8Array>(array, column)?;
             let mut builder = Int8Builder::with_capacity(n);
+            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let norm = Sensitive::new(typed.value(i).to_string());
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, norm.expose_secret().as_bytes()],
-                    );
+                    norm_buf.clear();
+                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
+                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
                     let tok = i8::try_from(digest[0] & 0x7F).unwrap_or(1).max(1);
                     builder.append_value(tok);
                 }
@@ -153,16 +203,14 @@ pub fn tokenize_array(
         DataType::UInt8 => {
             let typed = downcast::<UInt8Array>(array, column)?;
             let mut builder = UInt8Builder::with_capacity(n);
+            let mut norm_buf = Zeroizing::new(String::with_capacity(24));
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let norm = Sensitive::new(typed.value(i).to_string());
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, norm.expose_secret().as_bytes()],
-                    );
+                    norm_buf.clear();
+                    let _ = write!(&mut *norm_buf, "{}", typed.value(i));
+                    let digest = tok_prefix.finalize_with(&[norm_buf.as_bytes()]);
                     builder.append_value(digest[0]);
                 }
             }
@@ -176,11 +224,7 @@ pub fn tokenize_array(
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, val.expose_secret()],
-                    );
+                    let digest = tok_prefix.finalize_with(&[val.expose_secret()]);
                     builder.append_value(digest);
                 }
             }
@@ -194,11 +238,7 @@ pub fn tokenize_array(
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    let digest = hmac_sha256_framed(
-                        key,
-                        DOMAIN_TOKENIZE,
-                        &[entity_tag, val.expose_secret()],
-                    );
+                    let digest = tok_prefix.finalize_with(&[val.expose_secret()]);
                     builder.append_value(digest);
                 }
             }
@@ -212,19 +252,20 @@ pub fn tokenize_array(
                 data_type: format!("FixedSizeBinary({width})"),
             })?;
             let mut builder = FixedSizeBinaryBuilder::with_capacity(n, *width);
+            let mut out_buf = Vec::with_capacity(byte_width);
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    let mut out = expand_digest(key, entity_tag, val.expose_secret(), byte_width);
-                    if *logical_type == LogicalType::Uuid && out.len() == 16 {
+                    expand_digest_into(&tok_prefix, val.expose_secret(), byte_width, &mut out_buf);
+                    if *logical_type == LogicalType::Uuid && out_buf.len() == 16 {
                         // Set RFC 4122 version 4 and variant bits for valid synthetic UUIDs.
-                        out[6] = (out[6] & 0x0F) | 0x40;
-                        out[8] = (out[8] & 0x3F) | 0x80;
+                        out_buf[6] = (out_buf[6] & 0x0F) | 0x40;
+                        out_buf[8] = (out_buf[8] & 0x3F) | 0x80;
                     }
                     builder
-                        .append_value(&out)
+                        .append_value(&out_buf)
                         .map_err(|err| DeidError::arrow("tokenize_fixed_size_binary", &err))?;
                 }
             }
@@ -253,16 +294,24 @@ pub fn tokenize_str(
     key: &SecretBytes,
     format_preserving: bool,
 ) -> String {
+    let entity_tag = entity_type.domain_tag().as_bytes();
+    let tok_prefix = FramedHmacPrefix::new(key, DOMAIN_TOKENIZE).with_part(entity_tag);
     if format_preserving {
-        return fpe_tokenize_str(value, entity_type, key);
+        let fpe_prefix = FramedHmacPrefix::new(key, DOMAIN_FPE).with_part(entity_tag);
+        let mut scratch = FpeScratch::default();
+        fpe_tokenize_str_into(value, &tok_prefix, &fpe_prefix, &mut scratch);
+        return std::mem::take(&mut scratch.out);
     }
-    let digest = hmac_sha256_framed(
-        key,
-        DOMAIN_TOKENIZE,
-        &[entity_type.domain_tag().as_bytes(), value.as_bytes()],
-    );
-    let hex = encode_hex_lower(&digest[..12]);
-    format!("tok_{hex}")
+    let mut out = String::with_capacity(28);
+    tokenize_str_into(value, &tok_prefix, &mut out);
+    out
+}
+
+fn tokenize_str_into(value: &str, tok_prefix: &FramedHmacPrefix, out: &mut String) {
+    let digest = tok_prefix.finalize_with(&[value.as_bytes()]);
+    out.clear();
+    out.push_str("tok_");
+    write_hex_lower(&digest[..12], out);
 }
 
 /// Format-preserving tokenization over ASCII alphanumeric characters using a single joint
@@ -274,139 +323,191 @@ pub fn tokenize_str(
 ///   are permuted jointly in one mixed-radix Feistel network, preventing shared-prefix leakage
 ///   across distinct values (e.g., `"NY-123456"` vs `"NY-987654"`).
 /// - ASCII punctuation/separators remain at their exact positions.
-fn fpe_tokenize_str(value: &str, entity_type: &EntityType, key: &SecretBytes) -> String {
+fn fpe_tokenize_str_into(
+    value: &str,
+    tok_prefix: &FramedHmacPrefix,
+    fpe_prefix: &FramedHmacPrefix,
+    scratch: &mut FpeScratch,
+) {
     // Reject non-ASCII inputs from FPE and fall back to opaque HMAC tokenization so accented or
     // Unicode characters can never pass through unencrypted.
     if !value.is_ascii() {
-        return tokenize_str(value, entity_type, key, false);
+        tokenize_str_into(value, tok_prefix, &mut scratch.out);
+        return;
     }
 
-    let mut symbols: Vec<(u8, u8)> = Vec::with_capacity(value.len());
-    let mut skeleton = String::with_capacity(value.len());
+    scratch.sym_vals.clear();
+    scratch.sym_radices.clear();
+    scratch.skeleton.clear();
 
     for b in value.bytes() {
         if b.is_ascii_digit() {
-            symbols.push((b - b'0', 10));
-            skeleton.push('D');
+            scratch.sym_vals.push(b - b'0');
+            scratch.sym_radices.push(10);
+            scratch.skeleton.push('D');
         } else if b.is_ascii_uppercase() {
-            symbols.push((b - b'A', 26));
-            skeleton.push('U');
+            scratch.sym_vals.push(b - b'A');
+            scratch.sym_radices.push(26);
+            scratch.skeleton.push('U');
         } else if b.is_ascii_lowercase() {
-            symbols.push((b - b'a', 26));
-            skeleton.push('L');
+            scratch.sym_vals.push(b - b'a');
+            scratch.sym_radices.push(26);
+            scratch.skeleton.push('L');
         } else {
-            skeleton.push(char::from(b));
+            scratch.skeleton.push(char::from(b));
         }
     }
 
-    if symbols.is_empty() {
-        return tokenize_str(value, entity_type, key, false);
+    if scratch.sym_vals.is_empty() {
+        tokenize_str_into(value, tok_prefix, &mut scratch.out);
+        return;
     }
 
-    let entity_tag = entity_type.domain_tag().as_bytes();
-    let tweak = skeleton.as_bytes();
-    feistel_permute_mixed_radix(&mut symbols, key, entity_tag, tweak);
+    let tweak_prefix = fpe_prefix.with_part(scratch.skeleton.as_bytes());
+    feistel_permute_mixed_radix(&tweak_prefix, scratch);
 
     let mut sym_idx = 0_usize;
-    let mut out = String::with_capacity(value.len());
+    scratch.out.clear();
+    scratch.out.reserve(value.len());
 
     for b in value.bytes() {
         if b.is_ascii_digit() {
-            out.push(char::from(b'0' + symbols[sym_idx].0));
+            scratch
+                .out
+                .push(char::from(b'0' + scratch.sym_vals[sym_idx]));
             sym_idx += 1;
         } else if b.is_ascii_uppercase() {
-            out.push(char::from(b'A' + symbols[sym_idx].0));
+            scratch
+                .out
+                .push(char::from(b'A' + scratch.sym_vals[sym_idx]));
             sym_idx += 1;
         } else if b.is_ascii_lowercase() {
-            out.push(char::from(b'a' + symbols[sym_idx].0));
+            scratch
+                .out
+                .push(char::from(b'a' + scratch.sym_vals[sym_idx]));
             sym_idx += 1;
         } else {
-            out.push(char::from(b));
+            scratch.out.push(char::from(b));
         }
     }
-
-    out
 }
 
-/// Bijective 8-round unbalanced mixed-radix Feistel permutation over a slice of `(value, radix)`
-/// pairs (`0 <= value < radix`, `radix` in `{10, 26}`).
+/// Bijective 8-round unbalanced mixed-radix Feistel permutation over `scratch.sym_vals` and
+/// `scratch.sym_radices` (`0 <= value < radix`, `radix` in `{10, 26}`).
 ///
 /// Each round mixes the entire `right` half into `left` via `HMAC-SHA256(key, DOMAIN_FPE, ...)`
 /// using carry-propagating mixed-radix addition, then swaps `(left, right)`. Because
 /// `FEISTEL_ROUNDS` is even (8), every position returns with its exact original radix while every
 /// output symbol depends cryptographically on every input symbol across all character classes.
-fn feistel_permute_mixed_radix(
-    symbols: &mut [(u8, u8)],
-    key: &SecretBytes,
-    entity_tag: &[u8],
-    tweak: &[u8],
-) {
-    let n = symbols.len();
+fn feistel_permute_mixed_radix(tweak_prefix: &FramedHmacPrefix, scratch: &mut FpeScratch) {
+    let n = scratch.sym_vals.len();
     if n == 0 {
         return;
     }
     if n == 1 {
-        let (val, radix) = symbols[0];
-        let digest = hmac_sha256_framed(key, DOMAIN_FPE, &[entity_tag, tweak, &[0]]);
+        let val = scratch.sym_vals[0];
+        let radix = scratch.sym_radices[0];
+        let digest = tweak_prefix.finalize_with(&[&[0]]);
         let shift = 1 + (digest[0] % (radix - 1));
-        symbols[0].0 = (val + shift) % radix;
+        scratch.sym_vals[0] = (val + shift) % radix;
         return;
     }
 
     let mid = n / 2;
-    let mut left = symbols[..mid].to_vec();
-    let mut right = symbols[mid..].to_vec();
-    let mut right_vals = Vec::with_capacity(right.len().max(left.len()));
+    scratch.left_vals.clear();
+    scratch
+        .left_vals
+        .extend_from_slice(&scratch.sym_vals[..mid]);
+    scratch.left_radices.clear();
+    scratch
+        .left_radices
+        .extend_from_slice(&scratch.sym_radices[..mid]);
+    scratch.right_vals.clear();
+    scratch
+        .right_vals
+        .extend_from_slice(&scratch.sym_vals[mid..]);
+    scratch.right_radices.clear();
+    scratch
+        .right_radices
+        .extend_from_slice(&scratch.sym_radices[mid..]);
 
     for round in 0..FEISTEL_ROUNDS {
-        right_vals.clear();
-        right_vals.extend(right.iter().map(|&(v, _)| v));
-        let round_buf = [round];
-        let prf_bytes = prf_expand(
-            key,
-            DOMAIN_FPE,
-            &[entity_tag, tweak, &round_buf, &right_vals],
-            left.len(),
+        prf_expand_feistel_round_into(
+            tweak_prefix,
+            round,
+            &scratch.right_vals,
+            scratch.left_vals.len(),
+            &mut scratch.prf_buf,
         );
         let mut carry = 0_u16;
-        for ((val, radix), &mask) in left.iter_mut().zip(prf_bytes.iter()) {
-            let r = u16::from(*radix);
-            let sum = u16::from(*val) + u16::from(mask % *radix) + carry;
+        for ((val, &radix), &mask) in scratch
+            .left_vals
+            .iter_mut()
+            .zip(scratch.left_radices.iter())
+            .zip(scratch.prf_buf.iter())
+        {
+            let r = u16::from(radix);
+            let sum = u16::from(*val) + u16::from(mask % radix) + carry;
             #[allow(clippy::cast_possible_truncation)]
             {
                 *val = (sum % r) as u8;
             }
             carry = sum / r;
         }
-        std::mem::swap(&mut left, &mut right);
+        std::mem::swap(&mut scratch.left_vals, &mut scratch.right_vals);
+        std::mem::swap(&mut scratch.left_radices, &mut scratch.right_radices);
     }
 
-    symbols[..mid].copy_from_slice(&left);
-    symbols[mid..].copy_from_slice(&right);
+    scratch.sym_vals[..mid].copy_from_slice(&scratch.left_vals);
+    scratch.sym_vals[mid..].copy_from_slice(&scratch.right_vals);
 }
 
-fn prf_expand(key: &SecretBytes, domain: &[u8], base_parts: &[&[u8]], needed: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(needed);
+fn prf_expand_feistel_round_into(
+    tweak_prefix: &FramedHmacPrefix,
+    round: u8,
+    right_vals: &[u8],
+    needed: usize,
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    let round_buf = [round];
+    if needed <= 32 {
+        let ctr_bytes = 0_u32.to_be_bytes();
+        let block = tweak_prefix.finalize_with(&[&round_buf, right_vals, &ctr_bytes]);
+        out.extend_from_slice(&block[..needed]);
+        return;
+    }
+    let round_prefix = tweak_prefix.with_part(&round_buf).with_part(right_vals);
+    prf_expand_into(&round_prefix, needed, out);
+}
+
+fn prf_expand_into(base_prefix: &FramedHmacPrefix, needed: usize, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(needed);
     let mut counter: u32 = 0;
     while out.len() < needed {
         let ctr_bytes = counter.to_be_bytes();
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(base_parts.len() + 1);
-        parts.extend_from_slice(base_parts);
-        parts.push(&ctr_bytes);
-        let block = hmac_sha256_framed(key, domain, &parts);
+        let block = base_prefix.finalize_with(&[&ctr_bytes]);
         let remaining = needed - out.len();
         out.extend_from_slice(&block[..remaining.min(block.len())]);
         counter = counter.wrapping_add(1);
     }
-    out
 }
 
-fn expand_digest(key: &SecretBytes, entity_tag: &[u8], value: &[u8], needed: usize) -> Vec<u8> {
+fn expand_digest_into(
+    tok_prefix: &FramedHmacPrefix,
+    value: &[u8],
+    needed: usize,
+    out: &mut Vec<u8>,
+) {
     if needed <= 32 {
-        let digest = hmac_sha256_framed(key, DOMAIN_TOKENIZE, &[entity_tag, value]);
-        return digest[..needed].to_vec();
+        let digest = tok_prefix.finalize_with(&[value]);
+        out.clear();
+        out.extend_from_slice(&digest[..needed]);
+        return;
     }
-    prf_expand(key, DOMAIN_TOKENIZE, &[entity_tag, value], needed)
+    let value_prefix = tok_prefix.with_part(value);
+    prf_expand_into(&value_prefix, needed, out);
 }
 
 fn digest_to_positive_i32(digest: &[u8; 32]) -> i32 {
