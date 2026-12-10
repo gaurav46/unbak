@@ -1684,3 +1684,95 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn create_sink_rejects_embedded_url_credentials_queries_and_fragments() {
+    let h = setup_harness().await;
+
+    let credential_url =
+        "https://svc_user:canary_marker_123@lake.example.invalid/warehouse?sig=canary_sig_456";
+    for (name, object_store_url, config, leak_markers) in [
+        (
+            "lake-userinfo-query",
+            Some(credential_url),
+            json!({}),
+            vec!["canary_marker_123", "canary_sig_456", "svc_user"],
+        ),
+        (
+            "lake-query-only",
+            Some("https://lake.example.invalid/warehouse?sig=canary_sig_789"),
+            json!({}),
+            vec!["canary_sig_789"],
+        ),
+        (
+            "lake-fragment",
+            Some("https://lake.example.invalid/warehouse#canary_frag_101"),
+            json!({}),
+            vec!["canary_frag_101"],
+        ),
+        (
+            "lake-s3-userinfo",
+            Some("s3://ak_canary:sk_canary@bucket/warehouse"),
+            json!({}),
+            vec!["ak_canary", "sk_canary"],
+        ),
+        (
+            "lake-config-url-userinfo",
+            Some("s3://bucket/warehouse"),
+            json!({ "catalog_uri": "https://user:canary_cfg_secret@catalog.example.invalid/v1" }),
+            vec!["canary_cfg_secret"],
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks",
+            Some(&h.admin_tok),
+            Some(json!({
+                "name": name,
+                "kind": "iceberg",
+                "object_store_url": object_store_url,
+                "config": config,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for sink `{name}`, got {status}: {body}"
+        );
+        let serialized = body.to_string();
+        for marker in leak_markers {
+            assert!(
+                !serialized.contains(marker),
+                "error response leaked `{marker}`: {serialized}"
+            );
+        }
+    }
+
+    // None of the rejected sinks should be stored or visible to Viewer users.
+    let (status, sinks) =
+        send_json(&h.app, Method::GET, "/api/sinks", Some(&h.viewer_tok), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sinks.as_array().map(Vec::len), Some(0));
+
+    // Clean Azure ABFSS URL with container@account (no password, query, or fragment) is accepted.
+    let (status, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "lake-abfs-clean",
+            "kind": "iceberg",
+            "object_store_url": "abfss://warehouse@account.dfs.core.windows.net/iceberg",
+            "config": {},
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "unexpected response: {created}"
+    );
+}
