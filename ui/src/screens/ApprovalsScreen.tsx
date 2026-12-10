@@ -42,10 +42,14 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
 
 export function ApprovalsScreen() {
   const user = useCurrentUser();
-  const { entries, isLoading, error } = useApprovalQueue();
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
+  const [decidedPolicyIds, setDecidedPolicyIds] = useState<ReadonlySet<string>>(new Set());
+  const { entries, isLoading, error } = useApprovalQueue({
+    showAll,
+    includePolicyIds: decidedPolicyIds,
+  });
 
   const visible = showAll
     ? entries
@@ -94,7 +98,10 @@ export function ApprovalsScreen() {
             key={entry.current.version.id}
             entry={entry}
             currentUserId={user.id}
-            onDecided={(id) => setDecidedIds((prev) => new Set(prev).add(id))}
+            onDecided={(id) => {
+              setDecidedIds((prev) => new Set(prev).add(id));
+              setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
+            }}
           />
         ))}
       </div>

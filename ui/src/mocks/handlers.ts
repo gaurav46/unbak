@@ -308,7 +308,7 @@ async function decide(
 ) {
   requirePermission(ctx.caller, 'policies:approve');
   const policyId = ctx.params.id ?? '';
-  findPolicy(policyId);
+  const policy = findPolicy(policyId);
   const pv = findVersion(policyId, parseVersion(ctx.params.v));
   if (pv.state !== 'in_review') {
     throw conflict(`policy version v${pv.version} is not in review (state ${pv.state})`);
@@ -328,6 +328,10 @@ async function decide(
   }
   pv.state = decision;
   pv.finalized_at = now;
+  const latestPv = state.policyVersions.find(
+    (v) => v.policy_id === policyId && v.version === policy.latest_version,
+  );
+  policy.latest_version_state = latestPv?.state ?? null;
   const approval = {
     id: nextMockId(MOCK_ID_KIND.approval),
     policy_version_id: pv.id,
@@ -1145,6 +1149,7 @@ export const handlers: HttpHandler[] = [
         connection_id: body.connection_id,
         sink_id: body.sink_id,
         latest_version: 0,
+        latest_version_state: null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -1163,6 +1168,7 @@ export const handlers: HttpHandler[] = [
       const problem = validatePolicyDefinition(policy.environment, body.definition);
       if (problem) throw validation(problem);
       policy.latest_version += 1;
+      policy.latest_version_state = 'draft';
       const created = {
         id: nextMockId(MOCK_ID_KIND.policyVersion),
         policy_id: policy.id,
@@ -1182,7 +1188,7 @@ export const handlers: HttpHandler[] = [
   ),
   route('post', '/policies/{id}/versions/{v}/submit', ({ params, caller }) => {
     requirePermission(caller, 'policies:author');
-    findPolicy(params.id ?? '');
+    const policy = findPolicy(params.id ?? '');
     const v = parseVersion(params.v);
     const pv = findVersion(params.id ?? '', v);
     if (pv.state !== 'draft') {
@@ -1190,6 +1196,9 @@ export const handlers: HttpHandler[] = [
     }
     pv.state = 'in_review';
     pv.submitted_at = new Date().toISOString();
+    if (policy.latest_version === pv.version) {
+      policy.latest_version_state = 'in_review';
+    }
     return pv;
   }),
   route('post', '/policies/{id}/versions/{v}/approve', async (ctx) =>

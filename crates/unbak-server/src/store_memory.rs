@@ -1293,6 +1293,7 @@ impl MetadataStore for InMemoryStore {
             created_by: actor.id(),
             created_at: Timestamp::now(),
             latest_version: 0,
+            latest_version_state: None,
         };
         guard.policies.insert(policy.id, policy.clone());
         guard.append_audit_locked(AuditEvent {
@@ -1337,6 +1338,7 @@ impl MetadataStore for InMemoryStore {
             .checked_add(1)
             .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
         policy.latest_version = next_ver;
+        policy.latest_version_state = Some(PolicyVersionState::Draft);
 
         let pv = PolicyVersion {
             id: Uuid::new_v4(),
@@ -1390,6 +1392,11 @@ impl MetadataStore for InMemoryStore {
         pv.state = PolicyVersionState::InReview;
         pv.submitted_at = Some(Timestamp::now());
         let updated = pv.clone();
+        if let Some(policy) = guard.policies.get_mut(&policy_id)
+            && policy.latest_version == version
+        {
+            policy.latest_version_state = Some(PolicyVersionState::InReview);
+        }
 
         guard.append_audit_locked(AuditEvent {
             actor_id: Some(actor.id()),
@@ -1463,6 +1470,15 @@ impl MetadataStore for InMemoryStore {
         pv.state = PolicyVersionState::Approved;
         pv.finalized_at = Some(Timestamp::now());
         let updated = pv.clone();
+        if let Some(latest_ver) = guard.policies.get(&policy_id).map(|p| p.latest_version) {
+            let latest_state = guard
+                .policy_versions
+                .get(&(policy_id, latest_ver))
+                .map(|v| v.state);
+            if let Some(policy) = guard.policies.get_mut(&policy_id) {
+                policy.latest_version_state = latest_state;
+            }
+        }
 
         let approval = ApprovalRecord {
             id: Uuid::new_v4(),
@@ -1525,6 +1541,11 @@ impl MetadataStore for InMemoryStore {
         pv.state = PolicyVersionState::Rejected;
         pv.finalized_at = Some(Timestamp::now());
         let updated = pv.clone();
+        if let Some(policy) = guard.policies.get_mut(&policy_id)
+            && policy.latest_version == version
+        {
+            policy.latest_version_state = Some(PolicyVersionState::Rejected);
+        }
 
         let approval = ApprovalRecord {
             id: Uuid::new_v4(),

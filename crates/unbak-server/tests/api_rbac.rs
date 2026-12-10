@@ -1684,3 +1684,173 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn policy_list_exposes_latest_version_state_across_lifecycle() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "state-test-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "state-test-sink", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "lifecycle-state-policy",
+            "description": "Tracks latest_version_state transitions",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["latest_version"], 0);
+    assert_eq!(created["latest_version_state"], Value::Null);
+    let policy_id: Uuid = serde_json::from_value(created["id"].clone()).expect("policy id");
+
+    let fetch_policy = || async {
+        let (st, list) = send_json(
+            &h.app,
+            Method::GET,
+            "/api/policies",
+            Some(&h.viewer_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        list.as_array()
+            .expect("policies array")
+            .iter()
+            .find(|p| p["id"] == created["id"])
+            .cloned()
+            .expect("created policy present in GET /api/policies")
+    };
+
+    // Unversioned policy: latest_version == 0, latest_version_state == null.
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 0);
+    assert_eq!(listed["latest_version_state"], Value::Null);
+
+    let valid_def = json!({
+        "definition": {
+            "tables": [{
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "columns": [{
+                    "column": "status",
+                    "classification": "public",
+                    "action": "keep"
+                }]
+            }]
+        }
+    });
+
+    // Draft v1 -> latest_version_state == "draft".
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 1);
+    assert_eq!(listed["latest_version_state"], "draft");
+
+    // Submit v1 -> latest_version_state == "in_review".
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 1);
+    assert_eq!(listed["latest_version_state"], "in_review");
+
+    // Approve v1 -> latest_version_state == "approved".
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 1);
+    assert_eq!(listed["latest_version_state"], "approved");
+
+    // Draft v2 -> latest_version_state == "draft", then submit -> "in_review", then reject -> "rejected".
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 2);
+    assert_eq!(listed["latest_version_state"], "draft");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/2/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 2);
+    assert_eq!(listed["latest_version_state"], "in_review");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/2/reject"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Rejected v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let listed = fetch_policy().await;
+    assert_eq!(listed["latest_version"], 2);
+    assert_eq!(listed["latest_version_state"], "rejected");
+}

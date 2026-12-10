@@ -1302,6 +1302,9 @@ pub struct Policy {
     pub created_at: Timestamp,
     /// Latest policy version number (0 if no version yet).
     pub latest_version: u32,
+    /// Lifecycle state of the latest policy version (`None` if `latest_version == 0`).
+    #[serde(default)]
+    pub latest_version_state: Option<PolicyVersionState>,
 }
 
 /// Request body for `POST /api/policies`.

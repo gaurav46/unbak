@@ -1505,6 +1505,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "latest_version_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyVersionState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "name": {
             "type": "string"
           },

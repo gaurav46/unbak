@@ -76,4 +76,173 @@ describe('ApprovalsScreen', () => {
     expect(await within(peer).findByText('Approved')).toBeInTheDocument();
     expect(within(peer).getByText(/verified four-eyes sign-off\./i)).toBeInTheDocument();
   });
+
+  it('fetches only in_review exports on mount (1 + 2R), fetches remaining on showAll, and refetches O(1) on approve', async () => {
+    const user = userEvent.setup();
+    const policyGets: string[] = [];
+    const exportGets: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method !== 'GET') return;
+      const url = new URL(request.url);
+      if (url.pathname === `${API_BASE}/policies`) {
+        policyGets.push(url.pathname);
+      } else if (
+        url.pathname.startsWith(`${API_BASE}/policies/`) &&
+        url.pathname.endsWith('/export')
+      ) {
+        exportGets.push(`${url.pathname}${url.search}`);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Claims Sandbox Subset version 2/i,
+        }),
+      ).toBeInTheDocument();
+
+      // Seeded mock state has 3 policies: 2 in_review (v3 -> v3+v2, v2 -> v2+v1) and 1 draft (v1).
+      // Default mount emits 1 GET /policies + 2R = 4 GET /policies/:id/export requests (draft skipped).
+      expect(policyGets).toHaveLength(1);
+      expect(exportGets).toHaveLength(4);
+
+      // Toggling showAll fetches only the previously skipped draft policy export.
+      policyGets.length = 0;
+      exportGets.length = 0;
+      await user.click(screen.getByLabelText(/show decided and draft versions/i));
+      expect(
+        await screen.findByRole('article', {
+          name: /approval review for Analytics Prod Export version 1/i,
+        }),
+      ).toBeInTheDocument();
+      expect(policyGets).toHaveLength(0);
+      expect(exportGets).toHaveLength(1);
+
+      // Approving a policy invalidates only ['policies'] and the decided version export (O(1)).
+      await user.click(screen.getByLabelText(/show decided and draft versions/i));
+      policyGets.length = 0;
+      exportGets.length = 0;
+      await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      expect(await within(peer).findByText('Approved')).toBeInTheDocument();
+      expect(policyGets).toHaveLength(1);
+      expect(exportGets).toHaveLength(1);
+      expect(exportGets[0]).toContain('version=3');
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
+
+  it('refetches O(1) requests on reject and keeps the rejected card visible', async () => {
+    const user = userEvent.setup();
+    const policyGets: string[] = [];
+    const exportGets: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method !== 'GET') return;
+      const url = new URL(request.url);
+      if (url.pathname === `${API_BASE}/policies`) {
+        policyGets.push(url.pathname);
+      } else if (
+        url.pathname.startsWith(`${API_BASE}/policies/`) &&
+        url.pathname.endsWith('/export')
+      ) {
+        exportGets.push(`${url.pathname}${url.search}`);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      policyGets.length = 0;
+      exportGets.length = 0;
+      await user.click(within(peer).getByRole('button', { name: /reject policy v3/i }));
+      expect(await within(peer).findByText('Rejected')).toBeInTheDocument();
+      expect(policyGets).toHaveLength(1);
+      expect(exportGets).toHaveLength(1);
+      expect(exportGets[0]).toContain('version=3');
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
+
+  it('emits zero exports for latest_version 0 and falls back to fetching when latest_version_state is omitted', async () => {
+    const exportGets: string[] = [];
+    const unversionedId = '00000000-0000-4000-8008-000000000099';
+    const legacyPolicyId = '00000000-0000-4000-8008-000000000003';
+    const draftPolicyId = '00000000-0000-4000-8008-000000000098';
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: unversionedId,
+            name: 'Unversioned Policy',
+            description: 'No versions yet',
+            environment: 'lower-env',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 0,
+            latest_version_state: null,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-21T09:00:00Z',
+          },
+          {
+            id: draftPolicyId,
+            name: 'Known Draft Policy',
+            description: 'Draft should be skipped on default mount',
+            environment: 'lower-env',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 1,
+            latest_version_state: 'draft',
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-21T09:00:00Z',
+          },
+          {
+            id: legacyPolicyId,
+            name: 'Legacy Server Policy',
+            description: 'Server omitted latest_version_state',
+            environment: 'prod-analytics',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 1,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-20T09:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    const onRequest = ({ request }: { request: Request }) => {
+      if (request.method !== 'GET') return;
+      const url = new URL(request.url);
+      if (url.pathname.startsWith(`${API_BASE}/policies/`) && url.pathname.endsWith('/export')) {
+        exportGets.push(`${url.pathname}${url.search}`);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+      expect(
+        await screen.findByText(/no policy versions are waiting for review/i),
+      ).toBeInTheDocument();
+      // Only the policy missing latest_version_state was fetched as a safe fallback.
+      expect(exportGets).toEqual([`${API_BASE}/policies/${legacyPolicyId}/export?version=1`]);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
 });
