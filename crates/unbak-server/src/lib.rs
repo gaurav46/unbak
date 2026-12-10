@@ -26,11 +26,11 @@ pub use audit::{
     verify_chain, verify_chain_with_pqc,
 };
 pub use auth::{
-    AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret,
-    argon2_max_concurrency, dummy_password_hash, dummy_password_hash_async, enforce_four_eyes,
-    generate_bearer_token, hash_bearer_token, hash_password, hash_password_async,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, verify_password,
-    verify_password_async, verify_pqc_bearer_token,
+    Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, TOKEN_PREFIX,
+    ZeroizingSecret, argon2_max_concurrency, default_login_concurrency_limit, dummy_password_hash,
+    dummy_password_hash_async, enforce_four_eyes, generate_bearer_token, hash_bearer_token,
+    hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, verify_password, verify_password_async, verify_pqc_bearer_token,
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};

@@ -239,7 +239,7 @@ pub fn hash_password(password: &ZeroizingSecret) -> Result<String> {
 /// peak Argon2id memory well below 100 MiB even under sustained login bursts.
 pub const DEFAULT_ARGON2_MAX_CONCURRENCY: usize = 4;
 
-/// Maximum number of concurrent Argon2id operations allowed in this process.
+/// Maximum number of concurrent Argon2id operations allowed per limiter instance.
 ///
 /// Bounded by `min(available_parallelism, DEFAULT_ARGON2_MAX_CONCURRENCY)` and always at least 1.
 pub fn argon2_max_concurrency() -> usize {
@@ -249,12 +249,94 @@ pub fn argon2_max_concurrency() -> usize {
         .clamp(1, DEFAULT_ARGON2_MAX_CONCURRENCY)
 }
 
-fn argon2_semaphore() -> &'static Arc<Semaphore> {
+/// Default concurrency cap for unauthenticated `POST /api/auth/login` requests.
+///
+/// Reserves 1 permit of Argon2id headroom for authenticated admin password hashing
+/// (`POST /api/users`, `POST /api/users/{id}/reset-password`) whenever [`argon2_max_concurrency`]
+/// is greater than 1, preventing unauthenticated login bursts from starving admin mutations.
+pub fn default_login_concurrency_limit() -> usize {
+    argon2_max_concurrency().saturating_sub(1).max(1)
+}
+
+/// Per-instance concurrency limiter for Argon2id password hashing and verification.
+///
+/// Cloning an [`Argon2Limiter`] shares the underlying semaphore so an [`crate::InMemoryStore`]
+/// and [`crate::AppState`] within the same server instance share one memory budget, while
+/// separate server instances (and parallel tests) remain completely isolated.
+#[derive(Clone, Debug)]
+pub struct Argon2Limiter {
+    semaphore: Arc<Semaphore>,
+    max_concurrency: usize,
+}
+
+impl Default for Argon2Limiter {
+    fn default() -> Self {
+        Self::new(argon2_max_concurrency())
+    }
+}
+
+impl Argon2Limiter {
+    /// Create a new limiter allowing at most `max_concurrency` (clamped to `>= 1`) simultaneous
+    /// Argon2id operations.
+    pub fn new(max_concurrency: usize) -> Self {
+        let cap = max_concurrency.max(1);
+        Self {
+            semaphore: Arc::new(Semaphore::new(cap)),
+            max_concurrency: cap,
+        }
+    }
+
+    /// Maximum number of simultaneous Argon2id operations permitted by this limiter.
+    pub fn max_concurrency(&self) -> usize {
+        self.max_concurrency
+    }
+
+    /// Offload Argon2id password hashing onto Tokio's blocking thread pool, waiting asynchronously
+    /// for a permit rather than failing fast with HTTP 429.
+    ///
+    /// Intended for authenticated administrative mutations (`POST /api/users`,
+    /// `POST /api/users/{id}/reset-password`) and bootstrap/test setup so simultaneous Argon2id
+    /// memory stays strictly bounded without starving admin operations.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Crypto`] if hashing fails, or [`ServerError::Internal`] if the
+    /// semaphore is closed or the blocking task fails to join.
+    pub async fn hash_password_async(&self, password: ZeroizingSecret) -> Result<String> {
+        run_argon2_blocking_wait(Arc::clone(&self.semaphore), "hash", move || {
+            hash_password(&password)
+        })
+        .await
+    }
+
+    /// Offload Argon2id password verification onto Tokio's blocking thread pool using fail-fast
+    /// permit acquisition (`try_acquire_owned`).
+    ///
+    /// Intended for unauthenticated login paths so excess concurrent verification bursts are shed
+    /// immediately with [`ServerError::TooManyRequests`] (HTTP 429) before allocating 19 MiB
+    /// Argon2id buffers.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::TooManyRequests`] if this limiter is saturated, or
+    /// [`ServerError::Unauthorized`] with a uniform `"invalid credentials"` message if
+    /// verification fails.
+    pub async fn try_verify_password_async(
+        &self,
+        password: ZeroizingSecret,
+        stored_phc_hash: ZeroizingSecret,
+    ) -> Result<()> {
+        run_argon2_blocking_try(Arc::clone(&self.semaphore), "verify", move || {
+            verify_password(&password, stored_phc_hash.expose_secret())
+        })
+        .await
+    }
+}
+
+fn default_waiting_argon2_semaphore() -> &'static Arc<Semaphore> {
     static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEMAPHORE.get_or_init(|| Arc::new(Semaphore::new(argon2_max_concurrency())))
 }
 
-async fn run_argon2_blocking_with_semaphore<F, T>(
+async fn run_argon2_blocking_try<F, T>(
     semaphore: Arc<Semaphore>,
     operation: &'static str,
     f: F,
@@ -278,23 +360,51 @@ where
     .map_err(|e| ServerError::Internal(format!("password {operation} task failed: {e}")))?
 }
 
-/// Offload Argon2id password hashing onto Tokio's blocking thread pool under the shared
-/// concurrency semaphore.
+async fn run_argon2_blocking_wait<F, T>(
+    semaphore: Arc<Semaphore>,
+    operation: &'static str,
+    f: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    let permit = semaphore
+        .acquire_owned()
+        .await
+        .map_err(|_| ServerError::Internal(format!("password {operation} semaphore closed")))?;
+    tokio::task::spawn_blocking(move || {
+        // Hold the owned permit inside the blocking task so cancelled client futures cannot
+        // release capacity before Argon2id finishes and frees its 19 MiB memory buffer.
+        let _permit = permit;
+        f()
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("password {operation} task failed: {e}")))?
+}
+
+/// Offload Argon2id password hashing onto Tokio's blocking thread pool under a bounded waiting
+/// concurrency semaphore (`acquire_owned().await`).
+///
+/// Simultaneous Argon2id memory stays strictly bounded without returning
+/// [`ServerError::TooManyRequests`] to authenticated callers or parallel test suites.
 ///
 /// # Errors
-/// Returns [`ServerError::TooManyRequests`] if the Argon2id concurrency cap is saturated,
-/// [`ServerError::Crypto`] if hashing fails, or [`ServerError::Internal`] if the blocking task
-/// fails to join.
+/// Returns [`ServerError::Crypto`] if hashing fails, or [`ServerError::Internal`] if the blocking
+/// task fails to join.
 pub async fn hash_password_async(password: ZeroizingSecret) -> Result<String> {
-    run_argon2_blocking_with_semaphore(Arc::clone(argon2_semaphore()), "hash", move || {
-        hash_password(&password)
-    })
+    run_argon2_blocking_wait(
+        Arc::clone(default_waiting_argon2_semaphore()),
+        "hash",
+        move || hash_password(&password),
+    )
     .await
 }
 
 /// Verify a plaintext password against a stored PHC-format Argon2id hash (synchronous helper).
 ///
-/// Prefer [`verify_password_async`] inside async handlers to avoid blocking Tokio worker threads.
+/// Prefer [`verify_password_async`] or [`Argon2Limiter::try_verify_password_async`] inside async
+/// handlers to avoid blocking Tokio worker threads.
 ///
 /// # Errors
 /// Returns [`ServerError::Unauthorized`] with a uniform `"invalid credentials"` message on failure.
@@ -306,20 +416,24 @@ pub fn verify_password(password: &ZeroizingSecret, stored_phc_hash: &str) -> Res
         .map_err(|_| ServerError::Unauthorized("invalid credentials".to_owned()))
 }
 
-/// Offload Argon2id password verification onto Tokio's blocking thread pool under the shared
-/// concurrency semaphore.
+/// Offload Argon2id password verification onto Tokio's blocking thread pool under a bounded
+/// waiting concurrency semaphore (`acquire_owned().await`).
+///
+/// For unauthenticated login paths that should shed excess load with HTTP 429, use a per-instance
+/// [`Argon2Limiter::try_verify_password_async`].
 ///
 /// # Errors
-/// Returns [`ServerError::TooManyRequests`] if the Argon2id concurrency cap is saturated, or
-/// [`ServerError::Unauthorized`] with a uniform `"invalid credentials"` message if verification
-/// fails.
+/// Returns [`ServerError::Unauthorized`] with a uniform `"invalid credentials"` message if
+/// verification fails, or [`ServerError::Internal`] if the blocking task fails to join.
 pub async fn verify_password_async(
     password: ZeroizingSecret,
     stored_phc_hash: ZeroizingSecret,
 ) -> Result<()> {
-    run_argon2_blocking_with_semaphore(Arc::clone(argon2_semaphore()), "verify", move || {
-        verify_password(&password, stored_phc_hash.expose_secret())
-    })
+    run_argon2_blocking_wait(
+        Arc::clone(default_waiting_argon2_semaphore()),
+        "verify",
+        move || verify_password(&password, stored_phc_hash.expose_secret()),
+    )
     .await
 }
 
@@ -352,12 +466,10 @@ pub fn dummy_password_hash() -> Result<ZeroizingSecret> {
 }
 
 /// Async counterpart to [`dummy_password_hash`] that computes the cached dummy Argon2id PHC hash
-/// once via [`hash_password_async`] under the shared concurrency semaphore.
+/// once via [`hash_password_async`] under the bounded waiting concurrency semaphore.
 ///
 /// # Errors
-/// Returns [`ServerError::TooManyRequests`] if the Argon2id concurrency cap is saturated during
-/// first-time initialization, or [`ServerError::Crypto`] / [`ServerError::Internal`] on hashing
-/// failure.
+/// Returns [`ServerError::Crypto`] or [`ServerError::Internal`] on hashing failure.
 pub async fn dummy_password_hash_async() -> Result<ZeroizingSecret> {
     if let Some(existing) = DUMMY_PASSWORD_HASH.get() {
         return Ok(secret_string(existing.as_str()));
@@ -663,16 +775,60 @@ mod tests {
             .try_acquire_owned()
             .expect("acquire sole permit");
 
-        let err = run_argon2_blocking_with_semaphore(Arc::clone(&sem), "verify", || Ok(()))
+        let err = run_argon2_blocking_try(Arc::clone(&sem), "verify", || Ok(()))
             .await
             .expect_err("saturated semaphore must return TooManyRequests");
         assert!(matches!(err, ServerError::TooManyRequests(_)));
 
         drop(held);
-        run_argon2_blocking_with_semaphore(Arc::clone(&sem), "verify", || Ok(()))
+        run_argon2_blocking_try(Arc::clone(&sem), "verify", || Ok(()))
             .await
             .expect("permit released after completion");
         assert_eq!(sem.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn argon2_limiter_hash_waits_instead_of_returning_429() {
+        let limiter = Argon2Limiter::new(1);
+        let held = Arc::clone(&limiter.semaphore)
+            .try_acquire_owned()
+            .expect("acquire sole permit");
+
+        let limiter_for_task = limiter.clone();
+        let hash_task = tokio::spawn(async move {
+            limiter_for_task
+                .hash_password_async(secret_string("synthetic-admin-pass-123!"))
+                .await
+        });
+
+        // Give the spawned task a chance to queue on the semaphore while the permit is held.
+        tokio::task::yield_now().await;
+        assert!(!hash_task.is_finished());
+
+        drop(held);
+        let hash = hash_task
+            .await
+            .expect("join hash task")
+            .expect("waiting hash must succeed without TooManyRequests");
+        assert!(hash.starts_with("$argon2id$"));
+        assert_eq!(limiter.semaphore.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn parallel_hash_password_async_above_cap_never_fails_with_429() {
+        let count = DEFAULT_ARGON2_MAX_CONCURRENCY + 4;
+        let mut handles = Vec::with_capacity(count);
+        for i in 0..count {
+            handles.push(tokio::spawn(async move {
+                hash_password_async(secret_string(format!("synthetic-parallel-pass-{i}!")))
+                    .await
+                    .expect("parallel hash_password_async must wait instead of failing with 429")
+            }));
+        }
+        for handle in handles {
+            let hash = handle.await.expect("join hash task");
+            assert!(hash.starts_with("$argon2id$"));
+        }
     }
 
     #[tokio::test]

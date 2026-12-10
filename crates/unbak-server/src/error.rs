@@ -4,7 +4,7 @@
 //! must never embed passwords, bearer tokens, raw row values, or secret plaintext.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -115,13 +115,20 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        let is_too_many_requests = matches!(self, Self::TooManyRequests(_));
         let body = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code().to_owned(),
                 message: self.to_string(),
             },
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if is_too_many_requests {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }
 
@@ -198,6 +205,16 @@ mod tests {
             assert_eq!(err.code(), expected_code);
             let resp = err.into_response();
             assert_eq!(resp.status(), expected_status);
+            if expected_status == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(
+                    resp.headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+            } else {
+                assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+            }
         }
     }
 }

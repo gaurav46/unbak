@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::audit::AuditEvent;
 use crate::auth::{
-    AuthUser, ZeroizingSecret, argon2_max_concurrency, hash_password_async, secret_string,
+    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
@@ -53,6 +53,8 @@ pub struct AppState {
     pub allowed_origins: Vec<HeaderValue>,
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
     pub login_concurrency_limit: usize,
+    /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
+    pub argon2_limiter: Argon2Limiter,
 }
 
 impl AppState {
@@ -62,7 +64,8 @@ impl AppState {
         Self {
             store,
             allowed_origins: Vec::new(),
-            login_concurrency_limit: argon2_max_concurrency(),
+            login_concurrency_limit: default_login_concurrency_limit(),
+            argon2_limiter: Argon2Limiter::default(),
         }
     }
 
@@ -71,6 +74,15 @@ impl AppState {
     #[must_use]
     pub fn with_login_concurrency_limit(mut self, limit: usize) -> Self {
         self.login_concurrency_limit = limit.max(1);
+        self
+    }
+
+    /// Share an explicit [`Argon2Limiter`] with this [`AppState`] (for example,
+    /// [`crate::InMemoryStore::argon2_limiter`]) so authenticated password hashing and login
+    /// verification share the same per-server Argon2id concurrency budget.
+    #[must_use]
+    pub fn with_argon2_limiter(mut self, limiter: Argon2Limiter) -> Self {
+        self.argon2_limiter = limiter;
         self
     }
 
@@ -343,7 +355,7 @@ async fn create_user(
     )
     .await?;
     validate_password_strength(&password)?;
-    let password_hash = hash_password_async(password).await?;
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
     let created = state
         .store
         .create_user_admin(
@@ -394,7 +406,7 @@ async fn reset_user_password(
     )
     .await?;
     validate_password_strength(&password)?;
-    let password_hash = hash_password_async(password).await?;
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
     Ok(Json(
         state
             .store

@@ -19,9 +19,9 @@ use uuid::Uuid;
 
 use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
 use crate::auth::{
-    AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes, hash_bearer_token,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
-    verify_password_async, verify_pqc_bearer_token,
+    Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
+    hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
+    token_hashes_equal, verify_pqc_bearer_token,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
@@ -469,6 +469,7 @@ impl StoreInner {
 #[derive(Clone)]
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
+    argon2_limiter: Argon2Limiter,
 }
 
 impl Default for InMemoryStore {
@@ -481,9 +482,21 @@ impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
     pub fn new() -> Self {
+        Self::with_argon2_limiter(Argon2Limiter::default())
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
+            argon2_limiter,
         }
+    }
+
+    /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
+    /// can share the same Argon2id concurrency budget with authenticated admin password hashing.
+    pub fn argon2_limiter(&self) -> Argon2Limiter {
+        self.argon2_limiter.clone()
     }
 
     /// Return the built-in and custom entity types registered in this store.
@@ -645,12 +658,18 @@ impl MetadataStore for InMemoryStore {
         // missing or inactive users) and return a uniform error to prevent user enumeration.
         match lookup {
             Some((profile, hash_copy)) if profile.active => {
-                verify_password_async(password, hash_copy).await?;
+                self.argon2_limiter
+                    .try_verify_password_async(password, hash_copy)
+                    .await?;
                 Ok(profile)
             }
             _ => {
                 let dummy = dummy_password_hash_async().await?;
-                match verify_password_async(password, dummy).await {
+                match self
+                    .argon2_limiter
+                    .try_verify_password_async(password, dummy)
+                    .await
+                {
                     Err(err @ ServerError::TooManyRequests(_)) => Err(err),
                     _ => Err(ServerError::Unauthorized("invalid credentials".to_owned())),
                 }
