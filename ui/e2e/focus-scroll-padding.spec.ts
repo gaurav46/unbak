@@ -35,6 +35,26 @@ async function getHeaderAndScrollPaddingMetrics(page: Page) {
 }
 
 async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
+  await expect(page.locator('#main-content').getByText(/loading screen/i)).toBeHidden();
+  await expect
+    .poll(
+      async () =>
+        page.evaluate(() => {
+          const main = document.getElementById('main-content');
+          if (!main) return false;
+          const selector =
+            'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+          return Array.from(main.querySelectorAll<HTMLElement>(selector)).some((el) => {
+            const rect = el.getBoundingClientRect();
+            return (
+              rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden'
+            );
+          });
+        }),
+      { message: `${context}: expected at least one focusable element in #main-content` },
+    )
+    .toBe(true);
+
   await page.evaluate(() => {
     window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
   });
