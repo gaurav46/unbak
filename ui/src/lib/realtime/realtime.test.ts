@@ -53,12 +53,18 @@ class FakeWebSocket implements WebSocketLike {
   }
 }
 
-function createFakePortPair() {
+function createFakePortPair(options: { autoPong?: boolean } = {}) {
+  const autoPong = options.autoPong ?? true;
   const receivedByTab: WorkerToTabMessage[] = [];
+  const sentByTab: TabToWorkerMessage[] = [];
   const workerPort: PortLike = {
     onmessage: null,
     postMessage: (msg) => {
       receivedByTab.push(msg);
+      if (msg.type === 'port_ping' && autoPong) {
+        tabPort.postMessage({ type: 'port_pong' });
+        return;
+      }
       tabPort.onmessage?.({ data: msg } as MessageEvent<WorkerToTabMessage>);
     },
   };
@@ -66,11 +72,12 @@ function createFakePortPair() {
   const tabPort: TabPortLike = {
     onmessage: null,
     postMessage: (msg) => {
+      sentByTab.push(msg);
       workerPort.onmessage?.({ data: msg } as MessageEvent<TabToWorkerMessage>);
     },
   };
 
-  return { workerPort, tabPort, receivedByTab };
+  return { workerPort, tabPort, receivedByTab, sentByTab };
 }
 
 function makeEvent(overrides: Partial<RealtimeEvent> = {}): RealtimeEvent {
@@ -113,7 +120,7 @@ afterEach(() => {
 });
 
 describe('SharedWorkerHub WebSocket multiplexer', () => {
-  it('multiplexes two tabs of the same user onto 1 WebSocket with in-band auth and isolates different users', () => {
+  it('multiplexes two tabs of the same user (even with distinct tokens) onto 1 WebSocket with handoff and isolates different users', () => {
     const sockets: FakeWebSocket[] = [];
     const hub = new SharedWorkerHub({
       transport: 'shared-worker',
@@ -132,31 +139,33 @@ describe('SharedWorkerHub WebSocket multiplexer', () => {
     hub.attachPort(tab2.workerPort);
     hub.attachPort(otherUserTab.workerPort);
 
-    const sessionA = deriveSessionKey('user-a', 'unbak_pqt_token_a');
+    const sessionA1 = deriveSessionKey('user-a', 'unbak_pqt_token_a_1');
+    const sessionA2 = deriveSessionKey('user-a', 'unbak_pqt_token_a_2');
     const sessionB = deriveSessionKey('user-b', 'unbak_pqt_token_b');
-    expect(sessionA).not.toBe(sessionB);
+    expect(sessionA1).toBe(sessionA2);
+    expect(sessionA1).not.toBe(sessionB);
 
     tab1.tabPort.postMessage({
       type: 'connect',
       wsUrl: 'ws://localhost:5173/api/events/ws',
-      token: 'unbak_pqt_token_a',
-      sessionKey: sessionA,
+      token: 'unbak_pqt_token_a_1',
+      sessionKey: sessionA1,
     });
     tab2.tabPort.postMessage({
       type: 'connect',
       wsUrl: 'ws://localhost:5173/api/events/ws',
-      token: 'unbak_pqt_token_a',
-      sessionKey: sessionA,
+      token: 'unbak_pqt_token_a_2',
+      sessionKey: sessionA2,
     });
 
-    // Two tabs sharing the same session open exactly ONE WebSocket, with ZERO tokens in URL.
+    // Two tabs of the same user with distinct bearer tokens open ONE WebSocket with ZERO tokens in URL.
     expect(sockets).toHaveLength(1);
     expect(sockets[0]!.url).toBe('ws://localhost:5173/api/events/ws');
     expect(sockets[0]!.url).not.toContain('token');
 
     sockets[0]!.simulateOpen();
     expect(sockets[0]!.sent).toEqual([
-      JSON.stringify({ type: 'auth', token: 'unbak_pqt_token_a' }),
+      JSON.stringify({ type: 'auth', token: 'unbak_pqt_token_a_1' }),
     ]);
 
     sockets[0]!.simulateFrame({
@@ -192,13 +201,123 @@ describe('SharedWorkerHub WebSocket multiplexer', () => {
     expect(tab2.receivedByTab.at(-1)).toEqual({ type: 'event', event });
     expect(otherUserTab.receivedByTab.some((m) => m.type === 'event')).toBe(false);
 
-    // Closing one of two tabs keeps the shared socket open; closing the last tears it down.
+    // Closing Tab 1 keeps the shared socket open and hands off auth to Tab 2's bearer token.
     tab1.tabPort.postMessage({ type: 'port_closing' });
     expect(hub.activeChannelCount).toBe(2);
     expect(sockets[0]!.closeCalls).toHaveLength(0);
+    expect(sockets[0]!.sent.at(-1)).toEqual(
+      JSON.stringify({ type: 'auth', token: 'unbak_pqt_token_a_2' }),
+    );
 
+    // Closing the last tab tears down the shared socket cleanly.
     tab2.tabPort.postMessage({ type: 'port_closing' });
     expect(hub.activeChannelCount).toBe(1);
+    expect(sockets[0]!.closeCalls).toEqual([{ code: 1000, reason: 'client disconnect' }]);
+  });
+
+  it('fails over to a remaining tab token on single-token revocation and stops cleanly when all tokens are revoked', () => {
+    const sockets: FakeWebSocket[] = [];
+    const hub = new SharedWorkerHub({
+      transport: 'shared-worker',
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    const tab1 = createFakePortPair();
+    const tab2 = createFakePortPair();
+    hub.attachPort(tab1.workerPort);
+    hub.attachPort(tab2.workerPort);
+
+    const key = deriveSessionKey('user-a');
+    tab1.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'wss://unbak.example/api/events/ws',
+      token: 'tok-tab-1',
+      sessionKey: key,
+    });
+    tab2.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'wss://unbak.example/api/events/ws',
+      token: 'tok-tab-2',
+      sessionKey: key,
+    });
+
+    sockets[0]!.simulateOpen();
+    sockets[0]!.simulateFrame({ type: 'authenticated', user_id: 'user-a', connection_id: 'c1' });
+
+    // Server revokes Tab 1's token -> Tab 1 gets session_revoked, hub fails over to Tab 2's token.
+    sockets[0]!.simulateFrame({ type: 'session_revoked', reason: 'Token 1 revoked' });
+    sockets[0]!.simulateClose(WS_CLOSE_UNAUTHORIZED, 'revoked');
+
+    expect(tab1.receivedByTab.at(-1)).toEqual({
+      type: 'session_revoked',
+      reason: 'Token 1 revoked',
+    });
+    expect(tab2.receivedByTab.some((m) => m.type === 'session_revoked')).toBe(false);
+    expect(sockets).toHaveLength(2);
+    expect(hub.activeChannelCount).toBe(1);
+
+    sockets[1]!.simulateOpen();
+    expect(sockets[1]!.sent).toEqual([JSON.stringify({ type: 'auth', token: 'tok-tab-2' })]);
+
+    // If admin revoked ALL sessions for user-a, server rejects Tab 2's token too -> channel tears down.
+    sockets[1]!.simulateFrame({
+      type: 'error',
+      code: 'unauthorized',
+      message: 'token revoked',
+    });
+    expect(tab2.receivedByTab.at(-1)).toEqual({
+      type: 'session_revoked',
+      reason: 'Your session expired or was revoked. Sign in again.',
+    });
+    expect(hub.activeChannelCount).toBe(0);
+  });
+
+  it('prunes crashed/silent tab ports after missed port_pong heartbeats and tears down orphaned WebSockets', () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const hub = new SharedWorkerHub({
+      transport: 'shared-worker',
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+      heartbeatIntervalMs: 1_000,
+      maxMissedPortPongs: 2,
+    });
+
+    // Simulate a crashed tab whose MessagePort stops answering port_ping (without throwing).
+    const crashedTab = createFakePortPair({ autoPong: false });
+    hub.attachPort(crashedTab.workerPort);
+    crashedTab.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'wss://unbak.example/api/events/ws',
+      token: 'tok-crashed',
+      sessionKey: deriveSessionKey('user-crashed'),
+    });
+
+    sockets[0]!.simulateOpen();
+    sockets[0]!.simulateFrame({
+      type: 'authenticated',
+      user_id: 'user-crashed',
+      connection_id: 'c-crashed',
+    });
+    expect(hub.activeChannelCount).toBe(1);
+
+    // Tick 1 & 2 probe the port with port_ping; Tick 3 observes 2 missed pongs and prunes the port.
+    vi.advanceTimersByTime(1_000);
+    expect(crashedTab.receivedByTab.at(-1)).toEqual({ type: 'port_ping' });
+    expect(hub.activeChannelCount).toBe(1);
+
+    vi.advanceTimersByTime(1_000);
+    expect(hub.activeChannelCount).toBe(1);
+
+    vi.advanceTimersByTime(1_000);
+    expect(hub.activeChannelCount).toBe(0);
     expect(sockets[0]!.closeCalls).toEqual([{ code: 1000, reason: 'client disconnect' }]);
   });
 
@@ -229,9 +348,10 @@ describe('SharedWorkerHub WebSocket multiplexer', () => {
     sockets[0]!.simulateOpen();
     sockets[0]!.simulateFrame({ type: 'authenticated', user_id: 'user-1', connection_id: 'c1' });
 
-    // Heartbeat pings fire on interval while socket is open.
-    vi.advanceTimersByTime(1_000);
+    // Heartbeat pings fire on interval while socket is open; live tab answers port_pong and stays open.
+    vi.advanceTimersByTime(3_000);
     expect(sockets[0]!.sent).toContain(JSON.stringify({ type: 'ping' }));
+    expect(hub.activeChannelCount).toBe(1);
 
     // Unexpected network drop triggers reconnecting state and opens a new socket after backoff.
     sockets[0]!.simulateClose(1006, 'network drop');
@@ -299,8 +419,8 @@ describe('SharedWorkerHub WebSocket multiplexer', () => {
 });
 
 describe('RealtimeClient transport selection & WebSocket URL builder', () => {
-  it('selects SharedWorker when available and falls back to direct WebSocket when SharedWorker fails', () => {
-    const pair = createFakePortPair();
+  it('selects SharedWorker when available, answers port_ping, handles pagehide, and falls back to direct WebSocket', () => {
+    const pair = createFakePortPair({ autoPong: false });
     const hub = new SharedWorkerHub({
       transport: 'shared-worker',
       createWebSocket: (url) => new FakeWebSocket(url),
@@ -313,6 +433,20 @@ describe('RealtimeClient transport selection & WebSocket URL builder', () => {
       createSharedWorker: () => ({ port: pair.tabPort }),
     });
     expect(swClient.transportKind).toBe('shared-worker');
+
+    const receivedSw: WorkerToTabMessage[] = [];
+    swClient.subscribe((msg) => receivedSw.push(msg));
+    swClient.connect('unbak_pqt_sw_tok', makeUser());
+
+    // Worker port_ping is answered with port_pong internally and NOT leaked to app subscribers.
+    pair.workerPort.postMessage({ type: 'port_ping' });
+    expect(pair.sentByTab).toContainEqual({ type: 'port_pong' });
+    expect(receivedSw.some((m) => m.type === 'port_ping')).toBe(false);
+
+    // Firing pagehide notifies the worker once with port_closing (idempotent across beforeunload).
+    window.dispatchEvent(new Event('pagehide'));
+    window.dispatchEvent(new Event('beforeunload'));
+    expect(pair.sentByTab.filter((m) => m.type === 'port_closing')).toHaveLength(1);
     swClient.dispose();
 
     // When SharedWorker throws (or is unavailable on iOS Safari), transparently fall back to direct-ws.

@@ -31,13 +31,20 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     policy version (`author_id != approver_id`), even if a custom role or override grants both
     `policies:author` and `policies:approve`.
 - **Real-time WebSocket event stream (`GET /api/events/ws`, ADR 0013):**
-  - **In-band `ML-DSA-65` authentication:** clients authenticate on the first WebSocket JSON frame
-    within 5 seconds (`WS_AUTH_TIMEOUT`); bearer tokens never appear in URL query strings. Invalid,
+  - **In-band `ML-DSA-65` authentication & pre-auth hardening:** clients authenticate on the first
+    WebSocket JSON frame within 5 seconds (`WS_AUTH_TIMEOUT`) inside a non-`Clone` `ZeroizingSecret`
+    buffer; bearer tokens never appear in URL query strings. Incoming frames/messages are capped at
+    `16 KiB` (`WS_MAX_MESSAGE_SIZE` / `WS_MAX_FRAME_SIZE`), concurrent connections are bounded per
+    server instance (`DEFAULT_MAX_WS_CONNECTIONS = 1024`, returning HTTP `429`), and invalid,
     revoked, or timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`).
-  - **Deny-by-default RBAC filtering & metadata-only payloads:** `EventHub` (`tokio::sync::broadcast`)
-    filters all 27 event kinds per subscriber's effective permissions, never emits sample values or
-    secrets, pushes live `profile_updated` frames on permission expansion, and pushes immediate
-    `session_revoked` + close `4401` on revocation/deactivation/downgrade.
+  - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
+    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
+    never emits sample values or secrets, re-validates tokens on targeted auth mutations,
+    `RecvError::Lagged` (before `Resync`), `Ping`, and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL`
+    (`60 s`) ticks, pushes live `profile_updated` frames on permission expansion, pushes immediate
+    `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on transient store
+    errors), and observes a `CancellationToken` to close active sockets with `1001 Going Away`
+    during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.

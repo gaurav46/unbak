@@ -161,7 +161,8 @@ fn build_paths() -> Value {
                             }
                         }
                     },
-                    "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                    "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "429": { "description": "WebSocket concurrent connection limit exceeded (includes Retry-After)", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
                 }
             }
         }),

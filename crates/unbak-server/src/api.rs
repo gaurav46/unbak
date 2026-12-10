@@ -92,6 +92,14 @@ impl AppState {
         self
     }
 
+    /// Replace the default [`EventHub`] with a custom-configured hub (for example to attach a
+    /// graceful-shutdown [`tokio_util::sync::CancellationToken`] or custom connection limits).
+    #[must_use]
+    pub fn with_events(mut self, events: EventHub) -> Self {
+        self.events = events;
+        self
+    }
+
     /// Configure an explicit CORS origin allow-list (for example local UI dev origins).
     ///
     /// Invalid header values or wildcard `"*"` entries are ignored so the server can never

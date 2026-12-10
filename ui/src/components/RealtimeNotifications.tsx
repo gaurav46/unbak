@@ -96,6 +96,12 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
     useRealtime();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const bellButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const closeAndRestoreFocus = () => {
+    setOpen(false);
+    bellButtonRef.current?.focus();
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -105,7 +111,10 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
       }
     };
     const handleKeyDown = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') setOpen(false);
+      if (ev.key === 'Escape') {
+        setOpen(false);
+        bellButtonRef.current?.focus();
+      }
     };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
@@ -151,6 +160,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
       </span>
 
       <button
+        ref={bellButtonRef}
         type="button"
         aria-label={
           unreadCount > 0 ? `Live notifications (${unreadCount} unread)` : 'Live notifications'
@@ -164,7 +174,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
             return next;
           });
         }}
-        className="relative inline-flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+        className="relative inline-flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full border border-outline bg-white text-slate-700 hover:bg-slate-50"
       >
         <Bell className="h-4 w-4" aria-hidden="true" />
         {unreadCount > 0 && (
@@ -212,7 +222,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
               )}
               <button
                 type="button"
-                onClick={() => setOpen(false)}
+                onClick={closeAndRestoreFocus}
                 aria-label="Close notifications"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
               >
@@ -272,10 +282,12 @@ interface RealtimeToastStackProps {
 /**
  * Accessible live toast stack (`aria-live="polite"`) displaying incoming concurrent-user updates
  * without colliding with form-level `role="status"` feedback banners.
+ *
+ * The live region container stays mounted even when `toasts` is empty so assistive technologies
+ * reliably announce the very first notification.
  */
 export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
   const { toasts, dismissToast } = useRealtime();
-  if (toasts.length === 0) return null;
 
   return (
     <section

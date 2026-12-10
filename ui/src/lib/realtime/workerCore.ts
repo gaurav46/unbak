@@ -17,13 +17,18 @@ export interface WorkerHubOptions {
   heartbeatIntervalMs?: number;
   baseReconnectDelayMs?: number;
   maxReconnectDelayMs?: number;
+  /** Number of consecutive unacknowledged `port_ping` ticks before a silent tab port is pruned. */
+  maxMissedPortPongs?: number;
 }
 
 interface SessionChannel {
   readonly sessionKey: string;
   readonly wsUrl: string;
   token: string;
+  activeTokenPort: PortLike | null;
   ports: Set<PortLike>;
+  portTokens: Map<PortLike, string>;
+  missedPongs: Map<PortLike, number>;
   socket: WebSocketLike | null;
   state: RealtimeConnectionState;
   reconnectAttempt: number;
@@ -35,11 +40,13 @@ interface SessionChannel {
 const DEFAULT_HEARTBEAT_MS = 25_000;
 const DEFAULT_BASE_RECONNECT_MS = 1_000;
 const DEFAULT_MAX_RECONNECT_MS = 15_000;
+const DEFAULT_MAX_MISSED_PORT_PONGS = 2;
 
 /**
- * Session-keyed WebSocket multiplexer that runs inside `sharedWorker.ts` (sharing one WebSocket
- * across all browser tabs for the same signed-in user, while isolating tabs signed in as different
- * users) and is also reused by the direct-tab WebSocket fallback on browsers without `SharedWorker`.
+ * User-keyed WebSocket multiplexer that runs inside `sharedWorker.ts` (sharing one WebSocket
+ * across all browser tabs for the same signed-in user with per-tab token failover, while isolating
+ * tabs signed in as different users) and is also reused by the direct-tab WebSocket fallback on
+ * browsers without `SharedWorker`.
  */
 export class SharedWorkerHub {
   private readonly transport: RealtimeTransportKind;
@@ -47,6 +54,7 @@ export class SharedWorkerHub {
   private readonly heartbeatIntervalMs: number;
   private readonly baseReconnectDelayMs: number;
   private readonly maxReconnectDelayMs: number;
+  private readonly maxMissedPortPongs: number;
 
   private readonly channels = new Map<string, SessionChannel>();
   private readonly portSession = new Map<PortLike, string>();
@@ -57,6 +65,10 @@ export class SharedWorkerHub {
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
     this.baseReconnectDelayMs = options.baseReconnectDelayMs ?? DEFAULT_BASE_RECONNECT_MS;
     this.maxReconnectDelayMs = options.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS;
+    this.maxMissedPortPongs = Math.max(
+      1,
+      options.maxMissedPortPongs ?? DEFAULT_MAX_MISSED_PORT_PONGS,
+    );
   }
 
   /** Attach a browser tab's `MessagePort` (or an in-process port in direct-WS fallback mode). */
@@ -77,8 +89,21 @@ export class SharedWorkerHub {
     return this.channels.size;
   }
 
+  private markPortAlive(port: PortLike): void {
+    const sessionKey = this.portSession.get(port);
+    if (!sessionKey) return;
+    const channel = this.channels.get(sessionKey);
+    if (!channel) return;
+    if (channel.ports.has(port)) {
+      channel.missedPongs.set(port, 0);
+    }
+  }
+
   private handlePortMessage(port: PortLike, message: TabToWorkerMessage): void {
     switch (message.type) {
+      case 'port_pong':
+        this.markPortAlive(port);
+        break;
       case 'connect':
         this.connectPort(port, message.sessionKey, message.wsUrl, message.token);
         break;
@@ -108,7 +133,10 @@ export class SharedWorkerHub {
         sessionKey,
         wsUrl,
         token,
+        activeTokenPort: port,
         ports: new Set(),
+        portTokens: new Map(),
+        missedPongs: new Map(),
         socket: null,
         state: 'connecting',
         reconnectAttempt: 0,
@@ -118,11 +146,21 @@ export class SharedWorkerHub {
       };
       this.channels.set(sessionKey, channel);
     } else {
-      channel.token = token;
       channel.closedIntentionally = false;
+      if (channel.activeTokenPort === null || channel.activeTokenPort === port) {
+        const tokenChanged = channel.token !== token;
+        channel.token = token;
+        channel.activeTokenPort = port;
+        if (tokenChanged && channel.socket && channel.socket.readyState === WS_READY_STATE_OPEN) {
+          const authFrame: WsClientFrame = { type: 'auth', token };
+          channel.socket.send(JSON.stringify(authFrame));
+        }
+      }
     }
 
     channel.ports.add(port);
+    channel.portTokens.set(port, token);
+    channel.missedPongs.set(port, 0);
     this.portSession.set(port, sessionKey);
 
     // Immediately inform the joining tab of the channel's current connection state.
@@ -145,9 +183,28 @@ export class SharedWorkerHub {
     const channel = this.channels.get(sessionKey);
     if (!channel) return;
     channel.ports.delete(port);
+    channel.portTokens.delete(port);
+    channel.missedPongs.delete(port);
 
     if (channel.ports.size === 0) {
       this.teardownChannel(channel);
+      return;
+    }
+
+    if (channel.activeTokenPort === port) {
+      const nextEntry = channel.portTokens.entries().next();
+      if (!nextEntry.done) {
+        const [nextPort, nextToken] = nextEntry.value;
+        const tokenChanged = channel.token !== nextToken;
+        channel.activeTokenPort = nextPort;
+        channel.token = nextToken;
+        if (tokenChanged && channel.socket && channel.socket.readyState === WS_READY_STATE_OPEN) {
+          const authFrame: WsClientFrame = { type: 'auth', token: nextToken };
+          channel.socket.send(JSON.stringify(authFrame));
+        }
+      } else {
+        channel.activeTokenPort = null;
+      }
     }
   }
 
@@ -196,16 +253,63 @@ export class SharedWorkerHub {
       }
 
       if (event.code === WS_CLOSE_UNAUTHORIZED) {
-        this.broadcastToChannel(channel, {
-          type: 'session_revoked',
-          reason: 'Your session expired or was revoked. Sign in again.',
-        });
-        this.teardownChannel(channel);
+        this.handleChannelUnauthorized(
+          channel,
+          'Your session expired or was revoked. Sign in again.',
+        );
         return;
       }
 
       this.scheduleReconnect(channel);
     };
+  }
+
+  private handleChannelUnauthorized(channel: SessionChannel, reason: string): void {
+    const revokedToken = channel.token;
+    const revokedPorts: PortLike[] = [];
+    for (const port of channel.ports) {
+      const portToken = channel.portTokens.get(port);
+      if (portToken === undefined || portToken === revokedToken) {
+        revokedPorts.push(port);
+      }
+    }
+
+    for (const port of revokedPorts) {
+      this.safePost(port, { type: 'session_revoked', reason });
+      this.portSession.delete(port);
+      channel.ports.delete(port);
+      channel.portTokens.delete(port);
+      channel.missedPongs.delete(port);
+    }
+
+    if (channel.ports.size === 0) {
+      this.teardownChannel(channel);
+      return;
+    }
+
+    // Another tab for this user holds a distinct bearer token: fail over cleanly onto a fresh
+    // socket. If an administrator revoked all sessions for the user, the server will immediately
+    // reject that token with 4401 as well and terminate remaining tabs.
+    const nextEntry = channel.portTokens.entries().next();
+    if (nextEntry.done) {
+      this.teardownChannel(channel);
+      return;
+    }
+    const [nextPort, nextToken] = nextEntry.value;
+    this.clearTimers(channel);
+    if (channel.socket) {
+      const oldSocket = channel.socket;
+      channel.socket = null;
+      try {
+        oldSocket.close(1000, 'token failover');
+      } catch {
+        // Socket may already be closing or closed.
+      }
+    }
+    channel.activeTokenPort = nextPort;
+    channel.token = nextToken;
+    channel.reconnectAttempt = 0;
+    this.openSocket(channel);
   }
 
   private handleServerFrame(channel: SessionChannel, frame: WsServerFrame): void {
@@ -222,19 +326,17 @@ export class SharedWorkerHub {
         this.broadcastToChannel(channel, { type: 'profile_updated', user: frame.user });
         break;
       case 'session_revoked':
-        this.broadcastToChannel(channel, { type: 'session_revoked', reason: frame.reason });
-        this.teardownChannel(channel);
+        this.handleChannelUnauthorized(channel, frame.reason);
         break;
       case 'resync':
         this.broadcastToChannel(channel, { type: 'resync', skipped: frame.skipped });
         break;
       case 'error':
         if (frame.code === 'unauthorized') {
-          this.broadcastToChannel(channel, {
-            type: 'session_revoked',
-            reason: 'Your session expired or was revoked. Sign in again.',
-          });
-          this.teardownChannel(channel);
+          this.handleChannelUnauthorized(
+            channel,
+            'Your session expired or was revoked. Sign in again.',
+          );
         }
         break;
       case 'pong':
@@ -245,6 +347,24 @@ export class SharedWorkerHub {
   private startHeartbeat(channel: SessionChannel): void {
     this.clearHeartbeat(channel);
     channel.heartbeatTimer = setInterval(() => {
+      // Probe tab ports so crashed/discarded tabs that missed beforeunload/pagehide are pruned
+      // instead of pinning upstream WebSockets open indefinitely.
+      for (const port of [...channel.ports]) {
+        const missed = channel.missedPongs.get(port) ?? 0;
+        if (missed >= this.maxMissedPortPongs) {
+          this.detachPort(port);
+          continue;
+        }
+        channel.missedPongs.set(port, missed + 1);
+        if (!this.safePost(port, { type: 'port_ping' })) {
+          this.detachPort(port);
+        }
+      }
+
+      if (channel.ports.size === 0 || channel.closedIntentionally) {
+        return;
+      }
+
       if (channel.socket && channel.socket.readyState === WS_READY_STATE_OPEN) {
         const ping: WsClientFrame = { type: 'ping' };
         channel.socket.send(JSON.stringify(ping));
@@ -284,6 +404,9 @@ export class SharedWorkerHub {
       this.portSession.delete(port);
     }
     channel.ports.clear();
+    channel.portTokens.clear();
+    channel.missedPongs.clear();
+    channel.activeTokenPort = null;
     this.channels.delete(channel.sessionKey);
   }
 

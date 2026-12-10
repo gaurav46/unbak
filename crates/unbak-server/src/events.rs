@@ -19,18 +19,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use futures::{SinkExt as _, StreamExt as _};
 use jiff::Timestamp;
-use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::auth::{AuthUser, ZeroizingSecret, authenticate_bearer_token, secret_string};
+use crate::error::{ErrorBody, ErrorEnvelope, ServerError};
 use crate::models::{Permission, UserProfile};
 
 /// Maximum duration allowed for a freshly upgraded WebSocket to send its in-band `auth` frame.
@@ -40,6 +44,27 @@ pub const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Clients treat `4401` as terminal for the current token and do not reconnect until re-authenticated.
 pub const WS_CLOSE_UNAUTHORIZED: u16 = 4401;
+
+/// Standard RFC 6455 WebSocket close code emitted during graceful server shutdown (`1001`).
+pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
+
+/// Standard RFC 6455 WebSocket close code emitted on transient server-side verification errors (`1011`).
+pub const WS_CLOSE_INTERNAL_ERROR: u16 = 1011;
+
+/// Maximum incoming WebSocket message size (`16 KiB`).
+///
+/// An in-band `auth` JSON frame carrying an `ML-DSA-65` bearer token is ~5 KiB; capping incoming
+/// messages at 16 KiB rejects multi-megabyte unauthenticated frames before deserialization.
+pub const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024;
+
+/// Maximum incoming WebSocket frame size (`16 KiB`).
+pub const WS_MAX_FRAME_SIZE: usize = 16 * 1024;
+
+/// Default maximum concurrent live WebSocket connections per control-plane instance.
+pub const DEFAULT_MAX_WS_CONNECTIONS: usize = 1024;
+
+/// Default periodic server-side token expiry/revocation re-validation interval for idle sockets.
+pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Broadcast channel capacity per control-plane instance.
 const EVENT_CHANNEL_CAPACITY: usize = 512;
@@ -221,14 +246,41 @@ pub struct RealtimeEventDraft {
     pub severity: EventSeverity,
 }
 
+mod serde_zeroizing_secret {
+    use super::*;
+
+    pub(super) fn serialize<S>(
+        secret: &ZeroizingSecret,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(secret.expose_secret().as_str())
+    }
+
+    pub(super) fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> std::result::Result<ZeroizingSecret, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(secret_string)
+    }
+}
+
 /// Client-to-server WebSocket JSON text frame.
-#[derive(Clone, Deserialize, Serialize)]
+///
+/// Intentionally does not implement `Clone` because [`WsClientFrame::Auth`] carries a sensitive
+/// zeroizing bearer token buffer (ADR 0008).
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WsClientFrame {
     /// In-band authentication frame carrying an `ML-DSA-65` bearer token.
     Auth {
-        /// Raw bearer token (redacted from `Debug`).
-        token: String,
+        /// Zeroizing, redacted bearer token buffer.
+        #[serde(with = "serde_zeroizing_secret")]
+        token: ZeroizingSecret,
     },
     /// Application-level keepalive ping.
     Ping,
@@ -293,12 +345,18 @@ pub enum WsServerFrame {
 pub struct EventHub {
     sender: broadcast::Sender<RealtimeEvent>,
     next_seq: Arc<AtomicU64>,
+    connections: Arc<Semaphore>,
+    max_connections: usize,
+    shutdown: CancellationToken,
+    auth_recheck_interval: Duration,
 }
 
 impl fmt::Debug for EventHub {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EventHub")
             .field("subscribers", &self.sender.receiver_count())
+            .field("active_connections", &self.active_connections())
+            .field("max_connections", &self.max_connections)
             .field("next_seq", &self.next_seq.load(Ordering::Relaxed))
             .finish()
     }
@@ -311,13 +369,58 @@ impl Default for EventHub {
 }
 
 impl EventHub {
-    /// Construct a fresh [`EventHub`] with a bounded broadcast buffer.
+    /// Construct a fresh [`EventHub`] with a bounded broadcast buffer, connection cap, and
+    /// graceful-shutdown [`CancellationToken`].
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
             sender,
             next_seq: Arc::new(AtomicU64::new(1)),
+            connections: Arc::new(Semaphore::new(DEFAULT_MAX_WS_CONNECTIONS)),
+            max_connections: DEFAULT_MAX_WS_CONNECTIONS,
+            shutdown: CancellationToken::new(),
+            auth_recheck_interval: DEFAULT_WS_AUTH_RECHECK_INTERVAL,
         }
+    }
+
+    /// Override the maximum number of simultaneous WebSocket connections accepted by this hub.
+    #[must_use]
+    pub fn with_max_connections(mut self, max_connections: usize) -> Self {
+        let capped = max_connections.max(1);
+        self.max_connections = capped;
+        self.connections = Arc::new(Semaphore::new(capped));
+        self
+    }
+
+    /// Attach a [`CancellationToken`] observed by every active WebSocket task during shutdown.
+    #[must_use]
+    pub fn with_shutdown_token(mut self, shutdown: CancellationToken) -> Self {
+        self.shutdown = shutdown;
+        self
+    }
+
+    /// Override the periodic server-side token expiry/revocation re-validation interval.
+    #[must_use]
+    pub fn with_auth_recheck_interval(mut self, interval: Duration) -> Self {
+        self.auth_recheck_interval = interval.max(Duration::from_millis(10));
+        self
+    }
+
+    /// Return a clone of the hub's graceful-shutdown [`CancellationToken`].
+    #[must_use]
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
+    /// Signal all active WebSocket tasks to close cleanly (`1001 Going Away`).
+    pub fn shutdown(&self) {
+        self.shutdown.cancel();
+    }
+
+    /// Periodic token re-validation interval configured on this hub.
+    #[must_use]
+    pub const fn auth_recheck_interval(&self) -> Duration {
+        self.auth_recheck_interval
     }
 
     /// Publish a typed [`RealtimeEvent`] to all currently connected subscribers.
@@ -350,9 +453,20 @@ impl EventHub {
         self.sender.subscribe()
     }
 
-    /// Current active subscriber count (useful for observability and tests).
+    /// Current active broadcast subscriber count (useful for observability and tests).
     pub fn subscriber_count(&self) -> usize {
         self.sender.receiver_count()
+    }
+
+    /// Current number of active upgraded WebSocket connections held against this hub's cap.
+    #[must_use]
+    pub fn active_connections(&self) -> usize {
+        self.max_connections
+            .saturating_sub(self.connections.available_permits())
+    }
+
+    pub(crate) fn try_acquire_connection(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.connections).try_acquire_owned().ok()
     }
 }
 
@@ -403,7 +517,29 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
 
 /// Axum upgrade handler for `GET /api/events/ws`.
 pub async fn ws_events_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws_connection(socket, state))
+    if state.events.shutdown_token().is_cancelled() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(ErrorEnvelope {
+                error: ErrorBody {
+                    code: "service_unavailable".to_owned(),
+                    message: "server is shutting down".to_owned(),
+                },
+            }),
+        )
+            .into_response();
+    }
+
+    let Some(conn_permit) = state.events.try_acquire_connection() else {
+        return ServerError::TooManyRequests(
+            "websocket connection limit exceeded; retry shortly".to_owned(),
+        )
+        .into_response();
+    };
+
+    ws.max_message_size(WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_MAX_FRAME_SIZE)
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, conn_permit))
 }
 
 async fn send_frame<S>(sink: &mut S, frame: &WsServerFrame) -> bool
@@ -416,73 +552,215 @@ where
     sink.send(Message::Text(payload.into())).await.is_ok()
 }
 
-async fn close_unauthorized<S>(sink: &mut S, frame: &WsServerFrame, close_reason: &'static str)
+async fn close_with_code<S>(sink: &mut S, code: u16, close_reason: &'static str)
 where
     S: futures::Sink<Message, Error = axum::Error> + Unpin,
 {
-    let _ = send_frame(sink, frame).await;
     let _ = sink
         .send(Message::Close(Some(CloseFrame {
-            code: WS_CLOSE_UNAUTHORIZED,
+            code,
             reason: close_reason.into(),
         })))
         .await;
 }
 
+async fn close_unauthorized<S>(sink: &mut S, frame: &WsServerFrame, close_reason: &'static str)
+where
+    S: futures::Sink<Message, Error = axum::Error> + Unpin,
+{
+    let _ = send_frame(sink, frame).await;
+    close_with_code(sink, WS_CLOSE_UNAUTHORIZED, close_reason).await;
+}
+
+enum InitialAuthError {
+    Shutdown,
+    Unauthorized(String),
+    Transient(String),
+}
+
 async fn await_initial_auth<R>(
     receiver: &mut R,
     state: &AppState,
-) -> std::result::Result<(AuthUser, ZeroizingSecret), String>
+    shutdown: &CancellationToken,
+) -> std::result::Result<(AuthUser, ZeroizingSecret), InitialAuthError>
 where
     R: futures::Stream<Item = std::result::Result<Message, axum::Error>> + Unpin,
 {
-    let next_msg = timeout(WS_AUTH_TIMEOUT, async {
-        while let Some(item) = receiver.next().await {
-            match item {
-                Ok(Message::Text(text)) => return Ok(text.to_string()),
-                Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
-                Ok(Message::Close(_)) => return Err("connection closed before auth".to_owned()),
-                Ok(Message::Binary(_)) => {
-                    return Err("expected JSON text auth frame".to_owned());
+    let frame = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return Err(InitialAuthError::Shutdown),
+        res = timeout(WS_AUTH_TIMEOUT, async {
+            while let Some(item) = receiver.next().await {
+                match item {
+                    Ok(Message::Text(text)) => {
+                        return serde_json::from_str::<WsClientFrame>(text.as_str())
+                            .map_err(|_| InitialAuthError::Unauthorized("invalid JSON auth frame".to_owned()));
+                    }
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+                    Ok(Message::Close(_)) => {
+                        return Err(InitialAuthError::Unauthorized(
+                            "connection closed before auth".to_owned(),
+                        ));
+                    }
+                    Ok(Message::Binary(_)) => {
+                        return Err(InitialAuthError::Unauthorized(
+                            "expected JSON text auth frame".to_owned(),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(InitialAuthError::Unauthorized(
+                            "websocket read error during auth".to_owned(),
+                        ));
+                    }
                 }
-                Err(_) => return Err("websocket read error during auth".to_owned()),
             }
+            Err(InitialAuthError::Unauthorized(
+                "connection closed before auth".to_owned(),
+            ))
+        }) => {
+            res.map_err(|_| InitialAuthError::Unauthorized("authentication timed out".to_owned()))??
         }
-        Err("connection closed before auth".to_owned())
-    })
-    .await
-    .map_err(|_| "authentication timed out".to_owned())??;
-
-    let frame: WsClientFrame =
-        serde_json::from_str(&next_msg).map_err(|_| "invalid JSON auth frame".to_owned())?;
-    let WsClientFrame::Auth { token } = frame else {
-        return Err("first websocket frame must be an auth frame".to_owned());
     };
 
-    let auth_user = authenticate_bearer_token(state.store.as_ref(), &token)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok((auth_user, secret_string(token)))
+    let WsClientFrame::Auth { token } = frame else {
+        return Err(InitialAuthError::Unauthorized(
+            "first websocket frame must be an auth frame".to_owned(),
+        ));
+    };
+
+    match authenticate_bearer_token(state.store.as_ref(), token.expose_secret().as_str()).await {
+        Ok(auth_user) => Ok((auth_user, token)),
+        Err(ServerError::Unauthorized(msg)) => Err(InitialAuthError::Unauthorized(msg)),
+        Err(other) => Err(InitialAuthError::Transient(other.to_string())),
+    }
 }
 
-async fn handle_ws_connection(socket: WebSocket, state: AppState) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
-
-    let (mut current_user, mut raw_token) = match await_initial_auth(&mut ws_rx, &state).await {
-        Ok(pair) => pair,
-        Err(message) => {
+/// Re-validate the active bearer token and live permissions against `state.store`.
+///
+/// Returns `true` if the connection remains authorized and open, or `false` after sending the
+/// appropriate termination frame (`SessionRevoked` + `4401` on revocation/expiry/downgrade, or
+/// `1011` on transient verification failure).
+async fn revalidate_ws_session<S>(
+    ws_tx: &mut S,
+    state: &AppState,
+    current_user: &mut AuthUser,
+    raw_token: &ZeroizingSecret,
+) -> bool
+where
+    S: futures::Sink<Message, Error = axum::Error> + Unpin,
+{
+    match authenticate_bearer_token(state.store.as_ref(), raw_token.expose_secret().as_str()).await
+    {
+        Err(ServerError::Unauthorized(_)) => {
             close_unauthorized(
-                &mut ws_tx,
-                &WsServerFrame::Error {
-                    code: "unauthorized".to_owned(),
-                    message,
+                ws_tx,
+                &WsServerFrame::SessionRevoked {
+                    reason:
+                        "Your session expired or was revoked by an administrator. Sign in again."
+                            .to_owned(),
                 },
-                "unauthorized",
+                "session revoked",
             )
             .await;
-            return;
+            false
         }
-    };
+        Err(other) => {
+            tracing::warn!(
+                user_id = %current_user.id(),
+                error = %other,
+                "transient error re-validating websocket session; closing socket"
+            );
+            close_with_code(
+                ws_tx,
+                WS_CLOSE_INTERNAL_ERROR,
+                "temporary verification error",
+            )
+            .await;
+            false
+        }
+        Ok(fresh_user) => {
+            let permissions_shrank = current_user
+                .profile
+                .permissions
+                .iter()
+                .any(|perm| !fresh_user.profile.permissions.contains(perm));
+            if permissions_shrank {
+                close_unauthorized(
+                    ws_tx,
+                    &WsServerFrame::SessionRevoked {
+                        reason: "Your permissions were reduced by an administrator. Sign in again."
+                            .to_owned(),
+                    },
+                    "permissions reduced",
+                )
+                .await;
+                return false;
+            }
+
+            let profile_changed = fresh_user.profile.roles != current_user.profile.roles
+                || fresh_user.profile.permissions != current_user.profile.permissions
+                || fresh_user.profile.display_name != current_user.profile.display_name;
+            *current_user = fresh_user;
+            !profile_changed
+                || send_frame(
+                    ws_tx,
+                    &WsServerFrame::ProfileUpdated {
+                        user: current_user.profile.clone(),
+                    },
+                )
+                .await
+        }
+    }
+}
+
+fn auth_event_targets_user(event: &RealtimeEvent, user_id: Uuid) -> bool {
+    event
+        .affected_user_ids
+        .as_ref()
+        .is_none_or(|ids| ids.contains(&user_id))
+}
+
+async fn handle_ws_connection(
+    socket: WebSocket,
+    state: AppState,
+    _conn_permit: OwnedSemaphorePermit,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let shutdown = state.events.shutdown_token();
+
+    let (mut current_user, mut raw_token) =
+        match await_initial_auth(&mut ws_rx, &state, &shutdown).await {
+            Ok(pair) => pair,
+            Err(InitialAuthError::Shutdown) => {
+                close_with_code(&mut ws_tx, WS_CLOSE_GOING_AWAY, "server shutting down").await;
+                return;
+            }
+            Err(InitialAuthError::Unauthorized(message)) => {
+                close_unauthorized(
+                    &mut ws_tx,
+                    &WsServerFrame::Error {
+                        code: "unauthorized".to_owned(),
+                        message,
+                    },
+                    "unauthorized",
+                )
+                .await;
+                return;
+            }
+            Err(InitialAuthError::Transient(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    "transient error during websocket authentication; closing socket"
+                );
+                close_with_code(
+                    &mut ws_tx,
+                    WS_CLOSE_INTERNAL_ERROR,
+                    "temporary verification error",
+                )
+                .await;
+                return;
+            }
+        };
 
     let connection_id = Uuid::new_v4();
     let mut events_rx = state.events.subscribe();
@@ -499,47 +777,37 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
         return;
     }
 
+    let mut recheck_interval = tokio::time::interval(state.events.auth_recheck_interval());
+    recheck_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate tick right after initial auth so the first check occurs after one interval.
+    recheck_interval.tick().await;
+
     loop {
         tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {
+                close_with_code(&mut ws_tx, WS_CLOSE_GOING_AWAY, "server shutting down").await;
+                break;
+            }
+            _ = recheck_interval.tick() => {
+                if !revalidate_ws_session(&mut ws_tx, &state, &mut current_user, &raw_token).await {
+                    break;
+                }
+            }
             recv = events_rx.recv() => {
                 match recv {
                     Ok(event) => {
-                        if event.kind.affects_auth_state() {
-                            match authenticate_bearer_token(
-                                state.store.as_ref(),
-                                raw_token.expose_secret().as_str(),
+                        if event.kind.affects_auth_state()
+                            && auth_event_targets_user(&event, current_user.id())
+                            && !revalidate_ws_session(
+                                &mut ws_tx,
+                                &state,
+                                &mut current_user,
+                                &raw_token,
                             )
                             .await
-                            {
-                                Err(_) => {
-                                    close_unauthorized(
-                                        &mut ws_tx,
-                                        &WsServerFrame::SessionRevoked {
-                                            reason: "Your session expired or was revoked by an administrator. Sign in again.".to_owned(),
-                                        },
-                                        "session revoked",
-                                    )
-                                    .await;
-                                    break;
-                                }
-                                Ok(fresh_user) => {
-                                    let profile_changed = fresh_user.profile.roles != current_user.profile.roles
-                                        || fresh_user.profile.permissions != current_user.profile.permissions
-                                        || fresh_user.profile.display_name != current_user.profile.display_name;
-                                    current_user = fresh_user;
-                                    if profile_changed
-                                        && !send_frame(
-                                            &mut ws_tx,
-                                            &WsServerFrame::ProfileUpdated {
-                                                user: current_user.profile.clone(),
-                                            },
-                                        )
-                                        .await
-                                    {
-                                        break;
-                                    }
-                                }
-                            }
+                        {
+                            break;
                         }
 
                         if can_receive_event(&current_user, &event)
@@ -549,6 +817,18 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        // A skipped event may have been a session revocation or permission downgrade:
+                        // always re-validate the bearer token before notifying the client to resync.
+                        if !revalidate_ws_session(
+                            &mut ws_tx,
+                            &state,
+                            &mut current_user,
+                            &raw_token,
+                        )
+                        .await
+                        {
+                            break;
+                        }
                         if !send_frame(&mut ws_tx, &WsServerFrame::Resync { skipped }).await {
                             break;
                         }
@@ -561,15 +841,30 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<WsClientFrame>(text.as_str()) {
                             Ok(WsClientFrame::Ping) => {
+                                if !revalidate_ws_session(
+                                    &mut ws_tx,
+                                    &state,
+                                    &mut current_user,
+                                    &raw_token,
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                                 if !send_frame(&mut ws_tx, &WsServerFrame::Pong).await {
                                     break;
                                 }
                             }
                             Ok(WsClientFrame::Auth { token }) => {
-                                match authenticate_bearer_token(state.store.as_ref(), &token).await {
+                                match authenticate_bearer_token(
+                                    state.store.as_ref(),
+                                    token.expose_secret().as_str(),
+                                )
+                                .await
+                                {
                                     Ok(fresh_user) => {
                                         current_user = fresh_user;
-                                        raw_token = secret_string(token);
+                                        raw_token = token;
                                         if !send_frame(
                                             &mut ws_tx,
                                             &WsServerFrame::Authenticated {
@@ -582,14 +877,28 @@ async fn handle_ws_connection(socket: WebSocket, state: AppState) {
                                             break;
                                         }
                                     }
-                                    Err(err) => {
+                                    Err(ServerError::Unauthorized(msg)) => {
                                         close_unauthorized(
                                             &mut ws_tx,
                                             &WsServerFrame::Error {
                                                 code: "unauthorized".to_owned(),
-                                                message: err.to_string(),
+                                                message: msg,
                                             },
                                             "unauthorized",
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    Err(other) => {
+                                        tracing::warn!(
+                                            user_id = %current_user.id(),
+                                            error = %other,
+                                            "transient error re-authenticating websocket; closing socket"
+                                        );
+                                        close_with_code(
+                                            &mut ws_tx,
+                                            WS_CLOSE_INTERNAL_ERROR,
+                                            "temporary verification error",
                                         )
                                         .await;
                                         break;
@@ -735,14 +1044,88 @@ mod tests {
         assert!(can_receive_event(&approver, &pqc_ev));
         assert!(can_receive_event(&admin, &pqc_ev));
 
-        // Client auth frame debug redacts bearer token.
-        let dbg = format!(
-            "{:?}",
-            WsClientFrame::Auth {
-                token: "super-secret-bearer".to_owned()
-            }
-        );
+        // Client auth frame debug redacts bearer token and round-trips through JSON.
+        let auth_frame = WsClientFrame::Auth {
+            token: secret_string("super-secret-bearer"),
+        };
+        let dbg = format!("{auth_frame:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("super-secret-bearer"));
+        let encoded = serde_json::to_string(&auth_frame).expect("serialize auth frame");
+        let decoded: WsClientFrame =
+            serde_json::from_str(&encoded).expect("deserialize auth frame");
+        match decoded {
+            WsClientFrame::Auth { token } => {
+                assert_eq!(token.expose_secret().as_str(), "super-secret-bearer");
+            }
+            WsClientFrame::Ping => panic!("expected Auth frame"),
+        }
+    }
+
+    #[test]
+    fn auth_event_targets_user_respects_affected_user_ids() {
+        let hub = EventHub::new();
+        let target_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+
+        let targeted = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::UserUpdated,
+            actor_id: None,
+            actor_username: "casey.admin".to_owned(),
+            actor_role: "admin".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: target_id.to_string(),
+            parent_id: None,
+            summary: "Updated single user".to_owned(),
+            affected_user_ids: Some(vec![target_id]),
+            severity: EventSeverity::Info,
+        });
+        assert!(auth_event_targets_user(&targeted, target_id));
+        assert!(!auth_event_targets_user(&targeted, other_id));
+
+        let global_role = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::RoleUpdated,
+            actor_id: None,
+            actor_username: "casey.admin".to_owned(),
+            actor_role: "admin".to_owned(),
+            resource_kind: "role".to_owned(),
+            resource_id: "role-1".to_owned(),
+            parent_id: None,
+            summary: "Updated role".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        });
+        assert!(auth_event_targets_user(&global_role, target_id));
+        assert!(auth_event_targets_user(&global_role, other_id));
+    }
+
+    #[test]
+    fn event_hub_enforces_connection_cap_and_shutdown_token() {
+        let shutdown = CancellationToken::new();
+        let hub = EventHub::new()
+            .with_max_connections(2)
+            .with_shutdown_token(shutdown.clone())
+            .with_auth_recheck_interval(Duration::from_millis(50));
+
+        assert_eq!(hub.active_connections(), 0);
+        assert_eq!(hub.auth_recheck_interval(), Duration::from_millis(50));
+
+        let p1 = hub.try_acquire_connection().expect("first permit");
+        let p2 = hub.try_acquire_connection().expect("second permit");
+        assert_eq!(hub.active_connections(), 2);
+        assert!(hub.try_acquire_connection().is_none());
+
+        drop(p1);
+        assert_eq!(hub.active_connections(), 1);
+        let p3 = hub.try_acquire_connection().expect("reclaimed permit");
+        assert_eq!(hub.active_connections(), 2);
+        drop(p2);
+        drop(p3);
+        assert_eq!(hub.active_connections(), 0);
+
+        assert!(!hub.shutdown_token().is_cancelled());
+        hub.shutdown();
+        assert!(shutdown.is_cancelled());
+        assert!(hub.shutdown_token().is_cancelled());
     }
 }

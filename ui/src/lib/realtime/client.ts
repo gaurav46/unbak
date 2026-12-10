@@ -12,7 +12,6 @@
  */
 import { buildWsUrl } from '../../api/client';
 import type { UserProfile } from '../../api/types';
-import { MOCKS_ENABLED } from '../../mocks/loginHint';
 import { subscribeMockRealtime } from './mockRealtimeBus';
 import type {
   PortLike,
@@ -38,20 +37,15 @@ export interface RealtimeClientOptions {
 }
 
 /**
- * Derive a stable per-session multiplexing key without storing the raw bearer token as a plain map
- * key in debug output. Two tabs with the same bearer token produce the same key; two tabs signed in
- * as different users produce distinct keys so their WebSockets remain strictly isolated.
+ * Derive the SharedWorker multiplexing key for a signed-in user.
+ *
+ * Keying by `user:${userId}` allows all browser tabs signed in as the same user to share a single
+ * WebSocket even when each tab logged in independently with a distinct random-nonce `ML-DSA-65`
+ * bearer token (ADR 0013), while keeping tabs signed in as different users strictly isolated on
+ * separate WebSocket channels.
  */
-export function deriveSessionKey(userId: string, token: string): string {
-  // Fast non-cryptographic FNV-1a 64-bit mix for in-memory multiplexing only (never sent on wire).
-  let h1 = 0x811c9dc5;
-  let h2 = 0x9e3779b9;
-  for (let i = 0; i < token.length; i += 1) {
-    const ch = token.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 0x01000193);
-    h2 = Math.imul(h2 ^ (ch + i), 0x85ebca6b);
-  }
-  return `${userId}:${(h1 >>> 0).toString(16)}:${(h2 >>> 0).toString(16)}`;
+export function deriveSessionKey(userId: string, _token?: string): string {
+  return `user:${userId}`;
 }
 
 interface ActiveTransport {
@@ -72,16 +66,22 @@ function createDirectWsTransport(
     createWebSocket,
   });
 
-  // In-memory bidirectional port pair reusing SharedWorkerHub identically.
-  const workerSidePort: PortLike = {
-    onmessage: null,
-    postMessage: (msg) => onMessage(msg),
-  };
-  hub.attachPort(workerSidePort);
-
   const sendToHub = (msg: TabToWorkerMessage) => {
     workerSidePort.onmessage?.({ data: msg } as MessageEvent<TabToWorkerMessage>);
   };
+
+  // In-memory bidirectional port pair reusing SharedWorkerHub identically.
+  const workerSidePort: PortLike = {
+    onmessage: null,
+    postMessage: (msg) => {
+      if (msg.type === 'port_ping') {
+        sendToHub({ type: 'port_pong' });
+        return;
+      }
+      onMessage(msg);
+    },
+  };
+  hub.attachPort(workerSidePort);
 
   return {
     kind: 'direct-ws',
@@ -107,24 +107,56 @@ function createSharedWorkerTransport(
   const worker = createWorker();
   const port = worker.port;
   port.onmessage = (ev: MessageEvent<WorkerToTabMessage>) => {
+    if (ev.data.type === 'port_ping') {
+      try {
+        port.postMessage({ type: 'port_pong' });
+      } catch {
+        // Ignore if worker already terminated.
+      }
+      return;
+    }
     onMessage(ev.data);
   };
   port.start?.();
 
-  const onUnload = () => {
+  let closingSent = false;
+  let lastSession: { token: string; user: UserProfile } | null = null;
+
+  const onPageExit = () => {
+    if (closingSent) return;
+    closingSent = true;
     try {
       port.postMessage({ type: 'port_closing' });
     } catch {
       // Ignore if worker already terminated.
     }
   };
+  const onPageShow = (ev: PageTransitionEvent) => {
+    if (!ev.persisted || !lastSession) return;
+    closingSent = false;
+    try {
+      port.postMessage({
+        type: 'connect',
+        wsUrl,
+        token: lastSession.token,
+        sessionKey: deriveSessionKey(lastSession.user.id, lastSession.token),
+      });
+    } catch {
+      // Ignore if worker already terminated.
+    }
+  };
+
   if (typeof window !== 'undefined') {
-    window.addEventListener('beforeunload', onUnload);
+    window.addEventListener('beforeunload', onPageExit);
+    window.addEventListener('pagehide', onPageExit);
+    window.addEventListener('pageshow', onPageShow);
   }
 
   return {
     kind: 'shared-worker',
     connect: (token, user) => {
+      closingSent = false;
+      lastSession = { token, user };
       port.postMessage({
         type: 'connect',
         wsUrl,
@@ -132,16 +164,27 @@ function createSharedWorkerTransport(
         sessionKey: deriveSessionKey(user.id, token),
       });
     },
-    updateUser: () => {},
+    updateUser: (user) => {
+      if (lastSession) {
+        lastSession = { token: lastSession.token, user };
+      }
+    },
     disconnect: () => {
+      lastSession = null;
       port.postMessage({ type: 'disconnect' });
     },
     dispose: () => {
+      lastSession = null;
       if (typeof window !== 'undefined') {
-        window.removeEventListener('beforeunload', onUnload);
+        window.removeEventListener('beforeunload', onPageExit);
+        window.removeEventListener('pagehide', onPageExit);
+        window.removeEventListener('pageshow', onPageShow);
       }
       try {
-        port.postMessage({ type: 'port_closing' });
+        if (!closingSent) {
+          closingSent = true;
+          port.postMessage({ type: 'port_closing' });
+        }
         port.close?.();
       } catch {
         // Ignore if already closed.
@@ -193,7 +236,8 @@ export class RealtimeClient {
       }
     };
 
-    const useMockBus = options.useMockBus ?? MOCKS_ENABLED;
+    const useMockBus =
+      options.useMockBus ?? (import.meta.env.DEV && import.meta.env.VITE_USE_MOCKS !== 'false');
     if (useMockBus) {
       this.transport = createMockTransport(emit);
       return;

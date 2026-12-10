@@ -31,7 +31,8 @@ export type TabToWorkerMessage =
       sessionKey: string;
     }
   | { type: 'disconnect' }
-  | { type: 'port_closing' };
+  | { type: 'port_closing' }
+  | { type: 'port_pong' };
 
 /** Messages pushed from the SharedWorker (or fallback transport) to subscribed browser tabs. */
 export type WorkerToTabMessage =
@@ -56,6 +57,9 @@ export type WorkerToTabMessage =
   | {
       type: 'resync';
       skipped: number;
+    }
+  | {
+      type: 'port_ping';
     };
 
 /** Minimal WebSocket surface needed by {@link SharedWorkerHub} (browser WebSocket or test mock). */

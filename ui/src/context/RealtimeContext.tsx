@@ -49,17 +49,21 @@ export function applyRealtimeEventToCache(queryClient: QueryClient, event: Realt
   switch (event.kind) {
     case 'connection_created':
       void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'sink_created':
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'snapshot_discovered':
       void queryClient.invalidateQueries({ queryKey: ['connections'] });
       void queryClient.invalidateQueries({ queryKey: ['snapshots'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'catalog_doc_updated':
     case 'classification_reviewed':
       void queryClient.invalidateQueries({ queryKey: ['snapshots'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'sample_unmasked':
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
@@ -74,6 +78,7 @@ export function applyRealtimeEventToCache(queryClient: QueryClient, event: Realt
       break;
     case 'pipeline_created':
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'run_started':
     case 'run_updated':
@@ -122,12 +127,11 @@ const EMPTY_FEED: readonly LiveNotificationItem[] = [];
 const EMPTY_TOASTS: readonly RealtimeEvent[] = [];
 
 function initialTransportKind(options?: RealtimeClientOptions): RealtimeTransportKind {
-  if (options?.useMockBus === true) return 'mock-bus';
-  if (options?.useMockBus === false) {
-    if (options.createSharedWorker || typeof SharedWorker !== 'undefined') return 'shared-worker';
-    return 'direct-ws';
-  }
-  return typeof SharedWorker !== 'undefined' ? 'shared-worker' : 'direct-ws';
+  const useMockBus =
+    options?.useMockBus ?? (import.meta.env.DEV && import.meta.env.VITE_USE_MOCKS !== 'false');
+  if (useMockBus) return 'mock-bus';
+  if (options?.createSharedWorker || typeof SharedWorker !== 'undefined') return 'shared-worker';
+  return 'direct-ws';
 }
 
 export function RealtimeProvider({ children, clientOptions }: RealtimeProviderProps) {
@@ -201,11 +205,14 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
         case 'event': {
           const activeUser = userRef.current;
           if (!activeUser) return;
+
+          // Always synchronize React Query caches so same-user multi-tab sessions and CLI
+          // mutations refresh immediately without double-toasting the active tab's own actions.
+          applyRealtimeEventToCache(queryClient, msg.event);
+
           const isExternalUpdate =
             msg.fromRemoteTab === true || msg.event.actor_id !== activeUser.id;
-
           if (isExternalUpdate) {
-            applyRealtimeEventToCache(queryClient, msg.event);
             pushToast(activeUser.id, msg.event);
           }
 
