@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
+use crate::reader::{BakReadAt, read_range_checked};
 use crate::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
 use crate::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZstdChunkDecoder};
 
@@ -550,6 +551,119 @@ impl BakContainer {
                 }
                 ChunkKind::Uncompressed | ChunkKind::Sfmb => {
                     out.extend_from_slice(payload);
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Range-read and decompress a contiguous slice of chunks `[start_chunk..end_chunk)` from
+    /// `reader` into `out`, reusing caller-provided `ByteBudget`-accounted `comp_scratch` and
+    /// `uncomp_scratch` buffers.
+    ///
+    /// Reads ONLY each chunk's exact `[payload_offset .. payload_offset + payload_len)` byte range
+    /// from `reader`.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if the range is invalid, reading fails, cancellation triggers, any
+    /// chunk fails decompression, or `max_output_bytes` is exceeded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decompress_chunk_range_from_reader<R: BakReadAt + ?Sized>(
+        &self,
+        reader: &R,
+        start_chunk: usize,
+        end_chunk: usize,
+        max_output_bytes: usize,
+        xpress_decoder: &mut XpressHuffmanDecoder,
+        zstd_decoder: &mut Option<ZstdChunkDecoder>,
+        comp_scratch: &mut Vec<u8>,
+        uncomp_scratch: &mut Vec<u8>,
+        out: &mut Vec<u8>,
+        cancel: Option<&CancellationToken>,
+    ) -> BakResult<()> {
+        let slice = self
+            .chunks
+            .get(start_chunk..end_chunk)
+            .ok_or(BakError::InvalidContainer {
+                offset: 0,
+                detail: "chunk range out of bounds",
+            })?;
+
+        let mut expected_total = 0usize;
+        for chunk in slice {
+            expected_total =
+                expected_total
+                    .checked_add(chunk.uncompressed_len)
+                    .ok_or(BakError::Overflow {
+                        context: "chunk_range_total",
+                    })?;
+            if expected_total > max_output_bytes {
+                return Err(BakError::DecompressionBomb {
+                    context: "mssqlbak_chunk_range",
+                    actual: expected_total,
+                    limit: max_output_bytes,
+                });
+            }
+        }
+
+        let algorithm = match self.format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
+            ContainerFormat::MtfUncompressed => {
+                return Err(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "decompress_chunk_range_from_reader called on uncompressed MTF container",
+                });
+            }
+        };
+
+        out.clear();
+        out.reserve(expected_total);
+
+        if algorithm == CompressionAlgorithm::Zstd && zstd_decoder.is_none() {
+            *zstd_decoder = Some(ZstdChunkDecoder::new());
+        }
+
+        for chunk in slice {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
+            let payload_off_u64 =
+                u64::try_from(chunk.payload_offset).map_err(|_| BakError::Overflow {
+                    context: "mssqlbak_chunk_payload_offset",
+                })?;
+            comp_scratch.resize(chunk.payload_len, 0);
+            read_range_checked(
+                reader,
+                payload_off_u64,
+                comp_scratch.as_mut_slice(),
+                "mssqlbak_chunk_payload",
+            )?;
+
+            match chunk.kind {
+                ChunkKind::Compressed => {
+                    match algorithm {
+                        CompressionAlgorithm::Xpress => {
+                            xpress_decoder.decompress_into(
+                                comp_scratch.as_slice(),
+                                chunk.uncompressed_len,
+                                uncomp_scratch,
+                            )?;
+                        }
+                        CompressionAlgorithm::Zstd => {
+                            if let Some(zstd) = zstd_decoder.as_mut() {
+                                zstd.decompress_into(
+                                    comp_scratch.as_slice(),
+                                    chunk.uncompressed_len,
+                                    uncomp_scratch,
+                                )?;
+                            }
+                        }
+                    }
+                    out.extend_from_slice(uncomp_scratch.as_slice());
+                }
+                ChunkKind::Uncompressed | ChunkKind::Sfmb => {
+                    out.extend_from_slice(comp_scratch.as_slice());
                 }
             }
         }

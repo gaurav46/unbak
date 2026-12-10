@@ -7,11 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::container::{BakContainer, ChunkKind};
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::reader::{BakReadAt, SliceReader};
 use crate::xpress::XpressHuffmanDecoder;
 
 /// Number of 8 KiB SQL Server database pages in one uniform extent.
@@ -807,6 +809,36 @@ pub fn decompress_selected_chunks(
     max_output_bytes: usize,
     budget: Option<&ByteBudget>,
 ) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
+    decompress_selected_chunks_from_reader(
+        &SliceReader(raw_bak),
+        container,
+        chunk_indices,
+        max_output_bytes,
+        budget,
+        None,
+    )
+}
+
+/// Range-read and decompress ONLY the requested `chunk_indices` from `reader` for an `MSSQLBAK` v2
+/// container, skipping all non-target compressed chunks, and return the contiguous decompressed
+/// runs along with [`SelectiveReadStats`].
+///
+/// Temporary compressed read and decompression scratch buffers are reserved from `budget` (when
+/// provided) and released before returning so they never contend with downstream batch permits.
+///
+/// # Errors
+/// Returns [`BakError`] if any chunk index is out of bounds, range reading fails, cancellation
+/// triggers, decompression fails, output exceeds `max_output_bytes`, or `budget` rejects the
+/// reservation.
+#[allow(clippy::too_many_lines)]
+pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
+    reader: &R,
+    container: &BakContainer,
+    chunk_indices: &[usize],
+    max_output_bytes: usize,
+    budget: Option<&ByteBudget>,
+    cancel: Option<&CancellationToken>,
+) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
     let total_compressed_bytes: u64 = container
         .chunks
         .iter()
@@ -832,12 +864,54 @@ pub fn decompress_selected_chunks(
 
     let runs = merge_contiguous_chunk_runs(&unique)?;
 
-    let mut decoder = XpressHuffmanDecoder::new();
+    let mut max_payload_len = 0usize;
+    let mut max_chunk_uncomp = 0usize;
+    for &(start, end) in &runs {
+        let slice = container
+            .chunks
+            .get(start..end)
+            .ok_or(BakError::InvalidContainer {
+                offset: 0,
+                detail: "selective chunk run out of bounds",
+            })?;
+        for c in slice {
+            max_payload_len = max_payload_len.max(c.payload_len);
+            if c.kind == ChunkKind::Compressed {
+                max_chunk_uncomp = max_chunk_uncomp.max(c.uncompressed_len);
+            }
+        }
+    }
+
+    let scratch_bytes =
+        max_payload_len
+            .checked_add(max_chunk_uncomp)
+            .ok_or(BakError::Overflow {
+                context: "selective_scratch_bytes",
+            })?;
+    let scratch_permit = if let Some(b) = budget {
+        Some(
+            b.try_acquire(scratch_bytes)?
+                .ok_or(CoreError::BudgetExceeded {
+                    requested: scratch_bytes,
+                    capacity: b.capacity(),
+                })?,
+        )
+    } else {
+        None
+    };
+
+    let mut comp_scratch = Vec::with_capacity(max_payload_len);
+    let mut uncomp_scratch = Vec::with_capacity(max_chunk_uncomp);
+    let mut xpress_decoder = XpressHuffmanDecoder::new();
+    let mut zstd_decoder = None;
     let mut out_runs = Vec::with_capacity(runs.len());
     let mut cumulative_uncomp = 0usize;
     let mut compressed_bytes_read = 0u64;
 
     for (start, end) in runs {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
         let slice = container
             .chunks
             .get(start..end)
@@ -882,13 +956,17 @@ pub fn decompress_selected_chunks(
         };
 
         let mut buf = Vec::with_capacity(run_uncomp);
-        container.decompress_chunk_range(
-            raw_bak,
+        container.decompress_chunk_range_from_reader(
+            reader,
             start,
             end,
             run_uncomp,
-            &mut decoder,
+            &mut xpress_decoder,
+            &mut zstd_decoder,
+            &mut comp_scratch,
+            &mut uncomp_scratch,
             &mut buf,
+            cancel,
         )?;
 
         out_runs.push(DecompressedChunkRun {
@@ -897,6 +975,12 @@ pub fn decompress_selected_chunks(
             permit,
         });
     }
+
+    // Release temporary compressed read & scratch buffers and their ByteBudget permit before
+    // returning decompressed runs to downstream batch decoding.
+    drop(comp_scratch);
+    drop(uncomp_scratch);
+    drop(scratch_permit);
 
     let stats = SelectiveReadStats {
         total_chunks: container.chunks.len(),
