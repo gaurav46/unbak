@@ -893,7 +893,7 @@ export interface components {
         CommitRunRequest: {
             commit_id: string;
             fuzzy_pages_measured?: number;
-            leak_scan_passed?: boolean;
+            leak_scan_passed: boolean;
         };
         CompletePartitionRequest: {
             lineage_edges?: components["schemas"]["ReportedLineageEdge"][];
@@ -1639,6 +1639,17 @@ export interface operations {
             /** @description Validation error */
             422: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent login requests (load shed); retry after the indicated delay */
+            429: {
+                headers: {
+                    /** @description Suggested delay in seconds before retrying the login request */
+                    "Retry-After"?: number;
                     [name: string]: unknown;
                 };
                 content: {

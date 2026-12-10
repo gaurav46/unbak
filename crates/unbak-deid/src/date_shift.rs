@@ -15,7 +15,7 @@ use unbak_policy::EntityType;
 
 use crate::entity::{
     DOMAIN_DATE_SHIFT, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
-    hmac_sha256_framed,
+    FramedHmacPrefix, hmac_sha256_framed,
 };
 use crate::error::{DeidError, Result};
 
@@ -57,7 +57,6 @@ pub fn compute_entity_day_offset_opt(
     max_days: u16,
     links: Option<&EntityLinkMap>,
 ) -> i32 {
-    let max_days_u64 = u64::from(max_days.max(1));
     let digest = match entity_key {
         Some(ekey) => {
             let (eff_entity, eff_key) = match links {
@@ -80,6 +79,11 @@ pub fn compute_entity_day_offset_opt(
             &[entity_type.domain_tag().as_bytes(), ENTITY_KEY_ABSENT_TAG],
         ),
     };
+    digest_to_day_offset(&digest, max_days)
+}
+
+fn digest_to_day_offset(digest: &[u8; 32], max_days: u16) -> i32 {
+    let max_days_u64 = u64::from(max_days.max(1));
     let raw = u64::from_be_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
@@ -93,6 +97,68 @@ pub fn compute_entity_day_offset_opt(
     }
 }
 
+struct DateShiftPrefixes {
+    primary_present: FramedHmacPrefix,
+    patient_present: Option<FramedHmacPrefix>,
+    absent_offset: i32,
+    max_days: u16,
+}
+
+impl DateShiftPrefixes {
+    fn new(
+        key: &SecretBytes,
+        entity_type: &EntityType,
+        max_days: u16,
+        links: Option<&EntityLinkMap>,
+    ) -> Self {
+        let domain_prefix = FramedHmacPrefix::new(key, DOMAIN_DATE_SHIFT);
+        let primary_entity = domain_prefix.with_part(entity_type.domain_tag().as_bytes());
+        let primary_present = primary_entity.with_part(ENTITY_KEY_PRESENT_TAG);
+        let absent_digest = primary_entity.finalize_with(&[ENTITY_KEY_ABSENT_TAG]);
+        let absent_offset = digest_to_day_offset(&absent_digest, max_days);
+        let patient_present = if links.is_some() && *entity_type == EntityType::Member {
+            Some(
+                domain_prefix
+                    .with_part(EntityType::Patient.domain_tag().as_bytes())
+                    .with_part(ENTITY_KEY_PRESENT_TAG),
+            )
+        } else {
+            None
+        };
+        Self {
+            primary_present,
+            patient_present,
+            absent_offset,
+            max_days,
+        }
+    }
+
+    fn offset_for(
+        &self,
+        entity_type: &EntityType,
+        entity_opt: Option<&Sensitive<String>>,
+        links: Option<&EntityLinkMap>,
+    ) -> i32 {
+        let Some(entity) = entity_opt else {
+            return self.absent_offset;
+        };
+        let ekey = entity.expose_secret().as_str();
+        let (eff_entity, eff_key) = match links {
+            Some(map) => map.resolve_for_date_shift(entity_type, ekey),
+            None => (entity_type, ekey),
+        };
+        let prefix = if eff_entity == entity_type {
+            &self.primary_present
+        } else if let Some(ref patient_prefix) = self.patient_present {
+            patient_prefix
+        } else {
+            &self.primary_present
+        };
+        let digest = prefix.finalize_with(&[eff_key.as_bytes()]);
+        digest_to_day_offset(&digest, self.max_days)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shift_timestamp_value(
     column: &str,
@@ -100,8 +166,7 @@ fn shift_timestamp_value(
     units_per_day: i64,
     entity_type: &EntityType,
     entity_opt: Option<&Sensitive<String>>,
-    key: &SecretBytes,
-    max_days: u16,
+    prefixes: &DateShiftPrefixes,
     generalize_over_89: bool,
     reference_date_days: i32,
     top_code_days: i32,
@@ -118,8 +183,7 @@ fn shift_timestamp_value(
                 column: column.to_owned(),
             });
     }
-    let ekey = entity_opt.map(|s| s.expose_secret().as_str());
-    let offset = compute_entity_day_offset_opt(entity_type, ekey, key, max_days, links);
+    let offset = prefixes.offset_for(entity_type, entity_opt, links);
     let delta = i64::from(offset)
         .checked_mul(units_per_day)
         .ok_or_else(|| DeidError::DateOverflow {
@@ -163,7 +227,18 @@ pub fn date_shift_array(
             actual: entity_keys.len(),
         });
     }
+    if !matches!(
+        array.data_type(),
+        DataType::Date32 | DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, None)
+    ) {
+        return Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation: "date_shift",
+            data_type: format!("{:?}", array.data_type()),
+        });
+    }
     let top_code_days = safe_harbor_over_89_bucket_day(reference_date_days);
+    let prefixes = DateShiftPrefixes::new(key, entity_type, max_days, links);
 
     match array.data_type() {
         DataType::Date32 => {
@@ -177,9 +252,7 @@ pub fn date_shift_array(
                     if generalize_over_89 && is_age_over_89(day, reference_date_days) {
                         builder.append_value(top_code_days);
                     } else {
-                        let ekey = entity_opt.as_ref().map(|s| s.expose_secret().as_str());
-                        let offset =
-                            compute_entity_day_offset_opt(entity_type, ekey, key, max_days, links);
+                        let offset = prefixes.offset_for(entity_type, entity_opt.as_ref(), links);
                         let shifted =
                             day.checked_add(offset)
                                 .ok_or_else(|| DeidError::DateOverflow {
@@ -204,8 +277,7 @@ pub fn date_shift_array(
                         MICROS_PER_DAY,
                         entity_type,
                         entity_opt.as_ref(),
-                        key,
-                        max_days,
+                        &prefixes,
                         generalize_over_89,
                         reference_date_days,
                         top_code_days,
@@ -229,8 +301,7 @@ pub fn date_shift_array(
                         NANOS_PER_DAY,
                         entity_type,
                         entity_opt.as_ref(),
-                        key,
-                        max_days,
+                        &prefixes,
                         generalize_over_89,
                         reference_date_days,
                         top_code_days,

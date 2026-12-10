@@ -2,7 +2,8 @@
 //! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -19,9 +20,9 @@ use uuid::Uuid;
 
 use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
 use crate::auth::{
-    AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
-    verify_password_async, verify_pqc_bearer_token,
+    Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
+    hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
+    token_hashes_equal, verify_pqc_bearer_token,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
@@ -73,11 +74,26 @@ struct StoredRole {
     updated_at: Timestamp,
 }
 
+#[derive(Clone, Copy)]
+struct TokenHashKey([u8; 32]);
+
+impl PartialEq for TokenHashKey {
+    fn eq(&self, other: &Self) -> bool {
+        token_hashes_equal(&self.0, &other.0)
+    }
+}
+
+impl Eq for TokenHashKey {}
+
+impl Hash for TokenHashKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
 struct StoredToken {
     user_id: Uuid,
-    token_hash: [u8; 32],
     expires_at: Timestamp,
-    revoked: bool,
 }
 
 struct StoredSecret {
@@ -213,7 +229,9 @@ impl PqcKeyState {
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
-    tokens: Vec<StoredToken>,
+    tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
+    user_tokens: HashMap<Uuid, HashSet<TokenHashKey>>,
+    token_expiries: BTreeSet<(Timestamp, [u8; 32])>,
     pqc: PqcKeyState,
     secrets: BTreeMap<Uuid, StoredSecret>,
     connections: BTreeMap<Uuid, Connection>,
@@ -276,7 +294,9 @@ impl StoreInner {
         Self {
             roles,
             users: BTreeMap::new(),
-            tokens: Vec::new(),
+            tokens_by_hash: HashMap::new(),
+            user_tokens: HashMap::new(),
+            token_expiries: BTreeSet::new(),
             pqc: PqcKeyState::initialize(),
             secrets: BTreeMap::new(),
             connections: BTreeMap::new(),
@@ -324,13 +344,19 @@ impl StoreInner {
 
     fn user_profile(&self, user: &StoredUser) -> UserProfile {
         let now = Timestamp::now();
-        let active_sessions = u32::try_from(
-            self.tokens
-                .iter()
-                .filter(|t| t.user_id == user.id && !t.revoked && t.expires_at > now)
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
+        let active_sessions = self.user_tokens.get(&user.id).map_or(0, |hashes| {
+            u32::try_from(
+                hashes
+                    .iter()
+                    .filter(|key| {
+                        self.tokens_by_hash
+                            .get(key)
+                            .is_some_and(|tok| tok.expires_at > now)
+                    })
+                    .count(),
+            )
+            .unwrap_or(u32::MAX)
+        });
 
         UserProfile {
             id: user.id,
@@ -417,14 +443,58 @@ impl StoreInner {
             .count()
     }
 
+    fn prune_expired_tokens_locked(&mut self, now: Timestamp) {
+        while let Some(&(expires_at, _)) = self.token_expiries.first() {
+            if expires_at > now {
+                break;
+            }
+            if let Some((_, hash)) = self.token_expiries.pop_first() {
+                let key = TokenHashKey(hash);
+                if let Some(tok) = self.tokens_by_hash.remove(&key)
+                    && let Some(user_set) = self.user_tokens.get_mut(&tok.user_id)
+                {
+                    user_set.remove(&key);
+                    if user_set.is_empty() {
+                        self.user_tokens.remove(&tok.user_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_token_locked(&mut self, user_id: Uuid, token_hash: [u8; 32], expires_at: Timestamp) {
+        self.prune_expired_tokens_locked(Timestamp::now());
+        let key = TokenHashKey(token_hash);
+        if let Some(prev) = self.tokens_by_hash.remove(&key) {
+            self.token_expiries.remove(&(prev.expires_at, token_hash));
+            if let Some(prev_set) = self.user_tokens.get_mut(&prev.user_id) {
+                prev_set.remove(&key);
+                if prev_set.is_empty() {
+                    self.user_tokens.remove(&prev.user_id);
+                }
+            }
+        }
+        self.tokens_by_hash.insert(
+            key,
+            StoredToken {
+                user_id,
+                expires_at,
+            },
+        );
+        self.user_tokens.entry(user_id).or_default().insert(key);
+        self.token_expiries.insert((expires_at, token_hash));
+    }
+
     fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
         let now = Timestamp::now();
         let mut revoked_count: u32 = 0;
-        for tok in &mut self.tokens {
-            if tok.user_id == user_id && !tok.revoked {
-                tok.revoked = true;
-                if tok.expires_at > now {
-                    revoked_count = revoked_count.saturating_add(1);
+        if let Some(hashes) = self.user_tokens.remove(&user_id) {
+            for key in hashes {
+                if let Some(tok) = self.tokens_by_hash.remove(&key) {
+                    self.token_expiries.remove(&(tok.expires_at, key.0));
+                    if tok.expires_at > now {
+                        revoked_count = revoked_count.saturating_add(1);
+                    }
                 }
             }
         }
@@ -469,6 +539,7 @@ impl StoreInner {
 #[derive(Clone)]
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
+    argon2_limiter: Argon2Limiter,
 }
 
 impl Default for InMemoryStore {
@@ -481,9 +552,21 @@ impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
     pub fn new() -> Self {
+        Self::with_argon2_limiter(Argon2Limiter::default())
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
+            argon2_limiter,
         }
+    }
+
+    /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
+    /// can share the same Argon2id concurrency budget with authenticated admin password hashing.
+    pub fn argon2_limiter(&self) -> Argon2Limiter {
+        self.argon2_limiter.clone()
     }
 
     /// Return the built-in and custom entity types registered in this store.
@@ -645,13 +728,21 @@ impl MetadataStore for InMemoryStore {
         // missing or inactive users) and return a uniform error to prevent user enumeration.
         match lookup {
             Some((profile, hash_copy)) if profile.active => {
-                verify_password_async(password, hash_copy).await?;
+                self.argon2_limiter
+                    .try_verify_password_async(password, hash_copy)
+                    .await?;
                 Ok(profile)
             }
             _ => {
-                let dummy = dummy_password_hash()?;
-                let _ = verify_password_async(password, dummy).await;
-                Err(ServerError::Unauthorized("invalid credentials".to_owned()))
+                let dummy = dummy_password_hash_async().await?;
+                match self
+                    .argon2_limiter
+                    .try_verify_password_async(password, dummy)
+                    .await
+                {
+                    Err(err @ ServerError::TooManyRequests(_)) => Err(err),
+                    _ => Err(ServerError::Unauthorized("invalid credentials".to_owned())),
+                }
             }
         }
     }
@@ -670,24 +761,18 @@ impl MetadataStore for InMemoryStore {
                 id: user_id.to_string(),
             });
         }
-        guard.tokens.push(StoredToken {
-            user_id,
-            token_hash,
-            expires_at,
-            revoked: false,
-        });
+        guard.insert_token_locked(user_id, token_hash, expires_at);
         Ok(())
     }
 
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
         let guard = self.read()?;
         let now = Timestamp::now();
+        let key = TokenHashKey(*token_hash);
         let tok = guard
-            .tokens
-            .iter()
-            .find(|t| {
-                !t.revoked && t.expires_at > now && token_hashes_equal(&t.token_hash, token_hash)
-            })
+            .tokens_by_hash
+            .get(&key)
+            .filter(|t| t.expires_at > now)
             .ok_or_else(|| {
                 ServerError::Unauthorized("invalid or expired bearer token".to_owned())
             })?;
@@ -1869,8 +1954,8 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
-            let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+        {
+            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
                 resource: "run",
                 id: run_id.to_string(),
             })?;
@@ -1880,6 +1965,31 @@ impl MetadataStore for InMemoryStore {
                     run.status
                 )));
             }
+        }
+
+        if !req.leak_scan_passed {
+            guard.append_audit_locked(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "run.commit_rejected".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "commit_id": req.commit_id,
+                    "leak_scan_passed": false,
+                    "reason": "canary leak scan failed"
+                }),
+            })?;
+            return Err(ServerError::Validation(
+                "cannot commit run: canary leak scan failed".to_owned(),
+            ));
+        }
+
+        let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
+            let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            })?;
             run.status = RunStatus::Committed;
             run.commit_id = Some(req.commit_id.clone());
             run.finished_at = Some(Timestamp::now());
@@ -2339,8 +2449,10 @@ impl MetadataStore for InMemoryStore {
             .filter_map(|p| {
                 guard
                     .policy_versions
-                    .get(&(p.id, p.latest_version))
-                    .map(|pv| {
+                    .range((p.id, 0)..=(p.id, u32::MAX))
+                    .filter(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .max_by_key(|((_, v), _)| *v)
+                    .map(|(_, pv)| {
                         pv.definition
                             .tables
                             .iter()
@@ -2392,12 +2504,7 @@ impl MetadataStore for InMemoryStore {
         }
         let (token, _sig) = mint_pqc_bearer_token(&guard.pqc.token_signing, user_id, expires_at)?;
         let token_hash = hash_bearer_token(&token);
-        guard.tokens.push(StoredToken {
-            user_id,
-            token_hash,
-            expires_at,
-            revoked: false,
-        });
+        guard.insert_token_locked(user_id, token_hash, expires_at);
         Ok(token)
     }
 
@@ -3304,5 +3411,702 @@ mod tests {
         assert!(store.list_audit().await.expect("audit").chain_valid);
         store.tamper_audit_for_test(0, "tampered.action");
         assert!(!store.list_audit().await.expect("audit").chain_valid);
+    }
+
+    fn mk_table_policy_def(tables: &[(&str, &str)]) -> PolicyDefinition {
+        PolicyDefinition {
+            tables: tables
+                .iter()
+                .map(|(schema, table)| PolicyTableRule {
+                    schema_name: (*schema).to_owned(),
+                    table_name: (*table).to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                    }],
+                    rows: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    async fn setup_lake_policy(
+        store: &InMemoryStore,
+        sink_name: &str,
+    ) -> (AuthUser, AuthUser, Policy) {
+        let op = mk_user(store, "op-duckdb", vec![Role::Operator]).await;
+        let steward = mk_user(store, "steward-duckdb", vec![Role::DataSteward]).await;
+        let approver = mk_user(store, "approver-duckdb", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: format!("src-{sink_name}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: sink_name.to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: format!("policy-{sink_name}"),
+                    description: "lake policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("policy");
+
+        (steward, approver, policy)
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_omit_unapproved_only_policy() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-unapproved").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "draft_only_tbl")]),
+                },
+            )
+            .await
+            .expect("v1 draft");
+
+        // Draft v1 must not appear in DuckDB views.
+        let sql_draft = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render draft");
+        assert!(!sql_draft.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_draft.contains("dbo_draft_only_tbl"));
+        assert!(sql_draft.contains("No published Iceberg tables registered yet"));
+
+        // InReview v1 must not appear in DuckDB views.
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        let sql_review = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render in_review");
+        assert!(!sql_review.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_review.contains("dbo_draft_only_tbl"));
+
+        // Rejected v1 must not appear in DuckDB views.
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "rejected".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v1");
+        let sql_rejected = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render rejected");
+        assert!(!sql_rejected.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_rejected.contains("dbo_draft_only_tbl"));
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_keep_approved_v1_when_newer_version_is_unapproved() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-v1-fallback").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v1_approved_tbl")]),
+                },
+            )
+            .await
+            .expect("v1");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        // Create v2 in Draft state; views must still reflect approved v1 only.
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v2_unapproved_tbl")]),
+                },
+            )
+            .await
+            .expect("v2");
+        let sql_with_draft = store
+            .render_duckdb_views("lake-v1-fallback")
+            .await
+            .expect("render with draft v2");
+        assert!(sql_with_draft.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
+        assert!(!sql_with_draft.contains("dbo_v2_unapproved_tbl"));
+
+        // Submit and reject v2; views must still reflect approved v1 only.
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "reject v2".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v2");
+        let sql_with_rejected = store
+            .render_duckdb_views("lake-v1-fallback")
+            .await
+            .expect("render with rejected v2");
+        assert!(sql_with_rejected.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
+        assert!(!sql_with_rejected.contains("dbo_v2_unapproved_tbl"));
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_use_highest_approved_version() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-v2-supersedes").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v1_old_tbl")]),
+                },
+            )
+            .await
+            .expect("v1");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v2_current_tbl")]),
+                },
+            )
+            .await
+            .expect("v2");
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v2");
+
+        let sql = store
+            .render_duckdb_views("lake-v2-supersedes")
+            .await
+            .expect("render v2");
+        assert!(sql.contains("CREATE OR REPLACE VIEW \"dbo_v2_current_tbl\""));
+        assert!(!sql.contains("dbo_v1_old_tbl"));
+    }
+
+    fn synthetic_token_hash(seed: u64) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"unbak:test-token:");
+        hasher.update(seed.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&digest);
+        out
+    }
+
+    async fn mk_fast_user(store: &InMemoryStore, username: &str, roles: Vec<Role>) -> AuthUser {
+        let profile = store
+            .create_user(NewUser {
+                username: username.to_owned(),
+                display_name: username.to_owned(),
+                password_hash: "$argon2id$synthetic-placeholder".to_owned(),
+                roles,
+            })
+            .await
+            .expect("create user");
+        AuthUser { profile }
+    }
+
+    #[tokio::test]
+    async fn token_lookup_uses_constant_time_key_and_rejects_near_miss() {
+        use std::collections::hash_map::DefaultHasher;
+
+        let store = InMemoryStore::new();
+        let user = mk_fast_user(&store, "alice", vec![Role::Operator]).await;
+        let valid_hash = synthetic_token_hash(1);
+        let mut near_miss = valid_hash;
+        near_miss[31] ^= 0x01;
+
+        let key_a = TokenHashKey(valid_hash);
+        let key_b = TokenHashKey(valid_hash);
+        let key_near = TokenHashKey(near_miss);
+        assert!(key_a == key_b);
+        assert!(key_a != key_near);
+
+        let mut ha = DefaultHasher::new();
+        key_a.hash(&mut ha);
+        let mut hb = DefaultHasher::new();
+        key_b.hash(&mut hb);
+        assert_eq!(ha.finish(), hb.finish());
+
+        let expires = Timestamp::now() + SignedDuration::from_secs(3600);
+        store
+            .store_token(user.id(), "primary", valid_hash, expires)
+            .await
+            .expect("store token");
+
+        let profile = store
+            .authenticate_token(&valid_hash)
+            .await
+            .expect("valid token should authenticate");
+        assert_eq!(profile.id, user.id());
+        assert_eq!(profile.active_sessions, 1);
+
+        let err = store
+            .authenticate_token(&near_miss)
+            .await
+            .expect_err("near-miss token hash must be rejected");
+        assert!(matches!(err, ServerError::Unauthorized(_)));
+    }
+
+    #[tokio::test]
+    async fn session_revocation_counts_unexpired_and_clears_indexes() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "admin", vec![Role::Admin]).await;
+        let target = mk_fast_user(&store, "target", vec![Role::Operator]).await;
+        let other = mk_fast_user(&store, "other", vec![Role::Operator]).await;
+
+        let now = Timestamp::now();
+        let future = now + SignedDuration::from_secs(3600);
+        let past = now - SignedDuration::from_secs(60);
+
+        let h1 = synthetic_token_hash(10);
+        let h2 = synthetic_token_hash(11);
+        let h_expired = synthetic_token_hash(12);
+        let h_other = synthetic_token_hash(13);
+
+        store
+            .store_token(target.id(), "t1", h1, future)
+            .await
+            .expect("t1");
+        store
+            .store_token(target.id(), "t2", h2, future)
+            .await
+            .expect("t2");
+        store
+            .store_token(other.id(), "other", h_other, future)
+            .await
+            .expect("other");
+        // Insert the expired token last so it is still present before revocation.
+        store
+            .store_token(target.id(), "expired", h_expired, past)
+            .await
+            .expect("expired");
+
+        let profile = store.get_user(target.id()).await.expect("get user");
+        assert_eq!(profile.active_sessions, 2);
+
+        let revoked = store
+            .revoke_user_sessions(&admin, target.id())
+            .await
+            .expect("revoke");
+        assert_eq!(revoked.revoked_count, 2);
+
+        assert!(store.authenticate_token(&h1).await.is_err());
+        assert!(store.authenticate_token(&h2).await.is_err());
+        assert!(store.authenticate_token(&h_expired).await.is_err());
+        assert_eq!(
+            store
+                .authenticate_token(&h_other)
+                .await
+                .expect("other token unaffected")
+                .id,
+            other.id()
+        );
+
+        // Second revocation reports zero sessions.
+        let second = store
+            .revoke_user_sessions(&admin, target.id())
+            .await
+            .expect("second revoke");
+        assert_eq!(second.revoked_count, 0);
+
+        // Indexes must contain no residual entries for target.
+        let guard = store.read().expect("read");
+        assert!(!guard.user_tokens.contains_key(&target.id()));
+        assert_eq!(guard.tokens_by_hash.len(), 1);
+        assert_eq!(guard.token_expiries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_tokens_are_rejected_immediately_and_pruned_on_write() {
+        let store = InMemoryStore::new();
+        let u1 = mk_fast_user(&store, "u1", vec![Role::Operator]).await;
+        let u2 = mk_fast_user(&store, "u2", vec![Role::Operator]).await;
+
+        let now = Timestamp::now();
+        let past = now - SignedDuration::from_secs(30);
+        let future = now + SignedDuration::from_secs(3600);
+
+        let expired_hash = synthetic_token_hash(20);
+        store
+            .store_token(u1.id(), "old", expired_hash, past)
+            .await
+            .expect("store expired");
+
+        // Even before a pruning write occurs, expired tokens are rejected and not counted.
+        assert!(store.authenticate_token(&expired_hash).await.is_err());
+        assert_eq!(
+            store.get_user(u1.id()).await.expect("u1").active_sessions,
+            0
+        );
+
+        // A subsequent token write prunes expired entries and removes empty user_tokens sets.
+        let fresh_hash = synthetic_token_hash(21);
+        store
+            .store_token(u2.id(), "fresh", fresh_hash, future)
+            .await
+            .expect("store fresh");
+
+        let guard = store.read().expect("read");
+        assert!(
+            !guard
+                .tokens_by_hash
+                .contains_key(&TokenHashKey(expired_hash))
+        );
+        assert!(!guard.user_tokens.contains_key(&u1.id()));
+        assert_eq!(guard.tokens_by_hash.len(), 1);
+        assert_eq!(guard.token_expiries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_token_hash_replacement_keeps_all_indexes_consistent() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "admin", vec![Role::Admin]).await;
+        let u1 = mk_fast_user(&store, "u1", vec![Role::Operator]).await;
+        let u2 = mk_fast_user(&store, "u2", vec![Role::Operator]).await;
+
+        let now = Timestamp::now();
+        let t1 = now + SignedDuration::from_secs(600);
+        let t2 = now + SignedDuration::from_secs(1200);
+        let dup_hash = synthetic_token_hash(30);
+
+        store
+            .store_token(u1.id(), "first", dup_hash, t1)
+            .await
+            .expect("first");
+        store
+            .store_token(u2.id(), "replacement", dup_hash, t2)
+            .await
+            .expect("replacement");
+
+        let authed = store
+            .authenticate_token(&dup_hash)
+            .await
+            .expect("replacement authenticates as u2");
+        assert_eq!(authed.id, u2.id());
+        assert_eq!(
+            store.get_user(u1.id()).await.expect("u1").active_sessions,
+            0
+        );
+        assert_eq!(
+            store.get_user(u2.id()).await.expect("u2").active_sessions,
+            1
+        );
+
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.user_tokens.contains_key(&u1.id()));
+            assert_eq!(guard.tokens_by_hash.len(), 1);
+            assert_eq!(guard.token_expiries.len(), 1);
+            assert!(guard.token_expiries.contains(&(t2, dup_hash)));
+            assert!(!guard.token_expiries.contains(&(t1, dup_hash)));
+        }
+
+        let revoked = store
+            .revoke_user_sessions(&admin, u2.id())
+            .await
+            .expect("revoke u2");
+        assert_eq!(revoked.revoked_count, 1);
+
+        let guard = store.read().expect("read");
+        assert!(guard.tokens_by_hash.is_empty());
+        assert!(guard.user_tokens.is_empty());
+        assert!(guard.token_expiries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn indexed_token_operations_benchmark_with_10k_expired_and_revoked_tokens() {
+        use std::time::Instant;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bench-admin", vec![Role::Admin]).await;
+        let active_user = mk_fast_user(&store, "bench-active", vec![Role::Operator]).await;
+        let revoked_user = mk_fast_user(&store, "bench-revoked", vec![Role::Operator]).await;
+
+        let custom_role = store
+            .create_role(
+                &admin,
+                CreateRoleRequest {
+                    name: "bench_role".to_owned(),
+                    display_name: "Bench Role".to_owned(),
+                    description: "Benchmark role".to_owned(),
+                    permissions: vec![Permission::ConnectionsManage, Permission::CatalogRead],
+                },
+            )
+            .await
+            .expect("create custom role");
+
+        let mut role_users = Vec::new();
+        for i in 0..20u32 {
+            let u = store
+                .create_user_admin(
+                    &admin,
+                    format!("bench-user-{i}"),
+                    format!("Bench User {i}"),
+                    "$argon2id$synthetic-placeholder".to_owned(),
+                    vec![custom_role.name.clone()],
+                    vec![],
+                    "direct",
+                )
+                .await
+                .expect("create bench user");
+            role_users.push(u.id);
+        }
+
+        let now = Timestamp::now();
+        let future = now + SignedDuration::from_secs(3600);
+        let past = now - SignedDuration::from_secs(300);
+
+        // Seed 5,000 tokens for revoked_user and revoke them immediately.
+        for i in 0..5_000u64 {
+            let hash = synthetic_token_hash(100_000 + i);
+            store
+                .store_token(revoked_user.id(), "rev", hash, future)
+                .await
+                .expect("seed revoked token");
+        }
+        let revoked = store
+            .revoke_user_sessions(&admin, revoked_user.id())
+            .await
+            .expect("revoke 5k");
+        assert_eq!(revoked.revoked_count, 5_000);
+
+        // Seed 5,000 expired tokens directly (simulating tokens that expired between writes).
+        {
+            let mut guard = store.write().expect("write");
+            for i in 0..5_000u64 {
+                let hash = synthetic_token_hash(200_000 + i);
+                let key = TokenHashKey(hash);
+                let exp = past - SignedDuration::from_secs(i64::try_from(i % 60).unwrap_or(0));
+                guard.tokens_by_hash.insert(
+                    key,
+                    StoredToken {
+                        user_id: revoked_user.id(),
+                        expires_at: exp,
+                    },
+                );
+                guard
+                    .user_tokens
+                    .entry(revoked_user.id())
+                    .or_default()
+                    .insert(key);
+                guard.token_expiries.insert((exp, hash));
+            }
+        }
+
+        // Seed one active token for active_user and each role_user without pruning yet.
+        let active_hash = synthetic_token_hash(300_000);
+        {
+            let mut guard = store.write().expect("write");
+            let active_key = TokenHashKey(active_hash);
+            guard.tokens_by_hash.insert(
+                active_key,
+                StoredToken {
+                    user_id: active_user.id(),
+                    expires_at: future,
+                },
+            );
+            guard
+                .user_tokens
+                .entry(active_user.id())
+                .or_default()
+                .insert(active_key);
+            guard.token_expiries.insert((future, active_hash));
+
+            for (idx, uid) in role_users.iter().enumerate() {
+                let h = synthetic_token_hash(300_001 + u64::try_from(idx).unwrap_or(0));
+                let k = TokenHashKey(h);
+                guard.tokens_by_hash.insert(
+                    k,
+                    StoredToken {
+                        user_id: *uid,
+                        expires_at: future,
+                    },
+                );
+                guard.user_tokens.entry(*uid).or_default().insert(k);
+                guard.token_expiries.insert((future, h));
+            }
+        }
+
+        // Measure before pruning (5,000 expired tokens still resident in maps).
+        let t_auth_before = Instant::now();
+        for _ in 0..100 {
+            let p = store
+                .authenticate_token(&active_hash)
+                .await
+                .expect("auth before prune");
+            assert_eq!(p.id, active_user.id());
+        }
+        let auth_before_elapsed = t_auth_before.elapsed();
+
+        let t_list_before = Instant::now();
+        let listed_before = store.list_users().await.expect("list before prune");
+        let list_before_elapsed = t_list_before.elapsed();
+        assert_eq!(listed_before.len(), 23);
+
+        // Trigger automatic expiry pruning via a normal token write.
+        let post_prune_hash = synthetic_token_hash(400_000);
+        store
+            .store_token(active_user.id(), "trigger-prune", post_prune_hash, future)
+            .await
+            .expect("trigger prune");
+
+        {
+            let guard = store.read().expect("read");
+            // Only active_user (2 tokens) + 20 role_users (1 token each) should remain.
+            assert_eq!(guard.tokens_by_hash.len(), 22);
+            assert_eq!(guard.token_expiries.len(), 22);
+            assert!(!guard.user_tokens.contains_key(&revoked_user.id()));
+        }
+
+        // Measure after pruning.
+        let t_auth_after = Instant::now();
+        for _ in 0..100 {
+            let p = store
+                .authenticate_token(&active_hash)
+                .await
+                .expect("auth after prune");
+            assert_eq!(p.id, active_user.id());
+        }
+        let auth_after_elapsed = t_auth_after.elapsed();
+
+        let t_list_after = Instant::now();
+        let listed_after = store.list_users().await.expect("list after prune");
+        let list_after_elapsed = t_list_after.elapsed();
+        assert_eq!(listed_after.len(), 23);
+
+        let t_role = Instant::now();
+        store
+            .update_role(
+                &admin,
+                custom_role.id,
+                UpdateRoleRequest {
+                    display_name: None,
+                    description: None,
+                    permissions: Some(vec![Permission::ConnectionsManage]),
+                },
+            )
+            .await
+            .expect("shrink role");
+        let role_elapsed = t_role.elapsed();
+
+        // All 20 role_users' sessions were revoked by shrinking the role.
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(guard.tokens_by_hash.len(), 2);
+            assert_eq!(guard.token_expiries.len(), 2);
+        }
+
+        // Guard against severe regressions while remaining safe on slow debug CI runners.
+        assert!(
+            auth_before_elapsed.as_secs() < 2 && auth_after_elapsed.as_secs() < 2,
+            "authenticate_token latency too high: before={auth_before_elapsed:?}, after={auth_after_elapsed:?}"
+        );
+        assert!(
+            list_before_elapsed.as_secs() < 2 && list_after_elapsed.as_secs() < 2,
+            "list_users latency too high: before={list_before_elapsed:?}, after={list_after_elapsed:?}"
+        );
+        assert!(
+            role_elapsed.as_secs() < 2,
+            "update_role latency too high: {role_elapsed:?}"
+        );
     }
 }

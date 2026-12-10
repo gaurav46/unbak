@@ -1,7 +1,9 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { App } from '../App';
 import { formatTimestamp } from '../lib/format';
+import * as pqcVerifyClient from '../lib/pqcVerifyClient';
 import { renderAppAs } from '../test/renderApp';
 
 describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum Security)', () => {
@@ -233,5 +235,237 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     // Format timestamp fallback edge case coverage.
     expect(formatTimestamp('not-a-date')).toBe('not-a-date');
     expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+
+  it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {
+    const user = userEvent.setup();
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolvePending: ((value: pqcVerifyClient.ClientAuditVerifyResult) => void) | null = null;
+
+    const spy = vi
+      .spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker')
+      .mockImplementation((_entries, _keysById, signal) => {
+        signals.push(signal);
+        return new Promise((resolve, reject) => {
+          resolvePending = resolve;
+          signal?.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      });
+
+    try {
+      const rendered = renderAppAs('casey.admin', 'users');
+      await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+      const verifyBtn = screen.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+      await user.click(verifyBtn);
+
+      expect(verifyBtn).toBeDisabled();
+      expect(verifyBtn).toHaveAttribute('aria-busy', 'true');
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+
+      // Rotate PQC keys while verification is in flight -> aborts first run and keeps banner absent.
+      const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+      await user.type(
+        within(rotateForm).getByLabelText(/rotation justification/i),
+        'Rotate mid-verify',
+      );
+      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+      expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+      expect(signals[0]?.aborted).toBe(true);
+      expect(verifyBtn).toBeEnabled();
+      expect(
+        screen.queryByText(/audit signatures verified locally in browser/i),
+      ).not.toBeInTheDocument();
+
+      // Start a second verification and resolve it cleanly.
+      await user.click(verifyBtn);
+      expect(verifyBtn).toBeDisabled();
+      expect(signals).toHaveLength(2);
+      resolvePending!({
+        checked: 2,
+        validCount: 2,
+        allValid: true,
+        bySeq: new Map([
+          [1, true],
+          [2, true],
+        ]),
+      });
+
+      expect(
+        await screen.findByText(/audit signatures verified locally in browser/i),
+      ).toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+
+      // Start a third verification and unmount -> aborts cleanly.
+      await user.click(verifyBtn);
+      expect(signals).toHaveLength(3);
+      expect(signals[2]?.aborted).toBe(false);
+      rendered.unmount();
+      expect(signals[2]?.aborted).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('clears stale verified banner and surfaces an accessible alert on non-abort verification failure', async () => {
+    const user = userEvent.setup();
+    let shouldFail = false;
+
+    const spy = vi.spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker').mockImplementation(() => {
+      if (shouldFail) {
+        return Promise.reject(new Error('Worker verification crashed'));
+      }
+      return Promise.resolve({
+        checked: 2,
+        validCount: 2,
+        allValid: true,
+        bySeq: new Map([
+          [1, true],
+          [2, true],
+        ]),
+      });
+    });
+
+    try {
+      renderAppAs('morgan.approver', 'users');
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+      const verifyBtn = screen.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+
+      // First run succeeds -> green status banner appears.
+      await user.click(verifyBtn);
+      expect(
+        await screen.findByText(/audit signatures verified locally in browser/i),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // Second run rejects with a non-abort error -> stale verified banner is cleared and alert is shown.
+      shouldFail = true;
+      await user.click(verifyBtn);
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(/worker verification crashed/i);
+      expect(
+        screen.queryByText(/audit signatures verified locally in browser/i),
+      ).not.toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('supports keyboard tab switching, valid heading order, and semantic container roles for Admin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const usersTab = await screen.findByRole('tab', { name: /^users$/i });
+    const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });
+    const pqcTab = screen.getByRole('tab', { name: /post-quantum security & audit/i });
+
+    expect(usersTab).toHaveAttribute('aria-selected', 'true');
+    expect(usersTab).toHaveAttribute('tabindex', '0');
+    expect(rolesTab).toHaveAttribute('tabindex', '-1');
+    expect(pqcTab).toHaveAttribute('tabindex', '-1');
+
+    // UsersTab: sr-only h2 precedes card h3 and CreateUserForm h3, and User accounts is a region.
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    const usersPanel = screen.getByRole('tabpanel', { name: /^users$/i });
+    expect(usersPanel).toHaveAttribute('tabindex', '0');
+    const userAccountsRegion = within(usersPanel).getByRole('region', { name: /user accounts/i });
+    expect(userAccountsRegion).toBeInTheDocument();
+
+    await user.click(within(usersPanel).getByRole('button', { name: /new user/i }));
+    const usersHeadings = within(usersPanel).getAllByRole('heading');
+    expect(usersHeadings[0]?.tagName).toBe('H2');
+    expect(usersHeadings[0]).toHaveTextContent('User accounts');
+    expect(usersHeadings.some((h) => h.tagName === 'H3')).toBe(true);
+    const firstH3Index = usersHeadings.findIndex((h) => h.tagName === 'H3');
+    expect(firstH3Index).toBeGreaterThan(0);
+
+    // ArrowRight switches to Roles & Permissions and moves focus.
+    usersTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(rolesTab).toHaveFocus();
+    expect(rolesTab).toHaveAttribute('aria-selected', 'true');
+    expect(rolesTab).toHaveAttribute('tabindex', '0');
+    expect(usersTab).toHaveAttribute('tabindex', '-1');
+
+    const rolesPanel = await screen.findByRole('tabpanel', { name: /roles & permissions/i });
+    expect(
+      await within(rolesPanel).findByRole('group', { name: /role list/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(rolesPanel).getByRole('group', { name: /permission matrix/i }),
+    ).toBeInTheDocument();
+
+    // ArrowRight switches to Post-Quantum Security & Audit, where section headings are h2.
+    await user.keyboard('{ArrowRight}');
+    expect(pqcTab).toHaveFocus();
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+
+    const pqcPanel = await screen.findByRole('tabpanel', {
+      name: /post-quantum security & audit/i,
+    });
+    expect(
+      await within(pqcPanel).findByRole('heading', { level: 2, name: /rotate post-quantum keys/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(pqcPanel).getByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
+    ).toBeInTheDocument();
+
+    // ArrowRight wraps around to Users; End jumps to last tab; Home jumps back to first tab.
+    await user.keyboard('{ArrowRight}');
+    expect(usersTab).toHaveFocus();
+    expect(usersTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{End}');
+    expect(pqcTab).toHaveFocus();
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{Home}');
+    expect(usersTab).toHaveFocus();
+    expect(usersTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('keeps focus on the single tab for Approver on arrow, Home, and End keys', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'users');
+
+    const pqcTab = await screen.findByRole('tab', { name: /post-quantum security & audit/i });
+    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+    expect(pqcTab).toHaveAttribute('tabindex', '0');
+
+    pqcTab.focus();
+    for (const key of ['{ArrowRight}', '{ArrowLeft}', '{Home}', '{End}']) {
+      await user.keyboard(key);
+      expect(pqcTab).toHaveFocus();
+      expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+    }
+
+    const pqcPanel = screen.getByRole('tabpanel', { name: /post-quantum security & audit/i });
+    expect(
+      await within(pqcPanel).findByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders Post-quantum transport status on LoginScreen as a semantic region', async () => {
+    render(<App />);
+    expect(
+      await screen.findByRole('region', { name: /post-quantum transport status/i }),
+    ).toBeInTheDocument();
   });
 });

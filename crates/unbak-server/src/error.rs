@@ -4,7 +4,7 @@
 //! must never embed passwords, bearer tokens, raw row values, or secret plaintext.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,6 +57,10 @@ pub enum ServerError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    /// Request rejected due to concurrency limit or load-shedding backpressure.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     /// Audit log hash chain integrity failure.
     #[error("audit chain integrity error at sequence {seq}: {detail}")]
     AuditIntegrity {
@@ -84,6 +88,7 @@ impl ServerError {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::AuditIntegrity { .. } | Self::Crypto(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -99,6 +104,7 @@ impl ServerError {
             Self::NotFound { .. } => "not_found",
             Self::Conflict(_) => "conflict",
             Self::Validation(_) => "validation_error",
+            Self::TooManyRequests(_) => "too_many_requests",
             Self::AuditIntegrity { .. } => "audit_integrity_error",
             Self::Crypto(_) => "crypto_error",
             Self::Internal(_) => "internal_error",
@@ -109,13 +115,20 @@ impl ServerError {
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         let status = self.status_code();
+        let is_too_many_requests = matches!(self, Self::TooManyRequests(_));
         let body = ErrorEnvelope {
             error: ErrorBody {
                 code: self.code().to_owned(),
                 message: self.to_string(),
             },
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if is_too_many_requests {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }
 
@@ -163,6 +176,11 @@ mod tests {
                 "validation_error",
             ),
             (
+                ServerError::TooManyRequests("login capacity exceeded".to_owned()),
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+            ),
+            (
                 ServerError::AuditIntegrity {
                     seq: 2,
                     detail: "broken".to_owned(),
@@ -187,6 +205,16 @@ mod tests {
             assert_eq!(err.code(), expected_code);
             let resp = err.into_response();
             assert_eq!(resp.status(), expected_status);
+            if expected_status == StatusCode::TOO_MANY_REQUESTS {
+                assert_eq!(
+                    resp.headers()
+                        .get(header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+            } else {
+                assert!(resp.headers().get(header::RETRY_AFTER).is_none());
+            }
         }
     }
 }

@@ -16,9 +16,10 @@ use arrow_array::{
 use arrow_schema::{ArrowError, DataType, Field, Schema};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Transform};
 use unbak_deid::{
-    DEFAULT_REFERENCE_DATE_DAYS, DeidError, DeidTransform, EntityLinkMap, MICROS_PER_DAY,
-    NANOS_PER_DAY, cast_array, date_shift_array, days_from_civil, extract_entity_keys, fake_array,
-    generalize_array, generate_fake, hmac_sha256_delimited, is_age_over_89, null_array,
+    DEFAULT_REFERENCE_DATE_DAYS, DOMAIN_TOKENIZE, DeidError, DeidTransform, EntityLinkMap,
+    MICROS_PER_DAY, NANOS_PER_DAY, cast_array, compute_entity_day_offset_opt, date_shift_array,
+    days_from_civil, extract_entity_keys, fake_array, generalize_array, generate_fake,
+    generate_fake_opt, hmac_sha256_delimited, hmac_sha256_framed, is_age_over_89, null_array,
     redact_array, tokenize_array, tokenize_str,
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
@@ -951,4 +952,365 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
     )
     .unwrap();
     assert!(xform_no_ek_shift.apply(ok_batch).is_err());
+}
+
+#[test]
+fn prefix_hoisted_arrays_match_hmac_sha256_framed_bit_for_bit() {
+    let key = test_key(0xA5);
+    let ent = EntityType::Patient;
+    let ent_tag = ent.domain_tag().as_bytes();
+
+    // 1. Standard tokenization (Utf8, LargeUtf8, integers, Binary, LargeBinary, FixedSizeBinary)
+    let std_vals = vec![
+        Some("alpha-1"),
+        None,
+        Some("beta-2"),
+        Some(""),
+        Some("José-99"),
+    ];
+    let utf8 = StringArray::from(std_vals.clone());
+    let tok_utf8 = tokenize_array("c", &utf8, &LogicalType::Utf8, &ent, &key, false).unwrap();
+    let tok_utf8_t = tok_utf8.as_any().downcast_ref::<StringArray>().unwrap();
+    for (i, v) in std_vals.iter().enumerate() {
+        match v {
+            None => assert!(tok_utf8_t.is_null(i)),
+            Some(s) => {
+                let digest = hmac_sha256_framed(&key, DOMAIN_TOKENIZE, &[ent_tag, s.as_bytes()]);
+                let expected = format!(
+                    "tok_{}",
+                    digest[..12]
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                );
+                assert_eq!(tok_utf8_t.value(i), expected);
+                assert_eq!(tok_utf8_t.value(i), tokenize_str(s, &ent, &key, false));
+            }
+        }
+    }
+
+    // 2. FPE tokenization: ASCII, single-symbol, non-ASCII fallback, punctuation-only fallback,
+    //    empty string fallback, and long string (> 64 symbols) on both Utf8 and LargeUtf8.
+    let long_s = "AB-1234-cd-5678-".repeat(6);
+    let fpe_vals = vec![
+        Some("NY-123456"),
+        Some("7"),
+        Some("A"),
+        Some("z"),
+        Some("José-123"),
+        Some("αβγ"),
+        Some("---"),
+        Some(""),
+        Some(long_s.as_str()),
+        None,
+    ];
+    let fpe_utf8 = StringArray::from(fpe_vals.clone());
+    let fpe_lutf8 = LargeStringArray::from(fpe_vals.clone());
+    let out_fpe = tokenize_array("fpe", &fpe_utf8, &LogicalType::Utf8, &ent, &key, true).unwrap();
+    let out_lfpe =
+        tokenize_array("fpe", &fpe_lutf8, &LogicalType::LargeUtf8, &ent, &key, true).unwrap();
+    let out_fpe_t = out_fpe.as_any().downcast_ref::<StringArray>().unwrap();
+    let out_lfpe_t = out_lfpe
+        .as_any()
+        .downcast_ref::<LargeStringArray>()
+        .unwrap();
+    for (i, v) in fpe_vals.iter().enumerate() {
+        match v {
+            None => {
+                assert!(out_fpe_t.is_null(i));
+                assert!(out_lfpe_t.is_null(i));
+            }
+            Some(s) => {
+                let expected = tokenize_str(s, &ent, &key, true);
+                assert_eq!(out_fpe_t.value(i), expected);
+                assert_eq!(out_lfpe_t.value(i), expected);
+                if !s.is_ascii() || !s.bytes().any(|b| b.is_ascii_alphanumeric()) {
+                    assert_eq!(out_fpe_t.value(i), tokenize_str(s, &ent, &key, false));
+                }
+            }
+        }
+    }
+
+    // 3. FixedSizeBinary(16) with LogicalType::Uuid and FixedSizeBinary(48) (> 32 bytes).
+    let raw_uuid = [0x42_u8; 16];
+    let uuid_arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        vec![Some(raw_uuid.as_slice()), None].into_iter(),
+        16,
+    )
+    .unwrap();
+    let out_uuid = tokenize_array("u", &uuid_arr, &LogicalType::Uuid, &ent, &key, false).unwrap();
+    let out_uuid_t = out_uuid
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .unwrap();
+    let mut expected_uuid =
+        hmac_sha256_framed(&key, DOMAIN_TOKENIZE, &[ent_tag, &raw_uuid])[..16].to_vec();
+    expected_uuid[6] = (expected_uuid[6] & 0x0F) | 0x40;
+    expected_uuid[8] = (expected_uuid[8] & 0x3F) | 0x80;
+    assert_eq!(out_uuid_t.value(0), expected_uuid.as_slice());
+    assert!(out_uuid_t.is_null(1));
+
+    let raw_wide = [0x9E_u8; 48];
+    let wide_arr = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        vec![Some(raw_wide.as_slice()), None].into_iter(),
+        48,
+    )
+    .unwrap();
+    let out_wide = tokenize_array(
+        "w",
+        &wide_arr,
+        &LogicalType::fixed_size_binary(48).unwrap(),
+        &ent,
+        &key,
+        false,
+    )
+    .unwrap();
+    let out_wide_t = out_wide
+        .as_any()
+        .downcast_ref::<FixedSizeBinaryArray>()
+        .unwrap();
+    let b0 = hmac_sha256_framed(
+        &key,
+        DOMAIN_TOKENIZE,
+        &[ent_tag, &raw_wide, &0_u32.to_be_bytes()],
+    );
+    let b1 = hmac_sha256_framed(
+        &key,
+        DOMAIN_TOKENIZE,
+        &[ent_tag, &raw_wide, &1_u32.to_be_bytes()],
+    );
+    let mut expected_wide = Vec::with_capacity(48);
+    expected_wide.extend_from_slice(&b0);
+    expected_wide.extend_from_slice(&b1[..16]);
+    assert_eq!(out_wide_t.value(0), expected_wide.as_slice());
+    assert!(out_wide_t.is_null(1));
+
+    // 4. Integers (Int32, Int64, Int16, Int8, UInt8) against hmac_sha256_framed.
+    let i64_vals = vec![Some(-42_i64), Some(0), Some(999_999), None];
+    let i64_arr = Int64Array::from(i64_vals.clone());
+    let out_i64 = tokenize_array("id", &i64_arr, &LogicalType::Int64, &ent, &key, false).unwrap();
+    let out_i64_t = out_i64.as_any().downcast_ref::<Int64Array>().unwrap();
+    for (i, v) in i64_vals.iter().enumerate() {
+        match v {
+            None => assert!(out_i64_t.is_null(i)),
+            Some(n) => {
+                let s = n.to_string();
+                let d = hmac_sha256_framed(&key, DOMAIN_TOKENIZE, &[ent_tag, s.as_bytes()]);
+                let raw = u64::from_be_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+                    & 0x7FFF_FFFF_FFFF_FFFF;
+                let expected = i64::try_from(raw).unwrap_or(1);
+                let expected = if expected == 0 { 1 } else { expected };
+                assert_eq!(out_i64_t.value(i), expected);
+            }
+        }
+    }
+
+    // 5. Fake array (all FakeKind variants + None entity keys + Utf8 & LargeUtf8) vs generate_fake_opt.
+    let entity_keys = vec![
+        Some(Sensitive::new("pat-1".to_owned())),
+        None,
+        Some(Sensitive::new("pat-2".to_owned())),
+        None,
+    ];
+    let src_utf8 = StringArray::from(vec![Some("a"), Some("b"), None, Some("d")]);
+    let src_lutf8 = LargeStringArray::from(vec![Some("a"), Some("b"), None, Some("d")]);
+    for kind in [
+        FakeKind::FirstName,
+        FakeKind::LastName,
+        FakeKind::FullName,
+        FakeKind::Email,
+        FakeKind::Phone,
+        FakeKind::Address,
+        FakeKind::Mrn,
+        FakeKind::City,
+        FakeKind::Company,
+    ] {
+        let out_u = fake_array("col", &src_utf8, kind, &ent, &entity_keys, &key).unwrap();
+        let out_l = fake_array("col", &src_lutf8, kind, &ent, &entity_keys, &key).unwrap();
+        let out_u_t = out_u.as_any().downcast_ref::<StringArray>().unwrap();
+        let out_l_t = out_l.as_any().downcast_ref::<LargeStringArray>().unwrap();
+        for (i, ek) in entity_keys.iter().enumerate() {
+            if src_utf8.is_null(i) {
+                assert!(out_u_t.is_null(i));
+                assert!(out_l_t.is_null(i));
+            } else {
+                let expected = generate_fake_opt(
+                    kind,
+                    &ent,
+                    ek.as_ref().map(|s| s.expose_secret().as_str()),
+                    "col",
+                    &key,
+                );
+                assert_eq!(out_u_t.value(i), expected);
+                assert_eq!(out_l_t.value(i), expected);
+            }
+        }
+    }
+
+    // 6. DateShift with EntityLinkMap inheritance (linked Member, unlinked Member, None key)
+    //    across Date32, TimestampMicrosecond, and TimestampNanosecond.
+    let mut links = EntityLinkMap::new();
+    links.insert_member_to_patient("mem-linked", "pat-777");
+    let member_keys = vec![
+        Some(Sensitive::new("mem-linked".to_owned())),
+        Some(Sensitive::new("mem-unlinked".to_owned())),
+        None,
+        Some(Sensitive::new("mem-linked".to_owned())),
+    ];
+    let base_day = days_from_civil(1985, 4, 12);
+    let d32 = Date32Array::from(vec![Some(base_day), Some(base_day), Some(base_day), None]);
+    let out_d32 = date_shift_array(
+        "svc_date",
+        &d32,
+        &EntityType::Member,
+        &member_keys,
+        &key,
+        180,
+        false,
+        DEFAULT_REFERENCE_DATE_DAYS,
+        Some(&links),
+    )
+    .unwrap();
+    let out_d32_t = out_d32.as_any().downcast_ref::<Date32Array>().unwrap();
+    for (i, ek) in member_keys.iter().enumerate() {
+        if d32.is_null(i) {
+            assert!(out_d32_t.is_null(i));
+        } else {
+            let expected_offset = compute_entity_day_offset_opt(
+                &EntityType::Member,
+                ek.as_ref().map(|s| s.expose_secret().as_str()),
+                &key,
+                180,
+                Some(&links),
+            );
+            assert_eq!(out_d32_t.value(i), base_day + expected_offset);
+        }
+    }
+    // Verify linked member inherits exact Patient offset.
+    let pat_offset =
+        compute_entity_day_offset_opt(&EntityType::Patient, Some("pat-777"), &key, 180, None);
+    assert_eq!(out_d32_t.value(0), base_day + pat_offset);
+
+    let base_us = i64::from(base_day) * MICROS_PER_DAY + 123_456;
+    let ts_us =
+        TimestampMicrosecondArray::from(vec![Some(base_us), Some(base_us), Some(base_us), None]);
+    let out_us = date_shift_array(
+        "svc_ts_us",
+        &ts_us,
+        &EntityType::Member,
+        &member_keys,
+        &key,
+        180,
+        false,
+        DEFAULT_REFERENCE_DATE_DAYS,
+        Some(&links),
+    )
+    .unwrap();
+    let out_us_t = out_us
+        .as_any()
+        .downcast_ref::<TimestampMicrosecondArray>()
+        .unwrap();
+    for (i, ek) in member_keys.iter().enumerate() {
+        if ts_us.is_null(i) {
+            assert!(out_us_t.is_null(i));
+        } else {
+            let expected_offset = compute_entity_day_offset_opt(
+                &EntityType::Member,
+                ek.as_ref().map(|s| s.expose_secret().as_str()),
+                &key,
+                180,
+                Some(&links),
+            );
+            assert_eq!(
+                out_us_t.value(i),
+                base_us + i64::from(expected_offset) * MICROS_PER_DAY
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "throughput benchmark; run with --release -- --ignored --nocapture"]
+fn bench_deid_throughput_50k() {
+    use std::time::Instant;
+
+    const ROWS: usize = 50_000;
+    let key = test_key(0x5A);
+    let ent = EntityType::Patient;
+
+    let std_tok_input = StringArray::from_iter_values((0..ROWS).map(|i| format!("SYN-ID-{i:08}")));
+    let fpe_input = StringArray::from_iter_values((0..ROWS).map(|i| {
+        format!(
+            "NY-{:03}-{:04}-{}",
+            i % 1000,
+            (i * 7) % 10_000,
+            if i % 2 == 0 { "AB" } else { "cd" }
+        )
+    }));
+    let email_input =
+        StringArray::from_iter_values((0..ROWS).map(|i| format!("user{i}@example.invalid")));
+    let date_input = Date32Array::from_iter_values((0..ROWS).map(|i| {
+        let year = 1940 + i32::try_from(i % 70).unwrap();
+        let month = 1 + u32::try_from(i % 12).unwrap();
+        let day = 1 + u32::try_from(i % 28).unwrap();
+        days_from_civil(year, month, day)
+    }));
+    let entity_keys: Vec<Option<Sensitive<String>>> = (0..ROWS)
+        .map(|i| {
+            if i % 100 == 0 {
+                None
+            } else {
+                Some(Sensitive::new(format!("pat-{}", i % 10_000)))
+            }
+        })
+        .collect();
+
+    // Warm up once
+    let _ = tokenize_array("id", &std_tok_input, &LogicalType::Utf8, &ent, &key, false).unwrap();
+
+    let t0 = Instant::now();
+    let tok_out =
+        tokenize_array("id", &std_tok_input, &LogicalType::Utf8, &ent, &key, false).unwrap();
+    let tok_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let fpe_out = tokenize_array("fpe", &fpe_input, &LogicalType::Utf8, &ent, &key, true).unwrap();
+    let fpe_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = Instant::now();
+    let fake_out = fake_array(
+        "email",
+        &email_input,
+        FakeKind::Email,
+        &ent,
+        &entity_keys,
+        &key,
+    )
+    .unwrap();
+    let fake_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+    let t3 = Instant::now();
+    let shift_out = date_shift_array(
+        "dob",
+        &date_input,
+        &ent,
+        &entity_keys,
+        &key,
+        180,
+        true,
+        DEFAULT_REFERENCE_DATE_DAYS,
+        None,
+    )
+    .unwrap();
+    let shift_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+    let total_ms = tok_ms + fpe_ms + fake_ms + shift_ms;
+    assert_eq!(tok_out.len(), ROWS);
+    assert_eq!(fpe_out.len(), ROWS);
+    assert_eq!(fake_out.len(), ROWS);
+    assert_eq!(shift_out.len(), ROWS);
+
+    eprintln!(
+        "50k-row benchmark: tokenize={tok_ms:.2}ms, fpe={fpe_ms:.2}ms, fake_email={fake_ms:.2}ms, date_shift={shift_ms:.2}ms, total={total_ms:.2}ms"
+    );
 }
