@@ -374,9 +374,10 @@ networkPolicy:
     port: 53
 
   # Explicit Postgres egress destination (server, and optionally workers).
-  # Provide `cidrs` (for external managed Postgres) and/or `namespaceSelector` +
-  # `podSelector` (for in-cluster Postgres). If both are empty, egress is still
-  # port-restricted to `postgres.port`.
+  # REQUIRED when `networkPolicy.enabled` is true: provide at least one entry in
+  # `cidrs` (for external managed Postgres) and/or `namespaceSelector` /
+  # `podSelector` (for in-cluster Postgres). Helm rendering fails closed if all
+  # peer selectors are empty.
   postgres:
     cidrs: []
     # Example external Postgres VPC CIDR:
@@ -405,10 +406,13 @@ networkPolicy:
     #     matchLabels:
     #       kubernetes.io/metadata.name: monitoring
 
-    # Explicit OIDC IdP egress CIDRs (used when oidc.enabled is true).
+    # Explicit OIDC IdP egress peers (REQUIRED when both `networkPolicy.enabled`
+    # and `oidc.enabled` are true; Helm fails closed if all peer fields are empty).
     oidcEgress:
       port: 443
       cidrs: []
+      namespaceSelector: {}
+      podSelector: {}
 
     extraEgress: []
 
@@ -417,6 +421,8 @@ networkPolicy:
     allowPostgresEgress: true
 
     # Explicit ClickHouse sink egress destinations (ports from sinks.clickhouse).
+    # REQUIRED when both `networkPolicy.enabled` and `clickhouse.enabled` are true;
+    # Helm fails closed if empty. Set `enabled: false` if ClickHouse is unused.
     clickhouse:
       enabled: true
       cidrs: []
@@ -424,8 +430,16 @@ networkPolicy:
       podSelector: {}
 
     # Explicit Object Store egress destinations for .bak range reads and Iceberg writes.
-    # Defaults to blocking cloud instance/task metadata services (IMDS: 169.254.169.254/32,
-    # ECS/EKS task metadata: 169.254.170.2/32). Narrow further to VPC endpoint CIDRs in prod.
+    # REQUIRED when both `networkPolicy.enabled` and `objectStore.enabled` are true;
+    # Helm fails closed if empty. Set `enabled: false` if object storage is unused.
+    # Defaults to public IPv4 endpoints (0.0.0.0/0) while excluding RFC1918 private
+    # networks (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) and link-local / cloud
+    # metadata addresses (169.254.0.0/16, covering IMDS 169.254.169.254/32 and
+    # ECS/EKS task metadata 169.254.170.2/32).
+    # For private VPC endpoints (e.g. AWS S3 Interface/Gateway endpoints, Private
+    # Google Access, or Azure Private Link), replace or append explicit CIDRs:
+    #   cidrs:
+    #     - cidr: 10.20.16.0/24
     objectStore:
       enabled: true
       ports:
@@ -433,8 +447,10 @@ networkPolicy:
       cidrs:
         - cidr: 0.0.0.0/0
           except:
-            - 169.254.169.254/32
-            - 169.254.170.2/32
+            - 10.0.0.0/8
+            - 172.16.0.0/12
+            - 192.168.0.0/16
+            - 169.254.0.0/16
       namespaceSelector: {}
       podSelector: {}
 

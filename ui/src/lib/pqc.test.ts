@@ -2,15 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   base64ToBytes,
   bytesToBase64,
+  PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+  sha256Hex,
+  shortFingerprint,
+} from './pqcCommon';
+import { verifyAuditEntrySignature } from './pqcDsa';
+import { encapsulatePassword } from './pqcKem';
+import {
   decapsulatePassword,
-  encapsulatePassword,
   generateMlDsa65Keypair,
   generateMlKem768Keypair,
-  PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
-  shortFingerprint,
   signAuditEntryHash,
-  verifyAuditEntrySignature,
-} from './pqc';
+} from './pqcMock';
 
 describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65)', () => {
   it('encapsulates and decapsulates passwords via ML-KEM-768 + HKDF-SHA256 + AES-256-GCM', async () => {
@@ -90,8 +93,6 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
   });
 
   it('matches deterministic FIPS 203/204 vectors byte-for-byte with Rust unbak-keys', async () => {
-    const { sha256Hex } = await import('./pqc');
-
     const kemSeed = new Uint8Array(64).fill(0x42);
     const kemKp = await generateMlKem768Keypair(kemSeed);
     expect(kemKp.fingerprintSha256).toBe(

@@ -535,3 +535,132 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
     // Page header constant sanity
     assert_eq!(PAGE_HEADER_SIZE, 96);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wide_4096_column_row_and_page_records_out_of_order_and_truncated() {
+    use source_mssql_bak::record_cd::MAX_CD_COLUMNS;
+
+    // 1) 4096-column PAGE-compressed Anchor Record + Data Record with mixed Null, ShortZero,
+    //    Bit, Short, Long, and PageSymbol (anchor prefix + compact dict) columns.
+    //    Anchor record stays under PAGE_SIZE - PAGE_HEADER_SIZE (8096 bytes):
+    //    13 (CI hdr) + 3 + 2048 (CD nibbles) + 512*4 (short anchor prefixes) = 4112 bytes.
+    let mut bit_cols = vec![false; MAX_CD_COLUMNS];
+    let mut anchor_desc = Vec::with_capacity(MAX_CD_COLUMNS);
+    let mut anchor_short = Vec::new();
+    let mut data_desc = Vec::with_capacity(MAX_CD_COLUMNS);
+    let mut data_short = Vec::new();
+    let mut data_longs: Vec<(Vec<u8>, bool)> = Vec::new();
+
+    for (col, is_bit) in bit_cols.iter_mut().enumerate() {
+        match col % 8 {
+            0 => {
+                // Anchor has 4-byte short prefix; data row uses 0xB anchor-prefix symbol.
+                anchor_desc.push(0x5); // ShortLen(4)
+                anchor_short.extend_from_slice(&(u32::try_from(col).expect("u32")).to_le_bytes());
+                data_desc.push(0xB);
+                data_longs.push((vec![PAGE_SYM_ANCHOR_PREFIX, 4, 0, b'S', b'F'], false));
+            }
+            1 => {
+                anchor_desc.push(0x0);
+                data_desc.push(0x0); // Null
+            }
+            2 => {
+                anchor_desc.push(0x1);
+                data_desc.push(0x1); // ShortZero
+            }
+            3 => {
+                *is_bit = true;
+                anchor_desc.push(0x1);
+                data_desc.push(0x2); // Bit(true)
+            }
+            4 => {
+                *is_bit = true;
+                anchor_desc.push(0x2);
+                data_desc.push(0x1); // Bit(false)
+            }
+            5 => {
+                anchor_desc.push(0x0);
+                data_desc.push(0x3); // ShortLen(2)
+                data_short.extend_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+            }
+            6 => {
+                anchor_desc.push(0x0);
+                data_desc.push(0xB); // Compact dict entry 0
+                data_longs.push((vec![PAGE_SYM_COMPACT_DICT_BIT], false));
+            }
+            _ => {
+                anchor_desc.push(0x0);
+                data_desc.push(0xA); // Long
+                let mut payload = [b'X'; 10];
+                payload[..2].copy_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+                data_longs.push((payload.to_vec(), false));
+            }
+        }
+    }
+
+    let anchor_cd = build_cd(&anchor_desc, &anchor_short, &[]);
+    let ci_bytes = build_ci_bytes(Some(&anchor_cd), &[b"DICT_WIDE"], 3).expect("wide CI");
+    let ci = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &bit_cols, 1, 77).expect("parse CI");
+    assert_eq!(ci.anchor().expect("anchor").num_columns(), 4096);
+
+    let long_refs: Vec<(&[u8], bool)> =
+        data_longs.iter().map(|(b, c)| (b.as_slice(), *c)).collect();
+    let data_cd = build_cd(&data_desc, &data_short, &long_refs);
+    let parsed_page = parse_cd_record_page(&data_cd, &bit_cols, 1, 77, 1).expect("wide page cd");
+
+    // Out-of-order / reverse projection across all 4096 columns.
+    let mut scratch = Vec::new();
+    for col in (0..MAX_CD_COLUMNS).rev() {
+        let resolved =
+            resolve_page_cd_column(&parsed_page, &ci, col, &mut scratch).expect("resolve col");
+        match col % 8 {
+            0 => {
+                let mut expected = Vec::from((u32::try_from(col).expect("u32")).to_le_bytes());
+                expected.extend_from_slice(b"SF");
+                assert!(matches!(resolved, ResolvedPageColumn::Bytes(b) if b == expected));
+            }
+            1 => assert!(matches!(resolved, ResolvedPageColumn::Null)),
+            2 => assert!(matches!(resolved, ResolvedPageColumn::ZeroOrEmpty)),
+            3 => assert!(matches!(resolved, ResolvedPageColumn::Bit(true))),
+            4 => assert!(matches!(resolved, ResolvedPageColumn::Bit(false))),
+            5 => {
+                let expected = (u16::try_from(col).expect("u16")).to_le_bytes();
+                assert!(matches!(resolved, ResolvedPageColumn::Bytes(b) if b == expected));
+            }
+            6 => {
+                assert!(matches!(resolved, ResolvedPageColumn::Bytes(b) if b == b"DICT_WIDE"));
+            }
+            _ => {
+                let mut expected = [b'X'; 10];
+                expected[..2].copy_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+                assert!(matches!(resolved, ResolvedPageColumn::Bytes(b) if b == expected));
+            }
+        }
+    }
+
+    // 2) Verify 4096-column ROW record (using anchor_cd directly) and truncated rejection.
+    let parsed_row = parse_cd_record(&anchor_cd, &bit_cols, 1, 77, 0).expect("wide row cd");
+    for &col in &[4088usize, 4095, 2048, 4, 3, 2, 1, 0] {
+        let val = parsed_row.column_value(col).expect("row col");
+        match col % 8 {
+            0 => assert_eq!(
+                val,
+                CdColumnValue::Short(&(u32::try_from(col).expect("u32")).to_le_bytes())
+            ),
+            2 => assert_eq!(val, CdColumnValue::ZeroOrEmpty),
+            3 => assert_eq!(val, CdColumnValue::Bit(false)),
+            4 => assert_eq!(val, CdColumnValue::Bit(true)),
+            _ => assert_eq!(val, CdColumnValue::Null),
+        }
+    }
+    assert!(matches!(
+        parse_cd_record(&anchor_cd[..anchor_cd.len() - 1], &bit_cols, 1, 77, 0),
+        Err(BakError::InvalidRecord { .. })
+    ));
+    assert!(matches!(
+        parse_cd_record_page(&data_cd[..data_cd.len() - 1], &bit_cols, 1, 77, 1)
+            .and_then(|r| r.column_value(4095)),
+        Err(BakError::InvalidRecord { .. })
+    ));
+}

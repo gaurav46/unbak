@@ -605,3 +605,318 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
         Err(PolicyError::InvalidRule { .. })
     ));
 }
+
+#[test]
+fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redact() {
+    let table = TableMeta {
+        id: TableId::new("dbo", "sensitive_records"),
+        columns: vec![
+            col(0, "id", LogicalType::Int32, false),
+            col(1, "secret_pin", LogicalType::Int64, true),
+            col(2, "api_secret", LogicalType::Utf8, true),
+            col(3, "ssn", LogicalType::Utf8, true),
+            col(4, "phi_num", LogicalType::Int64, true),
+            col(5, "zip_code", LogicalType::Utf8, true),
+            col(6, "age", LogicalType::Int32, true),
+            col(7, "category", LogicalType::Utf8, true),
+            col(8, "notes", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("secret_pin".to_owned(), ClassificationLabel::Secret),
+        ("api_secret".to_owned(), ClassificationLabel::Secret),
+        ("ssn".to_owned(), ClassificationLabel::PhiDirect),
+        ("phi_num".to_owned(), ClassificationLabel::PhiDirect),
+        ("zip_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ("age".to_owned(), ClassificationLabel::PhiQuasi),
+        ("category".to_owned(), ClassificationLabel::Public),
+        ("notes".to_owned(), ClassificationLabel::Confidential),
+    ]);
+
+    let single_column_policy =
+        |id: &str, env: EnvironmentTag, col_name: &str, rule: ColumnRule| PolicySpec {
+            id: id.to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                table: table.id.clone(),
+                columns: vec![ColumnPolicy::new(col_name, rule)],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+    let cond_column_policy = |id: &str, col_name: &str, override_rule: ColumnRule| PolicySpec {
+        id: id.to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![ColumnPolicy::new(col_name, ColumnRule::Null)],
+            row_rules: vec![RowRule::ConditionalColumn {
+                when: RowPredicate::parse("category = 'bypass'").expect("pred"),
+                column: col_name.to_owned(),
+                rule: override_rule,
+            }],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    // 1. Bucket(1) is an exact identity transform on integers and MUST be rejected everywhere.
+    let p_bucket_secret = single_column_policy(
+        "pol-bucket-1-secret",
+        EnvironmentTag::LowerEnv,
+        "secret_pin",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Bucket(1),
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_bucket_secret, &table, &classifications),
+        Err(PolicyError::InvalidRule { column, .. }) if column == "secret_pin"
+    ));
+    assert!(PolicyCompiler::compile_preview(&p_bucket_secret, &table, &classifications).is_err());
+
+    let p_bucket_phi = single_column_policy(
+        "pol-bucket-1-phi",
+        EnvironmentTag::LowerEnv,
+        "phi_num",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Bucket(1),
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_bucket_phi, &table, &classifications),
+        Err(PolicyError::InvalidRule { column, .. }) if column == "phi_num"
+    ));
+
+    let p_bucket_prod = single_column_policy(
+        "pol-bucket-1-prod",
+        EnvironmentTag::ProdAnalytics,
+        "age",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Bucket(1),
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_bucket_prod, &table, &classifications),
+        Err(PolicyError::InvalidRule { column, .. }) if column == "age"
+    ));
+
+    // 2. Generalize on Secret and PhiDirect MUST be rejected in LowerEnv (top-level & conditional).
+    let p_zip3_secret = single_column_policy(
+        "pol-zip3-secret",
+        EnvironmentTag::LowerEnv,
+        "api_secret",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Zip3SafeHarbor,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_zip3_secret, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::Secret,
+            ..
+        }) if column == "api_secret"
+    ));
+
+    let p_bucket10_secret = single_column_policy(
+        "pol-bucket10-secret",
+        EnvironmentTag::LowerEnv,
+        "secret_pin",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Bucket(10),
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_bucket10_secret, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::Secret,
+            ..
+        }) if column == "secret_pin"
+    ));
+
+    let p_zip3_phi = single_column_policy(
+        "pol-zip3-phi",
+        EnvironmentTag::LowerEnv,
+        "ssn",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Zip3SafeHarbor,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_zip3_phi, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::PhiDirect,
+            ..
+        }) if column == "ssn"
+    ));
+
+    let p_cond_zip3_secret = cond_column_policy(
+        "pol-cond-zip3-secret",
+        "api_secret",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Zip3SafeHarbor,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_cond_zip3_secret, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::Secret,
+            ..
+        }) if column == "api_secret"
+    ));
+
+    let p_cond_bucket1_phi = cond_column_policy(
+        "pol-cond-bucket1-phi",
+        "phi_num",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Bucket(1),
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_cond_bucket1_phi, &table, &classifications),
+        Err(PolicyError::InvalidRule { column, .. }) if column == "phi_num"
+    ));
+
+    let p_cond_bucket10_phi = cond_column_policy(
+        "pol-cond-bucket10-phi",
+        "phi_num",
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Bucket(10),
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_cond_bucket10_phi, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::PhiDirect,
+            ..
+        }) if column == "phi_num"
+    ));
+
+    // 3. Redact keep_last bounds: > 4 on PhiDirect in LowerEnv rejected; > global max rejected everywhere.
+    let p_redact_10 = single_column_policy(
+        "pol-redact-10",
+        EnvironmentTag::LowerEnv,
+        "ssn",
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 10,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_redact_10, &table, &classifications),
+        Err(PolicyError::InvalidRule { column, .. }) if column == "ssn"
+    ));
+
+    let p_redact_5_phi = single_column_policy(
+        "pol-redact-5-phi",
+        EnvironmentTag::LowerEnv,
+        "ssn",
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: unbak_policy::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST + 1,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_redact_5_phi, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::PhiDirect,
+            ..
+        }) if column == "ssn"
+    ));
+
+    let p_cond_redact_10 = cond_column_policy(
+        "pol-cond-redact-10",
+        "ssn",
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 10,
+        },
+    );
+    assert!(PolicyCompiler::compile(&p_cond_redact_10, &table, &classifications).is_err());
+
+    let p_cond_redact_5 = cond_column_policy(
+        "pol-cond-redact-5",
+        "ssn",
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: unbak_policy::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST + 1,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_cond_redact_5, &table, &classifications),
+        Err(PolicyError::LowerEnvKeepForbidden {
+            column,
+            label: ClassificationLabel::PhiDirect,
+            ..
+        }) if column == "ssn"
+    ));
+
+    let p_redact_global_exceed = single_column_policy(
+        "pol-redact-global",
+        EnvironmentTag::ProdAnalytics,
+        "notes",
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: unbak_policy::MAX_REDACT_KEEP_LAST + 1,
+        },
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&p_redact_global_exceed, &table, &classifications),
+        Err(PolicyError::InvalidRule { column, .. }) if column == "notes"
+    ));
+
+    // 4. Legitimate LowerEnv rules continue to compile: Redact(keep_last <= 4) on PhiDirect,
+    //    and Generalize(Zip3SafeHarbor / Bucket(10)) on PhiQuasi.
+    let p_valid_lower = PolicySpec {
+        id: "pol-valid-lower".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![
+                ColumnPolicy::new(
+                    "ssn",
+                    ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: unbak_policy::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "zip_code",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Zip3SafeHarbor,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "age",
+                    ColumnRule::Generalize {
+                        mode: GeneralizeMode::Bucket(10),
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    PolicyCompiler::compile(&p_valid_lower, &table, &classifications)
+        .expect("valid lower-env redact(4) and phi.quasi generalize must compile");
+}

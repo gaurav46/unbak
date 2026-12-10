@@ -818,6 +818,62 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
         assert_eq!(st, StatusCode::OK);
     }
 
+    // Failed leak scan must block commit (422), leave run non-committed, and create no report.
+    let (st, err_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-leak-fail", "leak_scan_passed": false, "fuzzy_pages_measured": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err_body["error"]["code"], "validation_error");
+
+    let (st, run_after_fail) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(run_after_fail["status"], "committed");
+    assert_eq!(run_after_fail["status"], "running");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/compliance-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Omitting leak_scan_passed must fail closed (422) and leave run non-committed.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-missing-scan" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, run_after_omit) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(run_after_omit["status"], "running");
+
     // Commit run -> produces compliance report + lineage.
     let (st, committed) = send_json(
         &h.app,
@@ -1669,7 +1725,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Method::POST,
         &format!("/api/runs/{run_c_id}/commit"),
         Some(&op_tok),
-        Some(json!({ "commit_id": "c-nosnap" })),
+        Some(json!({ "commit_id": "c-nosnap", "leak_scan_passed": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1900,4 +1956,96 @@ async fn pipeline_creation_enforces_parent_policy_bindings() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn create_sink_rejects_embedded_url_credentials_queries_and_fragments() {
+    let h = setup_harness().await;
+
+    let credential_url =
+        "https://svc_user:canary_marker_123@lake.example.invalid/warehouse?sig=canary_sig_456";
+    for (name, object_store_url, config, leak_markers) in [
+        (
+            "lake-userinfo-query",
+            Some(credential_url),
+            json!({}),
+            vec!["canary_marker_123", "canary_sig_456", "svc_user"],
+        ),
+        (
+            "lake-query-only",
+            Some("https://lake.example.invalid/warehouse?sig=canary_sig_789"),
+            json!({}),
+            vec!["canary_sig_789"],
+        ),
+        (
+            "lake-fragment",
+            Some("https://lake.example.invalid/warehouse#canary_frag_101"),
+            json!({}),
+            vec!["canary_frag_101"],
+        ),
+        (
+            "lake-s3-userinfo",
+            Some("s3://ak_canary:sk_canary@bucket/warehouse"),
+            json!({}),
+            vec!["ak_canary", "sk_canary"],
+        ),
+        (
+            "lake-config-url-userinfo",
+            Some("s3://bucket/warehouse"),
+            json!({ "catalog_uri": "https://user:canary_cfg_secret@catalog.example.invalid/v1" }),
+            vec!["canary_cfg_secret"],
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks",
+            Some(&h.admin_tok),
+            Some(json!({
+                "name": name,
+                "kind": "iceberg",
+                "object_store_url": object_store_url,
+                "config": config,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for sink `{name}`, got {status}: {body}"
+        );
+        let serialized = body.to_string();
+        for marker in leak_markers {
+            assert!(
+                !serialized.contains(marker),
+                "error response leaked `{marker}`: {serialized}"
+            );
+        }
+    }
+
+    // None of the rejected sinks should be stored or visible to Viewer users.
+    let (status, sinks) =
+        send_json(&h.app, Method::GET, "/api/sinks", Some(&h.viewer_tok), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sinks.as_array().map(Vec::len), Some(0));
+
+    // Clean Azure ABFSS URL with container@account (no password, query, or fragment) is accepted.
+    let (status, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "lake-abfs-clean",
+            "kind": "iceberg",
+            "object_store_url": "abfss://warehouse@account.dfs.core.windows.net/iceberg",
+            "config": {},
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "unexpected response: {created}"
+    );
 }

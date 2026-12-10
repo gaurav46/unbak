@@ -67,8 +67,9 @@ pub enum PolicyError {
         column: String,
     },
 
-    /// Lower-environment policy attempted an unredacted or unsafe rule (`keep`, `cast`, or
-    /// `redact` on `secret`) on a `phi.direct` or `secret` column (ADR 0006).
+    /// Lower-environment policy attempted an unredacted or unsafe rule (`keep`, `cast`,
+    /// `generalize`, `redact` on `secret`, or `redact` with excessive `keep_last` on
+    /// `phi.direct`) on a `phi.direct` or `secret` column (ADR 0006).
     #[error(
         "lower-env policy forbids raw/partial exposure rule on `{label}` column `{column}` in table `{table}`"
     )]
