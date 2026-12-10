@@ -636,6 +636,9 @@ async fn run_audit_worker(
     }
 }
 
+#[cfg(test)]
+type AuditVerifyBlockingGate = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>);
+
 /// Thread-safe in-memory implementation of [`MetadataStore`].
 #[derive(Clone)]
 pub struct InMemoryStore {
@@ -647,6 +650,8 @@ pub struct InMemoryStore {
     audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
     audit_verify_semaphore: Arc<Semaphore>,
     audit_verify_timeout: Duration,
+    #[cfg(test)]
+    audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -676,6 +681,8 @@ impl InMemoryStore {
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
+            #[cfg(test)]
+            audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -690,6 +697,19 @@ impl InMemoryStore {
         timeout: Duration,
     ) -> Self {
         Self::with_audit_verify_limits(max_concurrent, timeout)
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` audit verification closure to deterministically test
+    /// cancellation safety while verification is in flight.
+    #[cfg(test)]
+    pub(crate) fn set_audit_verify_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.audit_verify_blocking_gate.lock() {
+            *slot = gate;
+        }
     }
 
     fn spawn_audit_worker_on(&self, handle: &tokio::runtime::Handle) {
@@ -2761,7 +2781,7 @@ impl MetadataStore for InMemoryStore {
         let (chain_valid, pqc_verified) = if suffix.is_empty() {
             (checkpoint.chain_valid, checkpoint.pqc_verified)
         } else {
-            let _permit = self.acquire_audit_verify_permit().await?;
+            let permit = self.acquire_audit_verify_permit().await?;
             let keys = {
                 let pqc = self.pqc_read()?;
                 pqc.audit_verifying_keys()
@@ -2776,8 +2796,22 @@ impl MetadataStore for InMemoryStore {
                 .map(|e| e.entry_hash.clone())
                 .unwrap_or_else(|| start_prev_hash.clone());
             let new_verified_len = checkpoint.verified_len.saturating_add(suffix.len());
+            #[cfg(test)]
+            let gate = self
+                .audit_verify_blocking_gate
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
 
             let verify = tokio::task::spawn_blocking(move || {
+                // Keep the permit alive for the full duration of the blocking
+                // ML-DSA-65 verification even if the caller's future is dropped.
+                let _permit = permit;
+                #[cfg(test)]
+                if let Some((entered, release)) = gate {
+                    entered.wait();
+                    release.wait();
+                }
                 verify_chain_segment_with_pqc_decoded(&suffix, start_seq, &start_prev_hash, &keys)
             })
             .await
@@ -2814,7 +2848,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
-        let _permit = self.acquire_audit_verify_permit().await?;
+        let permit = self.acquire_audit_verify_permit().await?;
         let (entries, captured_epoch) = {
             let log = self.audit_read()?;
             (log.entries.clone(), log.mutation_epoch)
@@ -2829,13 +2863,26 @@ impl MetadataStore for InMemoryStore {
             .last()
             .map(|e| e.entry_hash.clone())
             .unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
+        #[cfg(test)]
+        let gate = self
+            .audit_verify_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
 
-        let verify =
-            tokio::task::spawn_blocking(move || verify_chain_with_pqc_decoded(&entries, &keys))
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("audit verification task failed: {e}"))
-                })?;
+        let verify = tokio::task::spawn_blocking(move || {
+            // Keep the permit alive for the full duration of the blocking
+            // ML-DSA-65 verification even if the caller's future is dropped.
+            let _permit = permit;
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            verify_chain_with_pqc_decoded(&entries, &keys)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
 
         {
             let mut log = self.audit_write()?;
@@ -4232,6 +4279,133 @@ mod tests {
         let verify_ok = store.verify_audit_log().await.expect("verify after drop");
         assert!(verify_ok.chain_valid);
         assert!(verify_ok.pqc_signatures_valid);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_verify_permit_stays_held_when_caller_future_is_cancelled() {
+        let store = InMemoryStore::with_audit_verify_limits_for_test(1, Duration::ZERO);
+        let steward = mk_user(&store, "steward.cancel_permit", vec![Role::DataSteward]).await;
+
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.cancel_permit_test".to_owned(),
+                    description: "Cancel permit test".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("upsert doc");
+
+        // 1. Cancel `verify_audit_log` mid-verification: permit must remain held until the
+        //    blocking ML-DSA-65 verification closure finishes.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_audit_verify_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_verify = store.clone();
+        let verify_handle = tokio::spawn(async move { store_verify.verify_audit_log().await });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for verify_audit_log blocking entry");
+
+        // Simulate client disconnect by aborting and awaiting the request task.
+        verify_handle.abort();
+        let join_err = verify_handle.await.expect_err("task should be cancelled");
+        assert!(join_err.is_cancelled());
+
+        assert_eq!(
+            store.audit_verify_semaphore.available_permits(),
+            0,
+            "permit must stay held inside spawn_blocking after verify_audit_log cancellation"
+        );
+        let err = store
+            .verify_audit_log()
+            .await
+            .expect_err("concurrent verify must see 429 while cancelled blocking task runs");
+        assert!(matches!(err, ServerError::TooManyRequests(_)));
+
+        // Release the in-flight blocking task and wait for its permit to be returned.
+        store.set_audit_verify_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release verify_audit_log blocking task");
+        let permit = store
+            .audit_verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit released once blocking task finishes");
+        drop(permit);
+
+        // 2. Cancel cold `list_audit` mid-verification: permit must likewise remain held.
+        //    Append a new entry so `list_audit` has an unverified suffix to verify.
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.cancel_permit_test_2".to_owned(),
+                    description: "Cancel permit test 2".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("upsert second doc");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_audit_verify_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_list = store.clone();
+        let list_handle = tokio::spawn(async move { store_list.list_audit().await });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for list_audit blocking entry");
+
+        list_handle.abort();
+        let join_err = list_handle.await.expect_err("task should be cancelled");
+        assert!(join_err.is_cancelled());
+
+        assert_eq!(
+            store.audit_verify_semaphore.available_permits(),
+            0,
+            "permit must stay held inside spawn_blocking after list_audit cancellation"
+        );
+        let err = store
+            .list_audit()
+            .await
+            .expect_err("concurrent cold list_audit must see 429 while cancelled task runs");
+        assert!(matches!(err, ServerError::TooManyRequests(_)));
+
+        store.set_audit_verify_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release list_audit blocking task");
+        let permit = store
+            .audit_verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("permit released once list_audit blocking task finishes");
+        drop(permit);
+
+        let audit = store.list_audit().await.expect("list_audit after release");
+        assert!(audit.chain_valid);
+        assert!(audit.pqc_verified);
+        assert_eq!(audit.entries.len(), 2);
     }
 
     #[tokio::test]
