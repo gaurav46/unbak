@@ -1,10 +1,6 @@
-import {
-  base64ToBytes,
-  verifyAuditEntrySignatureWithBytes,
-  type AuditBatchVerificationResult,
-  type AuditEntryVerificationInput,
-} from './pqc';
-import type { PqcVerifyWorkerRequest, PqcVerifyWorkerResponse } from './pqcVerify.worker';
+import { base64ToBytes } from './pqcCommon';
+import type { AuditBatchVerificationResult, AuditEntryVerificationInput } from './pqcDsa';
+import type { PqcVerifyWorkerRequest } from './pqcVerify.worker';
 
 export interface ClientAuditVerifyResult {
   checked: number;
@@ -22,6 +18,19 @@ function createAbortError(): Error {
   const err = new Error('Audit verification aborted');
   err.name = 'AbortError';
   return err;
+}
+
+function isValidBatchResult(value: unknown): value is AuditBatchVerificationResult {
+  if (value === null || typeof value !== 'object') {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.checked === 'number' &&
+    typeof candidate.validCount === 'number' &&
+    typeof candidate.allValid === 'boolean' &&
+    Array.isArray(candidate.results)
+  );
 }
 
 function toClientResult(batch: AuditBatchVerificationResult): ClientAuditVerifyResult {
@@ -121,6 +130,9 @@ function verifyAuditEntriesChunked(
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
+    let verifySignatureWithBytes:
+      ((publicKey: Uint8Array, entryHash: string, signatureB64: string) => boolean) | null = null;
+
     const processChunk = () => {
       timerId = null;
       if (settled) return;
@@ -136,7 +148,7 @@ function verifyAuditEntriesChunked(
         const valid = Boolean(
           vk &&
           entry.pqc_signature_b64 &&
-          verifyAuditEntrySignatureWithBytes(vk, entry.entry_hash, entry.pqc_signature_b64),
+          verifySignatureWithBytes?.(vk, entry.entry_hash, entry.pqc_signature_b64),
         );
         bySeq.set(entry.seq, valid);
         if (valid) validCount += 1;
@@ -156,7 +168,23 @@ function verifyAuditEntriesChunked(
       }
     };
 
-    timerId = setTimeout(processChunk, 0);
+    void import('./pqcDsa').then(
+      ({ verifyAuditEntrySignatureWithBytes }) => {
+        if (settled) return;
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        verifySignatureWithBytes = verifyAuditEntrySignatureWithBytes;
+        timerId = setTimeout(processChunk, 0);
+      },
+      (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err instanceof Error ? err : new Error(String(err)));
+      },
+    );
   });
 }
 
@@ -229,7 +257,7 @@ export function verifyAuditEntriesInWorker(
       verifyAuditEntriesChunked(normalizedEntries, keysRecord, signal).then(resolve, reject);
     };
 
-    worker.onmessage = (event: MessageEvent<PqcVerifyWorkerResponse>) => {
+    worker.onmessage = (event: MessageEvent<unknown>) => {
       if (settled) return;
       settled = true;
       cleanup();
@@ -238,11 +266,22 @@ export function verifyAuditEntriesInWorker(
         return;
       }
       const payload = event.data;
-      if (payload.ok) {
-        resolve(toClientResult(payload.result));
-      } else {
-        reject(new Error(payload.error));
+      if (payload !== null && typeof payload === 'object') {
+        const record = payload as Record<string, unknown>;
+        if (record.ok === true && isValidBatchResult(record.result)) {
+          resolve(toClientResult(record.result));
+          return;
+        }
+        if (record.ok === false) {
+          const message =
+            typeof record.error === 'string' && record.error.length > 0
+              ? record.error
+              : 'Audit verification worker failed';
+          reject(new Error(message));
+          return;
+        }
       }
+      reject(new Error('Malformed response from audit verification worker'));
     };
 
     worker.onerror = (event: ErrorEvent) => {

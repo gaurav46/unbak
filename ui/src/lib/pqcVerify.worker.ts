@@ -2,7 +2,7 @@ import {
   verifyAuditEntriesBatch,
   type AuditBatchVerificationResult,
   type AuditEntryVerificationInput,
-} from './pqc';
+} from './pqcDsa';
 
 export interface PqcVerifyWorkerRequest {
   entries: readonly AuditEntryVerificationInput[];

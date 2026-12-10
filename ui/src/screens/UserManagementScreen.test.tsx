@@ -318,4 +318,52 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
       spy.mockRestore();
     }
   });
+
+  it('clears stale verified banner and surfaces an accessible alert on non-abort verification failure', async () => {
+    const user = userEvent.setup();
+    let shouldFail = false;
+
+    const spy = vi.spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker').mockImplementation(() => {
+      if (shouldFail) {
+        return Promise.reject(new Error('Worker verification crashed'));
+      }
+      return Promise.resolve({
+        checked: 2,
+        validCount: 2,
+        allValid: true,
+        bySeq: new Map([
+          [1, true],
+          [2, true],
+        ]),
+      });
+    });
+
+    try {
+      renderAppAs('morgan.approver', 'users');
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+      const verifyBtn = screen.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+
+      // First run succeeds -> green status banner appears.
+      await user.click(verifyBtn);
+      expect(
+        await screen.findByText(/audit signatures verified locally in browser/i),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // Second run rejects with a non-abort error -> stale verified banner is cleared and alert is shown.
+      shouldFail = true;
+      await user.click(verifyBtn);
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(/worker verification crashed/i);
+      expect(
+        screen.queryByText(/audit signatures verified locally in browser/i),
+      ).not.toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

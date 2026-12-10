@@ -53,7 +53,8 @@ import type {
 } from '../api/types';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
-import { encapsulatePassword, shortFingerprint } from '../lib/pqc';
+import { shortFingerprint } from '../lib/pqcCommon';
+import { encapsulatePassword } from '../lib/pqcKem';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 
 type AccessTab = 'users' | 'roles' | 'pqc';
@@ -1982,6 +1983,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   const [clientVerifyResult, setClientVerifyResult] = useState<ClientAuditVerifyResult | null>(
     null,
   );
+  const [clientVerifyError, setClientVerifyError] = useState<string | null>(null);
   const [isVerifying, setIsVerifying] = useState(false);
   const verifyAbortRef = useRef<AbortController | null>(null);
 
@@ -2013,6 +2015,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
       setRotateReason('');
       abortClientVerify();
       setClientVerifyResult(null);
+      setClientVerifyError(null);
       setRotateFeedback({
         kind: 'ok',
         text: `Rotated PQC keys cleanly. Active keys: ${updated.credential_kem.key_id}, ${updated.audit_signing.key_id}, ${updated.token_signing.key_id}.`,
@@ -2032,6 +2035,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     verifyAbortRef.current?.abort();
     const controller = new AbortController();
     verifyAbortRef.current = controller;
+    setClientVerifyError(null);
     setIsVerifying(true);
 
     const keysById = new Map<string, string>();
@@ -2046,12 +2050,19 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
       const result = await verifyAuditEntriesInWorker(entries, keysById, controller.signal);
       if (!controller.signal.aborted && verifyAbortRef.current === controller) {
         startTransition(() => {
+          setClientVerifyError(null);
           setClientVerifyResult(result);
         });
       }
     } catch (err) {
       if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
         return;
+      }
+      if (verifyAbortRef.current === controller) {
+        setClientVerifyResult(null);
+        setClientVerifyError(
+          errorMessage(err, 'Client-side ML-DSA-65 signature verification failed.'),
+        );
       }
     } finally {
       if (verifyAbortRef.current === controller) {
@@ -2223,6 +2234,16 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
               </button>
             </div>
           </div>
+
+          {clientVerifyError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 flex items-center gap-2"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+              <span>{clientVerifyError}</span>
+            </div>
+          )}
 
           {clientVerifyResult && (
             <div

@@ -2,18 +2,23 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   base64ToBytes,
   bytesToBase64,
-  decapsulatePassword,
-  encapsulatePassword,
-  generateMlDsa65Keypair,
-  generateMlKem768Keypair,
   PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+  sha256Hex,
   shortFingerprint,
-  signAuditEntryHash,
+} from './pqcCommon';
+import {
   verifyAuditEntriesBatch,
   verifyAuditEntrySignature,
   verifyAuditEntrySignatureWithBytes,
   type AuditEntryVerificationInput,
-} from './pqc';
+} from './pqcDsa';
+import { encapsulatePassword } from './pqcKem';
+import {
+  decapsulatePassword,
+  generateMlDsa65Keypair,
+  generateMlKem768Keypair,
+  signAuditEntryHash,
+} from './pqcMock';
 import { verifyAuditEntriesInWorker } from './pqcVerifyClient';
 import type { PqcVerifyWorkerRequest, PqcVerifyWorkerResponse } from './pqcVerify.worker';
 
@@ -95,8 +100,6 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
   });
 
   it('matches deterministic FIPS 203/204 vectors byte-for-byte with Rust unbak-keys', async () => {
-    const { sha256Hex } = await import('./pqc');
-
     const kemSeed = new Uint8Array(64).fill(0x42);
     const kemKp = await generateMlKem768Keypair(kemSeed);
     expect(kemKp.fingerprintSha256).toBe(
@@ -243,11 +246,12 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
     ];
     const keysById = new Map<string, string>([['pqc-audit-v1', keyV1.publicKeyB64]]);
 
-    let mode: 'succeed' | 'hang' | 'error' = 'succeed';
+    let mode: 'succeed' | 'hang' | 'error' | 'worker-fail' | 'malformed-null' | 'malformed-shape' =
+      'succeed';
     const terminateSpy = vi.fn();
 
     class MockWorker {
-      onmessage: ((event: MessageEvent<PqcVerifyWorkerResponse>) => void) | null = null;
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
       onerror: ((event: ErrorEvent) => void) | null = null;
       onmessageerror: (() => void) | null = null;
 
@@ -262,6 +266,22 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
         } else if (mode === 'error') {
           setTimeout(() => {
             this.onerror?.({ preventDefault: vi.fn() } as unknown as ErrorEvent);
+          }, 0);
+        } else if (mode === 'worker-fail') {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { ok: false, error: 'Synthetic worker verification error' },
+            } as MessageEvent<PqcVerifyWorkerResponse>);
+          }, 0);
+        } else if (mode === 'malformed-null') {
+          setTimeout(() => {
+            this.onmessage?.({ data: null } as MessageEvent<unknown>);
+          }, 0);
+        } else if (mode === 'malformed-shape') {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { ok: true, result: { checked: 'bad' } },
+            } as MessageEvent<unknown>);
           }, 0);
         }
       }
@@ -294,6 +314,26 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
       expect(fallbackResult.allValid).toBe(true);
       expect(fallbackResult.bySeq.get(1)).toBe(true);
       expect(terminateSpy).toHaveBeenCalledTimes(3);
+
+      // 4. Structured `{ ok: false, error }` response rejects with worker error and terminates worker.
+      mode = 'worker-fail';
+      await expect(verifyAuditEntriesInWorker(entries, keysById)).rejects.toThrow(
+        'Synthetic worker verification error',
+      );
+      expect(terminateSpy).toHaveBeenCalledTimes(4);
+
+      // 5. Null or malformed worker payloads reject cleanly instead of leaving the Promise unsettled.
+      mode = 'malformed-null';
+      await expect(verifyAuditEntriesInWorker(entries, keysById)).rejects.toThrow(
+        /Malformed response from audit verification worker/,
+      );
+      expect(terminateSpy).toHaveBeenCalledTimes(5);
+
+      mode = 'malformed-shape';
+      await expect(verifyAuditEntriesInWorker(entries, keysById)).rejects.toThrow(
+        /Malformed response from audit verification worker/,
+      );
+      expect(terminateSpy).toHaveBeenCalledTimes(6);
     } finally {
       vi.unstubAllGlobals();
     }
