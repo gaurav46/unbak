@@ -17,6 +17,8 @@ import {
   useStartRun,
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, TargetMode } from '../api/types';
+import { OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { ProgressBar } from '../components/ProgressBar';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber, formatShortHash } from '../lib/format';
@@ -145,16 +147,15 @@ export function PipelinesRunsScreen() {
                 )}
               </div>
               <div className="flex flex-wrap gap-2">
-                <button
-                  type="button"
+                <OutlinedButton
                   disabled={!canDryRun || dryRun.isPending}
                   onClick={() => handleDryRun(pipe)}
                   aria-label={`Dry run (plan) ${pipe.name}`}
-                  className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
                   <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
                   Dry Run (Plan)
-                </button>
+                </OutlinedButton>
                 <button
                   type="button"
                   disabled={!canStart || startRun.isPending}
@@ -219,18 +220,18 @@ export function PipelinesRunsScreen() {
             <label htmlFor="run-lookup" className="text-xs text-slate-700 whitespace-nowrap">
               Open run by ID
             </label>
-            <input
+            <TextInput
               id="run-lookup"
               value={lookupId}
               onChange={(e) => setLookupId(e.target.value)}
-              className="min-w-0 flex-1 sm:w-72 sm:flex-none rounded-md border border-slate-300 px-2.5 py-1.5 sm:py-1 font-mono text-xs"
+              className="min-w-0 flex-1 sm:w-72 sm:flex-none rounded-md px-2.5 py-1.5 sm:py-1 font-mono text-xs"
             />
-            <button
+            <OutlinedButton
               type="submit"
-              className="rounded-full border border-slate-300 bg-white px-3 py-1.5 sm:py-1 text-xs font-semibold shrink-0"
+              className="rounded-full px-3 py-1.5 sm:py-1 text-xs font-semibold shrink-0"
             >
               Open
-            </button>
+            </OutlinedButton>
           </form>
         </div>
 
@@ -304,57 +305,57 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
     >
       <label className="block">
         <span className="font-medium text-slate-700">Pipeline name</span>
-        <input
+        <TextInput
           required
           value={name}
           onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+          className="mt-1 w-full rounded-md px-2 py-1"
         />
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Policy</span>
-        <select
+        <Select
           value={policy?.id ?? ''}
           onChange={(e) => setPolicyId(e.target.value)}
-          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1"
+          className="mt-1 w-full rounded-md px-2 py-1"
         >
           {policies.map((p) => (
             <option key={p.id} value={p.id}>
               {p.name}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Policy version (must be approved)</span>
-        <input
+        <TextInput
           type="number"
           min={1}
           value={version}
           placeholder={policy ? String(policy.latest_version) : ''}
           onChange={(e) => setVersion(e.target.value)}
-          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+          className="mt-1 w-full rounded-md px-2 py-1"
         />
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Target mode</span>
-        <select
+        <Select
           value={targetMode}
           onChange={(e) => setTargetMode(e.target.value as TargetMode | '')}
-          className="mt-1 w-full rounded-md border border-slate-300 bg-white px-2 py-1"
+          className="mt-1 w-full rounded-md px-2 py-1"
         >
           <option value="">policy default ({policy?.target_mode ?? '—'})</option>
           <option value="raw">raw</option>
           <option value="lake">lake</option>
-        </select>
+        </Select>
       </label>
       <label className="block sm:col-span-2">
         <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
-        <input
+        <TextInput
           value={cron}
           onChange={(e) => setCron(e.target.value)}
           placeholder="0 2 * * *"
-          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1 font-mono"
+          className="mt-1 w-full rounded-md px-2 py-1 font-mono"
         />
       </label>
       <p className="sm:col-span-2 text-slate-500">
@@ -439,16 +440,7 @@ function RunDetail({ runId }: { runId: string }) {
               {formatBytes(run.bytes_written)}
             </span>
           </div>
-          <div
-            role="progressbar"
-            aria-label="Partitions completed"
-            aria-valuenow={pct}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            className="h-2 rounded-full bg-slate-200 overflow-hidden"
-          >
-            <div className="h-full bg-indigo-600" style={{ width: `${pct}%` }} />
-          </div>
+          <ProgressBar value={pct} ariaLabel="Partitions completed" tone="primary" />
         </div>
 
         <div className="overflow-x-auto rounded-lg border border-slate-200">
@@ -496,11 +488,11 @@ function RunDetail({ runId }: { runId: string }) {
         {canAbort && isRunActive(run) && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <label htmlFor="abort-reason">Abort reason</label>
-            <input
+            <TextInput
               id="abort-reason"
               value={abortReason}
               onChange={(e) => setAbortReason(e.target.value)}
-              className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md border border-slate-300 px-2 py-1"
+              className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md px-2 py-1"
             />
             <button
               type="button"
