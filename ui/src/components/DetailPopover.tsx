@@ -121,8 +121,13 @@ export function DetailPopover({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
+        const shouldRestoreFocus =
+          isPinned ||
+          Boolean(document.activeElement && popoverRef.current?.contains(document.activeElement));
         close();
-        triggerRef.current?.focus();
+        if (shouldRestoreFocus) {
+          triggerRef.current?.focus();
+        }
       }
     };
 
@@ -135,7 +140,25 @@ export function DetailPopover({
       close();
     };
 
+    const handleFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
+      }
+      close();
+    };
+
     const handleDismiss = () => {
+      close();
+    };
+
+    const initialWindowScrollX = window.scrollX;
+    const initialWindowScrollY = window.scrollY;
+    const handleWindowScroll = () => {
+      if (window.scrollX === initialWindowScrollX && window.scrollY === initialWindowScrollY) {
+        return;
+      }
       close();
     };
 
@@ -155,7 +178,8 @@ export function DetailPopover({
 
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
-    window.addEventListener('scroll', handleDismiss, { passive: true });
+    document.addEventListener('focusin', handleFocusIn);
+    window.addEventListener('scroll', handleWindowScroll, { passive: true });
     window.addEventListener('resize', handleDismiss, { passive: true });
     scrollEl?.addEventListener('scroll', handleContainerScroll, { passive: true });
 
@@ -163,11 +187,12 @@ export function DetailPopover({
       clearHoverTimer();
       document.removeEventListener('keydown', handleKeyDown);
       document.removeEventListener('pointerdown', handlePointerDown);
-      window.removeEventListener('scroll', handleDismiss);
+      document.removeEventListener('focusin', handleFocusIn);
+      window.removeEventListener('scroll', handleWindowScroll);
       window.removeEventListener('resize', handleDismiss);
       scrollEl?.removeEventListener('scroll', handleContainerScroll);
     };
-  }, [isOpen, close, clearHoverTimer, scrollContainerRef]);
+  }, [isOpen, isPinned, close, clearHoverTimer, scrollContainerRef]);
 
   useEffect(() => {
     return () => {
@@ -182,6 +207,7 @@ export function DetailPopover({
         type="button"
         aria-expanded={isOpen}
         aria-controls={isOpen ? popoverId : undefined}
+        aria-describedby={isOpen ? popoverId : undefined}
         onClick={handleToggle}
         onMouseEnter={handleMouseEnter}
         onMouseLeave={handleMouseLeave}
