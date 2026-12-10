@@ -257,28 +257,80 @@ impl MssqlBakSource {
                     .acquire_cancellable(len_usize, ctx.cancel())
                     .await?;
 
-                let raw = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-                    let mut buf = Vec::with_capacity(len_usize);
-                    // Read at most `file_len + 1` bytes from the already-open file descriptor so
-                    // concurrent file growth cannot exceed the ByteBudget reservation.
-                    file.take(file_len.saturating_add(1))
-                        .read_to_end(&mut buf)?;
-                    Ok(buf)
-                })
-                .await
-                .map_err(|_| CoreError::transient("source_mssql_bak", "file read task aborted"))?
-                .map_err(CoreError::Io)?;
-
-                if raw.len() != len_usize {
-                    return Err(CoreError::data(
-                        "source_mssql_bak",
-                        "backup file size changed while reading",
-                    ));
-                }
+                let (raw, permit) =
+                    tokio::task::spawn_blocking(move || -> CoreResult<(Vec<u8>, BudgetPermit)> {
+                        let mut buf = Vec::with_capacity(len_usize);
+                        // Read at most `file_len + 1` bytes from the already-open file descriptor
+                        // so concurrent file growth cannot exceed the ByteBudget reservation.
+                        file.take(file_len.saturating_add(1))
+                            .read_to_end(&mut buf)
+                            .map_err(CoreError::Io)?;
+                        if buf.len() != len_usize {
+                            return Err(CoreError::data(
+                                "source_mssql_bak",
+                                "backup file size changed while reading",
+                            ));
+                        }
+                        Ok((buf, permit))
+                    })
+                    .await
+                    .map_err(|_| {
+                        CoreError::transient("source_mssql_bak", "file read task aborted")
+                    })??;
 
                 Ok((Arc::from(raw), permit))
             }
         }
+    }
+
+    /// Re-read a `BakInput::Path` backup under a pre-acquired combined [`BudgetPermit`], re-parse
+    /// its container header, and verify that both file length and decompression plan match the
+    /// reserved budget.
+    async fn reload_path_under_combined_permit(
+        path: PathBuf,
+        expected_raw_bytes: usize,
+        expected_plan: crate::container::V2DecompressionPlan,
+        max_uncompressed_bytes: usize,
+        combined_permit: BudgetPermit,
+    ) -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
+        tokio::task::spawn_blocking(
+            move || -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
+                let file = std::fs::File::open(&path).map_err(CoreError::Io)?;
+                let file_len = file.metadata().map_err(CoreError::Io)?.len();
+                let expected_u64 = u64::try_from(expected_raw_bytes).map_err(|_| {
+                    CoreError::data("source_mssql_bak", "backup file length exceeds u64")
+                })?;
+                if file_len != expected_u64 {
+                    return Err(CoreError::data(
+                        "source_mssql_bak",
+                        "backup file size changed while reloading",
+                    ));
+                }
+                let mut buf = Vec::with_capacity(expected_raw_bytes);
+                file.take(expected_u64.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(CoreError::Io)?;
+                if buf.len() != expected_raw_bytes {
+                    return Err(CoreError::data(
+                        "source_mssql_bak",
+                        "backup file size changed while reloading",
+                    ));
+                }
+                let container = BakContainer::parse(&buf).map_err(CoreError::from)?;
+                let reloaded_plan = container
+                    .plan_v2_decompression(max_uncompressed_bytes)
+                    .map_err(CoreError::from)?;
+                if reloaded_plan != expected_plan {
+                    return Err(CoreError::data(
+                        "source_mssql_bak",
+                        "backup file changed while reloading",
+                    ));
+                }
+                Ok((Arc::from(buf), container, combined_permit))
+            },
+        )
+        .await
+        .map_err(|_| CoreError::transient("source_mssql_bak", "file reload task aborted"))?
     }
 
     /// Materialize the uncompressed MTF byte buffer (either zero-copy view for `TAPE` or
@@ -288,7 +340,16 @@ impl MssqlBakSource {
         ctx: &Ctx,
     ) -> CoreResult<(BakContainer, MtfBuffer, BudgetPermit)> {
         let (raw, raw_permit) = self.load_raw_input(ctx).await?;
-        let container = BakContainer::parse(&raw).map_err(CoreError::from)?;
+        // Move both `raw` and `raw_permit` into the blocking parse task so `raw_permit` stays
+        // bound to `raw`'s lifetime if the awaiting future is dropped or aborted.
+        let (raw, container, raw_permit) = tokio::task::spawn_blocking(
+            move || -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
+                let container = BakContainer::parse(&raw).map_err(CoreError::from)?;
+                Ok((raw, container, raw_permit))
+            },
+        )
+        .await
+        .map_err(|_| CoreError::transient("source_mssql_bak", "container parse task aborted"))??;
 
         match container.format {
             ContainerFormat::MtfUncompressed => Ok((container, MtfBuffer::Shared(raw), raw_permit)),
@@ -319,36 +380,73 @@ impl MssqlBakSource {
                 }
 
                 // Attempt a non-blocking acquisition for the decompression working set first.
-                // If permits are not immediately free, release `raw_permit` and acquire a single
-                // combined permit so this task never holds one permit while awaiting another on
-                // the same `ByteBudget`.
-                let combined_permit = if let Some(decomp_permit) =
+                // If permits are not immediately free, release `raw_permit` (and `raw` itself on
+                // `BakInput::Path` so parked tasks do not retain unbudgeted buffers in RAM) and
+                // acquire a single combined permit so no task ever holds one permit while awaiting
+                // another on the same `ByteBudget`.
+                let (raw, container, combined_permit) = if let Some(decomp_permit) =
                     ctx.budget().try_acquire(plan.total_with_scratch)?
                 {
                     let mut permit = raw_permit;
                     permit.merge(decomp_permit)?;
-                    permit
+                    (raw, container, permit)
                 } else {
-                    drop(raw_permit);
-                    ctx.budget()
-                        .acquire_cancellable(combined, ctx.cancel())
-                        .await?
+                    match &self.input {
+                        BakInput::Path(path) => {
+                            drop(raw);
+                            drop(raw_permit);
+                            drop(container);
+                            let combined_permit = ctx
+                                .budget()
+                                .acquire_cancellable(combined, ctx.cancel())
+                                .await?;
+                            Self::reload_path_under_combined_permit(
+                                path.clone(),
+                                raw_bytes,
+                                plan,
+                                self.config.max_uncompressed_bytes,
+                                combined_permit,
+                            )
+                            .await?
+                        }
+                        BakInput::Bytes(_) => {
+                            drop(raw_permit);
+                            let combined_permit = ctx
+                                .budget()
+                                .acquire_cancellable(combined, ctx.cancel())
+                                .await?;
+                            (raw, container, combined_permit)
+                        }
+                    }
                 };
 
-                let (mtf_vec, mut permit) = decompress_mssqlbak_v2_with_permit(
-                    &container,
-                    &plan,
-                    &raw,
-                    combined_permit,
-                    ctx.cancel(),
-                )
-                .map_err(CoreError::from)?;
+                let cancel = ctx.cancel().clone();
+                let (container, mtf_vec, permit) = tokio::task::spawn_blocking(
+                    move || -> CoreResult<(BakContainer, Vec<u8>, BudgetPermit)> {
+                        let (mtf_vec, mut permit) = decompress_mssqlbak_v2_with_permit(
+                            &container,
+                            &plan,
+                            &raw,
+                            combined_permit,
+                            &cancel,
+                        )
+                        .map_err(CoreError::from)?;
 
-                // Release the compressed input buffer and its permit immediately once decompressed.
-                drop(raw);
-                if raw_bytes > 0 {
-                    permit.release(raw_bytes)?;
-                }
+                        // Drop the compressed input buffer and release its permit bytes inside the
+                        // blocking closure so permit accounting matches resident memory even if the
+                        // awaiting future is dropped.
+                        drop(raw);
+                        if raw_bytes > 0 {
+                            permit.release(raw_bytes)?;
+                        }
+                        Ok((container, mtf_vec, permit))
+                    },
+                )
+                .await
+                .map_err(|_| {
+                    CoreError::transient("source_mssql_bak", "decompression task aborted")
+                })??;
+
                 Ok((container, MtfBuffer::Owned(mtf_vec), permit))
             }
         }
@@ -1700,5 +1798,186 @@ mod tests {
         assert_eq!(mtf_permit.bytes(), total_uncomp);
         drop(mtf_permit);
         assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn mssqlbak_v2_path_contention_drops_raw_and_reloads_under_combined_permit() {
+        let container_bytes = build_synthetic_v2_uncompressed_container(16);
+        let raw_len = container_bytes.len();
+        let total_uncomp = 16 * 512;
+        let combined = raw_len + total_uncomp;
+        let capacity = combined + 4096;
+
+        let fixture_path = std::env::temp_dir().join(format!(
+            "unbak_v2_path_contention_{}_{}.bak",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        std::fs::write(&fixture_path, &container_bytes).expect("write synthetic fixture");
+        let _guard = TempFileGuard(fixture_path.clone());
+
+        let budget = Arc::new(ByteBudget::new(capacity).expect("create ByteBudget"));
+        // Hold enough bytes so initial `load_raw_input` succeeds, but `try_acquire(total_uncomp)`
+        // returns `None`, triggering the drop-`raw` + drop-`raw_permit` + reload path.
+        let contender_bytes = capacity - raw_len - (total_uncomp / 2);
+        let contender_permit = budget
+            .acquire(contender_bytes)
+            .await
+            .expect("acquire contender permit");
+
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(
+            RunId::new("verify-path-contention"),
+            Arc::clone(&budget),
+            cancel,
+        );
+        let source = MssqlBakSource::from_path(&fixture_path);
+
+        let release_handle = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(contender_permit);
+        });
+
+        let (_, mtf_buf, mtf_permit) =
+            with_timeout(Duration::from_secs(2), source.load_mtf_stream(&ctx))
+                .await
+                .expect("path load_mtf_stream must not deadlock under contention")
+                .expect("path load_mtf_stream should reload and succeed once contender releases");
+        release_handle.await.expect("contender task finished");
+
+        assert_eq!(mtf_buf.as_slice().len(), total_uncomp);
+        assert_eq!(mtf_permit.bytes(), total_uncomp);
+        drop(mtf_permit);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    fn build_multi_chunk_xpress_bak(num_chunks: usize, chunk_sectors: u32) -> (Vec<u8>, Vec<u8>) {
+        let chunk_len = usize::try_from(chunk_sectors).expect("usize") * 512;
+        let mut table = [0u8; 256];
+        let sym = usize::from(b'A');
+        let byte_idx = sym / 2;
+        if sym % 2 == 0 {
+            table[byte_idx] |= 1;
+        } else {
+            table[byte_idx] |= 1 << 4;
+        }
+        let mut payload = table.to_vec();
+        payload.resize(table.len() + (chunk_len / 8) + 4, 0);
+        let comp_len = u32::try_from(payload.len()).expect("payload len fits u16");
+
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes()); // XPRESS
+
+        for _ in 0..num_chunks {
+            let w0: u32 = 0x21u32 | (chunk_sectors << 8) | (comp_len << 16);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            buf.extend_from_slice(&payload);
+        }
+        buf.extend_from_slice(&0x24u32.to_le_bytes());
+        let rem = buf.len() % 4096;
+        if rem != 0 {
+            buf.resize(buf.len() + (4096 - rem), 0);
+        }
+
+        let expected = vec![b'A'; chunk_len * num_chunks];
+        (buf, expected)
+    }
+
+    fn build_multi_chunk_zstd_bak(num_chunks: usize, chunk_sectors: u32) -> (Vec<u8>, Vec<u8>) {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let chunk_len = usize::try_from(chunk_sectors).expect("usize") * 512;
+        let mut plain = vec![0u8; chunk_len];
+        for (i, b) in plain.iter_mut().enumerate() {
+            *b = u8::try_from((i * 31 + 17) & 0xff).expect("u8");
+        }
+        let comp = compress_to_vec(plain.as_slice(), CompressionLevel::Fastest);
+        let comp_len = u32::try_from(comp.len()).expect("comp len fits u16");
+
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&4u32.to_le_bytes()); // ZSTD
+
+        for _ in 0..num_chunks {
+            let w0: u32 = 0x21u32 | (chunk_sectors << 8) | (comp_len << 16);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            buf.extend_from_slice(&comp);
+        }
+        buf.extend_from_slice(&0x24u32.to_le_bytes());
+        let rem = buf.len() % 4096;
+        if rem != 0 {
+            buf.resize(buf.len() + (4096 - rem), 0);
+        }
+
+        let mut expected = Vec::with_capacity(chunk_len * num_chunks);
+        for _ in 0..num_chunks {
+            expected.extend_from_slice(&plain);
+        }
+        (buf, expected)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn load_mtf_stream_offloads_xpress_and_zstd_and_cancels_cleanly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let fixtures = [
+            build_multi_chunk_xpress_bak(32, 16), // 32 * 8 KiB = 256 KiB XPRESS
+            build_multi_chunk_zstd_bak(32, 16),   // 32 * 8 KiB = 256 KiB ZSTD
+        ];
+
+        for (bak, expected) in fixtures {
+            let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+            let cancel = CancellationToken::new();
+            let ctx = Ctx::new(RunId::new("test-offload"), Arc::clone(&budget), cancel);
+            let source = MssqlBakSource::from_bytes(bak.clone());
+
+            let done = Arc::new(AtomicBool::new(false));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let done_hb = Arc::clone(&done);
+            let ticks_hb = Arc::clone(&ticks);
+            let hb = tokio::spawn(async move {
+                while !done_hb.load(Ordering::Relaxed) {
+                    ticks_hb.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let (container, mtf_buf, mtf_permit) =
+                source.load_mtf_stream(&ctx).await.expect("load_mtf_stream");
+            done.store(true, Ordering::Relaxed);
+            hb.await.expect("heartbeat task");
+
+            assert!(
+                ticks.load(Ordering::Relaxed) > 0,
+                "heartbeat task must tick while load_mtf_stream parses and decompresses"
+            );
+            assert_eq!(container.chunks.len(), 32);
+            assert_eq!(mtf_buf.as_slice(), expected.as_slice());
+            // Compressed input permit must already be released; only the decompressed MTF permit remains.
+            assert_eq!(mtf_permit.bytes(), expected.len());
+            assert_eq!(budget.stats().in_use, expected.len());
+            drop(mtf_permit);
+            assert_eq!(budget.stats().in_use, 0);
+
+            // Cancelled context stops cleanly with zero leaked budget.
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let cancelled_ctx = Ctx::new(
+                RunId::new("test-offload-cancel"),
+                Arc::clone(&budget),
+                cancelled,
+            );
+            let err = source.load_mtf_stream(&cancelled_ctx).await;
+            assert!(matches!(err, Err(CoreError::Cancelled)));
+            assert_eq!(budget.stats().in_use, 0);
+        }
     }
 }
