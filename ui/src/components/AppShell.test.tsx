@@ -1,37 +1,15 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen } from '@testing-library/react';
+import { act, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { AppShell } from './AppShell';
-import { SessionProvider } from '../context/SessionContext';
-import { ThemeProvider } from '../context/ThemeContext';
-import { issueMockSession } from '../mocks/handlers';
 import { renderAppAs } from '../test/renderApp';
-
-function renderShell() {
-  const onSelectScreen = vi.fn();
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false } },
-  });
-  const session = issueMockSession('alex.steward');
-  render(
-    <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <SessionProvider initialSession={session}>
-          <AppShell activeScreen="connections" onSelectScreen={onSelectScreen}>
-            <button type="button">First main control</button>
-          </AppShell>
-        </SessionProvider>
-      </QueryClientProvider>
-    </ThemeProvider>,
-  );
-  return { onSelectScreen };
-}
 
 describe('AppShell', () => {
   it('moves programmatic focus to main#main-content when activating the skip link via keyboard', async () => {
     const user = userEvent.setup();
-    renderShell();
+    renderAppAs('alex.steward', 'connections');
+
+    // Wait for the lazy-loaded Connections screen to mount inside <main>.
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
 
     const skipLink = screen.getByRole('link', { name: /skip to main content/i });
     const main = screen.getByRole('main');
@@ -47,11 +25,13 @@ describe('AppShell', () => {
     expect(document.activeElement).toBe(main);
 
     await user.tab();
-    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'First main control' }));
+    expect(document.activeElement).not.toBe(main);
+    expect(main.contains(document.activeElement)).toBe(true);
   });
 
-  it('renders a single Primary navigation landmark and no complementary aside landmark', () => {
-    renderShell();
+  it('renders a single Primary navigation landmark and no complementary aside landmark', async () => {
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
 
     const navs = screen.getAllByRole('navigation');
     expect(navs).toHaveLength(1);
