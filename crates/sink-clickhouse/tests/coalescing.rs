@@ -4,21 +4,24 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::Schema;
-use futures::stream;
+use futures::{Stream, stream};
 use sink_clickhouse::{
     ClickHouseConfig, ClickHouseSink, DEFAULT_TARGET_INSERT_BYTES, PreparedNativeBlock,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    ByteBudget, Ctx, Error, Partition, PartitionSpec, Projection, RunId, Selection, Sink,
-    StageHandle, TableId, WriteMode,
+    BudgetPermit, ByteBudget, Ctx, Error, Partition, PartitionSpec, Projection, RunId, Selection,
+    SendableBatchStream, Sink, StageHandle, TableId, WriteMode,
 };
 use unbak_types::LogicalType;
 
@@ -234,13 +237,14 @@ fn test_partition_and_handle() -> (Partition, StageHandle) {
 }
 
 #[tokio::test]
-async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_native_blocks() {
+async fn coalesces_sixteen_4mib_batches_into_four_http_posts_by_default_with_valid_native_blocks() {
     let server = MockClickHouseServer::start(Duration::ZERO).await;
     let sink = ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
     assert_eq!(
         sink.config().target_insert_bytes,
         DEFAULT_TARGET_INSERT_BYTES
     );
+    assert_eq!(DEFAULT_TARGET_INSERT_BYTES, 16 * 1024 * 1024);
 
     let schema = int64_schema();
     // Target ~4 MiB per batch (524_280 Int64 rows = 4,194,240 bytes + 15-byte Native header =
@@ -262,7 +266,7 @@ async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_n
         "expected ~4 MiB encoded block, got {single_block_bytes}"
     );
 
-    // 64 MiB budget (matches unbak-worker's DEFAULT_BYTE_BUDGET): threshold = 32 MiB.
+    // 64 MiB budget (matches unbak-worker's DEFAULT_BYTE_BUDGET): default threshold = 16 MiB.
     let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
     let ctx = Ctx::new(
         RunId::new("run-coalesce-16x4m"),
@@ -282,17 +286,22 @@ async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_n
         .unwrap();
 
     let reqs = server.recorded();
-    assert!(
-        reqs.len() <= 2,
-        "expected at most 2 coalesced HTTP POST requests for 16 x 4 MiB batches, got {}",
+    assert_eq!(
+        reqs.len(),
+        4,
+        "expected 4 coalesced HTTP POST requests for 16 x 4 MiB batches at 16 MiB default, got {}",
         reqs.len()
     );
-    assert_eq!(reqs.len(), 2);
 
     let part_hex = part.id.to_hex();
     assert_eq!(
         pw.artifact_ids,
-        vec![format!("{part_hex}-0"), format!("{part_hex}-1")]
+        vec![
+            format!("{part_hex}-0"),
+            format!("{part_hex}-1"),
+            format!("{part_hex}-2"),
+            format!("{part_hex}-3"),
+        ]
     );
     assert_eq!(
         pw.rows_written,
@@ -306,9 +315,9 @@ async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_n
     // Verify ByteBudget accounting.
     assert_eq!(budget.stats().in_use, 0);
     assert!(budget.stats().peak_in_use <= budget.capacity());
-    assert!(budget.stats().peak_in_use <= 32 * 1024 * 1024);
+    assert!(budget.stats().peak_in_use <= 16 * 1024 * 1024);
 
-    // Decode every concatenated FORMAT Native block across both HTTP POST bodies and verify
+    // Decode every concatenated FORMAT Native block across all HTTP POST bodies and verify
     // every single row value is intact.
     let mut total_blocks = 0usize;
     let mut expected_next_val = 0i64;
@@ -320,7 +329,7 @@ async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_n
             req.target
         );
         let (blocks, values) = decode_concatenated_int64_native_blocks(&req.body);
-        assert_eq!(blocks, 8);
+        assert_eq!(blocks, 4);
         total_blocks += blocks;
         for v in values {
             assert_eq!(v, expected_next_val);
@@ -532,7 +541,7 @@ async fn regression_coalescing_reduces_http_post_count_versus_uncoalesced() {
     assert_eq!(uncoalesced_posts, 12);
     server.clear();
 
-    // Coalesced (default target_insert_bytes = 32 MiB packs all 12 small blocks into 1 POST).
+    // Coalesced (default target_insert_bytes = 16 MiB packs all 12 small blocks into 1 POST).
     let coalesced_sink =
         ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
     coalesced_sink
@@ -547,6 +556,228 @@ async fn regression_coalescing_reduces_http_post_count_versus_uncoalesced() {
     let coalesced_posts = server.recorded().len();
     assert_eq!(coalesced_posts, 1);
     assert!(coalesced_posts < uncoalesced_posts);
+}
+
+struct BudgetedChannelItem {
+    batch: RecordBatch,
+    _permit: BudgetPermit,
+}
+
+struct BudgetedChannelStream {
+    rx: mpsc::Receiver<unbak_core::Result<BudgetedChannelItem>>,
+}
+
+impl Stream for BudgetedChannelStream {
+    type Item = unbak_core::Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(item))) => {
+                let BudgetedChannelItem { batch, _permit } = item;
+                Poll::Ready(Some(Ok(batch)))
+            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test]
+async fn default_worker_runner_channel_and_sink_do_not_deadlock_on_twenty_4mib_batches() {
+    // Mirrors WorkerRunner::execute_partition defaults: 64 MiB shared ByteBudget, bounded
+    // channel capacity 8, producer acquiring a 4 MiB permit before `tx.send().await`, paired
+    // with default ClickHouseSink (16 MiB target_insert_bytes) across 20 x 4 MiB batches
+    // (exceeding the >= 17 x 4 MiB threshold that previously ABBA-deadlocked at 32 MiB).
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let sink = ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    let schema = int64_schema();
+    let rows_per_batch = 524_280usize;
+    let num_batches = 20usize;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|i| {
+            let start = i64::try_from(i * rows_per_batch).expect("start");
+            make_int64_batch(&schema, start, rows_per_batch)
+        })
+        .collect();
+
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
+    let cancel = CancellationToken::new();
+    let ctx = Ctx::new(
+        RunId::new("run-worker-abba"),
+        Arc::clone(&budget),
+        cancel.clone(),
+    );
+    let (part, handle) = test_partition_and_handle();
+
+    let (tx, rx) = mpsc::channel::<unbak_core::Result<BudgetedChannelItem>>(8);
+    let sink_stream: SendableBatchStream = Box::pin(BudgetedChannelStream { rx });
+
+    let producer_budget = Arc::clone(&budget);
+    let producer_cancel = cancel.clone();
+    let producer_fut = async move {
+        for batch in batches {
+            let batch_bytes = batch.get_array_memory_size().max(1);
+            let permit = producer_budget
+                .acquire_cancellable(batch_bytes, &producer_cancel)
+                .await
+                .expect("producer acquire");
+            tx.send(Ok(BudgetedChannelItem {
+                batch,
+                _permit: permit,
+            }))
+            .await
+            .expect("producer send");
+        }
+        drop(tx);
+    };
+
+    let sink_fut = sink.write(&ctx, &handle, &part, sink_stream);
+
+    let ((), pw_res) = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::join!(producer_fut, sink_fut)
+    })
+    .await
+    .expect("default WorkerRunner + ClickHouseSink must not ABBA-deadlock");
+
+    let pw = pw_res.unwrap();
+    assert_eq!(
+        pw.rows_written,
+        u64::try_from(num_batches * rows_per_batch).unwrap()
+    );
+    assert_eq!(server.recorded().len(), 5);
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(budget.stats().peak_in_use <= 64 * 1024 * 1024);
+}
+
+#[tokio::test]
+async fn concurrent_partitions_sharing_budget_do_not_hold_and_wait_deadlock() {
+    // 4 concurrent partitions sharing a 24 KiB ByteBudget with target_insert_bytes = 16 KiB and
+    // ~4 KiB blocks. With incremental per-block acquire while holding pending.permit, 2 tasks
+    // could each hold 12 KiB (= 24 KiB) and deadlock forever waiting for the next 4 KiB.
+    // Upfront atomic flush reservation eliminates hold-and-wait deadlock completely.
+    let server = MockClickHouseServer::start(Duration::from_millis(2)).await;
+    let sink = Arc::new(
+        ClickHouseSink::new(
+            ClickHouseConfig::new(&server.endpoint, "analytics")
+                .with_target_insert_bytes(16 * 1024),
+        )
+        .unwrap(),
+    );
+    let schema = int64_schema();
+    // 500 Int64 rows = 4000 bytes + 15-byte Native header = 4015 bytes (~4 KiB).
+    let batches: Vec<RecordBatch> = (0..8)
+        .map(|i| make_int64_batch(&schema, i64::from(i * 500), 500))
+        .collect();
+
+    let budget = Arc::new(ByteBudget::new(24 * 1024).unwrap());
+    let ctx = Arc::new(Ctx::new(
+        RunId::new("run-concurrent-shared"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    ));
+    let (_, handle) = test_partition_and_handle();
+
+    let mut handles = Vec::new();
+    for ordinal in 0..4u64 {
+        let sink = Arc::clone(&sink);
+        let ctx = Arc::clone(&ctx);
+        let handle = handle.clone();
+        let part_batches = batches.clone();
+        let table = TableId::new("analytics", "events");
+        let sel = Selection::new(table, Projection::new(vec!["id".to_owned()]).unwrap());
+        let part = Partition::new(
+            "synthetic-src",
+            sel,
+            PartitionSpec::Range {
+                ordinal,
+                start_offset: ordinal * 10_000,
+                end_offset: (ordinal + 1) * 10_000,
+            },
+            None,
+        );
+        handles.push(tokio::spawn(async move {
+            sink.write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(part_batches.into_iter().map(Ok))),
+            )
+            .await
+        }));
+    }
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        for h in handles {
+            let pw = h.await.expect("join").expect("write");
+            assert_eq!(pw.rows_written, 4000);
+            assert_eq!(pw.artifact_ids.len(), 2);
+        }
+    })
+    .await
+    .expect("concurrent partitions sharing a ByteBudget must not deadlock");
+
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(budget.stats().peak_in_use <= 24 * 1024);
+}
+
+#[tokio::test]
+async fn vec_capacity_doubling_is_budgeted_and_clamped_to_budget_capacity() {
+    // Reproduces the exact capacity overshoot scenario: flush_threshold = 32 KiB,
+    // budget_capacity = 20 KiB, ~6 KiB blocks. At 3 blocks (18 KiB), doubling capacity from
+    // 12 KiB -> 24 KiB must clamp to 20 KiB and account for all allocated bytes in ByteBudget.
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(32 * 1024),
+    )
+    .unwrap();
+    let schema = int64_schema();
+    // 750 Int64 rows = 6000 + 15 = 6015 bytes (~6 KiB).
+    let batch = make_int64_batch(&schema, 0, 750);
+    let budget_cap = 20 * 1024;
+    let budget = Arc::new(ByteBudget::new(budget_cap).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-cap-clamp"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let (part, handle) = test_partition_and_handle();
+
+    let pw = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![
+                Ok(batch.clone()),
+                Ok(batch.clone()),
+                Ok(batch.clone()),
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pw.rows_written, 2250);
+    assert_eq!(server.recorded().len(), 1);
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(budget.stats().peak_in_use <= budget_cap);
+
+    // 4 blocks (~24 KiB > 20 KiB budget_capacity) still fails fast with BudgetExceeded.
+    let err = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![
+                Ok(batch.clone()),
+                Ok(batch.clone()),
+                Ok(batch.clone()),
+                Ok(batch),
+            ])),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded { .. }));
+    assert_eq!(budget.stats().in_use, 0);
 }
 
 #[tokio::test]
@@ -590,7 +821,7 @@ async fn bench_coalesced_vs_uncoalesced_with_simulated_rtt() {
     let before_posts = server.recorded().len();
     server.clear();
 
-    // After (coalesced: default 32 MiB target_insert_bytes).
+    // After (coalesced: default 16 MiB target_insert_bytes).
     let coalesced =
         ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
     let t1 = Instant::now();
@@ -610,6 +841,6 @@ async fn bench_coalesced_vs_uncoalesced_with_simulated_rtt() {
         "Benchmark (16 x 4 MiB batches, simulated RTT = {rtt:?}):\n  Before (uncoalesced): {before_posts} HTTP POSTs in {before_elapsed:?}\n  After  (coalesced):   {after_posts} HTTP POSTs in {after_elapsed:?}"
     );
     assert_eq!(before_posts, 16);
-    assert_eq!(after_posts, 2);
+    assert_eq!(after_posts, 4);
     assert!(after_elapsed < before_elapsed);
 }

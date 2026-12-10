@@ -16,7 +16,7 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
 - **Stage-and-Swap Sink (`sink.rs`):** `ClickHouseSink` stages writes into
   `<db>.__unbak_stage_<run_id>_<table>`, coalesces multiple encoded `FORMAT Native` blocks into
   each HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes)` (default
-  `target_insert_bytes = 32 MiB`), tags each flushed payload with a deterministic
+  `target_insert_bytes = 16 MiB`), tags each flushed payload with a deterministic
   `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run with atomic
   `EXCHANGE TABLES` followed by staging cleanup.
 
@@ -25,10 +25,16 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
 - `#![forbid(unsafe_code)]`; zero `unwrap()`, `expect()`, or `panic!` on library paths; checked
   arithmetic on all wire-size and counter calculations.
 - **Bounded memory:** every encoded Native block pre-computes its exact byte length and reserves
-  permits from `unbak_core::ByteBudget` before appending to the coalesced payload buffer, holding
-  all permits across the in-flight HTTP request and releasing them before acquiring permits for the
-  next flush (or on cancellation). When sharing a worker `ByteBudget` with an upstream producer,
-  size `target_insert_bytes + max_batch_bytes <= worker_byte_budget` (or set
+  permits from `unbak_core::ByteBudget` covering the full allocated `Vec` capacity before appending
+  to the coalesced payload buffer (`payload.capacity() <= permit.bytes() <= budget.capacity()`).
+  When `flush_threshold <= budget.capacity()`, `ClickHouseSink::write` acquires the full flush
+  reservation atomically while holding zero permits (eliminating hold-and-wait deadlocks across
+  concurrent partitions and bounded worker channels), releases any unused headroom above
+  `body.capacity()` before the HTTP POST, and drops the remaining permit before starting the next
+  flush (or on cancellation). When sharing a worker `ByteBudget` with an upstream bounded-channel
+  producer (such as `WorkerRunner`), size
+  `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= worker_byte_budget` (the
+  default `16 MiB + (8 + 1) * 4 MiB = 52 MiB <= 64 MiB` fits with 12 MiB headroom; set
   `target_insert_bytes = 1` for uncoalesced single-block inserts).
 - **Data safety:** passwords are stored in `Sensitive<Zeroizing<String>>` (redacted and zeroized on
   drop), validated for HTTP header syntax at sink construction without caching plaintext in

@@ -26,8 +26,13 @@ use crate::type_mapper::{
 /// Default per-batch encoded payload budget cap (64 MiB).
 pub const DEFAULT_BATCH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
-/// Default target coalesced HTTP insert payload size (32 MiB).
-pub const DEFAULT_TARGET_INSERT_BYTES: usize = 32 * 1024 * 1024;
+/// Default target coalesced HTTP insert payload size (16 MiB).
+///
+/// Sized so default [`ClickHouseConfig`] + default `WorkerRunner` (`64 MiB` `ByteBudget`,
+/// `channel_capacity = 8`, `4 MiB` batches) satisfies
+/// `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= worker_byte_budget`
+/// (`16 MiB + 9 * 4 MiB = 52 MiB <= 64 MiB`) without deadlocking.
+pub const DEFAULT_TARGET_INSERT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default HTTP request timeout for ClickHouse operations (60 seconds).
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
@@ -93,9 +98,10 @@ pub struct ClickHouseConfig {
     ///
     /// Flush boundaries are a pure function of input blocks and this configured threshold so
     /// retried partitions emit identical `insert_deduplication_token`s across workers. Callers
-    /// sharing a worker [`unbak_core::ByteBudget`] with an upstream producer should ensure
-    /// `target_insert_bytes + max_batch_bytes <= worker_byte_budget` (or set
-    /// `target_insert_bytes = 1` for uncoalesced single-block inserts).
+    /// sharing a worker [`unbak_core::ByteBudget`] with an upstream bounded-channel producer
+    /// (such as `WorkerRunner`) should ensure
+    /// `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= worker_byte_budget`
+    /// (or set `target_insert_bytes = 1` for uncoalesced single-block inserts).
     pub target_insert_bytes: usize,
     /// HTTP timeout applied to each ClickHouse request.
     pub request_timeout: Duration,
@@ -200,6 +206,10 @@ impl PendingPayload {
         self.payload.is_empty()
     }
 
+    fn permit_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
     fn push_permit(&mut self, permit: BudgetPermit) -> Result<()> {
         match &mut self.permit {
             Some(existing) => existing.merge(permit),
@@ -208,6 +218,96 @@ impl PendingPayload {
                 Ok(())
             }
         }
+    }
+
+    async fn reserve_for_block(
+        &mut self,
+        ctx: &Ctx,
+        block_bytes: usize,
+        flush_threshold: usize,
+    ) -> Result<()> {
+        let budget_capacity = ctx.budget().capacity();
+        let required_len = self.payload.len().checked_add(block_bytes).ok_or_else(|| {
+            Error::data(
+                "sink-clickhouse::write",
+                "coalesced payload length overflow",
+            )
+        })?;
+        let single_block_flush = self.is_empty() && block_bytes >= flush_threshold;
+        let max_budgeted_cap = if single_block_flush {
+            block_bytes
+        } else {
+            flush_threshold.min(budget_capacity).max(required_len)
+        };
+
+        if self.is_empty() && flush_threshold <= budget_capacity {
+            // Acquire the full flush reservation atomically while holding 0 permits. Subsequent
+            // blocks in this flush never block on `ctx.budget()`, eliminating hold-and-wait
+            // deadlocks across concurrent partitions and bounded worker channels.
+            let upfront = if single_block_flush {
+                block_bytes
+            } else {
+                flush_threshold
+            };
+            let permit = ctx
+                .budget()
+                .acquire_cancellable(upfront, ctx.cancel())
+                .await?;
+            self.push_permit(permit)?;
+        } else {
+            // When `flush_threshold > budget_capacity` (tight worker budget), acquire only the
+            // mandatory bytes needed for `required_len`, plus any speculative doubling headroom
+            // available without blocking (clamped to `budget_capacity`).
+            let desired_cap = if self.payload.capacity() < required_len {
+                if single_block_flush {
+                    block_bytes
+                } else {
+                    self.payload
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(required_len)
+                        .min(max_budgeted_cap)
+                }
+            } else {
+                self.payload.capacity()
+            };
+
+            let required_extra = required_len.saturating_sub(self.permit_bytes());
+            if required_extra > 0 {
+                let permit = ctx
+                    .budget()
+                    .acquire_cancellable(required_extra, ctx.cancel())
+                    .await?;
+                self.push_permit(permit)?;
+            }
+
+            let speculative_extra = desired_cap.saturating_sub(self.permit_bytes());
+            if speculative_extra > 0
+                && let Some(extra_permit) = ctx.budget().try_acquire(speculative_extra)?
+            {
+                self.push_permit(extra_permit)?;
+            }
+        }
+
+        if self.payload.capacity() < required_len {
+            // Bounded geometric growth capped at both `max_budgeted_cap` and `self.permit_bytes()`
+            // guarantees `payload.capacity() <= permit.bytes() <= budget_capacity` with O(N)
+            // amortized copies and zero unbudgeted capacity overshoot.
+            let target_cap = if single_block_flush {
+                block_bytes
+            } else {
+                self.payload
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(required_len)
+                    .min(max_budgeted_cap)
+                    .min(self.permit_bytes())
+            };
+            self.payload
+                .reserve_exact(target_cap.saturating_sub(self.payload.len()));
+        }
+
+        Ok(())
     }
 }
 
@@ -490,7 +590,13 @@ impl ClickHouseSink {
         totals: &mut WriteTotals,
     ) -> Result<()> {
         let body = std::mem::take(&mut pending.payload);
-        let permit = pending.permit.take();
+        let mut permit = pending.permit.take();
+        if let Some(p) = permit.as_mut() {
+            let excess = p.bytes().saturating_sub(body.capacity());
+            if excess > 0 {
+                let _ = p.release(excess);
+            }
+        }
         let flushed_rows = std::mem::take(&mut pending.rows);
         let flushed_bytes = std::mem::take(&mut pending.bytes);
         let dedup_token = format!("{part_hex}-{}", totals.flush_idx);
@@ -712,35 +818,9 @@ impl Sink for ClickHouseSink {
                 });
             }
 
-            let permit = ctx
-                .budget()
-                .acquire_cancellable(block_bytes, ctx.cancel())
+            pending
+                .reserve_for_block(ctx, block_bytes, flush_threshold)
                 .await?;
-            pending.push_permit(permit)?;
-
-            let required_len = pending
-                .payload
-                .len()
-                .checked_add(block_bytes)
-                .ok_or_else(|| {
-                    Error::data(
-                        "sink-clickhouse::write",
-                        "coalesced payload length overflow",
-                    )
-                })?;
-            if pending.payload.capacity() < required_len {
-                // Bounded geometric growth capped at `flush_threshold` gives O(N) amortized copies
-                // without over-allocating for small single-batch partitions.
-                let desired_cap = pending
-                    .payload
-                    .capacity()
-                    .saturating_mul(2)
-                    .max(required_len)
-                    .min(flush_threshold.max(required_len));
-                pending
-                    .payload
-                    .reserve_exact(desired_cap.saturating_sub(pending.payload.len()));
-            }
 
             prepared.append_to(&mut pending.payload)?;
 
@@ -1048,6 +1128,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(custom_target.config().target_insert_bytes, 8 * 1024 * 1024);
+        assert_eq!(DEFAULT_TARGET_INSERT_BYTES, 16 * 1024 * 1024);
 
         // Invalid URL syntax and oversized/zero budgets rejected.
         assert!(ClickHouseSink::new(ClickHouseConfig::new(":::not-a-url", "default")).is_err());
@@ -1358,5 +1439,71 @@ mod tests {
         assert_eq!(err_eof.kind(), ErrorKind::Transient);
 
         let _ = scripted_task.await;
+    }
+
+    #[tokio::test]
+    async fn pending_payload_capacity_never_exceeds_held_permit_or_budget_capacity() {
+        use std::sync::Arc;
+
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::ByteBudget;
+
+        // Case 1: flush_threshold (32 KiB) > budget_capacity (20 KiB) with 6 KiB blocks.
+        // At 3rd block (required_len = 18 KiB), doubling 12 KiB -> 24 KiB must clamp to 20 KiB
+        // and reserve every allocated byte in ByteBudget.
+        let budget_cap = 20 * 1024;
+        let flush_threshold = 32 * 1024;
+        let block_bytes = 6 * 1024;
+        let budget = Arc::new(ByteBudget::new(budget_cap).unwrap());
+        let ctx = Ctx::new(
+            RunId::new("run-cap-clamp"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+
+        let mut pending = PendingPayload::default();
+        for step in 1..=3 {
+            pending
+                .reserve_for_block(&ctx, block_bytes, flush_threshold)
+                .await
+                .unwrap();
+            pending.payload.resize(step * block_bytes, 0u8);
+            assert!(
+                pending.payload.capacity() <= pending.permit_bytes(),
+                "step {step}: payload capacity ({}) exceeded held permit ({})",
+                pending.payload.capacity(),
+                pending.permit_bytes()
+            );
+            assert!(
+                pending.payload.capacity() <= budget_cap,
+                "step {step}: payload capacity ({}) exceeded budget_capacity ({budget_cap})",
+                pending.payload.capacity()
+            );
+            assert!(budget.stats().in_use <= budget_cap);
+        }
+        drop(pending);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // Case 2: flush_threshold (16 KiB) <= budget_capacity (64 KiB) acquires full flush
+        // reservation atomically upfront and never calls acquire again during the flush.
+        let large_budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
+        let large_ctx = Ctx::new(
+            RunId::new("run-upfront"),
+            Arc::clone(&large_budget),
+            CancellationToken::new(),
+        );
+        let mut upfront_pending = PendingPayload::default();
+        let upfront_threshold = 16 * 1024;
+        for step in 1..=4 {
+            upfront_pending
+                .reserve_for_block(&large_ctx, 4 * 1024, upfront_threshold)
+                .await
+                .unwrap();
+            upfront_pending.payload.resize(step * 4 * 1024, 0u8);
+            assert_eq!(upfront_pending.permit_bytes(), upfront_threshold);
+            assert!(upfront_pending.payload.capacity() <= upfront_pending.permit_bytes());
+        }
+        drop(upfront_pending);
+        assert_eq!(large_budget.stats().in_use, 0);
     }
 }
