@@ -26,24 +26,26 @@ use crate::auth::{
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
-    LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
+    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest,
+    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
     hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    validate_object_store_url, validate_policy_definition, validate_role_slug, validate_username,
+    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -462,6 +464,51 @@ impl StoreInner {
             .get(&column_id)
             .and_then(|list| list.last())
             .cloned()
+    }
+
+    fn latest_reviewed_classifications_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> BTreeMap<(String, String, String), ClassificationLabel> {
+        let mut map = BTreeMap::new();
+        let Some(snapshot) = self
+            .snapshots
+            .values()
+            .filter(|s| s.connection_id == connection_id)
+            .max_by(|a, b| {
+                a.discovered_at
+                    .cmp(&b.discovered_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+        else {
+            return map;
+        };
+        let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
+            return map;
+        };
+        for table in tables {
+            for col in &table.columns {
+                let label = self
+                    .latest_classification_for_column(col.id)
+                    .map(|rec| rec.label)
+                    .or_else(|| {
+                        col.classification_label
+                            .as_deref()
+                            .and_then(ClassificationLabel::from_wire_str)
+                    });
+                if let Some(label) = label {
+                    map.insert(
+                        (
+                            table.schema_name.clone(),
+                            table.table_name.clone(),
+                            col.name.clone(),
+                        ),
+                        label,
+                    );
+                }
+            }
+        }
+        map
     }
 }
 
@@ -1313,16 +1360,24 @@ impl MetadataStore for InMemoryStore {
         req: CreatePolicyVersionRequest,
     ) -> Result<PolicyVersion> {
         let mut guard = self.write()?;
-        let environment = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?
-            .environment;
+        let (connection_id, environment) = {
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            (policy.connection_id, policy.environment)
+        };
 
-        validate_policy_definition(environment, &req.definition)?;
+        let catalog_classifications =
+            guard.latest_reviewed_classifications_for_connection(connection_id);
+        validate_policy_definition_with_catalog(
+            environment,
+            &req.definition,
+            &catalog_classifications,
+        )?;
         let definition_hash = hash_policy_definition(&req.definition)?;
 
         let policy = guard
@@ -1410,14 +1465,16 @@ impl MetadataStore for InMemoryStore {
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
         let mut guard = self.write()?;
-        let environment = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?
-            .environment;
+        let (connection_id, environment) = {
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            (policy.connection_id, policy.environment)
+        };
 
         let (author_id, pv_state, pv_def) =
             {
@@ -1439,8 +1496,10 @@ impl MetadataStore for InMemoryStore {
             )));
         }
 
-        // Re-validate governance rules right before approval.
-        validate_policy_definition(environment, &pv_def)?;
+        // Re-validate governance rules right before approval against latest catalog classifications.
+        let catalog_classifications =
+            guard.latest_reviewed_classifications_for_connection(connection_id);
+        validate_policy_definition_with_catalog(environment, &pv_def, &catalog_classifications)?;
 
         // Retire any previously approved version of the same policy.
         for ((pid, ver), existing) in &mut guard.policy_versions {

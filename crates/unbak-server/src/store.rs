@@ -501,14 +501,19 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
     permissions.contains(&Permission::UsersManage) && permissions.contains(&Permission::RolesManage)
 }
 
-/// Returns `true` when `label` may never be emitted via [`ColumnAction::Keep`] in `lower-env`.
-const fn is_lower_env_keep_forbidden(label: ClassificationLabel) -> bool {
-    matches!(
-        label,
-        ClassificationLabel::PhiDirect
-            | ClassificationLabel::Secret
-            | ClassificationLabel::FreeTextPossiblePhi
-    )
+/// Returns `true` when `action` is forbidden for `label` in `lower-env`, matching
+/// `PolicyCompiler::enforce_lower_env_rule`.
+const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: ColumnAction) -> bool {
+    match label {
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => {
+            matches!(action, ColumnAction::Keep | ColumnAction::Cast)
+        }
+        ClassificationLabel::Secret => matches!(
+            action,
+            ColumnAction::Keep | ColumnAction::Cast | ColumnAction::Redact
+        ),
+        _ => false,
+    }
 }
 
 /// Validate a declarative [`PolicyDefinition`] against deny-by-default (ADR 0006) and lower-env
@@ -518,12 +523,32 @@ const fn is_lower_env_keep_forbidden(label: ClassificationLabel) -> bool {
 /// Returns [`ServerError::Validation`] if:
 /// - No tables or no columns are selected (deny-by-default).
 /// - Duplicate tables or duplicate column names appear.
+/// - Any row-rule `column_overrides` targets a column absent from `table.columns` or marked
+///   [`ColumnAction::Drop`].
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
-///   or any column classified as `phi.direct`, `secret`, or `free_text_possible_phi` uses
-///   [`ColumnAction::Keep`] (either directly or via a conditional row-rule override).
+///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`] or
+///   [`ColumnAction::Cast`], or any `secret` column uses [`ColumnAction::Keep`],
+///   [`ColumnAction::Cast`], or [`ColumnAction::Redact`] (directly or via `column_overrides`).
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
+) -> Result<()> {
+    validate_policy_definition_with_catalog(environment, definition, &BTreeMap::new())
+}
+
+/// Validate a declarative [`PolicyDefinition`] with optional reviewed catalog classifications
+/// keyed by `(schema_name, table_name, column_name)`.
+///
+/// For `lower-env` policies, when a reviewed catalog classification exists for a column, it is
+/// treated as authoritative and any conflicting caller-supplied `col.classification` is rejected.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] for all [`validate_policy_definition`] failures and when a
+/// `lower-env` column's supplied classification conflicts with its reviewed catalog classification.
+pub fn validate_policy_definition_with_catalog(
+    environment: PolicyEnvironment,
+    definition: &PolicyDefinition,
+    catalog_classifications: &BTreeMap<(String, String, String), ClassificationLabel>,
 ) -> Result<()> {
     if definition.tables.is_empty() {
         return Err(ServerError::Validation(
@@ -551,7 +576,8 @@ pub fn validate_policy_definition(
         }
 
         let mut seen_cols = BTreeSet::new();
-        let mut col_labels: BTreeMap<&str, Option<ClassificationLabel>> = BTreeMap::new();
+        let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
+            BTreeMap::new();
         for col in &table.columns {
             if col.column.trim().is_empty() {
                 return Err(ServerError::Validation(format!(
@@ -564,37 +590,69 @@ pub fn validate_policy_definition(
                     col.column
                 )));
             }
-            col_labels.insert(col.column.as_str(), col.classification);
 
-            if environment == PolicyEnvironment::LowerEnv {
-                let Some(label) = col.classification else {
+            let effective_label = if environment == PolicyEnvironment::LowerEnv {
+                let catalog_label = catalog_classifications
+                    .get(&(
+                        table.schema_name.clone(),
+                        table.table_name.clone(),
+                        col.column.clone(),
+                    ))
+                    .copied();
+                if let (Some(supplied), Some(expected)) = (col.classification, catalog_label)
+                    && supplied != expected
+                {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy column `{table_key}.{}` classification `{}` conflicts with reviewed catalog classification `{}`",
+                        col.column,
+                        supplied.as_str(),
+                        expected.as_str()
+                    )));
+                }
+                let Some(label) = catalog_label.or(col.classification) else {
                     return Err(ServerError::Validation(format!(
                         "lower-env policy requires every selected column to be classified (`{table_key}.{}` is unclassified)",
                         col.column
                     )));
                 };
-                if is_lower_env_keep_forbidden(label) && col.action == ColumnAction::Keep {
+                if is_lower_env_action_forbidden(label, col.action) {
                     return Err(ServerError::Validation(format!(
-                        "lower-env policy forbids `keep` on {} column `{table_key}.{}`",
+                        "lower-env policy forbids `{}` on {} column `{table_key}.{}`",
+                        col.action.as_str(),
                         label.as_str(),
                         col.column
                     )));
                 }
-            }
+                Some(label)
+            } else {
+                col.classification
+            };
+
+            col_info.insert(col.column.as_str(), (effective_label, col.action));
         }
 
-        if environment == PolicyEnvironment::LowerEnv {
-            for row_rule in &table.rows {
-                for (col_name, override_action) in &row_rule.column_overrides {
-                    if *override_action == ColumnAction::Keep
-                        && let Some(Some(label)) = col_labels.get(col_name.as_str())
-                        && is_lower_env_keep_forbidden(*label)
-                    {
-                        return Err(ServerError::Validation(format!(
-                            "lower-env row rule forbids `keep` override on {} column `{table_key}.{col_name}`",
-                            label.as_str()
-                        )));
-                    }
+        for row_rule in &table.rows {
+            for (col_name, override_action) in &row_rule.column_overrides {
+                let Some((label_opt, base_action)) = col_info.get(col_name.as_str()).copied()
+                else {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override targets unlisted column `{table_key}.{col_name}`"
+                    )));
+                };
+                if base_action == ColumnAction::Drop {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override targets dropped column `{table_key}.{col_name}`"
+                    )));
+                }
+                if environment == PolicyEnvironment::LowerEnv
+                    && let Some(label) = label_opt
+                    && is_lower_env_action_forbidden(label, *override_action)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
+                        override_action.as_str(),
+                        label.as_str()
+                    )));
                 }
             }
         }
@@ -824,25 +882,142 @@ mod tests {
                 label.as_str()
             );
 
-            // Row rule override attempting to restore Keep is also rejected.
-            let mut row_override_def = single_col_policy(Some(label), ColumnAction::Redact);
-            let mut overrides = BTreeMap::new();
-            overrides.insert("col_a".to_owned(), ColumnAction::Keep);
-            row_override_def.tables[0].rows.push(PolicyRowRule {
-                exclude_when: None,
-                when: Some("flag = 1".to_owned()),
-                column_overrides: overrides,
-            });
-            assert!(matches!(
-                validate_policy_definition(PolicyEnvironment::LowerEnv, &row_override_def),
-                Err(ServerError::Validation(_))
-            ));
+            // Row rule override attempting to restore Keep or Cast is also rejected.
+            for forbidden_override in [ColumnAction::Keep, ColumnAction::Cast] {
+                let mut row_override_def = single_col_policy(Some(label), ColumnAction::Null);
+                let mut overrides = BTreeMap::new();
+                overrides.insert("col_a".to_owned(), forbidden_override);
+                row_override_def.tables[0].rows.push(PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("flag = 1".to_owned()),
+                    column_overrides: overrides,
+                });
+                assert!(
+                    matches!(
+                        validate_policy_definition(PolicyEnvironment::LowerEnv, &row_override_def),
+                        Err(ServerError::Validation(_))
+                    ),
+                    "expected lower-env to reject `{}` override on {}",
+                    forbidden_override.as_str(),
+                    label.as_str()
+                );
+            }
 
-            // Non-keep action (e.g., drop/redact/tokenize) is permitted.
-            let safe_def = single_col_policy(Some(label), ColumnAction::Drop);
-            validate_policy_definition(PolicyEnvironment::LowerEnv, &safe_def)
-                .expect("drop allowed in lower-env");
+            // Cast is also forbidden directly on PhiDirect, Secret, and FreeTextPossiblePhi.
+            let cast_def = single_col_policy(Some(label), ColumnAction::Cast);
+            assert!(
+                matches!(
+                    validate_policy_definition(PolicyEnvironment::LowerEnv, &cast_def),
+                    Err(ServerError::Validation(_))
+                ),
+                "expected lower-env to reject cast on {}",
+                label.as_str()
+            );
+
+            // Safe de-id actions remain permitted.
+            for safe_action in [
+                ColumnAction::Drop,
+                ColumnAction::Null,
+                ColumnAction::Tokenize,
+                ColumnAction::Fake,
+                ColumnAction::DateShift,
+                ColumnAction::Generalize,
+            ] {
+                let safe_def = single_col_policy(Some(label), safe_action);
+                validate_policy_definition(PolicyEnvironment::LowerEnv, &safe_def)
+                    .expect("safe de-id action allowed in lower-env");
+            }
         }
+
+        // Redact is forbidden on Secret (directly and via row override), but permitted on
+        // PhiDirect and FreeTextPossiblePhi.
+        let secret_redact =
+            single_col_policy(Some(ClassificationLabel::Secret), ColumnAction::Redact);
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &secret_redact),
+            Err(ServerError::Validation(_))
+        ));
+        let mut secret_override_redact =
+            single_col_policy(Some(ClassificationLabel::Secret), ColumnAction::Null);
+        secret_override_redact.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Redact)]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &secret_override_redact),
+            Err(ServerError::Validation(_))
+        ));
+        validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Redact),
+        )
+        .expect("redact allowed on phi.direct");
+        validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &single_col_policy(
+                Some(ClassificationLabel::FreeTextPossiblePhi),
+                ColumnAction::Redact,
+            ),
+        )
+        .expect("redact allowed on free_text_possible_phi");
+
+        // Row override targeting an unlisted column or a dropped column is rejected.
+        let mut unlisted_override =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        unlisted_override.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("status == 'active'".to_owned()),
+            column_overrides: BTreeMap::from([("unlisted_ssn".to_owned(), ColumnAction::Keep)]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &unlisted_override),
+            Err(ServerError::Validation(_))
+        ));
+
+        let mut dropped_override =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Drop);
+        dropped_override.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("status == 'active'".to_owned()),
+            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Null)]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &dropped_override),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Catalog classification cross-check rejects conflicts/downgrades and resolves missing
+        // caller-supplied labels.
+        let catalog = BTreeMap::from([(
+            ("dbo".to_owned(), "patients".to_owned(), "col_a".to_owned()),
+            ClassificationLabel::PhiDirect,
+        )]);
+        let downgraded = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        assert!(matches!(
+            validate_policy_definition_with_catalog(
+                PolicyEnvironment::LowerEnv,
+                &downgraded,
+                &catalog
+            ),
+            Err(ServerError::Validation(_))
+        ));
+        let omitted_keep = single_col_policy(None, ColumnAction::Keep);
+        assert!(matches!(
+            validate_policy_definition_with_catalog(
+                PolicyEnvironment::LowerEnv,
+                &omitted_keep,
+                &catalog
+            ),
+            Err(ServerError::Validation(_))
+        ));
+        let omitted_tokenize = single_col_policy(None, ColumnAction::Tokenize);
+        validate_policy_definition_with_catalog(
+            PolicyEnvironment::LowerEnv,
+            &omitted_tokenize,
+            &catalog,
+        )
+        .expect("catalog label resolves omitted classification when action is valid");
 
         // Public column may be kept in lower-env.
         let public_keep = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);

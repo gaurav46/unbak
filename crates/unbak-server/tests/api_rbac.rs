@@ -497,6 +497,134 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
         "expected 422, got {err}"
     );
 
+    // Lower-env policy parity with PolicyCompiler and catalog classifications: all MUST return 422.
+    let invalid_lower_env_defs = [
+        (
+            "cast on phi.direct",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "ssn",
+                            "classification": "phi.direct",
+                            "action": "cast"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "redact on secret",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "api_secret",
+                            "classification": "secret",
+                            "action": "redact"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "cast on free_text_possible_phi",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "clinical_note",
+                            "classification": "free_text_possible_phi",
+                            "action": "cast"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "column_overrides on unlisted column",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "status",
+                            "classification": "public",
+                            "action": "keep"
+                        }],
+                        "rows": [{
+                            "when": "status == 'active'",
+                            "column_overrides": {
+                                "unlisted_ssn": "keep"
+                            }
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "column_overrides on dropped column",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "status",
+                            "classification": "public",
+                            "action": "drop"
+                        }],
+                        "rows": [{
+                            "when": "status == 'active'",
+                            "column_overrides": {
+                                "status": "null"
+                            }
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "mismatched catalog classification downgrade on reviewed phi.direct column",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "ssn",
+                            "classification": "public",
+                            "action": "keep"
+                        }]
+                    }]
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in invalid_lower_env_defs {
+        let (st, err) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions"),
+            Some(&h.dual_tok),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for `{label}`, got {err}"
+        );
+    }
+
     // Valid lower-env policy version drafted by `steward_approver` (holds BOTH DataSteward + Approver!).
     let (st, pv) = send_json(
         &h.app,
@@ -1683,4 +1811,168 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn approve_policy_version_rejects_catalog_classification_drift() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "drift-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "drift-sink",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-lake/warehouse"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let col_notes_id = Uuid::new_v4();
+    let snapshot = h
+        .store
+        .register_snapshot(
+            conn_id,
+            "s3://synthetic-baks/drift.bak".to_owned(),
+            Some("SyntheticDB".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec![],
+                estimated_rows: Some(10),
+                estimated_bytes: Some(1024),
+                description: None,
+                columns: vec![CatalogColumnDto {
+                    id: col_notes_id,
+                    ordinal: 0,
+                    name: "notes".to_owned(),
+                    native_type: "nvarchar(200)".to_owned(),
+                    logical_type: "Utf8".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: None,
+                    description: None,
+                }],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    let suggestion = h
+        .store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snapshot.id,
+            column_id: col_notes_id,
+            table_ref: "dbo.patients".to_owned(),
+            column_name: "notes".to_owned(),
+            suggested_label: ClassificationLabel::FreeTextPossiblePhi,
+            detector: "hipaa18.free_text".to_owned(),
+            score: 0.91,
+            match_rate: None,
+            masked_samples: vec!["***".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec!["synthetic note".to_owned()])),
+        })
+        .await
+        .expect("register suggestion");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "drift-lower-env",
+            "description": "Tests approval-time catalog re-validation",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    // Draft and submit while `notes` has not yet been reviewed in the catalog.
+    let (st, pv) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "notes",
+                        "classification": "public",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(pv["version"], 1);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Now review `notes` in the catalog as `free_text_possible_phi`.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", suggestion.id),
+        Some(&h.steward_tok),
+        Some(json!({ "decision": "accept", "rationale": "Contains free-text clinical notes" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Approving v1 MUST now fail with 422 because `notes` conflicts with the reviewed catalog label.
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "attempt approve after reclassification" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 on catalog classification drift at approval, got {err}"
+    );
 }
