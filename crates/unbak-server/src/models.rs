@@ -1226,7 +1226,7 @@ pub enum ColumnAction {
 }
 
 impl ColumnAction {
-    /// Canonical wire/database string representation.
+    /// Canonical snake_case wire representation.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Keep => "keep",

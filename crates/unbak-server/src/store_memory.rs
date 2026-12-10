@@ -471,40 +471,40 @@ impl StoreInner {
         connection_id: Uuid,
     ) -> BTreeMap<(String, String, String), ClassificationLabel> {
         let mut map = BTreeMap::new();
-        let Some(snapshot) = self
+        let mut snapshots: Vec<&SourceSnapshot> = self
             .snapshots
             .values()
             .filter(|s| s.connection_id == connection_id)
-            .max_by(|a, b| {
-                a.discovered_at
-                    .cmp(&b.discovered_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            })
-        else {
-            return map;
-        };
-        let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
-            return map;
-        };
-        for table in tables {
-            for col in &table.columns {
-                let label = self
-                    .latest_classification_for_column(col.id)
-                    .map(|rec| rec.label)
-                    .or_else(|| {
-                        col.classification_label
-                            .as_deref()
-                            .and_then(ClassificationLabel::from_wire_str)
-                    });
-                if let Some(label) = label {
-                    map.insert(
-                        (
-                            table.schema_name.clone(),
-                            table.table_name.clone(),
-                            col.name.clone(),
-                        ),
-                        label,
-                    );
+            .collect();
+        snapshots.sort_by(|a, b| {
+            a.discovered_at
+                .cmp(&b.discovered_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for snapshot in snapshots {
+            let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
+                continue;
+            };
+            for table in tables {
+                for col in &table.columns {
+                    let label = self
+                        .latest_classification_for_column(col.id)
+                        .map(|rec| rec.label)
+                        .or_else(|| {
+                            col.classification_label
+                                .as_deref()
+                                .and_then(ClassificationLabel::from_wire_str)
+                        });
+                    if let Some(label) = label {
+                        map.insert(
+                            (
+                                table.schema_name.clone(),
+                                table.table_name.clone(),
+                                col.name.clone(),
+                            ),
+                            label,
+                        );
+                    }
                 }
             }
         }

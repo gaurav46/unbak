@@ -592,6 +592,76 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
             }),
         ),
         (
+            "generalize on phi.direct",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "ssn",
+                            "classification": "phi.direct",
+                            "action": "generalize"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "generalize on secret",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "api_secret",
+                            "classification": "secret",
+                            "action": "generalize"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "generalize on free_text_possible_phi",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "clinical_note",
+                            "classification": "free_text_possible_phi",
+                            "action": "generalize"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "column_overrides using drop action",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "status",
+                            "classification": "public",
+                            "action": "keep"
+                        }],
+                        "rows": [{
+                            "when": "status == 'active'",
+                            "column_overrides": {
+                                "status": "drop"
+                            }
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
             "mismatched catalog classification downgrade on reviewed phi.direct column",
             json!({
                 "definition": {
@@ -1974,5 +2044,65 @@ async fn approve_policy_version_rejects_catalog_classification_drift() {
         st,
         StatusCode::UNPROCESSABLE_ENTITY,
         "expected 422 on catalog classification drift at approval, got {err}"
+    );
+
+    // Registering a newer unreviewed snapshot MUST NOT erase the reviewed classification from the
+    // prior snapshot; drafting a downgraded lower-env policy MUST still fail with 422.
+    h.store
+        .register_snapshot(
+            conn_id,
+            "s3://synthetic-baks/drift-v2.bak".to_owned(),
+            Some("SyntheticDB".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec![],
+                estimated_rows: Some(12),
+                estimated_bytes: Some(2048),
+                description: None,
+                columns: vec![CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: 0,
+                    name: "notes".to_owned(),
+                    native_type: "nvarchar(200)".to_owned(),
+                    logical_type: "Utf8".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: None,
+                    description: None,
+                }],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("register newer unreviewed snapshot");
+
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "notes",
+                        "classification": "public",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 when newer unreviewed snapshot follows reviewed snapshot, got {err}"
     );
 }

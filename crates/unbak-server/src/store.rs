@@ -501,16 +501,23 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
     permissions.contains(&Permission::UsersManage) && permissions.contains(&Permission::RolesManage)
 }
 
-/// Returns `true` when `action` is forbidden for `label` in `lower-env`, matching
-/// `PolicyCompiler::enforce_lower_env_rule`.
+/// Returns `true` when `action` is forbidden for `label` in `lower-env`.
+///
+/// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
+/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
 const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: ColumnAction) -> bool {
     match label {
-        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => {
-            matches!(action, ColumnAction::Keep | ColumnAction::Cast)
-        }
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => matches!(
+            action,
+            ColumnAction::Keep | ColumnAction::Cast | ColumnAction::Generalize
+        ),
         ClassificationLabel::Secret => matches!(
             action,
-            ColumnAction::Keep | ColumnAction::Cast | ColumnAction::Redact
+            ColumnAction::Keep
+                | ColumnAction::Cast
+                | ColumnAction::Redact
+                | ColumnAction::Generalize
         ),
         _ => false,
     }
@@ -524,11 +531,12 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
 /// - No tables or no columns are selected (deny-by-default).
 /// - Duplicate tables or duplicate column names appear.
 /// - Any row-rule `column_overrides` targets a column absent from `table.columns` or marked
-///   [`ColumnAction::Drop`].
+///   [`ColumnAction::Drop`], or uses [`ColumnAction::Drop`] as an override action.
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
-///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`] or
-///   [`ColumnAction::Cast`], or any `secret` column uses [`ColumnAction::Keep`],
-///   [`ColumnAction::Cast`], or [`ColumnAction::Redact`] (directly or via `column_overrides`).
+///   any `phi.direct` or `free_text_possible_phi` column uses [`ColumnAction::Keep`],
+///   [`ColumnAction::Cast`], or [`ColumnAction::Generalize`], or any `secret` column uses
+///   [`ColumnAction::Keep`], [`ColumnAction::Cast`], [`ColumnAction::Redact`], or
+///   [`ColumnAction::Generalize`] (directly or via `column_overrides`).
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
@@ -642,6 +650,11 @@ pub fn validate_policy_definition_with_catalog(
                 if base_action == ColumnAction::Drop {
                     return Err(ServerError::Validation(format!(
                         "row rule override targets dropped column `{table_key}.{col_name}`"
+                    )));
+                }
+                if *override_action == ColumnAction::Drop {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `drop`; use `null` instead"
                     )));
                 }
                 if environment == PolicyEnvironment::LowerEnv
@@ -882,8 +895,12 @@ mod tests {
                 label.as_str()
             );
 
-            // Row rule override attempting to restore Keep or Cast is also rejected.
-            for forbidden_override in [ColumnAction::Keep, ColumnAction::Cast] {
+            // Row rule override attempting to restore Keep, Cast, or Generalize is also rejected.
+            for forbidden_override in [
+                ColumnAction::Keep,
+                ColumnAction::Cast,
+                ColumnAction::Generalize,
+            ] {
                 let mut row_override_def = single_col_policy(Some(label), ColumnAction::Null);
                 let mut overrides = BTreeMap::new();
                 overrides.insert("col_a".to_owned(), forbidden_override);
@@ -903,16 +920,19 @@ mod tests {
                 );
             }
 
-            // Cast is also forbidden directly on PhiDirect, Secret, and FreeTextPossiblePhi.
-            let cast_def = single_col_policy(Some(label), ColumnAction::Cast);
-            assert!(
-                matches!(
-                    validate_policy_definition(PolicyEnvironment::LowerEnv, &cast_def),
-                    Err(ServerError::Validation(_))
-                ),
-                "expected lower-env to reject cast on {}",
-                label.as_str()
-            );
+            // Cast and Generalize are also forbidden directly on PhiDirect, Secret, and FreeTextPossiblePhi.
+            for forbidden_action in [ColumnAction::Cast, ColumnAction::Generalize] {
+                let forbidden_def = single_col_policy(Some(label), forbidden_action);
+                assert!(
+                    matches!(
+                        validate_policy_definition(PolicyEnvironment::LowerEnv, &forbidden_def),
+                        Err(ServerError::Validation(_))
+                    ),
+                    "expected lower-env to reject `{}` on {}",
+                    forbidden_action.as_str(),
+                    label.as_str()
+                );
+            }
 
             // Safe de-id actions remain permitted.
             for safe_action in [
@@ -921,13 +941,20 @@ mod tests {
                 ColumnAction::Tokenize,
                 ColumnAction::Fake,
                 ColumnAction::DateShift,
-                ColumnAction::Generalize,
             ] {
                 let safe_def = single_col_policy(Some(label), safe_action);
                 validate_policy_definition(PolicyEnvironment::LowerEnv, &safe_def)
                     .expect("safe de-id action allowed in lower-env");
             }
         }
+
+        // Generalize remains permitted on PhiQuasi in lower-env.
+        let quasi_gen = single_col_policy(
+            Some(ClassificationLabel::PhiQuasi),
+            ColumnAction::Generalize,
+        );
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &quasi_gen)
+            .expect("phi.quasi generalize allowed in lower-env");
 
         // Redact is forbidden on Secret (directly and via row override), but permitted on
         // PhiDirect and FreeTextPossiblePhi.
@@ -984,6 +1011,23 @@ mod tests {
         });
         assert!(matches!(
             validate_policy_definition(PolicyEnvironment::LowerEnv, &dropped_override),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Row override using `drop` action is rejected (matches PolicyCompiler).
+        let mut drop_action_override =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        drop_action_override.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("status == 'active'".to_owned()),
+            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Drop)]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &drop_action_override),
+            Err(ServerError::Validation(_))
+        ));
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::ProdAnalytics, &drop_action_override),
             Err(ServerError::Validation(_))
         ));
 
