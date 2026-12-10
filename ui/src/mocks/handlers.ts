@@ -970,13 +970,29 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- audit log ------------------------------------------------------------------------------
-  route('get', '/audit', async ({ caller }) => {
+  route('get', '/audit', async ({ url, caller }) => {
     requirePermission(caller, 'audit:read');
     const report = await verifyMockAuditEntries();
+    const rawLimit = url.searchParams.get('limit');
+    const rawOffset = url.searchParams.get('offset');
+    const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 100;
+    const effectiveLimit = Number.isFinite(parsedLimit)
+      ? Math.min(500, Math.max(1, parsedLimit))
+      : 100;
+    const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+    const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
+    const total = state.auditEntries.length;
+    const start = Math.min(effectiveOffset, total);
+    const end = Math.min(start + effectiveLimit, total);
+    const entries = state.auditEntries.slice(start, end).map((e) => ({ ...e }));
     return {
       chain_valid: report.chain_valid,
       pqc_verified: report.pqc_signatures_valid,
-      entries: state.auditEntries.map((e) => ({ ...e })),
+      entries,
+      total,
+      limit: effectiveLimit,
+      offset: effectiveOffset,
+      has_more: effectiveOffset + entries.length < total,
     };
   }),
   route('get', '/audit/verify', async ({ caller }) => {

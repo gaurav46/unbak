@@ -42,7 +42,14 @@ Axum control-plane REST API, granular permission RBAC & custom role management, 
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
-  [`audit::verify_chain_with_pqc`] and `POST /api/audit/verify`.
+  [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.
+  - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
+    returning `total`, `limit`, `offset`, and `has_more`) and incremental verified-prefix
+    checkpointing so repeated reads verify only newly appended entries while `GET /api/audit/verify`
+    always performs full-chain verification.
+  - Both `GET /api/audit` and `GET /api/audit/verify` release the store lock before running
+    `ML-DSA-65` verification on `tokio::task::spawn_blocking` behind a bounded concurrency
+    semaphore, returning HTTP `429 Too Many Requests` (`code: "too_many_requests"`) when saturated.
 - **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
   returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres

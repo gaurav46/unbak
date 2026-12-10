@@ -496,12 +496,49 @@ impl StoreInner {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct AuditVerifyTestHook {
+    entered: tokio::sync::Notify,
+    released: (std::sync::Mutex<bool>, std::sync::Condvar),
+}
+
+#[cfg(test)]
+impl AuditVerifyTestHook {
+    fn pause_in_blocking(&self) {
+        self.entered.notify_one();
+        let (lock, cvar) = &self.released;
+        if let Ok(mut guard) = lock.lock() {
+            while !*guard {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+    }
+
+    async fn wait_until_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &self.released;
+        if let Ok(mut guard) = lock.lock() {
+            *guard = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Thread-safe in-memory implementation of [`MetadataStore`].
 #[derive(Clone)]
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
     audit_verify_semaphore: Arc<Semaphore>,
     audit_verify_timeout: Duration,
+    #[cfg(test)]
+    audit_verify_hook: Option<Arc<AuditVerifyTestHook>>,
 }
 
 impl Default for InMemoryStore {
@@ -518,6 +555,8 @@ impl InMemoryStore {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             audit_verify_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIT_VERIFICATIONS)),
             audit_verify_timeout: AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            #[cfg(test)]
+            audit_verify_hook: None,
         }
     }
 
@@ -531,6 +570,18 @@ impl InMemoryStore {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
+            audit_verify_hook: None,
+        }
+    }
+
+    /// Test helper: create a store that pauses inside blocking audit verification until released.
+    #[cfg(test)]
+    fn with_audit_verify_hook_for_test(hook: Arc<AuditVerifyTestHook>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(StoreInner::new())),
+            audit_verify_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIT_VERIFICATIONS)),
+            audit_verify_timeout: AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            audit_verify_hook: Some(hook),
         }
     }
 
@@ -2420,7 +2471,13 @@ impl MetadataStore for InMemoryStore {
                 .unwrap_or_else(|| start_prev_hash.clone());
             let new_verified_len = checkpoint.verified_len.saturating_add(suffix.len());
 
+            #[cfg(test)]
+            let verify_hook = self.audit_verify_hook.clone();
             let verify = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some(hook) = verify_hook {
+                    hook.pause_in_blocking();
+                }
                 verify_chain_segment_with_pqc(&suffix, start_seq, &start_prev_hash, &keys_map)
             })
             .await
@@ -2478,12 +2535,17 @@ impl MetadataStore for InMemoryStore {
             .map(|e| e.entry_hash.clone())
             .unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
 
-        let verify =
-            tokio::task::spawn_blocking(move || verify_chain_with_pqc(&entries, &keys_map))
-                .await
-                .map_err(|e| {
-                    ServerError::Internal(format!("audit verification task failed: {e}"))
-                })?;
+        #[cfg(test)]
+        let verify_hook = self.audit_verify_hook.clone();
+        let verify = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some(hook) = verify_hook {
+                hook.pause_in_blocking();
+            }
+            verify_chain_with_pqc(&entries, &keys_map)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
 
         {
             let mut guard = self.write()?;
@@ -3672,10 +3734,11 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_upsert_doc_completes_while_audit_verification_runs() {
-        let store = InMemoryStore::new();
+        let verify_hook = Arc::new(AuditVerifyTestHook::default());
+        let store = InMemoryStore::with_audit_verify_hook_for_test(Arc::clone(&verify_hook));
         let steward = mk_user(&store, "steward.conc", vec![Role::DataSteward]).await;
 
-        for idx in 0..25 {
+        for idx in 0..3 {
             store
                 .upsert_doc(
                     &steward,
@@ -3691,17 +3754,14 @@ mod tests {
                 .expect("seed doc");
         }
 
-        // Start full audit verification on another task, then concurrently run upsert_doc.
+        // Start full audit verification on another task and wait deterministically until it has
+        // entered spawn_blocking (after dropping the StoreInner read guard).
         let store_verify = store.clone();
-        let verify_handle = tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let res = store_verify.verify_audit_log().await;
-            (res, started.elapsed())
-        });
+        let verify_handle = tokio::spawn(async move { store_verify.verify_audit_log().await });
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        verify_hook.wait_until_entered().await;
 
-        let write_started = std::time::Instant::now();
+        // If verify_audit_log still held StoreInner's read lock, this write would deadlock.
         store
             .upsert_doc(
                 &steward,
@@ -3715,23 +3775,24 @@ mod tests {
             )
             .await
             .expect("concurrent upsert_doc during verify");
-        let write_during_verify = write_started.elapsed();
+        assert!(
+            !verify_handle.is_finished(),
+            "upsert_doc must complete while verify_audit_log is still running"
+        );
 
-        let (verify_res, verify_dur) = verify_handle.await.expect("join verify");
-        let verify_report = verify_res.expect("verify_audit_log ok");
+        verify_hook.release();
+        let verify_report = verify_handle
+            .await
+            .expect("join verify")
+            .expect("verify_audit_log ok");
         assert!(verify_report.chain_valid);
         assert!(verify_report.pqc_signatures_valid);
-        if verify_dur >= Duration::from_millis(100) {
-            assert!(
-                write_during_verify < verify_dur,
-                "concurrent write ({write_during_verify:?}) should not wait for full verification ({verify_dur:?})"
-            );
-        }
 
-        // Also test cold list_audit running concurrently with upsert_doc.
-        let cold_store = InMemoryStore::new();
+        // Repeat the same deterministic barrier check for cold list_audit verification.
+        let list_hook = Arc::new(AuditVerifyTestHook::default());
+        let cold_store = InMemoryStore::with_audit_verify_hook_for_test(Arc::clone(&list_hook));
         let cold_steward = mk_user(&cold_store, "steward.cold", vec![Role::DataSteward]).await;
-        for idx in 0..25 {
+        for idx in 0..3 {
             cold_store
                 .upsert_doc(
                     &cold_steward,
@@ -3749,19 +3810,16 @@ mod tests {
 
         let store_list = cold_store.clone();
         let list_handle = tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            let res = store_list
+            store_list
                 .list_audit(AuditListParams {
-                    limit: Some(10),
+                    limit: Some(2),
                     offset: Some(0),
                 })
-                .await;
-            (res, started.elapsed())
+                .await
         });
 
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        list_hook.wait_until_entered().await;
 
-        let list_write_started = std::time::Instant::now();
         cold_store
             .upsert_doc(
                 &cold_steward,
@@ -3775,18 +3833,18 @@ mod tests {
             )
             .await
             .expect("concurrent upsert_doc during list");
-        let write_during_list = list_write_started.elapsed();
+        assert!(
+            !list_handle.is_finished(),
+            "upsert_doc must complete while cold list_audit verification is still running"
+        );
 
-        let (list_res, list_dur) = list_handle.await.expect("join list");
-        let list_report = list_res.expect("list_audit ok");
+        list_hook.release();
+        let list_report = list_handle
+            .await
+            .expect("join list")
+            .expect("list_audit ok");
         assert!(list_report.chain_valid);
         assert!(list_report.pqc_verified);
-        assert_eq!(list_report.entries.len(), 10);
-        if list_dur >= Duration::from_millis(100) {
-            assert!(
-                write_during_list < list_dur,
-                "concurrent write ({write_during_list:?}) should not wait for list_audit verification ({list_dur:?})"
-            );
-        }
+        assert_eq!(list_report.entries.len(), 2);
     }
 }

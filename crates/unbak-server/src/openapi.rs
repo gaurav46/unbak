@@ -111,6 +111,22 @@ fn op(
     Value::Object(obj)
 }
 
+fn with_too_many_requests(mut operation: Value) -> Value {
+    if let Some(responses) = operation
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "429".to_owned(),
+            json!({
+                "description": "Too many concurrent audit verification requests",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    operation
+}
+
 fn path_param(name: &str, schema_type: &str, desc: &str) -> Value {
     json!({
         "name": name,
@@ -371,7 +387,7 @@ fn build_paths() -> Value {
     add(
         "/api/audit",
         json!({
-            "get": op(
+            "get": with_too_many_requests(op(
                 "listAudit",
                 "audit",
                 "List hash-chained and ML-DSA-65 signed audit entries (audit:read)",
@@ -395,12 +411,23 @@ fn build_paths() -> Value {
                 None,
                 "200",
                 ref_schema("AuditListResponse")
-            )
+            ))
         }),
     );
     add(
         "/api/audit/verify",
-        json!({ "get": op("verifyAudit", "audit", "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)", true, json!([]), None, "200", ref_schema("AuditVerifyResponse")) }),
+        json!({
+            "get": with_too_many_requests(op(
+                "verifyAudit",
+                "audit",
+                "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("AuditVerifyResponse")
+            ))
+        }),
     );
 
     Value::Object(paths)
@@ -1542,6 +1569,14 @@ mod tests {
         assert!(paths.contains_key("/api/worker/lease"));
         assert!(paths.contains_key("/api/audit"));
         assert!(paths.contains_key("/api/audit/verify"));
+        assert!(
+            paths["/api/audit"]["get"]["responses"]["429"].is_object(),
+            "/api/audit must document 429 Too Many Requests"
+        );
+        assert!(
+            paths["/api/audit/verify"]["get"]["responses"]["429"].is_object(),
+            "/api/audit/verify must document 429 Too Many Requests"
+        );
 
         // Recursively verify every $ref resolves to a defined component schema.
         fn check_refs(val: &Value, schemas: &serde_json::Map<String, Value>) {
