@@ -23,6 +23,11 @@ export interface PqcEnvelope {
   kem_ciphertext_b64: string;
   nonce_b64: string;
   ciphertext_b64: string;
+  challenge?: string;
+}
+
+export interface PqcChallengedEnvelope extends PqcEnvelope {
+  challenge: string;
 }
 
 export interface PqcKemPublicKey {
@@ -145,6 +150,28 @@ export async function encapsulatePassword(
     kem_ciphertext_b64: bytesToBase64(cipherText),
     nonce_b64: bytesToBase64(nonce),
     ciphertext_b64: bytesToBase64(new Uint8Array(encryptedBuf)),
+  };
+}
+
+/**
+ * Seal a sensitive password bound to a single-use server challenge token from
+ * `POST /api/crypto/pqc-challenge`, formatting AAD as `${aadPrefix}:${challenge}` and attaching
+ * `challenge` to the returned envelope.
+ */
+export async function encapsulateChallengedPassword(
+  kemKey: PqcKemPublicKey,
+  aadPrefix: string,
+  challenge: string,
+  password: string,
+): Promise<PqcChallengedEnvelope> {
+  const trimmedChallenge = challenge.trim();
+  if (!trimmedChallenge) {
+    throw new Error('PQC challenge token must be non-empty');
+  }
+  const envelope = await encapsulatePassword(kemKey, `${aadPrefix}:${trimmedChallenge}`, password);
+  return {
+    ...envelope,
+    challenge: trimmedChallenge,
   };
 }
 

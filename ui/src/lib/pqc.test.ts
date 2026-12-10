@@ -3,6 +3,7 @@ import {
   base64ToBytes,
   bytesToBase64,
   decapsulatePassword,
+  encapsulateChallengedPassword,
   encapsulatePassword,
   generateMlDsa65Keypair,
   generateMlKem768Keypair,
@@ -132,5 +133,38 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
     expect(verifyAuditEntrySignature(dsaKp.publicKeyB64, 'interop-audit-entry-hash', sig)).toBe(
       true,
     );
+  });
+
+  it('binds single-use challenge into AAD and envelope in encapsulateChallengedPassword', async () => {
+    const kp = await generateMlKem768Keypair();
+    const challenge = 'single-use-test-challenge-token';
+    const envelope = await encapsulateChallengedPassword(
+      { key_id: 'pqc-kem-v1', public_key_b64: kp.publicKeyB64 },
+      'auth.login:casey.admin',
+      challenge,
+      'synthetic-challenged-pass-1',
+    );
+    expect(envelope.challenge).toBe(challenge);
+    const recovered = await decapsulatePassword(
+      kp.secretKey,
+      'pqc-kem-v1',
+      `auth.login:casey.admin:${challenge}`,
+      envelope,
+    );
+    expect(recovered).toBe('synthetic-challenged-pass-1');
+
+    // Decapsulating without the challenge in AAD fails authentication.
+    await expect(
+      decapsulatePassword(kp.secretKey, 'pqc-kem-v1', 'auth.login:casey.admin', envelope),
+    ).rejects.toThrow();
+
+    await expect(
+      encapsulateChallengedPassword(
+        { key_id: 'pqc-kem-v1', public_key_b64: kp.publicKeyB64 },
+        'auth.login:casey.admin',
+        '   ',
+        'synthetic-challenged-pass-1',
+      ),
+    ).rejects.toThrow(/non-empty/);
   });
 });

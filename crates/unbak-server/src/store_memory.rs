@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -34,11 +36,12 @@ use crate::models::{
     DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
     LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
     PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
+    PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest, ReviewDecision,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
@@ -50,6 +53,11 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
+const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
+const MAX_PENDING_PQC_CHALLENGES: usize = 4096;
+const MAX_SEEN_PQC_ENVELOPES: usize = 8192;
+const PQC_CHALLENGE_BYTES: usize = 32;
 
 struct StoredUser {
     id: Uuid,
@@ -95,6 +103,12 @@ struct StoredSampleAccess {
     _accessed_at: Timestamp,
 }
 
+struct PendingPqcChallenge {
+    key_id: String,
+    expires_at: Timestamp,
+    issued_seq: u64,
+}
+
 struct PqcKeyState {
     kem_version: u32,
     sig_version: u32,
@@ -105,6 +119,10 @@ struct PqcKeyState {
     token_signing: MlDsa65Keypair,
     token_signing_created_at: Timestamp,
     retired_signing_keys: Vec<PqcKeySummary>,
+    challenge_ttl: SignedDuration,
+    next_challenge_seq: u64,
+    pending_challenges: BTreeMap<String, PendingPqcChallenge>,
+    seen_envelopes: BTreeMap<[u8; 32], Timestamp>,
 }
 
 impl PqcKeyState {
@@ -131,7 +149,89 @@ impl PqcKeyState {
             token_signing,
             token_signing_created_at: now,
             retired_signing_keys: Vec::new(),
+            challenge_ttl: SignedDuration::from_secs(DEFAULT_PQC_CHALLENGE_TTL_SECS),
+            next_challenge_seq: 0,
+            pending_challenges: BTreeMap::new(),
+            seen_envelopes: BTreeMap::new(),
         }
+    }
+
+    fn evict_expired(&mut self, now: Timestamp) {
+        self.pending_challenges
+            .retain(|_, entry| entry.expires_at > now);
+        self.seen_envelopes
+            .retain(|_, expires_at| *expires_at > now);
+    }
+
+    fn issue_challenge(&mut self, now: Timestamp) -> Result<PqcChallengeResponse> {
+        self.evict_expired(now);
+        while self.pending_challenges.len() >= MAX_PENDING_PQC_CHALLENGES {
+            if let Some(oldest_token) = self
+                .pending_challenges
+                .iter()
+                .min_by_key(|(_, entry)| (entry.expires_at, entry.issued_seq))
+                .map(|(token, _)| token.clone())
+            {
+                self.pending_challenges.remove(&oldest_token);
+            } else {
+                break;
+            }
+        }
+        let mut raw = [0u8; PQC_CHALLENGE_BYTES];
+        getrandom::fill(&mut raw)
+            .map_err(|e| ServerError::Crypto(format!("OS CSPRNG failed for PQC challenge: {e}")))?;
+        let challenge = URL_SAFE_NO_PAD.encode(raw);
+        let expires_at = now + self.challenge_ttl;
+        let key_id = self.credential_kem.key_id().to_owned();
+        let seq = self.next_challenge_seq;
+        self.next_challenge_seq = self.next_challenge_seq.saturating_add(1);
+        self.pending_challenges.insert(
+            challenge.clone(),
+            PendingPqcChallenge {
+                key_id: key_id.clone(),
+                expires_at,
+                issued_seq: seq,
+            },
+        );
+        Ok(PqcChallengeResponse {
+            challenge,
+            key_id,
+            expires_at,
+        })
+    }
+
+    fn envelope_replay_digest(envelope: &PqcEncryptedEnvelope) -> Result<[u8; 32]> {
+        let kem_ct = STANDARD.decode(&envelope.kem_ciphertext_b64).map_err(|_| {
+            ServerError::Validation("malformed base64 in kem_ciphertext_b64".to_owned())
+        })?;
+        let nonce = STANDARD
+            .decode(&envelope.nonce_b64)
+            .map_err(|_| ServerError::Validation("malformed base64 in nonce_b64".to_owned()))?;
+        let mut hasher = Sha256::new();
+        hasher.update(envelope.key_id.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(&kem_ct);
+        hasher.update([0u8]);
+        hasher.update(&nonce);
+        Ok(hasher.finalize().into())
+    }
+
+    fn record_seen_envelope(&mut self, digest: [u8; 32], now: Timestamp) {
+        while self.seen_envelopes.len() >= MAX_SEEN_PQC_ENVELOPES {
+            if let Some(oldest_digest) = self
+                .seen_envelopes
+                .iter()
+                .min_by_key(|(_, expires_at)| **expires_at)
+                .map(|(d, _)| *d)
+            {
+                self.seen_envelopes.remove(&oldest_digest);
+            } else {
+                break;
+            }
+        }
+        let replay_ttl =
+            SignedDuration::from_secs(PQC_REPLAY_CACHE_TTL_SECS).max(self.challenge_ttl);
+        self.seen_envelopes.insert(digest, now + replay_ttl);
     }
 
     fn credential_kem_summary(&self) -> PqcKeySummary {
@@ -484,6 +584,15 @@ impl InMemoryStore {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
         }
+    }
+
+    /// Override the TTL for single-use PQC credential challenges (defaults to 60 seconds).
+    #[must_use]
+    pub fn with_pqc_challenge_ttl(self, ttl: SignedDuration) -> Self {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.pqc.challenge_ttl = ttl;
+        }
+        self
     }
 
     /// Return the built-in and custom entity types registered in this store.
@@ -2359,18 +2468,57 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.pqc.public_keys_response())
     }
 
+    async fn issue_pqc_challenge(&self) -> Result<PqcChallengeResponse> {
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        guard.pqc.issue_challenge(now)
+    }
+
     async fn decrypt_pqc_credential(
         &self,
         aad: &str,
+        challenge: &str,
         envelope: &PqcEncryptedEnvelope,
     ) -> Result<ZeroizingSecret> {
-        let guard = self.read()?;
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        guard.pqc.evict_expired(now);
+
+        let digest = PqcKeyState::envelope_replay_digest(envelope)?;
+        if guard.pqc.seen_envelopes.contains_key(&digest) {
+            return Err(ServerError::Validation(
+                "replayed ML-KEM-768 credential envelope rejected".to_owned(),
+            ));
+        }
+
+        let pending = guard
+            .pqc
+            .pending_challenges
+            .remove(challenge)
+            .ok_or_else(|| {
+                ServerError::Validation(
+                    "invalid, expired, or already-used PQC challenge token".to_owned(),
+                )
+            })?;
+        if pending.expires_at <= now {
+            return Err(ServerError::Validation(
+                "PQC challenge token has expired; request a new challenge from POST /api/crypto/pqc-challenge".to_owned(),
+            ));
+        }
+        if pending.key_id != envelope.key_id || pending.key_id != guard.pqc.credential_kem.key_id()
+        {
+            return Err(ServerError::Validation(
+                "PQC challenge key_id does not match active ML-KEM-768 key".to_owned(),
+            ));
+        }
+
         let secret_bytes = decapsulate_open(&guard.pqc.credential_kem, aad.as_bytes(), envelope)
             .map_err(|e| {
                 ServerError::Validation(format!(
                     "failed to decapsulate ML-KEM-768 credential envelope (refresh /api/crypto/pqc-keys if rotated): {e}"
                 ))
             })?;
+        guard.pqc.record_seen_envelope(digest, now);
         let text = String::from_utf8(secret_bytes.expose_secret().to_vec()).map_err(|_| {
             ServerError::Validation("decrypted credential is not valid UTF-8".to_owned())
         })?;
@@ -2434,6 +2582,7 @@ impl MetadataStore for InMemoryStore {
             guard.pqc.kem_version = next_ver;
             guard.pqc.credential_kem = next_kem;
             guard.pqc.credential_kem_created_at = now;
+            guard.pqc.pending_challenges.clear();
         }
 
         if req.rotate_signing {

@@ -28,11 +28,11 @@ use crate::models::{
     DeleteUserResponse, DocEntry, DryRunResponse, FailPartitionRequest, HealthResponse,
     HeartbeatRequest, LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest,
     LoginResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest,
-    ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ResetPasswordRequest, ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::store::{MetadataStore, validate_password_strength};
@@ -105,6 +105,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
+        .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/login", post(login))
         .route("/api/auth/me", get(get_me))
@@ -183,12 +184,26 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn resolve_credential_password(
     state: &AppState,
-    aad: &str,
+    aad_prefix: &str,
     pqc_envelope: Option<&PqcEncryptedEnvelope>,
     plaintext: Option<&str>,
 ) -> Result<(ZeroizingSecret, &'static str)> {
     if let Some(envelope) = pqc_envelope {
-        let decrypted = state.store.decrypt_pqc_credential(aad, envelope).await?;
+        let challenge = envelope
+            .challenge
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| {
+                ServerError::Validation(
+                    "pqc_encrypted_password requires a single-use challenge from POST /api/crypto/pqc-challenge".to_owned(),
+                )
+            })?;
+        let aad = format!("{aad_prefix}:{challenge}");
+        let decrypted = state
+            .store
+            .decrypt_pqc_credential(&aad, challenge, envelope)
+            .await?;
         return Ok((decrypted, PQC_CREDENTIAL_ENVELOPE_ALGORITHM));
     }
     if let Some(pw) = plaintext {
@@ -212,6 +227,10 @@ async fn get_openapi() -> Json<serde_json::Value> {
 
 async fn get_pqc_keys(State(state): State<AppState>) -> Result<Json<PqcPublicKeysResponse>> {
     Ok(Json(state.store.pqc_public_keys().await?))
+}
+
+async fn issue_pqc_challenge(State(state): State<AppState>) -> Result<Json<PqcChallengeResponse>> {
+    Ok(Json(state.store.issue_pqc_challenge().await?))
 }
 
 async fn rotate_pqc_keys(

@@ -78,6 +78,9 @@ pub struct PqcEncryptedEnvelope {
     pub nonce_b64: String,
     /// Standard base64-encoded AES-256-GCM ciphertext + 16-byte authentication tag.
     pub ciphertext_b64: String,
+    /// Optional single-use server challenge token bound into the envelope AAD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<String>,
 }
 
 impl fmt::Debug for PqcEncryptedEnvelope {
@@ -88,6 +91,7 @@ impl fmt::Debug for PqcEncryptedEnvelope {
             .field("kem_ciphertext_b64_len", &self.kem_ciphertext_b64.len())
             .field("nonce_b64_len", &self.nonce_b64.len())
             .field("ciphertext_b64_len", &self.ciphertext_b64.len())
+            .field("has_challenge", &self.challenge.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -264,6 +268,7 @@ pub fn encapsulate_seal_deterministic(
         kem_ciphertext_b64: STANDARD.encode(ct.as_slice()),
         nonce_b64: STANDARD.encode(nonce),
         ciphertext_b64: STANDARD.encode(ciphertext),
+        challenge: None,
     })
 }
 

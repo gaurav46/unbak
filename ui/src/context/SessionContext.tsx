@@ -10,7 +10,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
 import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
-import { encapsulatePassword } from '../lib/pqc';
+import { encapsulateChallengedPassword } from '../lib/pqc';
 
 export const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',
@@ -86,10 +86,18 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const login = useCallback(
     async (username: string, password: string) => {
-      const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
-      const pqcEncryptedPassword = await encapsulatePassword(
+      const [initialKeys, challengeRes] = await Promise.all([
+        apiCall('get', '/crypto/pqc-keys'),
+        apiCall('post', '/crypto/pqc-challenge'),
+      ]);
+      const pqcKeys =
+        initialKeys.credential_kem.key_id === challengeRes.key_id
+          ? initialKeys
+          : await apiCall('get', '/crypto/pqc-keys');
+      const pqcEncryptedPassword = await encapsulateChallengedPassword(
         pqcKeys.credential_kem,
         `auth.login:${username}`,
+        challengeRes.challenge,
         password,
       );
       const response: LoginResponse = await apiCall('post', '/auth/login', {
