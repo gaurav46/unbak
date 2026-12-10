@@ -1014,3 +1014,545 @@ async fn bench_multi_partition_range_read_vs_full_read() {
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+/// Wrap an MTF stream in an `MSSQLBAK` v2 container using real ZSTD-compressed `0x21` chunks
+/// (algorithm = 4).
+fn wrap_mtf_in_zstd_mssqlbak_v2(mtf: &[u8]) -> Vec<u8> {
+    use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+    assert_eq!(mtf.len() % 65536, 0);
+    let mut bak = vec![0u8; 4096];
+    bak[0..8].copy_from_slice(b"MSSQLBAK");
+    bak[8..12].copy_from_slice(&2u32.to_le_bytes()); // version 2
+    bak[12..16].copy_from_slice(&4u32.to_le_bytes()); // CompressionAlgorithm::Zstd
+
+    let mut index_entries: Vec<(u64, u64)> = Vec::new();
+    for (idx, chunk) in mtf.as_chunks::<65536>().0.iter().enumerate() {
+        let comp = compress_to_vec(chunk.as_slice(), CompressionLevel::Fastest);
+        let comp_off = u64::try_from(bak.len()).expect("u64");
+        let uncomp_off = u64::try_from(idx * 65536).expect("u64");
+        index_entries.push((uncomp_off, comp_off));
+
+        let comp_len_u32 = u32::try_from(comp.len()).expect("u32");
+        if comp.len() < 65536 {
+            // FLAG_COMPRESSED_CHUNK (0x21) | (128 sectors << 8) | (comp_len << 16)
+            let w0: u32 = 0x21 | (128u32 << 8) | (comp_len_u32 << 16);
+            bak.extend_from_slice(&w0.to_le_bytes());
+            bak.extend_from_slice(&[0u8; 24]);
+            bak.extend_from_slice(&comp);
+        } else {
+            let w0: u32 = 0x20 | (128u32 << 8);
+            bak.extend_from_slice(&w0.to_le_bytes());
+            bak.extend_from_slice(&[0u8; 24]);
+            bak.extend_from_slice(chunk);
+        }
+    }
+
+    let w_end: u32 = 0x2c;
+    bak.extend_from_slice(&w_end.to_le_bytes());
+    bak.extend_from_slice(&[0u8; 24]);
+    let entry_count = u32::try_from(index_entries.len()).expect("u32");
+    bak.extend_from_slice(&entry_count.to_le_bytes());
+    for (uncomp, comp) in index_entries {
+        bak.extend_from_slice(&uncomp.to_le_bytes());
+        bak.extend_from_slice(&comp.to_le_bytes());
+    }
+    let aligned = bak.len().div_ceil(4096) * 4096;
+    bak.resize(aligned, 0);
+    bak
+}
+
+/// Fill unused slack bytes inside an 8 KiB data page (between records and the slot array) with
+/// deterministic high-entropy bytes so ZSTD produces a large compressed `0x21` payload (~48 KiB
+/// per 64 KiB chunk) without altering any SQL Server page header, record, or slot entry.
+fn fill_page_slack_with_entropy(page: &mut [u8; PAGE_SIZE], seed: u64, fill_bytes: usize) {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+    let start = 512usize;
+    let end = (start + fill_bytes).min(PAGE_SIZE - 64);
+    for b in &mut page[start..end] {
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        *b = u8::try_from((v >> 56) & 0xFF).expect("u8");
+    }
+}
+
+#[tokio::test]
+async fn compressed_0x21_streaming_v2_shrinks_window_for_scratch_and_straddling_under_tight_budget()
+{
+    use source_mssql_bak::container::ChunkKind;
+
+    let mut backup = build_multi_chunk_backup(32, 16, 16);
+    // Inject deterministic high-entropy bytes into the unused slack region of every data page so
+    // each 64 KiB chunk compresses with ZSTD to ~40-52 KiB (real `0x21` compressed chunks).
+    let mqda_marker = b"MQDA";
+    let mqda_pos = backup
+        .mtf
+        .windows(4)
+        .position(|w| w == mqda_marker)
+        .expect("MQDA header");
+    let pages_start = mqda_pos + 22 + 2;
+    let num_pages = (backup.mtf.len() - pages_start) / PAGE_SIZE;
+    for p_idx in 0..num_pages {
+        let off = pages_start + p_idx * PAGE_SIZE;
+        if backup.mtf[off + 1] == 1 {
+            let mut page = [0u8; PAGE_SIZE];
+            page.copy_from_slice(&backup.mtf[off..off + PAGE_SIZE]);
+            // Fill ~5.5 KiB per 8 KiB page -> ~44 KiB incompressible per 64 KiB chunk.
+            fill_page_slack_with_entropy(&mut page, u64::try_from(p_idx + 1).expect("u64"), 5600);
+            backup.mtf[off..off + PAGE_SIZE].copy_from_slice(&page);
+        }
+    }
+
+    let zstd_bak = wrap_mtf_in_zstd_mssqlbak_v2(&backup.mtf);
+    let container = BakContainer::parse(&zstd_bak).expect("parse zstd container");
+    let max_comp_payload = container
+        .chunks
+        .iter()
+        .filter(|c| c.kind == ChunkKind::Compressed)
+        .map(|c| c.payload_len)
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_comp_payload >= 32 * 1024,
+        "expected large compressed 0x21 payloads (>= 32 KiB), got {max_comp_payload}"
+    );
+
+    let source = MssqlBakSource::from_bytes(zstd_bak).with_config(MssqlBakConfig {
+        read_mode: Some(ReadMode::Streaming),
+        chunks_per_partition: 4,
+        ..MssqlBakConfig::default()
+    });
+
+    let plan_ctx = make_ctx(16 * 1024 * 1024);
+    let sel_id = Selection::new(
+        backup.table_id.clone(),
+        Projection::for_table(&backup.table_id, vec!["id".to_owned()]).expect("proj"),
+    );
+    let plan = source.plan(&plan_ctx, &sel_id).await.expect("plan");
+    assert_eq!(plan.mode, ReadMode::Streaming);
+
+    // Budget = 256 KiB:
+    // - `window_target = 128 KiB` initially packs 2 chunks (128 KiB).
+    // - Adding 1 trailing straddling chunk (64 KiB) + compressed `scratch_bytes` (~48 KiB + 64 KiB
+    //   = ~112 KiB) totals ~304 KiB > 256 KiB!
+    // - Shrinking `w_end` down to 1 chunk (64 KiB + 64 KiB straddling + ~112 KiB scratch = ~240 KiB
+    //   <= 256 KiB) must succeed without spurious `BudgetExceeded`.
+    let tight_budget = 256 * 1024;
+    let tight_ctx = make_ctx(tight_budget);
+    let mut got_ids = Vec::new();
+    for part in &plan.partitions {
+        let batches: Vec<RecordBatch> = source
+            .read(&tight_ctx, part)
+            .await
+            .expect("read compressed partition under tight budget")
+            .try_collect()
+            .await
+            .expect("collect compressed partition under tight budget");
+        got_ids.extend(extract_ids(&batches));
+    }
+
+    let expected_ids: Vec<i32> = backup.expected_rows.iter().map(|(id, _)| *id).collect();
+    assert_eq!(got_ids, expected_ids);
+    assert_eq!(tight_ctx.budget().stats().in_use, 0);
+    assert!(tight_ctx.budget().stats().peak_in_use <= tight_budget);
+}
+
+#[tokio::test]
+async fn shared_budget_multi_partition_with_lobs_waits_cooperatively_without_deadlock_or_spurious_budget_exceeded()
+ {
+    use std::time::Duration;
+
+    // Backup with 24 data pages across multiple partitions and a LOB page in a separate chunk.
+    let backup = build_multi_chunk_backup(24, 16, 24);
+    let source_streaming = Arc::new(
+        MssqlBakSource::from_bytes(backup.v2_bak.clone()).with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Streaming),
+            chunks_per_partition: 2,
+            ..MssqlBakConfig::default()
+        }),
+    );
+
+    let plan_ctx = make_ctx(16 * 1024 * 1024);
+    let sel_both = Selection::new(
+        backup.table_id.clone(),
+        Projection::for_table(&backup.table_id, vec!["id".to_owned(), "note".to_owned()])
+            .expect("proj"),
+    );
+    let plan = source_streaming
+        .plan(&plan_ctx, &sel_both)
+        .await
+        .expect("plan streaming");
+    assert!(plan.partitions.len() >= 4);
+
+    // 1. Streaming v2 with LOBs on ONE shared tight ByteBudget (256 KiB):
+    //    Each partition needs 64 KiB LOB + 128 KiB window (+ 64 KiB scratch = 256 KiB peak).
+    //    Running all partitions concurrently on ONE shared 256 KiB ByteBudget would either fail
+    //    spuriously with `BudgetExceeded` (from `try_acquire`) or deadlock permanently (from
+    //    holding `lob_held` while waiting for window/batch permits).
+    let shared_ctx = make_ctx(256 * 1024);
+    let watchdog_cancel = shared_ctx.cancel().clone();
+    let watchdog_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watchdog_done_clone = Arc::clone(&watchdog_done);
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            if watchdog_done_clone.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        watchdog_cancel.cancel();
+    });
+
+    let streaming_rows = {
+        let mut join_set = JoinSet::new();
+        for (idx, part) in plan.partitions.iter().cloned().enumerate() {
+            let src = Arc::clone(&source_streaming);
+            let ctx = shared_ctx.clone();
+            join_set.spawn(async move {
+                let batches: Vec<RecordBatch> = src
+                    .read(&ctx, &part)
+                    .await
+                    .expect("shared streaming read")
+                    .try_collect()
+                    .await
+                    .expect("shared streaming collect");
+                (idx, extract_id_note_pairs(&batches))
+            });
+        }
+        let mut per_part: BTreeMap<usize, Vec<(i32, String)>> = BTreeMap::new();
+        while let Some(res) = join_set.join_next().await {
+            let (idx, rows) = res.expect("join streaming worker");
+            per_part.insert(idx, rows);
+        }
+        per_part.into_values().flatten().collect::<Vec<_>>()
+    };
+    watchdog_done.store(true, Ordering::Release);
+
+    assert_eq!(streaming_rows, backup.expected_rows);
+    assert_eq!(shared_ctx.budget().stats().in_use, 0);
+    assert!(shared_ctx.budget().stats().peak_in_use <= 256 * 1024);
+
+    // 2. Selective v2 with LOBs on ONE shared tight ByteBudget (256 KiB) across multiple
+    //    concurrent selective partitions (`extents_per_selective_partition = 1`).
+    let source_selective = Arc::new(
+        MssqlBakSource::from_bytes(backup.v2_bak.clone()).with_config(MssqlBakConfig {
+            read_mode: Some(ReadMode::Selective),
+            extents_per_selective_partition: 1,
+            ..MssqlBakConfig::default()
+        }),
+    );
+    let sel_plan = source_selective
+        .plan(&plan_ctx, &sel_both)
+        .await
+        .expect("plan selective");
+    assert!(sel_plan.partitions.len() >= 3);
+
+    let shared_sel_ctx = make_ctx(256 * 1024);
+    let sel_watchdog_cancel = shared_sel_ctx.cancel().clone();
+    let sel_watchdog_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sel_watchdog_done_clone = Arc::clone(&sel_watchdog_done);
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            if sel_watchdog_done_clone.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sel_watchdog_cancel.cancel();
+    });
+
+    let selective_rows = {
+        let mut join_set = JoinSet::new();
+        for (idx, part) in sel_plan.partitions.iter().cloned().enumerate() {
+            let src = Arc::clone(&source_selective);
+            let ctx = shared_sel_ctx.clone();
+            join_set.spawn(async move {
+                let batches: Vec<RecordBatch> = src
+                    .read(&ctx, &part)
+                    .await
+                    .expect("shared selective read")
+                    .try_collect()
+                    .await
+                    .expect("shared selective collect");
+                (idx, extract_id_note_pairs(&batches))
+            });
+        }
+        let mut per_part: BTreeMap<usize, Vec<(i32, String)>> = BTreeMap::new();
+        while let Some(res) = join_set.join_next().await {
+            let (idx, rows) = res.expect("join selective worker");
+            per_part.insert(idx, rows);
+        }
+        per_part.into_values().flatten().collect::<Vec<_>>()
+    };
+    sel_watchdog_done.store(true, Ordering::Release);
+
+    assert_eq!(selective_rows, backup.expected_rows);
+    assert_eq!(shared_sel_ctx.budget().stats().in_use, 0);
+    assert!(shared_sel_ctx.budget().stats().peak_in_use <= 256 * 1024);
+
+    // 3. Uncompressed TAPE Selective with LOBs on ONE shared tight ByteBudget (24 KiB):
+    //    Each partition needs 8 KiB LOB + 8 KiB page = 16 KiB (> 24 KiB / 2).
+    let source_tape_sel = Arc::new(MssqlBakSource::from_bytes(backup.mtf.clone()).with_config(
+        MssqlBakConfig {
+            read_mode: Some(ReadMode::Selective),
+            extents_per_selective_partition: 1,
+            ..MssqlBakConfig::default()
+        },
+    ));
+    let tape_plan = source_tape_sel
+        .plan(&plan_ctx, &sel_both)
+        .await
+        .expect("plan tape selective");
+    assert!(tape_plan.partitions.len() >= 3);
+
+    let shared_tape_ctx = make_ctx(24 * 1024);
+    let tape_watchdog_cancel = shared_tape_ctx.cancel().clone();
+    let tape_watchdog_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tape_watchdog_done_clone = Arc::clone(&tape_watchdog_done);
+    std::thread::spawn(move || {
+        for _ in 0..100 {
+            if tape_watchdog_done_clone.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        tape_watchdog_cancel.cancel();
+    });
+
+    let tape_rows = {
+        let mut join_set = JoinSet::new();
+        for (idx, part) in tape_plan.partitions.iter().cloned().enumerate() {
+            let src = Arc::clone(&source_tape_sel);
+            let ctx = shared_tape_ctx.clone();
+            join_set.spawn(async move {
+                let batches: Vec<RecordBatch> = src
+                    .read(&ctx, &part)
+                    .await
+                    .expect("shared tape selective read")
+                    .try_collect()
+                    .await
+                    .expect("shared tape selective collect");
+                (idx, extract_id_note_pairs(&batches))
+            });
+        }
+        let mut per_part: BTreeMap<usize, Vec<(i32, String)>> = BTreeMap::new();
+        while let Some(res) = join_set.join_next().await {
+            let (idx, rows) = res.expect("join tape selective worker");
+            per_part.insert(idx, rows);
+        }
+        per_part.into_values().flatten().collect::<Vec<_>>()
+    };
+    tape_watchdog_done.store(true, Ordering::Release);
+
+    assert_eq!(tape_rows, backup.expected_rows);
+    assert_eq!(shared_tape_ctx.budget().stats().in_use, 0);
+    assert!(shared_tape_ctx.budget().stats().peak_in_use <= 24 * 1024);
+}
+
+#[tokio::test]
+async fn partial_iam_lob_fallback_resolves_both_covered_and_uncovered_lob_aus() {
+    let lsn = PageLsn {
+        vlf_seq: 1,
+        block_offset: 1,
+        slot_number: 1,
+    };
+    let obj_id = 7002i32;
+    let hobt_id = 72_057_594_055_000_002u64;
+    let inrow_au_obj = 720i32;
+    let lob_au1_obj = 721i32; // type 2 (LOB_DATA) - IAM covered
+    let lob_au2_obj = 722i32; // type 3 (ROW_OVERFLOW_DATA) - NO IAM page!
+    let inrow_auid = u64::from(u32::from_ne_bytes(inrow_au_obj.to_ne_bytes())) << 16;
+    let lob_au1_id = u64::from(u32::from_ne_bytes(lob_au1_obj.to_ne_bytes())) << 16;
+    let lob_au2_id = u64::from(u32::from_ne_bytes(lob_au2_obj.to_ne_bytes())) << 16;
+
+    let lob1_page_id = 400i32; // extent 50 (IAM covered)
+    let lob2_page_id = 408i32; // extent 51 (NO IAM coverage)
+    let payload1 = "iam-covered-lob-au";
+    let payload2 = "uncovered-row-overflow-au";
+
+    let p_owners = build_page_with_slots(
+        27,
+        1,
+        1,
+        20,
+        lsn,
+        &[make_sys_record(0, &1i32.to_le_bytes(), Some("dbo"))],
+    );
+    let mut obj = vec![0u8; 15];
+    obj[0..4].copy_from_slice(&obj_id.to_le_bytes());
+    obj[4..8].copy_from_slice(&1i32.to_le_bytes());
+    obj[13..15].copy_from_slice(b"U ");
+    let p_objs = build_page_with_slots(
+        34,
+        1,
+        1,
+        21,
+        lsn,
+        &[make_sys_record(0, &obj, Some("multi_lob"))],
+    );
+    let mut rs = vec![0u8; 35];
+    rs[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+    rs[9..13].copy_from_slice(&obj_id.to_le_bytes());
+    rs[13..17].copy_from_slice(&1i32.to_le_bytes());
+    rs[27..35].copy_from_slice(&4i64.to_le_bytes());
+    let p_rs = build_page_with_slots(5, 0, 1, 22, lsn, &[make_sys_record(0, &rs, None)]);
+
+    let make_au = |auid: u64, ty: u8| {
+        let mut au = vec![0u8; 57];
+        au[0..8].copy_from_slice(&auid.to_le_bytes());
+        au[8] = ty;
+        au[9..17].copy_from_slice(&hobt_id.to_le_bytes());
+        au[49..57].copy_from_slice(&3i64.to_le_bytes());
+        make_sys_record(0, &au, None)
+    };
+    let p_au = build_page_with_slots(
+        7,
+        0,
+        1,
+        23,
+        lsn,
+        &[
+            make_au(inrow_auid, 1),
+            make_au(lob_au1_id, 2),
+            make_au(lob_au2_id, 3),
+        ],
+    );
+
+    let make_col = |colid: i32, xtype: u8, max_len: i16, name: &str| {
+        let mut c = vec![0u8; 27];
+        c[0..4].copy_from_slice(&obj_id.to_le_bytes());
+        c[6..10].copy_from_slice(&colid.to_le_bytes());
+        c[10] = xtype;
+        c[15..17].copy_from_slice(&max_len.to_le_bytes());
+        make_sys_record(0, &c, Some(name))
+    };
+    let p_cols = build_page_with_slots(
+        41,
+        1,
+        1,
+        24,
+        lsn,
+        &[make_col(1, 56, 4, "id"), make_col(2, 167, 100, "note")],
+    );
+
+    let make_rc = |colid: i32, leaf_off: i16, null_bit: u16| {
+        let mut rc = vec![0u8; 50];
+        rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+        rc[12..16].copy_from_slice(&colid.to_le_bytes());
+        rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
+        rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
+        make_sys_record(0, &rc, None)
+    };
+    let p_rscols = build_page_with_slots(3, 0, 1, 25, lsn, &[make_rc(1, 4, 1), make_rc(2, -1, 2)]);
+
+    let p_data = build_page_with_slots(
+        inrow_au_obj,
+        0,
+        1,
+        48,
+        lsn,
+        &[
+            make_row_with_lob(1, lob1_page_id, payload1.len()),
+            make_row_with_lob(2, lob2_page_id, payload2.len()),
+        ],
+    );
+    let p_iam_inrow = build_iam_page(30, inrow_au_obj, 0, &[6]);
+    // Only `lob_au1_obj` has an IAM page; `lob_au2_obj` intentionally has NO IAM page!
+    let p_iam_lob1 = build_iam_page(31, lob_au1_obj, 0, &[50]);
+    let p_pfs = build_pfs_page(&[48, 400, 408]);
+    let p_boot = build_boot_page("partial_iam_db", lsn);
+    let p_lob1 = build_lob_page(1, lob1_page_id, lob_au1_obj, payload1.as_bytes());
+    let p_lob2 = build_lob_page(1, lob2_page_id, lob_au2_obj, payload2.as_bytes());
+
+    let mut pages = vec![
+        p_boot,
+        p_pfs,
+        p_owners,
+        p_objs,
+        p_rs,
+        p_au,
+        p_cols,
+        p_rscols,
+        p_iam_inrow,
+        p_iam_lob1,
+        p_data,
+    ];
+    for _ in 0..16 {
+        pages.push([0u8; PAGE_SIZE]);
+    }
+    pages.push(p_lob1);
+    for _ in 0..16 {
+        pages.push([0u8; PAGE_SIZE]);
+    }
+    pages.push(p_lob2);
+
+    let mtf = wrap_pages_in_mtf(&pages);
+    let v2_bak = wrap_mtf_in_mssqlbak_v2(&mtf);
+    let table_id = TableId::new("dbo", "multi_lob");
+    let sel = Selection::new(
+        table_id.clone(),
+        Projection::for_table(&table_id, vec!["id".to_owned(), "note".to_owned()]).expect("proj"),
+    );
+    let expected = vec![(1, payload1.to_owned()), (2, payload2.to_owned())];
+    let ctx = make_ctx(8 * 1024 * 1024);
+
+    for read_mode in [ReadMode::Selective, ReadMode::Streaming] {
+        let source = MssqlBakSource::from_bytes(v2_bak.clone()).with_config(MssqlBakConfig {
+            read_mode: Some(read_mode),
+            ..MssqlBakConfig::default()
+        });
+        let plan = source.plan(&ctx, &sel).await.expect("plan");
+        let mut rows = Vec::new();
+        for part in &plan.partitions {
+            let batches: Vec<RecordBatch> = source
+                .read(&ctx, part)
+                .await
+                .expect("read")
+                .try_collect()
+                .await
+                .expect("collect");
+            rows.extend(extract_id_note_pairs(&batches));
+        }
+        assert_eq!(
+            rows, expected,
+            "partial-IAM LOB fallback failed in {read_mode:?} mode"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hostile_selective_overflowing_start_extent_returns_error_instead_of_wrapping_to_zero() {
+    let backup = build_multi_chunk_backup(2, 4, 4);
+    let ctx = make_ctx(8 * 1024 * 1024);
+    let sel = Selection::new(
+        backup.table_id.clone(),
+        Projection::for_table(&backup.table_id, vec!["id".to_owned()]).expect("proj"),
+    );
+    let hostile_part = unbak_core::Partition::new(
+        "mssql-bak",
+        sel,
+        PartitionSpec::Selective {
+            file_id: 1,
+            start_extent: u64::from(u32::MAX),
+            end_extent: u64::MAX,
+        },
+        None,
+    );
+
+    for raw in [backup.v2_bak, backup.mtf] {
+        let source = MssqlBakSource::from_bytes(raw);
+        let res = source
+            .read(&ctx, &hostile_part)
+            .await
+            .expect("read stream starts")
+            .try_collect::<Vec<RecordBatch>>()
+            .await;
+        assert!(
+            res.is_err(),
+            "overflowing start_extent must fail instead of wrapping to page 0"
+        );
+    }
+}

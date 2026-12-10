@@ -816,29 +816,40 @@ pub fn decompress_selected_chunks(
         max_output_bytes,
         budget,
         None,
+        None,
     )
 }
 
-/// Range-read and decompress ONLY the requested `chunk_indices` from `reader` for an `MSSQLBAK` v2
-/// container, skipping all non-target compressed chunks, and return the contiguous decompressed
-/// runs along with [`SelectiveReadStats`].
-///
-/// Temporary compressed read and decompression scratch buffers are reserved from `budget` (when
-/// provided) and released before returning so they never contend with downstream batch permits.
-///
-/// # Errors
-/// Returns [`BakError`] if any chunk index is out of bounds, range reading fails, cancellation
-/// triggers, decompression fails, output exceeds `max_output_bytes`, or `budget` rejects the
-/// reservation.
-#[allow(clippy::too_many_lines)]
-pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
-    reader: &R,
+/// Pre-computed budget and run plan for selectively decompressing a set of `MSSQLBAK` v2 chunks.
+#[derive(Debug, Clone)]
+pub(crate) struct SelectedChunksPlan {
+    pub(crate) runs: Vec<(usize, usize)>,
+    pub(crate) unique_count: usize,
+    pub(crate) total_uncomp: usize,
+    pub(crate) max_payload_len: usize,
+    pub(crate) max_chunk_uncomp: usize,
+    pub(crate) scratch_bytes: usize,
+    pub(crate) total_compressed_bytes: u64,
+}
+
+impl SelectedChunksPlan {
+    /// Total peak `ByteBudget` bytes required (`total_uncomp + scratch_bytes`).
+    pub(crate) fn peak_bytes(&self) -> BakResult<usize> {
+        self.total_uncomp
+            .checked_add(self.scratch_bytes)
+            .ok_or(BakError::Overflow {
+                context: "selective_peak_bytes",
+            })
+    }
+}
+
+/// Compute the deduplicated contiguous chunk runs and exact `ByteBudget` requirements for
+/// `chunk_indices` without performing any I/O.
+pub(crate) fn plan_selected_chunks(
     container: &BakContainer,
     chunk_indices: &[usize],
     max_output_bytes: usize,
-    budget: Option<&ByteBudget>,
-    cancel: Option<&CancellationToken>,
-) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
+) -> BakResult<SelectedChunksPlan> {
     let total_compressed_bytes: u64 = container
         .chunks
         .iter()
@@ -851,21 +862,22 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
     unique.dedup();
 
     if unique.is_empty() {
-        return Ok((
-            Vec::new(),
-            SelectiveReadStats {
-                total_chunks: container.chunks.len(),
-                chunks_decompressed: 0,
-                compressed_bytes_read: 0,
-                total_compressed_bytes,
-            },
-        ));
+        return Ok(SelectedChunksPlan {
+            runs: Vec::new(),
+            unique_count: 0,
+            total_uncomp: 0,
+            max_payload_len: 0,
+            max_chunk_uncomp: 0,
+            scratch_bytes: 0,
+            total_compressed_bytes,
+        });
     }
 
     let runs = merge_contiguous_chunk_runs(&unique)?;
-
+    let mut total_uncomp = 0usize;
     let mut max_payload_len = 0usize;
     let mut max_chunk_uncomp = 0usize;
+
     for &(start, end) in &runs {
         let slice = container
             .chunks
@@ -875,6 +887,19 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
                 detail: "selective chunk run out of bounds",
             })?;
         for c in slice {
+            total_uncomp =
+                total_uncomp
+                    .checked_add(c.uncompressed_len)
+                    .ok_or(BakError::Overflow {
+                        context: "selective_cumulative_uncomp",
+                    })?;
+            if total_uncomp > max_output_bytes {
+                return Err(BakError::DecompressionBomb {
+                    context: "selective_decompress_total",
+                    actual: total_uncomp,
+                    limit: max_output_bytes,
+                });
+            }
             max_payload_len = max_payload_len.max(c.payload_len);
             if c.kind == ChunkKind::Compressed {
                 max_chunk_uncomp = max_chunk_uncomp.max(c.uncompressed_len);
@@ -888,27 +913,47 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
             .ok_or(BakError::Overflow {
                 context: "selective_scratch_bytes",
             })?;
-    let scratch_permit = if let Some(b) = budget {
-        Some(
-            b.try_acquire(scratch_bytes)?
-                .ok_or(CoreError::BudgetExceeded {
-                    requested: scratch_bytes,
-                    capacity: b.capacity(),
-                })?,
-        )
-    } else {
-        None
-    };
 
-    let mut comp_scratch = Vec::with_capacity(max_payload_len);
-    let mut uncomp_scratch = Vec::with_capacity(max_chunk_uncomp);
+    Ok(SelectedChunksPlan {
+        runs,
+        unique_count: unique.len(),
+        total_uncomp,
+        max_payload_len,
+        max_chunk_uncomp,
+        scratch_bytes,
+        total_compressed_bytes,
+    })
+}
+
+/// Decompress a pre-planned set of chunks using a caller-held [`BudgetPermit`] (containing at least
+/// `plan.peak_bytes()`), splitting each run's permit off `permit` without calling `ByteBudget::acquire`.
+pub(crate) fn decompress_selected_chunks_with_permit<R: BakReadAt + ?Sized>(
+    reader: &R,
+    container: &BakContainer,
+    plan: &SelectedChunksPlan,
+    mut permit: Option<&mut BudgetPermit>,
+    cancel: Option<&CancellationToken>,
+) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
+    if plan.runs.is_empty() {
+        return Ok((
+            Vec::new(),
+            SelectiveReadStats {
+                total_chunks: container.chunks.len(),
+                chunks_decompressed: 0,
+                compressed_bytes_read: 0,
+                total_compressed_bytes: plan.total_compressed_bytes,
+            },
+        ));
+    }
+
+    let mut comp_scratch = Vec::with_capacity(plan.max_payload_len);
+    let mut uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
     let mut xpress_decoder = XpressHuffmanDecoder::new();
     let mut zstd_decoder = None;
-    let mut out_runs = Vec::with_capacity(runs.len());
-    let mut cumulative_uncomp = 0usize;
+    let mut out_runs = Vec::with_capacity(plan.runs.len());
     let mut compressed_bytes_read = 0u64;
 
-    for (start, end) in runs {
+    for &(start, end) in &plan.runs {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(BakError::Core(CoreError::Cancelled));
         }
@@ -919,6 +964,10 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
                 offset: 0,
                 detail: "selective chunk run out of bounds",
             })?;
+        let first_chunk = slice.first().ok_or(BakError::InvalidContainer {
+            offset: 0,
+            detail: "empty selective chunk run",
+        })?;
         let mut run_uncomp = 0usize;
         for c in slice {
             run_uncomp = run_uncomp
@@ -929,28 +978,9 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
             compressed_bytes_read =
                 compressed_bytes_read.saturating_add(u64::try_from(c.payload_len).unwrap_or(0));
         }
-        cumulative_uncomp =
-            cumulative_uncomp
-                .checked_add(run_uncomp)
-                .ok_or(BakError::Overflow {
-                    context: "selective_cumulative_uncomp",
-                })?;
-        if cumulative_uncomp > max_output_bytes {
-            return Err(BakError::DecompressionBomb {
-                context: "selective_decompress_total",
-                actual: cumulative_uncomp,
-                limit: max_output_bytes,
-            });
-        }
 
-        let permit = if let Some(b) = budget {
-            Some(
-                b.try_acquire(run_uncomp)?
-                    .ok_or(CoreError::BudgetExceeded {
-                        requested: run_uncomp,
-                        capacity: b.capacity(),
-                    })?,
-            )
+        let run_permit = if let Some(p) = permit.as_deref_mut() {
+            Some(p.split(run_uncomp)?)
         } else {
             None
         };
@@ -970,35 +1000,105 @@ pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
         )?;
 
         out_runs.push(DecompressedChunkRun {
-            uncompressed_offset: slice[0].uncompressed_offset,
+            uncompressed_offset: first_chunk.uncompressed_offset,
             bytes: buf,
-            permit,
+            permit: run_permit,
         });
     }
 
-    // Release temporary compressed read & scratch buffers and their ByteBudget permit before
-    // returning decompressed runs to downstream batch decoding.
+    // Release temporary compressed read & scratch buffers before returning.
     drop(comp_scratch);
     drop(uncomp_scratch);
-    drop(scratch_permit);
 
     let stats = SelectiveReadStats {
         total_chunks: container.chunks.len(),
-        chunks_decompressed: unique.len(),
+        chunks_decompressed: plan.unique_count,
         compressed_bytes_read,
-        total_compressed_bytes,
+        total_compressed_bytes: plan.total_compressed_bytes,
     };
 
     Ok((out_runs, stats))
 }
 
+/// Range-read and decompress ONLY the requested `chunk_indices` from `reader` for an `MSSQLBAK` v2
+/// container, skipping all non-target compressed chunks, and return the contiguous decompressed
+/// runs along with [`SelectiveReadStats`].
+///
+/// Reserves the combined peak `ByteBudget` (`total_uncomp + scratch_bytes`) in a single atomic
+/// acquisition — waiting cooperatively via `rt_handle` when provided (preventing spurious
+/// [`CoreError::BudgetExceeded`] under shared-budget contention and eliminating sequential
+/// hold-and-wait across runs) — and releases the temporary scratch portion before returning.
+///
+/// # Errors
+/// Returns [`BakError`] if any chunk index is out of bounds, range reading fails, cancellation
+/// triggers, decompression fails, output exceeds `max_output_bytes`, or `budget` rejects the
+/// reservation.
+pub fn decompress_selected_chunks_from_reader<R: BakReadAt + ?Sized>(
+    reader: &R,
+    container: &BakContainer,
+    chunk_indices: &[usize],
+    max_output_bytes: usize,
+    budget: Option<&ByteBudget>,
+    cancel: Option<&CancellationToken>,
+    rt_handle: Option<&tokio::runtime::Handle>,
+) -> BakResult<(Vec<DecompressedChunkRun>, SelectiveReadStats)> {
+    let plan = plan_selected_chunks(container, chunk_indices, max_output_bytes)?;
+    if plan.runs.is_empty() {
+        return Ok((
+            Vec::new(),
+            SelectiveReadStats {
+                total_chunks: container.chunks.len(),
+                chunks_decompressed: 0,
+                compressed_bytes_read: 0,
+                total_compressed_bytes: plan.total_compressed_bytes,
+            },
+        ));
+    }
+
+    let peak_bytes = plan.peak_bytes()?;
+    let mut combined_permit = if let Some(b) = budget {
+        let p = if let Some(rt) = rt_handle {
+            if let Some(c) = cancel {
+                rt.block_on(b.acquire_cancellable(peak_bytes, c))?
+            } else {
+                rt.block_on(b.acquire(peak_bytes))?
+            }
+        } else {
+            b.try_acquire(peak_bytes)?
+                .ok_or(CoreError::BudgetExceeded {
+                    requested: peak_bytes,
+                    capacity: b.capacity(),
+                })?
+        };
+        Some(p)
+    } else {
+        None
+    };
+
+    let result = decompress_selected_chunks_with_permit(
+        reader,
+        container,
+        &plan,
+        combined_permit.as_mut(),
+        cancel,
+    )?;
+
+    // Drop the remaining `scratch_bytes` portion of `combined_permit` before returning.
+    drop(combined_permit);
+
+    Ok(result)
+}
+
 fn merge_contiguous_chunk_runs(sorted_unique: &[usize]) -> BakResult<Vec<(usize, usize)>> {
+    let Some((&first, rest)) = sorted_unique.split_first() else {
+        return Ok(Vec::new());
+    };
     let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut run_start = sorted_unique[0];
+    let mut run_start = first;
     let mut run_end = run_start.checked_add(1).ok_or(BakError::Overflow {
         context: "selective_run_end",
     })?;
-    for &idx in &sorted_unique[1..] {
+    for &idx in rest {
         if idx == run_end {
             run_end = idx.checked_add(1).ok_or(BakError::Overflow {
                 context: "selective_run_extend",
