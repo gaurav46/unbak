@@ -10,7 +10,8 @@ pub mod model;
 pub mod predicate;
 
 pub use compiler::{
-    CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan, PolicyCompiler,
+    CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
+    MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, PolicyCompiler,
 };
 pub use error::{PolicyError, Result};
 pub use model::{

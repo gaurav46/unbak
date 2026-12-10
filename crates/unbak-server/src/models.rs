@@ -1211,6 +1211,23 @@ pub enum ColumnAction {
     Cast,
 }
 
+impl ColumnAction {
+    /// Canonical snake_case wire representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Drop => "drop",
+            Self::Null => "null",
+            Self::Redact => "redact",
+            Self::Tokenize => "tokenize",
+            Self::Fake => "fake",
+            Self::DateShift => "date_shift",
+            Self::Generalize => "generalize",
+            Self::Cast => "cast",
+        }
+    }
+}
+
 /// Per-column policy rule entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyColumnRule {
