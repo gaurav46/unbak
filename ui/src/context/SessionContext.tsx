@@ -10,7 +10,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
 import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
-import { encapsulatePassword } from '../lib/pqc';
+import { encapsulatePassword } from '../lib/pqcKem';
 
 export const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',

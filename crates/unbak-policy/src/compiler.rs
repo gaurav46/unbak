@@ -15,6 +15,14 @@ use crate::model::{
 };
 use crate::predicate::RowPredicate;
 
+/// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve on a
+/// [`ClassificationLabel::PhiDirect`] column in [`EnvironmentTag::LowerEnv`].
+pub const MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST: usize = 4;
+
+/// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve globally
+/// across any environment or classification label.
+pub const MAX_REDACT_KEEP_LAST: usize = 8;
+
 /// Compiled transformation specification for a single emitted output column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledColumnPlan {
@@ -110,10 +118,12 @@ impl PolicyCompiler {
     /// 2. Deny-by-default: `catalog_table` must be explicitly listed in `policy.tables`, and only
     ///    explicitly listed non-`Drop` columns are emitted.
     /// 3. Every included column must have an entry in `classifications`.
-    /// 4. Lower-env guard: when `policy.environment == EnvironmentTag::LowerEnv`, any
-    ///    [`ColumnRule::Keep`] on [`ClassificationLabel::PhiDirect`] or
-    ///    [`ClassificationLabel::Secret`] (directly or in [`RowRule::ConditionalColumn`]) is
-    ///    rejected with [`PolicyError::LowerEnvKeepForbidden`].
+    /// 4. Lower-env guard: when `policy.environment == EnvironmentTag::LowerEnv`, unsafe rules on
+    ///    [`ClassificationLabel::PhiDirect`] (`keep`, `cast`, `generalize`, or `redact` with
+    ///    `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`) or [`ClassificationLabel::Secret`]
+    ///    (`keep`, `cast`, `redact`, `generalize`) — directly or in
+    ///    [`RowRule::ConditionalColumn`] — are rejected with
+    ///    [`PolicyError::LowerEnvKeepForbidden`].
     /// 5. Minimal [`Selection`] including any required entity-key or row-predicate helper columns.
     ///
     /// # Errors
@@ -216,14 +226,6 @@ impl PolicyCompiler {
                 }
             })?;
 
-            enforce_lower_env_rule(
-                policy.environment,
-                &table_name,
-                &col_pol.name,
-                classification,
-                &col_pol.rule,
-            )?;
-
             let (output_type, nullable, entity_type, entity_key_column) = validate_column_rule(
                 &table_name,
                 col_meta,
@@ -232,6 +234,14 @@ impl PolicyCompiler {
                 table_policy.entity_binding.as_ref(),
                 &entity_keys,
                 &mut required_key_refs,
+            )?;
+
+            enforce_lower_env_rule(
+                policy.environment,
+                &table_name,
+                &col_pol.name,
+                classification,
+                &col_pol.rule,
             )?;
 
             if let Some(ref key_col) = entity_key_column {
@@ -309,14 +319,6 @@ impl PolicyCompiler {
                     let target_output_type = output_columns[target_idx].output_type.clone();
                     let target_entity_type = output_columns[target_idx].entity_type.clone();
 
-                    enforce_lower_env_rule(
-                        policy.environment,
-                        &table_name,
-                        column,
-                        target_classification,
-                        rule,
-                    )?;
-
                     let col_meta = catalog_cols.get(column.as_str()).copied().ok_or_else(|| {
                         PolicyError::UnknownColumn {
                             table: table_name.clone(),
@@ -334,6 +336,14 @@ impl PolicyCompiler {
                             &entity_keys,
                             &mut required_key_refs,
                         )?;
+
+                    enforce_lower_env_rule(
+                        policy.environment,
+                        &table_name,
+                        column,
+                        target_classification,
+                        rule,
+                    )?;
 
                     if cond_out_type != target_output_type {
                         return Err(PolicyError::InvalidRule {
@@ -465,12 +475,17 @@ fn enforce_lower_env_rule(
         return Ok(());
     }
     let forbidden = match label {
-        ClassificationLabel::PhiDirect => {
-            matches!(rule, ColumnRule::Keep | ColumnRule::Cast(_))
-        }
+        ClassificationLabel::PhiDirect => match rule {
+            ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
+            ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
+            _ => false,
+        },
         ClassificationLabel::Secret => matches!(
             rule,
-            ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Redact { .. }
+            ColumnRule::Keep
+                | ColumnRule::Cast(_)
+                | ColumnRule::Redact { .. }
+                | ColumnRule::Generalize { .. }
         ),
         _ => false,
     };
@@ -618,8 +633,17 @@ fn validate_column_rule(
             Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
         }
         ColumnRule::Null => Ok((col_meta.logical_type.clone(), true, None, None)),
-        ColumnRule::Redact { .. } => {
+        ColumnRule::Redact { keep_last, .. } => {
             require_utf8(table_name, col_meta, "redact")?;
+            if *keep_last > MAX_REDACT_KEEP_LAST {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`redact` keep_last must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
+                    ),
+                });
+            }
             Ok((col_meta.logical_type.clone(), col_meta.nullable, None, None))
         }
         ColumnRule::Tokenize {
@@ -735,11 +759,11 @@ fn validate_generalize(
             }
         }
         GeneralizeMode::Bucket(width) => {
-            if width <= 0 {
+            if width < 2 {
                 return Err(PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_meta.name.clone(),
-                    reason: "`generalize(bucket)` width must be strictly positive".to_owned(),
+                    reason: "`generalize(bucket)` width must be at least 2".to_owned(),
                 });
             }
             if !matches!(

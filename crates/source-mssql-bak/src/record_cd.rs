@@ -127,7 +127,7 @@ pub fn is_cd_record(record_bytes: &[u8]) -> bool {
 /// Structural boundaries (header, column count, CD nibble array, short data region, and optional
 /// long data offset array) are validated once during [`parse_cd_record`]; individual projected
 /// columns are sliced lazily via [`Self::column_value`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ParsedCdRecord<'a> {
     bytes: &'a [u8],
     bit_columns: &'a [bool],
@@ -137,7 +137,7 @@ pub struct ParsedCdRecord<'a> {
     header: u8,
     num_columns: u16,
     cd_array: &'a [u8],
-    short_data_start: usize,
+    col_offsets: Vec<u16>,
     short_data_end: usize,
     long_col_count: u16,
     long_offsets_bytes: &'a [u8],
@@ -254,29 +254,39 @@ fn parse_cd_record_inner<'a>(
             detail: "CD nibble array truncated",
         })?;
 
-    // Compute exact Short Data Region length and count of Long (`0xA`) / PageSymbol (`0xB`) columns.
-    let mut short_total = 0usize;
+    // Compute exact Short Data Region length, count of Long (`0xA`) / PageSymbol (`0xB`) columns,
+    // and precompute per-column short offsets / long indices for O(1) column_value lookups.
+    let mut short_offset = short_data_start;
     let mut expected_long_cols = 0usize;
+    let mut col_offsets = Vec::with_capacity(num_cols_usize);
 
     for col_idx in 0..num_cols_usize {
         let nibble = read_cd_nibble(cd_array, col_idx);
         let desc = CdDescriptor::from_nibble(nibble, file_id, page_id, slot)?;
         let is_bit = bit_columns.get(col_idx).copied().unwrap_or(false);
         if desc == CdDescriptor::Long || (allow_page_symbols && desc == CdDescriptor::PageSymbol) {
+            let long_idx = u16::try_from(expected_long_cols).map_err(|_| BakError::Overflow {
+                context: "cd_long_col_idx",
+            })?;
+            col_offsets.push(long_idx);
             expected_long_cols += 1;
         } else {
             let step = desc.short_byte_len(is_bit, allow_page_symbols)?;
-            short_total = short_total.checked_add(step).ok_or(BakError::Overflow {
-                context: "cd_short_region_len",
-            })?;
+            if step > 0 {
+                let offset = u16::try_from(short_offset).map_err(|_| BakError::Overflow {
+                    context: "cd_short_offset",
+                })?;
+                col_offsets.push(offset);
+                short_offset = short_offset.checked_add(step).ok_or(BakError::Overflow {
+                    context: "cd_short_region_end",
+                })?;
+            } else {
+                col_offsets.push(0);
+            }
         }
     }
 
-    let short_data_end = short_data_start
-        .checked_add(short_total)
-        .ok_or(BakError::Overflow {
-            context: "cd_short_region_end",
-        })?;
+    let short_data_end = short_offset;
     if short_data_end > record_bytes.len() {
         return Err(BakError::InvalidRecord {
             file_id,
@@ -355,7 +365,7 @@ fn parse_cd_record_inner<'a>(
         header,
         num_columns,
         cd_array,
-        short_data_start,
+        col_offsets,
         short_data_end,
         long_col_count,
         long_offsets_bytes,
@@ -457,38 +467,24 @@ impl<'a> ParsedCdRecord<'a> {
             CdDescriptor::ShortLen(_) | CdDescriptor::Long | CdDescriptor::PageSymbol => {}
         }
 
-        // Compute the offset in either the Short or Long Data Region by walking only the 4-bit CD
-        // nibbles preceding `col_idx` (never touching unselected column payload bytes).
-        let mut short_offset = self.short_data_start;
-        let mut long_idx = 0usize;
-
-        for prev in 0..col_idx {
-            let prev_desc = CdDescriptor::from_nibble(
-                read_cd_nibble(self.cd_array, prev),
-                self.file_id,
-                self.page_id,
-                self.slot,
-            )?;
-            if prev_desc == CdDescriptor::Long
-                || (self.allow_page_symbols && prev_desc == CdDescriptor::PageSymbol)
-            {
-                long_idx += 1;
-            } else {
-                let prev_is_bit = self.bit_columns.get(prev).copied().unwrap_or(false);
-                let step = prev_desc.short_byte_len(prev_is_bit, self.allow_page_symbols)?;
-                short_offset = short_offset.checked_add(step).ok_or(BakError::Overflow {
-                    context: "cd_short_offset",
-                })?;
-            }
-        }
+        // O(1) lookup of the precomputed short-region byte offset or long-column index.
+        let offset_or_idx = usize::from(*self.col_offsets.get(col_idx).ok_or(
+            BakError::InvalidRecord {
+                file_id: self.file_id,
+                page_id: self.page_id,
+                slot: self.slot,
+                detail: "CD column offset index out of bounds",
+            },
+        )?);
 
         match target_desc {
             CdDescriptor::ShortLen(len) => {
-                let end = short_offset
-                    .checked_add(usize::from(len))
-                    .ok_or(BakError::Overflow {
-                        context: "cd_short_slice_end",
-                    })?;
+                let end =
+                    offset_or_idx
+                        .checked_add(usize::from(len))
+                        .ok_or(BakError::Overflow {
+                            context: "cd_short_slice_end",
+                        })?;
                 if end > self.short_data_end {
                     return Err(BakError::InvalidRecord {
                         file_id: self.file_id,
@@ -499,7 +495,7 @@ impl<'a> ParsedCdRecord<'a> {
                 }
                 let slice = self
                     .bytes
-                    .get(short_offset..end)
+                    .get(offset_or_idx..end)
                     .ok_or(BakError::InvalidRecord {
                         file_id: self.file_id,
                         page_id: self.page_id,
@@ -509,11 +505,11 @@ impl<'a> ParsedCdRecord<'a> {
                 Ok(CdColumnValue::Short(slice))
             }
             CdDescriptor::Long => {
-                let var = self.long_slice(long_idx)?;
+                let var = self.long_slice(offset_or_idx)?;
                 Ok(CdColumnValue::Long(var))
             }
             CdDescriptor::PageSymbol => {
-                let var = self.long_slice(long_idx)?;
+                let var = self.long_slice(offset_or_idx)?;
                 if var.is_complex {
                     return Err(BakError::InvalidRecord {
                         file_id: self.file_id,
@@ -1207,5 +1203,219 @@ mod tests {
         let ghost_rec = [CD_TAG_PRIMARY | CD_FLAG_GHOST, 0];
         let ghost = parse_cd_record(&ghost_rec, &[], 1, 10, 0).expect("ghost");
         assert!(!ghost.is_live_data());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_4096_column_row_and_page_records_out_of_order_and_rejects_truncation() {
+        // Build a MAX_CD_COLUMNS (4096) ROW record with mixed Null, ShortZero, Bit(false),
+        // Bit(true), Short (1..=8 bytes), and Long (plain & complex) columns.
+        let mut bit_mask = vec![false; MAX_CD_COLUMNS];
+        let mut nibbles = Vec::with_capacity(MAX_CD_COLUMNS);
+        let mut short_region = Vec::new();
+        let mut long_entries: Vec<(Vec<u8>, bool)> = Vec::new();
+
+        for (col, is_bit) in bit_mask.iter_mut().enumerate() {
+            match col % 8 {
+                0 => nibbles.push(0x0), // Null
+                1 => nibbles.push(0x1), // ShortZero
+                2 => {
+                    *is_bit = true;
+                    nibbles.push(0x1); // Bit(false)
+                }
+                3 => {
+                    *is_bit = true;
+                    nibbles.push(0x2); // Bit(true)
+                }
+                4 => {
+                    nibbles.push(0x2); // ShortLen(1)
+                    short_region.push(u8::try_from(col & 0xff).expect("u8"));
+                }
+                5 => {
+                    nibbles.push(0x5); // ShortLen(4)
+                    short_region
+                        .extend_from_slice(&(u32::try_from(col).expect("u32")).to_le_bytes());
+                }
+                6 => {
+                    nibbles.push(0x9); // ShortLen(8)
+                    short_region
+                        .extend_from_slice(&(u64::try_from(col).expect("u64")).to_le_bytes());
+                }
+                _ => {
+                    nibbles.push(0xa); // Long
+                    let is_complex = (col / 8) % 2 == 1;
+                    let mut payload = [0u8; 10];
+                    payload[..2].copy_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+                    long_entries.push((payload.to_vec(), is_complex));
+                }
+            }
+        }
+
+        let mut row_rec = Vec::new();
+        row_rec.push(CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA);
+        row_rec.push(u8::try_from((MAX_CD_COLUMNS >> 8) & 0x7f).expect("hi") | 0x80);
+        row_rec.push(u8::try_from(MAX_CD_COLUMNS & 0xff).expect("lo"));
+        row_rec.extend_from_slice(&pack_cd_nibbles(&nibbles));
+        row_rec.extend_from_slice(&short_region);
+        row_rec.extend_from_slice(
+            &u16::try_from(long_entries.len())
+                .expect("u16")
+                .to_le_bytes(),
+        );
+        let long_data_start = row_rec.len() + long_entries.len() * 2;
+        let mut cursor = long_data_start;
+        for (payload, is_complex) in &long_entries {
+            cursor += payload.len();
+            let mut end = u16::try_from(cursor).expect("end u16");
+            if *is_complex {
+                end |= LONG_OFFSET_COMPLEX_FLAG;
+            }
+            row_rec.extend_from_slice(&end.to_le_bytes());
+        }
+        for (payload, _) in &long_entries {
+            row_rec.extend_from_slice(payload);
+        }
+
+        let parsed = parse_cd_record(&row_rec, &bit_mask, 1, 42, 0).expect("4096-col ROW record");
+        assert_eq!(parsed.num_columns(), 4096);
+        assert_eq!(parsed.long_col_count(), 512);
+
+        // Verify out-of-order / reverse projection across all 4096 columns.
+        for col in (0..MAX_CD_COLUMNS).rev() {
+            let val = parsed.column_value(col).expect("col value");
+            match col % 8 {
+                0 => assert_eq!(val, CdColumnValue::Null),
+                1 => assert_eq!(val, CdColumnValue::ZeroOrEmpty),
+                2 => assert_eq!(val, CdColumnValue::Bit(false)),
+                3 => assert_eq!(val, CdColumnValue::Bit(true)),
+                4 => assert_eq!(
+                    val,
+                    CdColumnValue::Short(&[u8::try_from(col & 0xff).expect("u8")])
+                ),
+                5 => assert_eq!(
+                    val,
+                    CdColumnValue::Short(&(u32::try_from(col).expect("u32")).to_le_bytes())
+                ),
+                6 => assert_eq!(
+                    val,
+                    CdColumnValue::Short(&(u64::try_from(col).expect("u64")).to_le_bytes())
+                ),
+                _ => {
+                    let CdColumnValue::Long(v) = val else {
+                        panic!("expected Long at col {col}");
+                    };
+                    let expected_complex = (col / 8) % 2 == 1;
+                    assert_eq!(v.is_complex, expected_complex);
+                    assert_eq!(v.bytes.len(), 10);
+                    assert_eq!(
+                        &v.bytes[..2],
+                        &(u16::try_from(col).expect("u16")).to_le_bytes()
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            parsed.column_value(MAX_CD_COLUMNS).expect("oob"),
+            CdColumnValue::Null
+        );
+
+        // Truncated nibble array, truncated short region, and truncated long offset array must fail.
+        assert!(matches!(
+            parse_cd_record(&row_rec[..100], &bit_mask, 1, 42, 0),
+            Err(BakError::InvalidRecord { .. })
+        ));
+        let short_end = 3 + MAX_CD_COLUMNS / 2 + short_region.len();
+        assert!(matches!(
+            parse_cd_record(&row_rec[..short_end - 1], &bit_mask, 1, 42, 0),
+            Err(BakError::InvalidRecord { .. })
+        ));
+        assert!(matches!(
+            parse_cd_record(&row_rec[..long_data_start - 1], &bit_mask, 1, 42, 0),
+            Err(BakError::InvalidRecord { .. })
+        ));
+
+        // Build a 4096-column PAGE record with mixed Null, Bit, Short, Long, and PageSymbol (0xB).
+        let mut page_nibbles = nibbles.clone();
+        let mut page_longs: Vec<(Vec<u8>, bool)> = Vec::new();
+        for (col, nibble) in page_nibbles.iter_mut().enumerate() {
+            if col % 8 == 7 {
+                if (col / 8) % 2 == 0 {
+                    *nibble = 0xb; // PageSymbol
+                    page_longs.push((
+                        vec![0x80 | u8::try_from((col / 8) & 0x7f).expect("u8")],
+                        false,
+                    ));
+                } else {
+                    *nibble = 0xa; // Long
+                    let mut payload = [0u8; 10];
+                    payload[..2].copy_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+                    page_longs.push((payload.to_vec(), false));
+                }
+            }
+        }
+
+        let mut page_rec = Vec::new();
+        page_rec.push(CD_TAG_PRIMARY | CD_FLAG_HAS_LONG_DATA);
+        page_rec.push(u8::try_from((MAX_CD_COLUMNS >> 8) & 0x7f).expect("hi") | 0x80);
+        page_rec.push(u8::try_from(MAX_CD_COLUMNS & 0xff).expect("lo"));
+        page_rec.extend_from_slice(&pack_cd_nibbles(&page_nibbles));
+        page_rec.extend_from_slice(&short_region);
+        page_rec.extend_from_slice(&u16::try_from(page_longs.len()).expect("u16").to_le_bytes());
+        let page_long_start = page_rec.len() + page_longs.len() * 2;
+        let mut pcursor = page_long_start;
+        for (payload, _) in &page_longs {
+            pcursor += payload.len();
+            page_rec.extend_from_slice(&u16::try_from(pcursor).expect("end u16").to_le_bytes());
+        }
+        for (payload, _) in &page_longs {
+            page_rec.extend_from_slice(payload);
+        }
+
+        // ROW parser rejects 0xB PageSymbol.
+        assert!(matches!(
+            parse_cd_record(&page_rec, &bit_mask, 1, 42, 1),
+            Err(BakError::UnsupportedFeature { .. })
+        ));
+
+        let parsed_page =
+            parse_cd_record_page(&page_rec, &bit_mask, 1, 42, 1).expect("4096-col PAGE record");
+        // Out-of-order checks on PageSymbol, Long, Short, Bit, and Null columns.
+        for &col in &[
+            4095usize, 4087, 4086, 4083, 4082, 4080, 15, 7, 6, 5, 4, 3, 2, 1, 0,
+        ] {
+            let val = parsed_page.column_value(col).expect("page col");
+            match col % 8 {
+                0 => assert_eq!(val, CdColumnValue::Null),
+                1 => assert_eq!(val, CdColumnValue::ZeroOrEmpty),
+                2 => assert_eq!(val, CdColumnValue::Bit(false)),
+                3 => assert_eq!(val, CdColumnValue::Bit(true)),
+                4 => assert_eq!(
+                    val,
+                    CdColumnValue::Short(&[u8::try_from(col & 0xff).expect("u8")])
+                ),
+                5 => assert_eq!(
+                    val,
+                    CdColumnValue::Short(&(u32::try_from(col).expect("u32")).to_le_bytes())
+                ),
+                6 => assert_eq!(
+                    val,
+                    CdColumnValue::Short(&(u64::try_from(col).expect("u64")).to_le_bytes())
+                ),
+                _ => {
+                    if (col / 8) % 2 == 0 {
+                        let expected_tok = 0x80 | u8::try_from((col / 8) & 0x7f).expect("u8");
+                        assert_eq!(val, CdColumnValue::PageSymbol(&[expected_tok]));
+                    } else {
+                        let CdColumnValue::Long(v) = val else {
+                            panic!("expected Long at col {col}");
+                        };
+                        assert_eq!(
+                            &v.bytes[..2],
+                            &(u16::try_from(col).expect("u16")).to_le_bytes()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

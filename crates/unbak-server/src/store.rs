@@ -703,11 +703,47 @@ pub fn validate_sql_ident(kind: &str, ident: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` if the URL authority embeds credentials (userinfo before `@`).
+///
+/// Azure `abfs://container@account.dfs.core.windows.net/path` and
+/// `abfss://container@account.dfs.core.windows.net/path` URLs legitimately carry a single
+/// container name before `@` without a colon password; for those schemes only empty, nested `@`,
+/// or `:`-delimited userinfo is treated as embedded credentials. All other schemes reject any `@`
+/// in the authority.
+fn authority_has_embedded_credentials(scheme: &str, authority: &str) -> bool {
+    if scheme.eq_ignore_ascii_case("abfs") || scheme.eq_ignore_ascii_case("abfss") {
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            return userinfo.is_empty() || userinfo.contains(':') || userinfo.contains('@');
+        }
+        return false;
+    }
+    authority.contains('@')
+}
+
+/// Returns `true` if `raw` looks like a URL (`<scheme>://<authority>...`) whose authority
+/// contains embedded credentials.
+fn url_string_has_embedded_credentials(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b':'))
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    authority_has_embedded_credentials(scheme, authority)
+}
+
 /// Validate an object-store warehouse base URL before embedding it in generated DuckDB SQL.
 ///
 /// # Errors
 /// Returns [`ServerError::Validation`] if `base_url` does not start with an allowed scheme,
-/// contains ASCII control characters/newlines, or contains SQL statement/comment delimiters.
+/// contains ASCII control characters/newlines, contains SQL statement/comment delimiters,
+/// contains query parameters (`?`) or fragments (`#`), or embeds URL userinfo credentials.
 pub fn validate_object_store_url(base_url: &str) -> Result<()> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
@@ -715,15 +751,16 @@ pub fn validate_object_store_url(base_url: &str) -> Result<()> {
             "object_store_url must be non-empty".to_owned(),
         ));
     }
-    if !ALLOWED_WAREHOUSE_SCHEMES
+    let Some((scheme_prefix, rest)) = ALLOWED_WAREHOUSE_SCHEMES
         .iter()
-        .any(|scheme| trimmed.starts_with(scheme))
-    {
+        .copied()
+        .find_map(|scheme| trimmed.strip_prefix(scheme).map(|rest| (scheme, rest)))
+    else {
         return Err(ServerError::Validation(
             "object_store_url must use an allowed scheme (s3/s3a/az/abfs/abfss/gs/gcs/file/http/https)"
                 .to_owned(),
         ));
-    }
+    };
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(ServerError::Validation(
             "object_store_url must not contain control characters or newlines".to_owned(),
@@ -732,6 +769,20 @@ pub fn validate_object_store_url(base_url: &str) -> Result<()> {
     if trimmed.contains(';') || trimmed.contains("--") || trimmed.contains("/*") {
         return Err(ServerError::Validation(
             "object_store_url must not contain SQL delimiters (`;`, `--`, `/*`)".to_owned(),
+        ));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ServerError::Validation(
+            "object_store_url must not contain query parameters or fragments; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                .to_owned(),
+        ));
+    }
+    let scheme_name = scheme_prefix.trim_end_matches("://");
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority_has_embedded_credentials(scheme_name, authority) {
+        return Err(ServerError::Validation(
+            "object_store_url must not contain embedded URL credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -823,6 +874,12 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
                     let next_path = format!("{path}[{idx}]");
                     walk(item, &next_path)?;
                 }
+            }
+            serde_json::Value::String(s) if url_string_has_embedded_credentials(s) => {
+                let key_path = if path.is_empty() { "config" } else { path };
+                return Err(ServerError::Validation(format!(
+                    "config key `{key_path}` contains a URL with embedded credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                )));
             }
             _ => {}
         }
@@ -1062,7 +1119,6 @@ mod tests {
             &catalog,
         )
         .expect("catalog label resolves omitted classification when action is valid");
-
         // Public column may be kept in lower-env.
         let public_keep = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
         validate_policy_definition(PolicyEnvironment::LowerEnv, &public_keep)
@@ -1205,5 +1261,116 @@ mod tests {
         assert!(
             empty_sql.contains("No published Iceberg tables registered yet for sink `lake-empty`")
         );
+    }
+
+    #[test]
+    fn object_store_url_rejects_embedded_credentials_queries_and_fragments() {
+        for allowed in [
+            "s3://bucket/warehouse",
+            "s3a://bucket/warehouse",
+            "gs://bucket/warehouse",
+            "gcs://bucket/warehouse",
+            "az://container/warehouse",
+            "file:///tmp/warehouse",
+            "https://lake.example.invalid/warehouse",
+            "http://lake.example.invalid:9000/warehouse",
+            "abfss://container@account.dfs.core.windows.net/warehouse",
+            "abfs://container@account.dfs.core.windows.net/warehouse",
+            "abfss://container@account.dfs.core.windows.net:443/warehouse",
+            "s3://bucket/users/alice@example.invalid/warehouse",
+        ] {
+            validate_object_store_url(allowed)
+                .unwrap_or_else(|e| panic!("expected `{allowed}` to be allowed, got: {e}"));
+        }
+
+        for (rejected, secret_marker) in [
+            ("https://user:canary_pass@host/wh", "canary_pass"),
+            ("https://canary_user@host/wh", "canary_user"),
+            ("s3://key:canary_s3_key@bucket/wh", "canary_s3_key"),
+            ("s3a://key:canary_s3a_key@bucket/wh", "canary_s3a_key"),
+            ("gs://key:canary_gs_key@bucket/wh", "canary_gs_key"),
+            ("file://user:canary_file_pw@host/wh", "canary_file_pw"),
+            ("https://host/wh?sig=canary_abc", "canary_abc"),
+            ("https://host/wh#canary_frag", "canary_frag"),
+            (
+                "https://svc_user:canary_marker_123@lake.example.invalid/warehouse?sig=canary_sig_456",
+                "canary_marker_123",
+            ),
+            (
+                "abfss://container:canary_sas@account.dfs.core.windows.net/wh",
+                "canary_sas",
+            ),
+            (
+                "abfs://:canary_sas@account.dfs.core.windows.net/wh",
+                "canary_sas",
+            ),
+            (
+                "abfss://container@account.dfs.core.windows.net/wh?sv=canary_sig",
+                "canary_sig",
+            ),
+            (
+                "abfss://container@account.dfs.core.windows.net/wh#canary_frag",
+                "canary_frag",
+            ),
+        ] {
+            let err = validate_object_store_url(rejected)
+                .expect_err(&format!("expected `{rejected}` to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(secret_marker) && !msg.contains(rejected),
+                "validation error must not echo URL or secret: {msg}"
+            );
+            assert!(
+                msg.contains("secret_id"),
+                "validation error should direct operators to secret_id: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_rejects_url_string_values_with_embedded_credentials() {
+        // Safe URLs (including Azure ABFSS container@account and non-URL emails) remain allowed.
+        reject_credential_keys_in_config(&json!({
+            "endpoint": "https://lake.example.invalid/warehouse",
+            "warehouse": "abfss://container@account.dfs.core.windows.net/warehouse",
+            "path": "s3://bucket/users/alice@example.invalid/data",
+            "owner": "ops@example.invalid"
+        }))
+        .expect("safe config URLs allowed");
+
+        for (bad, expected_key, secret_marker) in [
+            (
+                json!({"endpoint": "https://svc_user:canary_pw_1@lake.example.invalid/wh"}),
+                "endpoint",
+                "canary_pw_1",
+            ),
+            (
+                json!({"nested": {"dsn": "postgres://admin:canary_pw_2@db.example.invalid:5432/app"}}),
+                "nested.dsn",
+                "canary_pw_2",
+            ),
+            (
+                json!({"mirrors": ["https://clean.example.invalid", "s3://key:canary_pw_3@bucket/wh"]}),
+                "mirrors[1]",
+                "canary_pw_3",
+            ),
+            (
+                json!({"warehouse": "abfss://container:canary_pw_4@account.dfs.core.windows.net/wh"}),
+                "warehouse",
+                "canary_pw_4",
+            ),
+        ] {
+            let err = reject_credential_keys_in_config(&bad)
+                .expect_err("URL with embedded userinfo must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_key),
+                "error should name key path `{expected_key}`: {msg}"
+            );
+            assert!(
+                !msg.contains(secret_marker),
+                "error must not leak secret value: {msg}"
+            );
+        }
     }
 }
