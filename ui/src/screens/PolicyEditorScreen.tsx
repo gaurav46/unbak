@@ -693,7 +693,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                         ))}
                       </Select>
                     ) : (
-                      <span className="text-slate-400">denied</span>
+                      <span className="text-slate-500">denied</span>
                     )}
                   </td>
                   <td className="px-3 py-1.5">

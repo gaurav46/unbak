@@ -273,7 +273,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
                   </span>
                   {a.comment ? `: “${a.comment}”` : ''}
                 </span>
-                <span className="text-slate-400 font-mono text-[11px]">{a.created_at}</span>
+                <span className="text-slate-500 font-mono text-[11px]">{a.created_at}</span>
               </div>
             ))}
           </div>

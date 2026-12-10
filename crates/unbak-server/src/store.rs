@@ -501,14 +501,26 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
     permissions.contains(&Permission::UsersManage) && permissions.contains(&Permission::RolesManage)
 }
 
-/// Returns `true` when `label` may never be emitted via [`ColumnAction::Keep`] in `lower-env`.
-const fn is_lower_env_keep_forbidden(label: ClassificationLabel) -> bool {
-    matches!(
-        label,
-        ClassificationLabel::PhiDirect
-            | ClassificationLabel::Secret
-            | ClassificationLabel::FreeTextPossiblePhi
-    )
+/// Returns `true` when `action` is forbidden for `label` in `lower-env`.
+///
+/// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
+/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: ColumnAction) -> bool {
+    match label {
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => matches!(
+            action,
+            ColumnAction::Keep | ColumnAction::Cast | ColumnAction::Generalize
+        ),
+        ClassificationLabel::Secret => matches!(
+            action,
+            ColumnAction::Keep
+                | ColumnAction::Cast
+                | ColumnAction::Redact
+                | ColumnAction::Generalize
+        ),
+        _ => false,
+    }
 }
 
 /// Validate a declarative [`PolicyDefinition`] against deny-by-default (ADR 0006) and lower-env
@@ -519,8 +531,9 @@ const fn is_lower_env_keep_forbidden(label: ClassificationLabel) -> bool {
 /// - No tables or no columns are selected (deny-by-default).
 /// - Duplicate tables or duplicate column names appear.
 /// - `environment == PolicyEnvironment::LowerEnv` and any selected column lacks a classification,
-///   or any column classified as `phi.direct`, `secret`, or `free_text_possible_phi` uses
-///   [`ColumnAction::Keep`] (either directly or via a conditional row-rule override).
+///   or any column classified as `phi.direct`, `secret`, or `free_text_possible_phi` uses a
+///   forbidden action (`keep`, `cast`, `generalize`, or `redact` on `secret`) either directly or
+///   via a conditional row-rule override.
 pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
@@ -573,9 +586,10 @@ pub fn validate_policy_definition(
                         col.column
                     )));
                 };
-                if is_lower_env_keep_forbidden(label) && col.action == ColumnAction::Keep {
+                if is_lower_env_action_forbidden(label, col.action) {
                     return Err(ServerError::Validation(format!(
-                        "lower-env policy forbids `keep` on {} column `{table_key}.{}`",
+                        "lower-env policy forbids `{}` on {} column `{table_key}.{}`",
+                        col.action.as_str(),
                         label.as_str(),
                         col.column
                     )));
@@ -586,12 +600,12 @@ pub fn validate_policy_definition(
         if environment == PolicyEnvironment::LowerEnv {
             for row_rule in &table.rows {
                 for (col_name, override_action) in &row_rule.column_overrides {
-                    if *override_action == ColumnAction::Keep
-                        && let Some(Some(label)) = col_labels.get(col_name.as_str())
-                        && is_lower_env_keep_forbidden(*label)
+                    if let Some(Some(label)) = col_labels.get(col_name.as_str())
+                        && is_lower_env_action_forbidden(*label, *override_action)
                     {
                         return Err(ServerError::Validation(format!(
-                            "lower-env row rule forbids `keep` override on {} column `{table_key}.{col_name}`",
+                            "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
+                            override_action.as_str(),
                             label.as_str()
                         )));
                     }
@@ -632,11 +646,47 @@ pub fn validate_sql_ident(kind: &str, ident: &str) -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` if the URL authority embeds credentials (userinfo before `@`).
+///
+/// Azure `abfs://container@account.dfs.core.windows.net/path` and
+/// `abfss://container@account.dfs.core.windows.net/path` URLs legitimately carry a single
+/// container name before `@` without a colon password; for those schemes only empty, nested `@`,
+/// or `:`-delimited userinfo is treated as embedded credentials. All other schemes reject any `@`
+/// in the authority.
+fn authority_has_embedded_credentials(scheme: &str, authority: &str) -> bool {
+    if scheme.eq_ignore_ascii_case("abfs") || scheme.eq_ignore_ascii_case("abfss") {
+        if let Some((userinfo, _)) = authority.rsplit_once('@') {
+            return userinfo.is_empty() || userinfo.contains(':') || userinfo.contains('@');
+        }
+        return false;
+    }
+    authority.contains('@')
+}
+
+/// Returns `true` if `raw` looks like a URL (`<scheme>://<authority>...`) whose authority
+/// contains embedded credentials.
+fn url_string_has_embedded_credentials(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if scheme.is_empty()
+        || !scheme
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.' | b':'))
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    authority_has_embedded_credentials(scheme, authority)
+}
+
 /// Validate an object-store warehouse base URL before embedding it in generated DuckDB SQL.
 ///
 /// # Errors
 /// Returns [`ServerError::Validation`] if `base_url` does not start with an allowed scheme,
-/// contains ASCII control characters/newlines, or contains SQL statement/comment delimiters.
+/// contains ASCII control characters/newlines, contains SQL statement/comment delimiters,
+/// contains query parameters (`?`) or fragments (`#`), or embeds URL userinfo credentials.
 pub fn validate_object_store_url(base_url: &str) -> Result<()> {
     let trimmed = base_url.trim();
     if trimmed.is_empty() {
@@ -644,15 +694,16 @@ pub fn validate_object_store_url(base_url: &str) -> Result<()> {
             "object_store_url must be non-empty".to_owned(),
         ));
     }
-    if !ALLOWED_WAREHOUSE_SCHEMES
+    let Some((scheme_prefix, rest)) = ALLOWED_WAREHOUSE_SCHEMES
         .iter()
-        .any(|scheme| trimmed.starts_with(scheme))
-    {
+        .copied()
+        .find_map(|scheme| trimmed.strip_prefix(scheme).map(|rest| (scheme, rest)))
+    else {
         return Err(ServerError::Validation(
             "object_store_url must use an allowed scheme (s3/s3a/az/abfs/abfss/gs/gcs/file/http/https)"
                 .to_owned(),
         ));
-    }
+    };
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return Err(ServerError::Validation(
             "object_store_url must not contain control characters or newlines".to_owned(),
@@ -661,6 +712,20 @@ pub fn validate_object_store_url(base_url: &str) -> Result<()> {
     if trimmed.contains(';') || trimmed.contains("--") || trimmed.contains("/*") {
         return Err(ServerError::Validation(
             "object_store_url must not contain SQL delimiters (`;`, `--`, `/*`)".to_owned(),
+        ));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err(ServerError::Validation(
+            "object_store_url must not contain query parameters or fragments; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                .to_owned(),
+        ));
+    }
+    let scheme_name = scheme_prefix.trim_end_matches("://");
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or("");
+    if authority_has_embedded_credentials(scheme_name, authority) {
+        return Err(ServerError::Validation(
+            "object_store_url must not contain embedded URL credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                .to_owned(),
         ));
     }
     Ok(())
@@ -753,6 +818,12 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
                     walk(item, &next_path)?;
                 }
             }
+            serde_json::Value::String(s) if url_string_has_embedded_credentials(s) => {
+                let key_path = if path.is_empty() { "config" } else { path };
+                return Err(ServerError::Validation(format!(
+                    "config key `{key_path}` contains a URL with embedded credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
+                )));
+            }
             _ => {}
         }
         Ok(())
@@ -825,7 +896,7 @@ mod tests {
             );
 
             // Row rule override attempting to restore Keep is also rejected.
-            let mut row_override_def = single_col_policy(Some(label), ColumnAction::Redact);
+            let mut row_override_def = single_col_policy(Some(label), ColumnAction::Tokenize);
             let mut overrides = BTreeMap::new();
             overrides.insert("col_a".to_owned(), ColumnAction::Keep);
             row_override_def.tables[0].rows.push(PolicyRowRule {
@@ -838,11 +909,74 @@ mod tests {
                 Err(ServerError::Validation(_))
             ));
 
-            // Non-keep action (e.g., drop/redact/tokenize) is permitted.
+            // Cast and Generalize are also forbidden on PhiDirect, Secret, and FreeTextPossiblePhi.
+            for forbidden_action in [ColumnAction::Cast, ColumnAction::Generalize] {
+                let top_def = single_col_policy(Some(label), forbidden_action);
+                assert!(
+                    matches!(
+                        validate_policy_definition(PolicyEnvironment::LowerEnv, &top_def),
+                        Err(ServerError::Validation(_))
+                    ),
+                    "expected lower-env to reject `{}` on {}",
+                    forbidden_action.as_str(),
+                    label.as_str()
+                );
+
+                let mut cond_def = single_col_policy(Some(label), ColumnAction::Null);
+                let mut cond_overrides = BTreeMap::new();
+                cond_overrides.insert("col_a".to_owned(), forbidden_action);
+                cond_def.tables[0].rows.push(PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("flag = 1".to_owned()),
+                    column_overrides: cond_overrides,
+                });
+                assert!(
+                    matches!(
+                        validate_policy_definition(PolicyEnvironment::LowerEnv, &cond_def),
+                        Err(ServerError::Validation(_))
+                    ),
+                    "expected lower-env row override to reject `{}` on {}",
+                    forbidden_action.as_str(),
+                    label.as_str()
+                );
+            }
+
+            // Non-forbidden action (e.g., drop/tokenize) is permitted.
             let safe_def = single_col_policy(Some(label), ColumnAction::Drop);
             validate_policy_definition(PolicyEnvironment::LowerEnv, &safe_def)
                 .expect("drop allowed in lower-env");
         }
+
+        // Secret additionally forbids Redact (top-level and row override) in lower-env.
+        let secret_redact =
+            single_col_policy(Some(ClassificationLabel::Secret), ColumnAction::Redact);
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &secret_redact),
+            Err(ServerError::Validation(_))
+        ));
+        let mut secret_cond_redact =
+            single_col_policy(Some(ClassificationLabel::Secret), ColumnAction::Null);
+        secret_cond_redact.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("flag = 1".to_owned()),
+            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Redact)]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &secret_cond_redact),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Redact on PhiDirect and Generalize on PhiQuasi remain allowed in lower-env.
+        let phi_redact =
+            single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Redact);
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &phi_redact)
+            .expect("phi.direct redact allowed in lower-env");
+        let quasi_gen = single_col_policy(
+            Some(ClassificationLabel::PhiQuasi),
+            ColumnAction::Generalize,
+        );
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &quasi_gen)
+            .expect("phi.quasi generalize allowed in lower-env");
 
         // Public column may be kept in lower-env.
         let public_keep = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
@@ -986,5 +1120,116 @@ mod tests {
         assert!(
             empty_sql.contains("No published Iceberg tables registered yet for sink `lake-empty`")
         );
+    }
+
+    #[test]
+    fn object_store_url_rejects_embedded_credentials_queries_and_fragments() {
+        for allowed in [
+            "s3://bucket/warehouse",
+            "s3a://bucket/warehouse",
+            "gs://bucket/warehouse",
+            "gcs://bucket/warehouse",
+            "az://container/warehouse",
+            "file:///tmp/warehouse",
+            "https://lake.example.invalid/warehouse",
+            "http://lake.example.invalid:9000/warehouse",
+            "abfss://container@account.dfs.core.windows.net/warehouse",
+            "abfs://container@account.dfs.core.windows.net/warehouse",
+            "abfss://container@account.dfs.core.windows.net:443/warehouse",
+            "s3://bucket/users/alice@example.invalid/warehouse",
+        ] {
+            validate_object_store_url(allowed)
+                .unwrap_or_else(|e| panic!("expected `{allowed}` to be allowed, got: {e}"));
+        }
+
+        for (rejected, secret_marker) in [
+            ("https://user:canary_pass@host/wh", "canary_pass"),
+            ("https://canary_user@host/wh", "canary_user"),
+            ("s3://key:canary_s3_key@bucket/wh", "canary_s3_key"),
+            ("s3a://key:canary_s3a_key@bucket/wh", "canary_s3a_key"),
+            ("gs://key:canary_gs_key@bucket/wh", "canary_gs_key"),
+            ("file://user:canary_file_pw@host/wh", "canary_file_pw"),
+            ("https://host/wh?sig=canary_abc", "canary_abc"),
+            ("https://host/wh#canary_frag", "canary_frag"),
+            (
+                "https://svc_user:canary_marker_123@lake.example.invalid/warehouse?sig=canary_sig_456",
+                "canary_marker_123",
+            ),
+            (
+                "abfss://container:canary_sas@account.dfs.core.windows.net/wh",
+                "canary_sas",
+            ),
+            (
+                "abfs://:canary_sas@account.dfs.core.windows.net/wh",
+                "canary_sas",
+            ),
+            (
+                "abfss://container@account.dfs.core.windows.net/wh?sv=canary_sig",
+                "canary_sig",
+            ),
+            (
+                "abfss://container@account.dfs.core.windows.net/wh#canary_frag",
+                "canary_frag",
+            ),
+        ] {
+            let err = validate_object_store_url(rejected)
+                .expect_err(&format!("expected `{rejected}` to be rejected"));
+            let msg = err.to_string();
+            assert!(
+                !msg.contains(secret_marker) && !msg.contains(rejected),
+                "validation error must not echo URL or secret: {msg}"
+            );
+            assert!(
+                msg.contains("secret_id"),
+                "validation error should direct operators to secret_id: {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_rejects_url_string_values_with_embedded_credentials() {
+        // Safe URLs (including Azure ABFSS container@account and non-URL emails) remain allowed.
+        reject_credential_keys_in_config(&json!({
+            "endpoint": "https://lake.example.invalid/warehouse",
+            "warehouse": "abfss://container@account.dfs.core.windows.net/warehouse",
+            "path": "s3://bucket/users/alice@example.invalid/data",
+            "owner": "ops@example.invalid"
+        }))
+        .expect("safe config URLs allowed");
+
+        for (bad, expected_key, secret_marker) in [
+            (
+                json!({"endpoint": "https://svc_user:canary_pw_1@lake.example.invalid/wh"}),
+                "endpoint",
+                "canary_pw_1",
+            ),
+            (
+                json!({"nested": {"dsn": "postgres://admin:canary_pw_2@db.example.invalid:5432/app"}}),
+                "nested.dsn",
+                "canary_pw_2",
+            ),
+            (
+                json!({"mirrors": ["https://clean.example.invalid", "s3://key:canary_pw_3@bucket/wh"]}),
+                "mirrors[1]",
+                "canary_pw_3",
+            ),
+            (
+                json!({"warehouse": "abfss://container:canary_pw_4@account.dfs.core.windows.net/wh"}),
+                "warehouse",
+                "canary_pw_4",
+            ),
+        ] {
+            let err = reject_credential_keys_in_config(&bad)
+                .expect_err("URL with embedded userinfo must be rejected");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_key),
+                "error should name key path `{expected_key}`: {msg}"
+            );
+            assert!(
+                !msg.contains(secret_marker),
+                "error must not leak secret value: {msg}"
+            );
+        }
     }
 }
