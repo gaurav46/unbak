@@ -42,6 +42,7 @@ import type {
   RoleRecord,
   UserProfile,
 } from '../api/types';
+import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { encapsulatePassword, shortFingerprint, verifyAuditEntrySignature } from '../lib/pqc';
@@ -99,8 +100,8 @@ export function UserManagementScreen() {
   const pqcKeysQuery = usePqcKeys();
   const permissionsQuery = usePermissions();
 
-  const availableTabs = useMemo<{ id: AccessTab; label: string }[]>(() => {
-    const tabs: { id: AccessTab; label: string }[] = [];
+  const availableTabs = useMemo<TabItem<AccessTab>[]>(() => {
+    const tabs: TabItem<AccessTab>[] = [];
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
     if (canReadAudit || canManageKeys) {
@@ -193,48 +194,38 @@ export function UserManagementScreen() {
           </div>
         </section>
       ) : (
-        <>
-          {/* Sub-navigation Tabs */}
-          <div
-            role="tablist"
-            aria-label="Users and access sections"
-            className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2"
-          >
-            {availableTabs.map((tab) => {
-              const selected = tab.id === activeTab;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={selected}
-                  onClick={() => setSelectedTab(tab.id)}
-                  className={`min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
-                    selected
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-                  }`}
-                >
-                  {tab.label}
-                </button>
-              );
-            })}
-          </div>
-
-          {activeTab === 'users' && canManageUsers && (
-            <UsersTab currentUserId={currentUser.id} permissions={permissions} pqcKeys={pqcKeys} />
-          )}
-
-          {activeTab === 'roles' && canManageRoles && <RolesTab permissions={permissions} />}
-
-          {activeTab === 'pqc' && (canReadAudit || canManageKeys) && (
-            <PqcAuditTab
-              pqcKeys={pqcKeys}
-              canManageKeys={canManageKeys}
-              canReadAudit={canReadAudit}
-            />
-          )}
-        </>
+        activeTab && (
+          <Tabs
+            tabs={availableTabs}
+            activeTab={activeTab}
+            onTabChange={setSelectedTab}
+            ariaLabel="Users and access sections"
+            renderPanel={(tabId) => {
+              if (tabId === 'users' && canManageUsers) {
+                return (
+                  <UsersTab
+                    currentUserId={currentUser.id}
+                    permissions={permissions}
+                    pqcKeys={pqcKeys}
+                  />
+                );
+              }
+              if (tabId === 'roles' && canManageRoles) {
+                return <RolesTab permissions={permissions} />;
+              }
+              if (tabId === 'pqc' && (canReadAudit || canManageKeys)) {
+                return (
+                  <PqcAuditTab
+                    pqcKeys={pqcKeys}
+                    canManageKeys={canManageKeys}
+                    canReadAudit={canReadAudit}
+                  />
+                );
+              }
+              return null;
+            }}
+          />
+        )
       )}
     </div>
   );
@@ -251,6 +242,7 @@ interface UsersTabProps {
 }
 
 function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
+  const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
   const createUser = useCreateUser();
@@ -348,6 +340,10 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
 
   return (
     <div className="space-y-4">
+      <h2 id={usersHeadingId} className="sr-only">
+        User accounts
+      </h2>
+
       {/* KPI Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <KpiCard label="Total users" value={String(users.length)} />
@@ -437,7 +433,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
       )}
 
       {/* Users List */}
-      <div className="space-y-3" aria-label="User accounts">
+      <section className="space-y-3" aria-labelledby={usersHeadingId}>
         {filteredUsers.length === 0 ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-600">
             No user accounts match the current filters.
@@ -637,7 +633,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
             );
           })
         )}
-      </div>
+      </section>
     </div>
   );
 }
@@ -1437,7 +1433,7 @@ function RolesTab({ permissions }: RolesTabProps) {
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <div className="lg:col-span-4 space-y-2" aria-label="Role list">
+        <div role="group" className="lg:col-span-4 space-y-2" aria-label="Role list">
           {roles.map((role) => {
             const active = selectedRole?.id === role.id;
             return (
@@ -1889,7 +1885,11 @@ function PermissionMatrixGrid({
 }: PermissionMatrixGridProps) {
   const baseId = useId();
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-3" aria-label="Permission matrix">
+    <div
+      role="group"
+      className="grid grid-cols-1 md:grid-cols-2 gap-3"
+      aria-label="Permission matrix"
+    >
       {grouped.map(([category, items]) => (
         <fieldset
           key={category}
@@ -2047,9 +2047,9 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
 
       {pqcKeys && pqcKeys.retired_signing_keys.length > 0 && (
         <section className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
             Retired ML-DSA-65 Verifying Keys ({pqcKeys.retired_signing_keys.length})
-          </h3>
+          </h2>
           <p className="text-xs text-slate-600">
             Retained as public verifying keys so historical audit entries and unexpired sessions
             signed before rotation verify cleanly.
@@ -2076,7 +2076,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
         >
           <div className="flex items-center gap-2">
             <RefreshCw className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h3 className="text-base font-semibold text-slate-900">Rotate Post-Quantum Keys</h3>
+            <h2 className="text-base font-semibold text-slate-900">Rotate Post-Quantum Keys</h2>
           </div>
           <p className="text-xs text-slate-600">
             Generates fresh NIST FIPS 203/204 keypairs immediately. Historical ML-DSA-65 verifying
@@ -2153,9 +2153,9 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
         >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h3 className="text-base font-semibold text-slate-900">
+              <h2 className="text-base font-semibold text-slate-900">
                 Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
-              </h3>
+              </h2>
               <p className="text-xs text-slate-500">
                 {entries.length} entries · Server chain status:{' '}
                 <strong>

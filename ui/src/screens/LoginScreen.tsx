@@ -46,7 +46,7 @@ export function LoginScreen() {
           </div>
         </div>
 
-        <div
+        <section
           aria-label="Post-quantum transport status"
           className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900"
         >
@@ -59,7 +59,7 @@ export function LoginScreen() {
                 : 'Fetching NIST FIPS 203 public key…'}
             </div>
           </div>
-        </div>
+        </section>
 
         {sessionEndedReason && (
           <div
