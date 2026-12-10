@@ -10,7 +10,7 @@ import {
   SlidersHorizontal,
   UserCog,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 
@@ -87,19 +87,21 @@ interface AppShellProps {
 export function AppShell({ activeScreen, onSelectScreen, children }: AppShellProps) {
   const user = useCurrentUser();
   const { logout } = useSession();
+  const mainRef = useRef<HTMLElement | null>(null);
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
 
   return (
     <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">
       <a
         href="#main-content"
+        onClick={() => mainRef.current?.focus()}
         className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-primary"
       >
         Skip to main content
       </a>
 
       {/* Material 3 navigation rail (a scrolling bar on narrow screens). */}
-      <aside className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200">
+      <div className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200">
         <div className="flex lg:flex-col items-center gap-2 lg:gap-6 px-3 py-2 lg:px-0 lg:py-5 lg:sticky lg:top-0 lg:h-screen">
           <div
             className="flex shrink-0 flex-col items-center gap-1 px-1 lg:px-2"
@@ -155,7 +157,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
             Deny-by-default
           </div>
         </div>
-      </aside>
+      </div>
 
       <div className="flex-1 flex flex-col min-w-0">
         <header className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3">
@@ -209,8 +211,10 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
         </header>
 
         <main
+          ref={mainRef}
           id="main-content"
-          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto"
+          tabIndex={-1}
+          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
         >
           {children}
         </main>

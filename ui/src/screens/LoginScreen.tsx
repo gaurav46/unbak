@@ -5,9 +5,11 @@ import { usePqcKeys } from '../api/hooks';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { shortFingerprint } from '../lib/pqc';
+import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
 export function LoginScreen() {
+  useDocumentTitle('Sign in');
   const { login, sessionEndedReason } = useSession();
   const pqcKeysQuery = usePqcKeys();
   const [username, setUsername] = useState('');
