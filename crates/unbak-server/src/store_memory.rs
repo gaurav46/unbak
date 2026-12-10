@@ -3,13 +3,14 @@
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
     PartitionId, PartitionSpec, Projection, Selection, Sensitive, TableId, Zeroizing,
 };
@@ -19,11 +20,14 @@ use unbak_keys::{
 };
 use uuid::Uuid;
 
-use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
+use crate::audit::{
+    AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_segment_with_pqc_decoded,
+    verify_chain_with_pqc_decoded,
+};
 use crate::auth::{
     AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
     mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
-    verify_password_async, verify_pqc_bearer_token,
+    verify_password_async, verify_pqc_bearer_token_decoded,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
@@ -52,6 +56,9 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const AUDIT_QUEUE_CAPACITY: usize = 1024;
+const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
+const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct StoredUser {
     id: Uuid,
@@ -449,14 +456,127 @@ impl StoreInner {
     }
 }
 
+#[derive(Debug, Clone)]
+struct AuditVerifyCheckpoint {
+    verified_len: usize,
+    last_entry_hash: String,
+    chain_valid: bool,
+    pqc_verified: bool,
+}
+
+impl Default for AuditVerifyCheckpoint {
+    fn default() -> Self {
+        Self {
+            verified_len: 0,
+            last_entry_hash: GENESIS_PREV_HASH.to_owned(),
+            chain_valid: true,
+            pqc_verified: true,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AuditLogState {
+    entries: Vec<AuditEntry>,
+    checkpoint: AuditVerifyCheckpoint,
+    mutation_epoch: u64,
+}
+
+struct AuditQueueItem {
+    event: AuditEvent,
+    reply: oneshot::Sender<Result<AuditEntry>>,
+}
+
+struct ReservedAuditSlot<'a> {
+    permit: mpsc::Permit<'a, AuditQueueItem>,
+}
+
+impl ReservedAuditSlot<'_> {
+    /// Synchronously enqueue an audit event onto the pre-reserved FIFO channel slot.
+    ///
+    /// Intended to be called while holding the state write lock so commit order and audit
+    /// sequence order are identical and cancellation after commit cannot drop audit records.
+    fn enqueue(self, event: AuditEvent) -> oneshot::Receiver<Result<AuditEntry>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.permit.send(AuditQueueItem {
+            event,
+            reply: reply_tx,
+        });
+        reply_rx
+    }
+}
+
+async fn await_audit_entry(rx: oneshot::Receiver<Result<AuditEntry>>) -> Result<AuditEntry> {
+    rx.await
+        .map_err(|_| ServerError::Internal("audit signing worker dropped reply".to_owned()))?
+}
+
+async fn sign_and_push_audit_entry(
+    audit_log: &Arc<RwLock<AuditLogState>>,
+    pqc: &Arc<RwLock<PqcKeyState>>,
+    event: AuditEvent,
+) -> Result<AuditEntry> {
+    let (next_seq, prev_hash) = {
+        let log = audit_log
+            .read()
+            .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))?;
+        let next_seq = u64::try_from(log.entries.len())
+            .ok()
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
+        let prev_hash = log
+            .entries
+            .last()
+            .map_or_else(|| GENESIS_PREV_HASH.to_owned(), |e| e.entry_hash.clone());
+        (next_seq, prev_hash)
+    };
+
+    let signing_key = {
+        let pqc_guard = pqc
+            .read()
+            .map_err(|_| ServerError::Internal("PQC keyring lock poisoned".to_owned()))?;
+        Arc::clone(&pqc_guard.audit_signing)
+    };
+
+    let entry = tokio::task::spawn_blocking(move || {
+        build_signed_entry(next_seq, &prev_hash, event, &signing_key)
+    })
+    .await
+    .map_err(|e| ServerError::Internal(format!("audit signing task failed: {e}")))??;
+
+    {
+        let mut log = audit_log
+            .write()
+            .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))?;
+        log.entries.push(entry.clone());
+    }
+
+    Ok(entry)
+}
+
+async fn run_audit_worker(
+    mut rx: mpsc::Receiver<AuditQueueItem>,
+    audit_log: Arc<RwLock<AuditLogState>>,
+    pqc: Arc<RwLock<PqcKeyState>>,
+) {
+    while let Some(item) = rx.recv().await {
+        let result = sign_and_push_audit_entry(&audit_log, &pqc, item.event).await;
+        // Ignore send errors: caller future may have been cancelled after state commit.
+        let _ = item.reply.send(result);
+    }
+}
+
 /// Thread-safe in-memory implementation of [`MetadataStore`].
 #[derive(Clone)]
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
     pqc: Arc<RwLock<PqcKeyState>>,
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
-    audit_log: Arc<RwLock<Vec<AuditEntry>>>,
-    audit_append_lock: Arc<AsyncMutex<()>>,
+    audit_log: Arc<RwLock<AuditLogState>>,
+    audit_tx: mpsc::Sender<AuditQueueItem>,
+    audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
+    audit_verify_semaphore: Arc<Semaphore>,
+    audit_verify_timeout: Duration,
 }
 
 impl Default for InMemoryStore {
@@ -469,13 +589,55 @@ impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
     pub fn new() -> Self {
-        Self {
+        Self::with_audit_verify_limits(
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS,
+            AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+        )
+    }
+
+    fn with_audit_verify_limits(max_concurrent: usize, timeout: Duration) -> Self {
+        let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
+        let store = Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
-            audit_log: Arc::new(RwLock::new(Vec::new())),
-            audit_append_lock: Arc::new(AsyncMutex::new(())),
+            audit_log: Arc::new(RwLock::new(AuditLogState::default())),
+            audit_tx,
+            audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
+            audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            audit_verify_timeout: timeout,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            store.spawn_audit_worker_on(&handle);
         }
+        store
+    }
+
+    /// Test helper: create a store with custom audit verification concurrency limits.
+    #[cfg(test)]
+    pub(crate) fn with_audit_verify_limits_for_test(
+        max_concurrent: usize,
+        timeout: Duration,
+    ) -> Self {
+        Self::with_audit_verify_limits(max_concurrent, timeout)
+    }
+
+    fn spawn_audit_worker_on(&self, handle: &tokio::runtime::Handle) {
+        if let Ok(mut rx_slot) = self.audit_worker_rx.lock()
+            && let Some(rx) = rx_slot.take()
+        {
+            let audit_log = Arc::clone(&self.audit_log);
+            let pqc = Arc::clone(&self.pqc);
+            handle.spawn(run_audit_worker(rx, audit_log, pqc));
+        }
+    }
+
+    fn ensure_audit_worker_started(&self) -> Result<()> {
+        let handle = tokio::runtime::Handle::try_current().map_err(|_| {
+            ServerError::Internal("Tokio runtime unavailable for audit worker".to_owned())
+        })?;
+        self.spawn_audit_worker_on(&handle);
+        Ok(())
     }
 
     /// Return the built-in and custom entity types registered in this store.
@@ -488,9 +650,28 @@ impl InMemoryStore {
     #[cfg(test)]
     pub(crate) fn tamper_audit_for_test(&self, index: usize, new_action: &str) {
         if let Ok(mut guard) = self.audit_log.write()
-            && let Some(entry) = guard.get_mut(index)
+            && let Some(entry) = guard.entries.get_mut(index)
         {
             entry.action = new_action.to_owned();
+            guard.checkpoint = AuditVerifyCheckpoint::default();
+            guard.mutation_epoch = guard.mutation_epoch.wrapping_add(1);
+        }
+    }
+
+    async fn acquire_audit_verify_permit(&self) -> Result<OwnedSemaphorePermit> {
+        match tokio::time::timeout(
+            self.audit_verify_timeout,
+            self.audit_verify_semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) => Err(ServerError::Internal(
+                "audit verification semaphore closed".to_owned(),
+            )),
+            Err(_) => Err(ServerError::TooManyRequests(
+                "audit verification concurrency limit reached; retry shortly".to_owned(),
+            )),
         }
     }
 
@@ -518,52 +699,33 @@ impl InMemoryStore {
             .map_err(|_| ServerError::Internal("PQC keyring lock poisoned".to_owned()))
     }
 
-    fn audit_read(&self) -> Result<RwLockReadGuard<'_, Vec<AuditEntry>>> {
+    fn audit_read(&self) -> Result<RwLockReadGuard<'_, AuditLogState>> {
         self.audit_log
             .read()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))
     }
 
-    fn audit_write(&self) -> Result<RwLockWriteGuard<'_, Vec<AuditEntry>>> {
+    fn audit_write(&self) -> Result<RwLockWriteGuard<'_, AuditLogState>> {
         self.audit_log
             .write()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))
     }
 
-    /// Serialize audit sequence assignment under `audit_append_lock`, sign the entry on Tokio's
-    /// blocking pool without holding any `RwLock`, and push it under a brief audit write lock.
+    async fn reserve_audit_slot(&self) -> Result<ReservedAuditSlot<'_>> {
+        self.ensure_audit_worker_started()?;
+        let permit = self
+            .audit_tx
+            .reserve()
+            .await
+            .map_err(|_| ServerError::Internal("audit signing worker stopped".to_owned()))?;
+        Ok(ReservedAuditSlot { permit })
+    }
+
+    /// Enqueue an audit event onto the bounded FIFO signing worker and await its committed entry.
     async fn append_audit_event(&self, event: AuditEvent) -> Result<AuditEntry> {
-        let _append_guard = self.audit_append_lock.lock().await;
-
-        let (next_seq, prev_hash) = {
-            let log = self.audit_read()?;
-            let next_seq = u64::try_from(log.len())
-                .ok()
-                .and_then(|n| n.checked_add(1))
-                .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
-            let prev_hash = log
-                .last()
-                .map_or_else(|| GENESIS_PREV_HASH.to_owned(), |e| e.entry_hash.clone());
-            (next_seq, prev_hash)
-        };
-
-        let signing_key = {
-            let pqc = self.pqc_read()?;
-            Arc::clone(&pqc.audit_signing)
-        };
-
-        let entry = tokio::task::spawn_blocking(move || {
-            build_signed_entry(next_seq, &prev_hash, event, &signing_key)
-        })
-        .await
-        .map_err(|e| ServerError::Internal(format!("audit signing task failed: {e}")))??;
-
-        {
-            let mut log = self.audit_write()?;
-            log.push(entry.clone());
-        }
-
-        Ok(entry)
+        let audit_permit = self.reserve_audit_slot().await?;
+        let audit_rx = audit_permit.enqueue(event);
+        await_audit_entry(audit_rx).await
     }
 }
 
@@ -766,35 +928,40 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         reject_credential_keys_in_config(&req.config)?;
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if guard.connections.values().any(|c| c.name == req.name) {
-                return Err(ServerError::Conflict(format!(
-                    "connection `{}` already exists",
-                    req.name
-                )));
-            }
-            let conn = Connection {
-                id: Uuid::new_v4(),
-                name: req.name,
-                kind: req.kind,
-                config: req.config,
-                secret_id: req.secret_id,
-                created_by: Some(actor.id()),
-                created_at: Timestamp::now(),
+            let (result, audit_event) = {
+                if guard.connections.values().any(|c| c.name == req.name) {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` already exists",
+                        req.name
+                    )));
+                }
+                let conn = Connection {
+                    id: Uuid::new_v4(),
+                    name: req.name,
+                    kind: req.kind,
+                    config: req.config,
+                    secret_id: req.secret_id,
+                    created_by: Some(actor.id()),
+                    created_at: Timestamp::now(),
+                };
+                guard.connections.insert(conn.id, conn.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "connection.create".to_owned(),
+                    resource_kind: "connection".to_owned(),
+                    resource_id: conn.id.to_string(),
+                    metadata: json!({"name": conn.name, "kind": conn.kind}),
+                };
+                (conn, audit_event)
             };
-            guard.connections.insert(conn.id, conn.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "connection.create".to_owned(),
-                resource_kind: "connection".to_owned(),
-                resource_id: conn.id.to_string(),
-                metadata: json!({"name": conn.name, "kind": conn.kind}),
-            };
-            (conn, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -813,36 +980,41 @@ impl MetadataStore for InMemoryStore {
         if let Some(ref url) = req.object_store_url {
             validate_object_store_url(url)?;
         }
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if guard.sinks.values().any(|s| s.name == req.name) {
-                return Err(ServerError::Conflict(format!(
-                    "sink `{}` already exists",
-                    req.name
-                )));
-            }
-            let sink = SinkRecord {
-                id: Uuid::new_v4(),
-                name: req.name,
-                kind: req.kind,
-                object_store_url: req.object_store_url,
-                config: req.config,
-                secret_id: req.secret_id,
-                created_by: Some(actor.id()),
-                created_at: Timestamp::now(),
+            let (result, audit_event) = {
+                if guard.sinks.values().any(|s| s.name == req.name) {
+                    return Err(ServerError::Conflict(format!(
+                        "sink `{}` already exists",
+                        req.name
+                    )));
+                }
+                let sink = SinkRecord {
+                    id: Uuid::new_v4(),
+                    name: req.name,
+                    kind: req.kind,
+                    object_store_url: req.object_store_url,
+                    config: req.config,
+                    secret_id: req.secret_id,
+                    created_by: Some(actor.id()),
+                    created_at: Timestamp::now(),
+                };
+                guard.sinks.insert(sink.id, sink.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "sink.create".to_owned(),
+                    resource_kind: "sink".to_owned(),
+                    resource_id: sink.id.to_string(),
+                    metadata: json!({"name": sink.name, "kind": sink.kind}),
+                };
+                (sink, audit_event)
             };
-            guard.sinks.insert(sink.id, sink.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "sink.create".to_owned(),
-                resource_kind: "sink".to_owned(),
-                resource_id: sink.id.to_string(),
-                metadata: json!({"name": sink.name, "kind": sink.kind}),
-            };
-            (sink, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -881,45 +1053,50 @@ impl MetadataStore for InMemoryStore {
             }
         };
 
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if guard.secrets.values().any(|s| s.meta.name == req.name) {
-                return Err(ServerError::Conflict(format!(
-                    "secret `{}` already exists",
-                    req.name
-                )));
-            }
+            let (result, audit_event) = {
+                if guard.secrets.values().any(|s| s.meta.name == req.name) {
+                    return Err(ServerError::Conflict(format!(
+                        "secret `{}` already exists",
+                        req.name
+                    )));
+                }
 
-            let meta = SecretRef {
-                id: Uuid::new_v4(),
-                name: req.name,
-                purpose: req.purpose,
-                kek_id: req.kek_id,
-                algorithm: "AES-256-GCM".to_owned(),
-                version: 1,
-                created_by: Some(actor.id()),
-                created_at: Timestamp::now(),
-                rotated_at: None,
+                let meta = SecretRef {
+                    id: Uuid::new_v4(),
+                    name: req.name,
+                    purpose: req.purpose,
+                    kek_id: req.kek_id,
+                    algorithm: "AES-256-GCM".to_owned(),
+                    version: 1,
+                    created_by: Some(actor.id()),
+                    created_at: Timestamp::now(),
+                    rotated_at: None,
+                };
+                guard.secrets.insert(
+                    meta.id,
+                    StoredSecret {
+                        meta: meta.clone(),
+                        _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
+                        _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
+                    },
+                );
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "key.create".to_owned(),
+                    resource_kind: "secret".to_owned(),
+                    resource_id: meta.id.to_string(),
+                    metadata: json!({"name": meta.name, "purpose": meta.purpose, "kek_id": meta.kek_id, "version": meta.version}),
+                };
+                (meta, audit_event)
             };
-            guard.secrets.insert(
-                meta.id,
-                StoredSecret {
-                    meta: meta.clone(),
-                    _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
-                    _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
-                },
-            );
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "key.create".to_owned(),
-                resource_kind: "secret".to_owned(),
-                resource_id: meta.id.to_string(),
-                metadata: json!({"name": meta.name, "purpose": meta.purpose, "kek_id": meta.kek_id, "version": meta.version}),
-            };
-            (meta, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -938,35 +1115,39 @@ impl MetadataStore for InMemoryStore {
         getrandom::fill(&mut new_wrapped_dek)
             .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
 
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let stored = guard
-                .secrets
-                .get_mut(&secret_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
-            stored.meta.kek_id = req.kek_id;
-            stored.meta.version = stored
-                .meta
-                .version
-                .checked_add(1)
-                .ok_or_else(|| ServerError::Internal("secret version overflow".to_owned()))?;
-            stored.meta.rotated_at = Some(Timestamp::now());
-            stored._wrapped_dek = Sensitive::new(new_wrapped_dek);
-            let updated = stored.meta.clone();
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "key.rotate".to_owned(),
-                resource_kind: "secret".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
+            let (result, audit_event) = {
+                let stored = guard
+                    .secrets
+                    .get_mut(&secret_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
+                stored.meta.kek_id = req.kek_id;
+                stored.meta.version =
+                    stored.meta.version.checked_add(1).ok_or_else(|| {
+                        ServerError::Internal("secret version overflow".to_owned())
+                    })?;
+                stored.meta.rotated_at = Some(Timestamp::now());
+                stored._wrapped_dek = Sensitive::new(new_wrapped_dek);
+                let updated = stored.meta.clone();
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "key.rotate".to_owned(),
+                    resource_kind: "secret".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({"name": updated.name, "kek_id": updated.kek_id, "version": updated.version, "reason": req.reason}),
+                };
+                (updated, audit_event)
             };
-            (updated, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1062,40 +1243,45 @@ impl MetadataStore for InMemoryStore {
                 "object_ref and description must be non-empty".to_owned(),
             ));
         }
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let id = guard
-                .doc_entries
-                .get(&req.object_ref)
-                .map(|e| e.id)
-                .unwrap_or_else(Uuid::new_v4);
-            let entry = DocEntry {
-                id,
-                object_kind: req.object_kind,
-                object_ref: req.object_ref.clone(),
-                description: req.description,
-                owner: req.owner,
-                tags: req.tags,
-                updated_by: Some(actor.id()),
-                updated_at: Timestamp::now(),
+            let (result, audit_event) = {
+                let id = guard
+                    .doc_entries
+                    .get(&req.object_ref)
+                    .map(|e| e.id)
+                    .unwrap_or_else(Uuid::new_v4);
+                let entry = DocEntry {
+                    id,
+                    object_kind: req.object_kind,
+                    object_ref: req.object_ref.clone(),
+                    description: req.description,
+                    owner: req.owner,
+                    tags: req.tags,
+                    updated_by: Some(actor.id()),
+                    updated_at: Timestamp::now(),
+                };
+                guard.doc_entries.insert(req.object_ref, entry.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "catalog.doc.upsert".to_owned(),
+                    resource_kind: match entry.object_kind {
+                        DocObjectKind::Table => "table",
+                        DocObjectKind::Column => "column",
+                        DocObjectKind::Glossary => "glossary",
+                    }
+                    .to_owned(),
+                    resource_id: entry.object_ref.clone(),
+                    metadata: json!({"doc_id": entry.id, "tags": entry.tags}),
+                };
+                (entry, audit_event)
             };
-            guard.doc_entries.insert(req.object_ref, entry.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "catalog.doc.upsert".to_owned(),
-                resource_kind: match entry.object_kind {
-                    DocObjectKind::Table => "table",
-                    DocObjectKind::Column => "column",
-                    DocObjectKind::Glossary => "glossary",
-                }
-                .to_owned(),
-                resource_id: entry.object_ref.clone(),
-                metadata: json!({"doc_id": entry.id, "tags": entry.tags}),
-            };
-            (entry, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1179,85 +1365,90 @@ impl MetadataStore for InMemoryStore {
         suggestion_id: Uuid,
         req: ReviewClassificationRequest,
     ) -> Result<ClassificationRecord> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let (column_id, resolved_label, new_status) = {
-                let suggestion =
-                    guard
-                        .suggestions
-                        .get(&suggestion_id)
-                        .ok_or(ServerError::NotFound {
-                            resource: "classification_suggestion",
-                            id: suggestion_id.to_string(),
-                        })?;
-                match req.decision {
-                    ReviewDecision::Accept => (
-                        suggestion.column_id,
-                        suggestion.suggested_label,
-                        SuggestionStatus::Accepted,
-                    ),
-                    ReviewDecision::Reject => (
-                        suggestion.column_id,
-                        req.label
-                            .unwrap_or(crate::models::ClassificationLabel::Public),
-                        SuggestionStatus::Rejected,
-                    ),
-                    ReviewDecision::Override => {
-                        let label = req.label.ok_or_else(|| {
-                            ServerError::Validation(
-                                "override decision requires an explicit label".to_owned(),
-                            )
-                        })?;
-                        (suggestion.column_id, label, SuggestionStatus::Overridden)
+            let (result, audit_event) = {
+                let (column_id, resolved_label, new_status) = {
+                    let suggestion =
+                        guard
+                            .suggestions
+                            .get(&suggestion_id)
+                            .ok_or(ServerError::NotFound {
+                                resource: "classification_suggestion",
+                                id: suggestion_id.to_string(),
+                            })?;
+                    match req.decision {
+                        ReviewDecision::Accept => (
+                            suggestion.column_id,
+                            suggestion.suggested_label,
+                            SuggestionStatus::Accepted,
+                        ),
+                        ReviewDecision::Reject => (
+                            suggestion.column_id,
+                            req.label
+                                .unwrap_or(crate::models::ClassificationLabel::Public),
+                            SuggestionStatus::Rejected,
+                        ),
+                        ReviewDecision::Override => {
+                            let label = req.label.ok_or_else(|| {
+                                ServerError::Validation(
+                                    "override decision requires an explicit label".to_owned(),
+                                )
+                            })?;
+                            (suggestion.column_id, label, SuggestionStatus::Overridden)
+                        }
                     }
+                };
+
+                if let Some(s) = guard.suggestions.get_mut(&suggestion_id) {
+                    s.status = new_status;
                 }
-            };
 
-            if let Some(s) = guard.suggestions.get_mut(&suggestion_id) {
-                s.status = new_status;
-            }
+                let next_version = guard
+                    .classifications
+                    .get(&column_id)
+                    .and_then(|v| v.last().map(|r| r.version))
+                    .unwrap_or(0)
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        ServerError::Internal("classification version overflow".to_owned())
+                    })?;
 
-            let next_version = guard
-                .classifications
-                .get(&column_id)
-                .and_then(|v| v.last().map(|r| r.version))
-                .unwrap_or(0)
-                .checked_add(1)
-                .ok_or_else(|| {
-                    ServerError::Internal("classification version overflow".to_owned())
-                })?;
-
-            let record = ClassificationRecord {
-                id: Uuid::new_v4(),
-                column_id,
-                suggestion_id: Some(suggestion_id),
-                label: resolved_label,
-                version: next_version,
-                reviewed_by: actor.id(),
-                rationale: req.rationale,
-                created_at: Timestamp::now(),
+                let record = ClassificationRecord {
+                    id: Uuid::new_v4(),
+                    column_id,
+                    suggestion_id: Some(suggestion_id),
+                    label: resolved_label,
+                    version: next_version,
+                    reviewed_by: actor.id(),
+                    rationale: req.rationale,
+                    created_at: Timestamp::now(),
+                };
+                guard
+                    .classifications
+                    .entry(column_id)
+                    .or_default()
+                    .push(record.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "classification.review".to_owned(),
+                    resource_kind: "classification".to_owned(),
+                    resource_id: record.id.to_string(),
+                    metadata: json!({
+                        "suggestion_id": suggestion_id,
+                        "column_id": column_id,
+                        "label": record.label.as_str(),
+                        "version": record.version
+                    }),
+                };
+                (record, audit_event)
             };
-            guard
-                .classifications
-                .entry(column_id)
-                .or_default()
-                .push(record.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "classification.review".to_owned(),
-                resource_kind: "classification".to_owned(),
-                resource_id: record.id.to_string(),
-                metadata: json!({
-                    "suggestion_id": suggestion_id,
-                    "column_id": column_id,
-                    "label": record.label.as_str(),
-                    "version": record.version
-                }),
-            };
-            (record, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1346,51 +1537,56 @@ impl MetadataStore for InMemoryStore {
                 "policy name must be non-empty".to_owned(),
             ));
         }
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if !guard.connections.contains_key(&req.connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: req.connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&req.sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: req.sink_id.to_string(),
-                });
-            }
-            if guard.policies.values().any(|p| p.name == req.name) {
-                return Err(ServerError::Conflict(format!(
-                    "policy `{}` already exists",
-                    req.name
-                )));
-            }
+            let (result, audit_event) = {
+                if !guard.connections.contains_key(&req.connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: req.connection_id.to_string(),
+                    });
+                }
+                if !guard.sinks.contains_key(&req.sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: req.sink_id.to_string(),
+                    });
+                }
+                if guard.policies.values().any(|p| p.name == req.name) {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` already exists",
+                        req.name
+                    )));
+                }
 
-            let policy = Policy {
-                id: Uuid::new_v4(),
-                name: req.name,
-                description: req.description,
-                connection_id: req.connection_id,
-                sink_id: req.sink_id,
-                environment: req.environment,
-                target_mode: req.target_mode,
-                created_by: actor.id(),
-                created_at: Timestamp::now(),
-                latest_version: 0,
+                let policy = Policy {
+                    id: Uuid::new_v4(),
+                    name: req.name,
+                    description: req.description,
+                    connection_id: req.connection_id,
+                    sink_id: req.sink_id,
+                    environment: req.environment,
+                    target_mode: req.target_mode,
+                    created_by: actor.id(),
+                    created_at: Timestamp::now(),
+                    latest_version: 0,
+                };
+                guard.policies.insert(policy.id, policy.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.create".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy.id.to_string(),
+                    metadata: json!({"name": policy.name, "environment": policy.environment}),
+                };
+                (policy, audit_event)
             };
-            guard.policies.insert(policy.id, policy.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.create".to_owned(),
-                resource_kind: "policy".to_owned(),
-                resource_id: policy.id.to_string(),
-                metadata: json!({"name": policy.name, "environment": policy.environment}),
-            };
-            (policy, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1400,59 +1596,64 @@ impl MetadataStore for InMemoryStore {
         policy_id: Uuid,
         req: CreatePolicyVersionRequest,
     ) -> Result<PolicyVersion> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let environment = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?
-                .environment;
+            let (result, audit_event) = {
+                let environment = guard
+                    .policies
+                    .get(&policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?
+                    .environment;
 
-            validate_policy_definition(environment, &req.definition)?;
-            let definition_hash = hash_policy_definition(&req.definition)?;
+                validate_policy_definition(environment, &req.definition)?;
+                let definition_hash = hash_policy_definition(&req.definition)?;
 
-            let policy = guard
-                .policies
-                .get_mut(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            let next_ver = policy
-                .latest_version
-                .checked_add(1)
-                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
-            policy.latest_version = next_ver;
+                let policy = guard
+                    .policies
+                    .get_mut(&policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?;
+                let next_ver = policy
+                    .latest_version
+                    .checked_add(1)
+                    .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
+                policy.latest_version = next_ver;
 
-            let pv = PolicyVersion {
-                id: Uuid::new_v4(),
-                policy_id,
-                version: next_ver,
-                state: PolicyVersionState::Draft,
-                author_id: actor.id(),
-                definition: req.definition,
-                definition_hash,
-                created_at: Timestamp::now(),
-                submitted_at: None,
-                finalized_at: None,
+                let pv = PolicyVersion {
+                    id: Uuid::new_v4(),
+                    policy_id,
+                    version: next_ver,
+                    state: PolicyVersionState::Draft,
+                    author_id: actor.id(),
+                    definition: req.definition,
+                    definition_hash,
+                    created_at: Timestamp::now(),
+                    submitted_at: None,
+                    finalized_at: None,
+                };
+                guard
+                    .policy_versions
+                    .insert((policy_id, next_ver), pv.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.version.draft".to_owned(),
+                    resource_kind: "policy_version".to_owned(),
+                    resource_id: pv.id.to_string(),
+                    metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv.definition_hash}),
+                };
+                (pv, audit_event)
             };
-            guard
-                .policy_versions
-                .insert((policy_id, next_ver), pv.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.version.draft".to_owned(),
-                resource_kind: "policy_version".to_owned(),
-                resource_id: pv.id.to_string(),
-                metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv.definition_hash}),
-            };
-            (pv, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1462,34 +1663,39 @@ impl MetadataStore for InMemoryStore {
         policy_id: Uuid,
         version: u32,
     ) -> Result<PolicyVersion> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
-                ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{version}"),
-                },
-            )?;
-            if pv.state != PolicyVersionState::Draft {
-                return Err(ServerError::Conflict(format!(
-                    "policy version v{version} cannot be submitted from state {:?}",
-                    pv.state
-                )));
-            }
-            pv.state = PolicyVersionState::InReview;
-            pv.submitted_at = Some(Timestamp::now());
-            let updated = pv.clone();
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.version.submit".to_owned(),
-                resource_kind: "policy_version".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({"policy_id": policy_id, "version": version}),
+            let (result, audit_event) = {
+                let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
+                    ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{policy_id}:v{version}"),
+                    },
+                )?;
+                if pv.state != PolicyVersionState::Draft {
+                    return Err(ServerError::Conflict(format!(
+                        "policy version v{version} cannot be submitted from state {:?}",
+                        pv.state
+                    )));
+                }
+                pv.state = PolicyVersionState::InReview;
+                pv.submitted_at = Some(Timestamp::now());
+                let updated = pv.clone();
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.version.submit".to_owned(),
+                    resource_kind: "policy_version".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({"policy_id": policy_id, "version": version}),
+                };
+                (updated, audit_event)
             };
-            (updated, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1500,94 +1706,99 @@ impl MetadataStore for InMemoryStore {
         version: u32,
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let environment = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?
-                .environment;
+            let (result, audit_event) = {
+                let environment = guard
+                    .policies
+                    .get(&policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?
+                    .environment;
 
-            let (author_id, pv_state, pv_def) = {
-                let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
+                let (author_id, pv_state, pv_def) = {
+                    let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
+                        ServerError::NotFound {
+                            resource: "policy_version",
+                            id: format!("{policy_id}:v{version}"),
+                        },
+                    )?;
+                    (pv.author_id, pv.state, pv.definition.clone())
+                };
+
+                // Four-eyes rule: author cannot approve their own policy version!
+                enforce_four_eyes(author_id, actor.id())?;
+
+                if pv_state != PolicyVersionState::InReview {
+                    return Err(ServerError::Conflict(format!(
+                        "policy version v{version} must be in_review before approval (current: {pv_state:?})"
+                    )));
+                }
+
+                // Re-validate governance rules right before approval.
+                validate_policy_definition(environment, &pv_def)?;
+
+                // Retire any previously approved version of the same policy.
+                for ((pid, ver), existing) in &mut guard.policy_versions {
+                    if *pid == policy_id
+                        && *ver != version
+                        && existing.state == PolicyVersionState::Approved
+                    {
+                        existing.state = PolicyVersionState::Retired;
+                    }
+                }
+
+                let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                     ServerError::NotFound {
                         resource: "policy_version",
                         id: format!("{policy_id}:v{version}"),
                     },
                 )?;
-                (pv.author_id, pv.state, pv.definition.clone())
+                pv.state = PolicyVersionState::Approved;
+                pv.finalized_at = Some(Timestamp::now());
+                let updated = pv.clone();
+
+                let approval = ApprovalRecord {
+                    id: Uuid::new_v4(),
+                    policy_version_id: updated.id,
+                    approver_id: actor.id(),
+                    decision: ApprovalDecision::Approved,
+                    comment: req.comment,
+                    created_at: Timestamp::now(),
+                };
+                guard
+                    .approvals
+                    .entry(updated.id)
+                    .or_default()
+                    .push(approval.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.version.approve".to_owned(),
+                    resource_kind: "policy_version".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "policy_id": policy_id,
+                        "version": version,
+                        "author_id": author_id,
+                        "approval_id": approval.id
+                    }),
+                };
+                (
+                    PolicyDecisionResponse {
+                        policy_version: updated,
+                        approval,
+                    },
+                    audit_event,
+                )
             };
-
-            // Four-eyes rule: author cannot approve their own policy version!
-            enforce_four_eyes(author_id, actor.id())?;
-
-            if pv_state != PolicyVersionState::InReview {
-                return Err(ServerError::Conflict(format!(
-                    "policy version v{version} must be in_review before approval (current: {pv_state:?})"
-                )));
-            }
-
-            // Re-validate governance rules right before approval.
-            validate_policy_definition(environment, &pv_def)?;
-
-            // Retire any previously approved version of the same policy.
-            for ((pid, ver), existing) in &mut guard.policy_versions {
-                if *pid == policy_id
-                    && *ver != version
-                    && existing.state == PolicyVersionState::Approved
-                {
-                    existing.state = PolicyVersionState::Retired;
-                }
-            }
-
-            let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
-                ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{version}"),
-                },
-            )?;
-            pv.state = PolicyVersionState::Approved;
-            pv.finalized_at = Some(Timestamp::now());
-            let updated = pv.clone();
-
-            let approval = ApprovalRecord {
-                id: Uuid::new_v4(),
-                policy_version_id: updated.id,
-                approver_id: actor.id(),
-                decision: ApprovalDecision::Approved,
-                comment: req.comment,
-                created_at: Timestamp::now(),
-            };
-            guard
-                .approvals
-                .entry(updated.id)
-                .or_default()
-                .push(approval.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.version.approve".to_owned(),
-                resource_kind: "policy_version".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({
-                    "policy_id": policy_id,
-                    "version": version,
-                    "author_id": author_id,
-                    "approval_id": approval.id
-                }),
-            };
-            (
-                PolicyDecisionResponse {
-                    policy_version: updated,
-                    approval,
-                },
-                audit_event,
-            )
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1598,60 +1809,65 @@ impl MetadataStore for InMemoryStore {
         version: u32,
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
-                ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{policy_id}:v{version}"),
-                },
-            )?;
+            let (result, audit_event) = {
+                let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
+                    ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{policy_id}:v{version}"),
+                    },
+                )?;
 
-            if pv.state != PolicyVersionState::InReview {
-                return Err(ServerError::Conflict(format!(
-                    "policy version v{version} must be in_review before rejection (current: {:?})",
-                    pv.state
-                )));
-            }
+                if pv.state != PolicyVersionState::InReview {
+                    return Err(ServerError::Conflict(format!(
+                        "policy version v{version} must be in_review before rejection (current: {:?})",
+                        pv.state
+                    )));
+                }
 
-            pv.state = PolicyVersionState::Rejected;
-            pv.finalized_at = Some(Timestamp::now());
-            let updated = pv.clone();
+                pv.state = PolicyVersionState::Rejected;
+                pv.finalized_at = Some(Timestamp::now());
+                let updated = pv.clone();
 
-            let approval = ApprovalRecord {
-                id: Uuid::new_v4(),
-                policy_version_id: updated.id,
-                approver_id: actor.id(),
-                decision: ApprovalDecision::Rejected,
-                comment: req.comment,
-                created_at: Timestamp::now(),
+                let approval = ApprovalRecord {
+                    id: Uuid::new_v4(),
+                    policy_version_id: updated.id,
+                    approver_id: actor.id(),
+                    decision: ApprovalDecision::Rejected,
+                    comment: req.comment,
+                    created_at: Timestamp::now(),
+                };
+                guard
+                    .approvals
+                    .entry(updated.id)
+                    .or_default()
+                    .push(approval.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "policy.version.reject".to_owned(),
+                    resource_kind: "policy_version".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "policy_id": policy_id,
+                        "version": version,
+                        "approval_id": approval.id
+                    }),
+                };
+                (
+                    PolicyDecisionResponse {
+                        policy_version: updated,
+                        approval,
+                    },
+                    audit_event,
+                )
             };
-            guard
-                .approvals
-                .entry(updated.id)
-                .or_default()
-                .push(approval.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.version.reject".to_owned(),
-                resource_kind: "policy_version".to_owned(),
-                resource_id: updated.id.to_string(),
-                metadata: json!({
-                    "policy_id": policy_id,
-                    "version": version,
-                    "approval_id": approval.id
-                }),
-            };
-            (
-                PolicyDecisionResponse {
-                    policy_version: updated,
-                    approval,
-                },
-                audit_event,
-            )
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1709,64 +1925,69 @@ impl MetadataStore for InMemoryStore {
                 "pipeline name must be non-empty".to_owned(),
             ));
         }
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if !guard.connections.contains_key(&req.connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: req.connection_id.to_string(),
-                });
-            }
-            if !guard.sinks.contains_key(&req.sink_id) {
-                return Err(ServerError::NotFound {
-                    resource: "sink",
-                    id: req.sink_id.to_string(),
-                });
-            }
-            let pv = guard
-                .policy_versions
-                .get(&(req.policy_id, req.policy_version))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{}:v{}", req.policy_id, req.policy_version),
-                })?;
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "pipeline requires an approved policy version (v{} is {:?})",
-                    req.policy_version, pv.state
-                )));
-            }
-            if guard.pipelines.values().any(|p| p.name == req.name) {
-                return Err(ServerError::Conflict(format!(
-                    "pipeline `{}` already exists",
-                    req.name
-                )));
-            }
+            let (result, audit_event) = {
+                if !guard.connections.contains_key(&req.connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: req.connection_id.to_string(),
+                    });
+                }
+                if !guard.sinks.contains_key(&req.sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: req.sink_id.to_string(),
+                    });
+                }
+                let pv = guard
+                    .policy_versions
+                    .get(&(req.policy_id, req.policy_version))
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{}:v{}", req.policy_id, req.policy_version),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline requires an approved policy version (v{} is {:?})",
+                        req.policy_version, pv.state
+                    )));
+                }
+                if guard.pipelines.values().any(|p| p.name == req.name) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` already exists",
+                        req.name
+                    )));
+                }
 
-            let pipeline = Pipeline {
-                id: Uuid::new_v4(),
-                name: req.name,
-                connection_id: req.connection_id,
-                sink_id: req.sink_id,
-                policy_id: req.policy_id,
-                policy_version: req.policy_version,
-                target_mode: req.target_mode,
-                schedule_cron: req.schedule_cron,
-                created_by: actor.id(),
-                created_at: Timestamp::now(),
+                let pipeline = Pipeline {
+                    id: Uuid::new_v4(),
+                    name: req.name,
+                    connection_id: req.connection_id,
+                    sink_id: req.sink_id,
+                    policy_id: req.policy_id,
+                    policy_version: req.policy_version,
+                    target_mode: req.target_mode,
+                    schedule_cron: req.schedule_cron,
+                    created_by: actor.id(),
+                    created_at: Timestamp::now(),
+                };
+                guard.pipelines.insert(pipeline.id, pipeline.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.create".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    metadata: json!({"name": pipeline.name, "policy_id": pipeline.policy_id, "policy_version": pipeline.policy_version}),
+                };
+                (pipeline, audit_event)
             };
-            guard.pipelines.insert(pipeline.id, pipeline.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "pipeline.create".to_owned(),
-                resource_kind: "pipeline".to_owned(),
-                resource_id: pipeline.id.to_string(),
-                metadata: json!({"name": pipeline.name, "policy_id": pipeline.policy_id, "policy_version": pipeline.policy_version}),
-            };
-            (pipeline, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1818,118 +2039,124 @@ impl MetadataStore for InMemoryStore {
         pipeline_id: Uuid,
         req: StartRunRequest,
     ) -> Result<Run> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let pipeline =
-                guard
-                    .pipelines
-                    .get(&pipeline_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "pipeline",
-                        id: pipeline_id.to_string(),
-                    })?;
-            let conn = guard
-                .connections
-                .get(&pipeline.connection_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "connection",
-                    id: pipeline.connection_id.to_string(),
-                })?;
-            let pv = guard
-                .policy_versions
-                .get(&(pipeline.policy_id, pipeline.policy_version))
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
-                })?;
+            let (result, audit_event) =
+                {
+                    let pipeline = guard.pipelines.get(&pipeline_id).cloned().ok_or(
+                        ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        },
+                    )?;
+                    let conn = guard
+                        .connections
+                        .get(&pipeline.connection_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "connection",
+                            id: pipeline.connection_id.to_string(),
+                        })?;
+                    let pv = guard
+                        .policy_versions
+                        .get(&(pipeline.policy_id, pipeline.policy_version))
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy_version",
+                            id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
+                        })?;
 
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(
-                    "cannot start a run with an unapproved policy version".to_owned(),
-                ));
-            }
-
-            let (read_mode, planned) =
-                plan_deterministic_partitions(&conn.kind, &pv, req.partition_count.unwrap_or(4))?;
-
-            // Collect referenced key versions (IDs/versions only, never key material).
-            let mut key_versions = BTreeMap::new();
-            for table in &pv.definition.tables {
-                for col in &table.columns {
-                    if let Some(key_name) = &col.key_name {
-                        let version = guard
-                            .secrets
-                            .values()
-                            .find(|s| s.meta.name == *key_name)
-                            .map(|s| s.meta.version)
-                            .unwrap_or(1);
-                        key_versions.insert(key_name.clone(), version);
+                    if pv.state != PolicyVersionState::Approved {
+                        return Err(ServerError::Validation(
+                            "cannot start a run with an unapproved policy version".to_owned(),
+                        ));
                     }
-                }
-            }
 
-            let run_id = Uuid::new_v4();
-            let stage_id = format!("stage_{}", run_id.simple());
-            let mut created_partitions = Vec::with_capacity(planned.len());
-            for planned_part in planned {
-                let part = RunPartition {
-                    id: Uuid::new_v4(),
-                    run_id,
-                    partition_id: planned_part.partition_id,
-                    table_schema: planned_part.schema_name,
-                    table_name: planned_part.table_name,
-                    spec: planned_part.spec,
-                    status: PartitionStatus::Pending,
-                    lease_owner: None,
-                    lease_expires_at: None,
-                    attempts: 0,
-                    max_attempts: DEFAULT_MAX_ATTEMPTS,
-                    checkpoint: None,
-                    write_manifest: None,
-                    error_kind: None,
-                    error_detail: None,
+                    let (read_mode, planned) = plan_deterministic_partitions(
+                        &conn.kind,
+                        &pv,
+                        req.partition_count.unwrap_or(4),
+                    )?;
+
+                    // Collect referenced key versions (IDs/versions only, never key material).
+                    let mut key_versions = BTreeMap::new();
+                    for table in &pv.definition.tables {
+                        for col in &table.columns {
+                            if let Some(key_name) = &col.key_name {
+                                let version = guard
+                                    .secrets
+                                    .values()
+                                    .find(|s| s.meta.name == *key_name)
+                                    .map(|s| s.meta.version)
+                                    .unwrap_or(1);
+                                key_versions.insert(key_name.clone(), version);
+                            }
+                        }
+                    }
+
+                    let run_id = Uuid::new_v4();
+                    let stage_id = format!("stage_{}", run_id.simple());
+                    let mut created_partitions = Vec::with_capacity(planned.len());
+                    for planned_part in planned {
+                        let part = RunPartition {
+                            id: Uuid::new_v4(),
+                            run_id,
+                            partition_id: planned_part.partition_id,
+                            table_schema: planned_part.schema_name,
+                            table_name: planned_part.table_name,
+                            spec: planned_part.spec,
+                            status: PartitionStatus::Pending,
+                            lease_owner: None,
+                            lease_expires_at: None,
+                            attempts: 0,
+                            max_attempts: DEFAULT_MAX_ATTEMPTS,
+                            checkpoint: None,
+                            write_manifest: None,
+                            error_kind: None,
+                            error_detail: None,
+                        };
+                        guard.partitions.insert(part.id, part.clone());
+                        created_partitions.push(part);
+                    }
+
+                    let run = Run {
+                        id: run_id,
+                        pipeline_id,
+                        snapshot_id: req.snapshot_id,
+                        policy_version_id: pv.id,
+                        status: RunStatus::Planned,
+                        read_mode,
+                        stage_id: Some(stage_id),
+                        commit_id: None,
+                        key_versions,
+                        rows_in: 0,
+                        rows_out: 0,
+                        bytes_written: 0,
+                        triggered_by: actor.id(),
+                        started_at: Timestamp::now(),
+                        finished_at: None,
+                        partitions: created_partitions,
+                    };
+                    guard.runs.insert(run_id, run.clone());
+                    let audit_event = AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "run.start".to_owned(),
+                        resource_kind: "run".to_owned(),
+                        resource_id: run_id.to_string(),
+                        metadata: json!({
+                            "pipeline_id": pipeline_id,
+                            "policy_version_id": pv.id,
+                            "partition_count": run.partitions.len()
+                        }),
+                    };
+                    (run, audit_event)
                 };
-                guard.partitions.insert(part.id, part.clone());
-                created_partitions.push(part);
-            }
-
-            let run = Run {
-                id: run_id,
-                pipeline_id,
-                snapshot_id: req.snapshot_id,
-                policy_version_id: pv.id,
-                status: RunStatus::Planned,
-                read_mode,
-                stage_id: Some(stage_id),
-                commit_id: None,
-                key_versions,
-                rows_in: 0,
-                rows_out: 0,
-                bytes_written: 0,
-                triggered_by: actor.id(),
-                started_at: Timestamp::now(),
-                finished_at: None,
-                partitions: created_partitions,
-            };
-            guard.runs.insert(run_id, run.clone());
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "run.start".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({
-                    "pipeline_id": pipeline_id,
-                    "policy_version_id": pv.id,
-                    "partition_count": run.partitions.len()
-                }),
-            };
-            (run, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -1958,161 +2185,167 @@ impl MetadataStore for InMemoryStore {
                 "commit_id must be non-empty".to_owned(),
             ));
         }
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let parts = guard.run_partitions_for(run_id);
-            if parts.is_empty() {
-                return Err(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                });
-            }
-            if !parts.iter().all(|p| p.status == PartitionStatus::Completed) {
-                return Err(ServerError::Conflict(
-                    "cannot commit run until all partitions are completed".to_owned(),
-                ));
-            }
-
-            let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
-                let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-                if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
-                    return Err(ServerError::Conflict(format!(
-                        "run `{run_id}` is already in terminal state {:?}",
-                        run.status
-                    )));
-                }
-                run.status = RunStatus::Committed;
-                run.commit_id = Some(req.commit_id.clone());
-                run.finished_at = Some(Timestamp::now());
-                (
-                    run.policy_version_id,
-                    run.snapshot_id,
-                    run.key_versions.clone(),
-                    run.rows_in,
-                    run.rows_out,
-                )
-            };
-
-            let pv = guard
-                .policy_versions
-                .values()
-                .find(|v| v.id == policy_version_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: policy_version_id.to_string(),
-                })?;
-
-            let snapshot_hash = snapshot_id
-                .and_then(|sid| guard.snapshots.get(&sid))
-                .and_then(|s| s.content_hash.clone())
-                .unwrap_or_else(|| pv.definition_hash.clone());
-
-            let approver_ids: Vec<Uuid> = guard
-                .approvals
-                .get(&policy_version_id)
-                .map(|list| {
-                    list.iter()
-                        .filter(|a| a.decision == ApprovalDecision::Approved)
-                        .map(|a| a.approver_id)
-                        .collect()
-                })
-                .unwrap_or_default();
-
-            let mut column_summary = Vec::new();
-            for table in &pv.definition.tables {
-                let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-                for col in &table.columns {
-                    column_summary.push(ComplianceColumnSummary {
-                        table: table_ref.clone(),
-                        column: col.column.clone(),
-                        classification: col
-                            .classification
-                            .map(|c| c.as_str().to_owned())
-                            .unwrap_or_else(|| "unclassified".to_owned()),
-                        rule: col.action,
+            let (result, audit_event) = {
+                let parts = guard.run_partitions_for(run_id);
+                if parts.is_empty() {
+                    return Err(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
                     });
                 }
-            }
+                if !parts.iter().all(|p| p.status == PartitionStatus::Completed) {
+                    return Err(ServerError::Conflict(
+                        "cannot commit run until all partitions are completed".to_owned(),
+                    ));
+                }
 
-            // Ensure default lineage edges exist for every exported column if workers did not send them.
-            let lineage_entries = guard.lineage.entry(run_id).or_default();
-            if lineage_entries.is_empty() {
+                let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
+                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                    if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
+                        return Err(ServerError::Conflict(format!(
+                            "run `{run_id}` is already in terminal state {:?}",
+                            run.status
+                        )));
+                    }
+                    run.status = RunStatus::Committed;
+                    run.commit_id = Some(req.commit_id.clone());
+                    run.finished_at = Some(Timestamp::now());
+                    (
+                        run.policy_version_id,
+                        run.snapshot_id,
+                        run.key_versions.clone(),
+                        run.rows_in,
+                        run.rows_out,
+                    )
+                };
+
+                let pv = guard
+                    .policy_versions
+                    .values()
+                    .find(|v| v.id == policy_version_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: policy_version_id.to_string(),
+                    })?;
+
+                let snapshot_hash = snapshot_id
+                    .and_then(|sid| guard.snapshots.get(&sid))
+                    .and_then(|s| s.content_hash.clone())
+                    .unwrap_or_else(|| pv.definition_hash.clone());
+
+                let approver_ids: Vec<Uuid> = guard
+                    .approvals
+                    .get(&policy_version_id)
+                    .map(|list| {
+                        list.iter()
+                            .filter(|a| a.decision == ApprovalDecision::Approved)
+                            .map(|a| a.approver_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                let mut column_summary = Vec::new();
                 for table in &pv.definition.tables {
                     let table_ref = format!("{}.{}", table.schema_name, table.table_name);
                     for col in &table.columns {
-                        if col.action == ColumnAction::Drop {
-                            continue;
-                        }
-                        lineage_entries.push(LineageEdge {
-                            id: Uuid::new_v4(),
-                            run_id,
-                            policy_version_id,
-                            source_table: table_ref.clone(),
-                            source_column: col.column.clone(),
-                            rule: format!("{:?}", col.action).to_lowercase(),
-                            dest_table: table_ref.clone(),
-                            dest_column: col.column.clone(),
-                            created_at: Timestamp::now(),
+                        column_summary.push(ComplianceColumnSummary {
+                            table: table_ref.clone(),
+                            column: col.column.clone(),
+                            classification: col
+                                .classification
+                                .map(|c| c.as_str().to_owned())
+                                .unwrap_or_else(|| "unclassified".to_owned()),
+                            rule: col.action,
                         });
                     }
                 }
-            }
 
-            let mut report_hasher = Sha256::new();
-            report_hasher.update(run_id.as_bytes());
-            report_hasher.update(snapshot_hash.as_bytes());
-            report_hasher.update(policy_version_id.as_bytes());
-            report_hasher.update(rows_in.to_be_bytes());
-            report_hasher.update(rows_out.to_be_bytes());
-            let report_hash = hex::encode(report_hasher.finalize());
+                // Ensure default lineage edges exist for every exported column if workers did not send them.
+                let lineage_entries = guard.lineage.entry(run_id).or_default();
+                if lineage_entries.is_empty() {
+                    for table in &pv.definition.tables {
+                        let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+                        for col in &table.columns {
+                            if col.action == ColumnAction::Drop {
+                                continue;
+                            }
+                            lineage_entries.push(LineageEdge {
+                                id: Uuid::new_v4(),
+                                run_id,
+                                policy_version_id,
+                                source_table: table_ref.clone(),
+                                source_column: col.column.clone(),
+                                rule: format!("{:?}", col.action).to_lowercase(),
+                                dest_table: table_ref.clone(),
+                                dest_column: col.column.clone(),
+                                created_at: Timestamp::now(),
+                            });
+                        }
+                    }
+                }
 
-            let report = ComplianceReport {
-                id: Uuid::new_v4(),
-                run_id,
-                snapshot_hash,
-                policy_version_id,
-                approver_ids,
-                key_versions,
-                column_summary,
-                row_rule_hits: BTreeMap::new(),
-                leak_scan_passed: req.leak_scan_passed,
-                fuzzy_pages_measured: req.fuzzy_pages_measured,
-                rows_in,
-                rows_out,
-                report_hash,
-                created_at: Timestamp::now(),
+                let mut report_hasher = Sha256::new();
+                report_hasher.update(run_id.as_bytes());
+                report_hasher.update(snapshot_hash.as_bytes());
+                report_hasher.update(policy_version_id.as_bytes());
+                report_hasher.update(rows_in.to_be_bytes());
+                report_hasher.update(rows_out.to_be_bytes());
+                let report_hash = hex::encode(report_hasher.finalize());
+
+                let report = ComplianceReport {
+                    id: Uuid::new_v4(),
+                    run_id,
+                    snapshot_hash,
+                    policy_version_id,
+                    approver_ids,
+                    key_versions,
+                    column_summary,
+                    row_rule_hits: BTreeMap::new(),
+                    leak_scan_passed: req.leak_scan_passed,
+                    fuzzy_pages_measured: req.fuzzy_pages_measured,
+                    rows_in,
+                    rows_out,
+                    report_hash,
+                    created_at: Timestamp::now(),
+                };
+                guard.compliance_reports.insert(run_id, report.clone());
+
+                let mut final_run =
+                    guard
+                        .runs
+                        .get(&run_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
+                final_run.partitions = guard.run_partitions_for(run_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.commit".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "commit_id": req.commit_id,
+                        "compliance_report_id": report.id,
+                        "rows_in": rows_in,
+                        "rows_out": rows_out
+                    }),
+                };
+                (final_run, audit_event)
             };
-            guard.compliance_reports.insert(run_id, report.clone());
-
-            let mut final_run = guard
-                .runs
-                .get(&run_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-            final_run.partitions = guard.run_partitions_for(run_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "run.commit".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({
-                    "commit_id": req.commit_id,
-                    "compliance_report_id": report.id,
-                    "rows_in": rows_in,
-                    "rows_out": rows_out
-                }),
-            };
-            (final_run, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -2122,48 +2355,53 @@ impl MetadataStore for InMemoryStore {
                 "abort reason must be non-empty".to_owned(),
             ));
         }
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            {
-                let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-                if run.status == RunStatus::Committed {
-                    return Err(ServerError::Conflict(
-                        "cannot abort an already committed run".to_owned(),
-                    ));
+            let (result, audit_event) = {
+                {
+                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                    if run.status == RunStatus::Committed {
+                        return Err(ServerError::Conflict(
+                            "cannot abort an already committed run".to_owned(),
+                        ));
+                    }
+                    run.status = RunStatus::Aborted;
+                    run.finished_at = Some(Timestamp::now());
                 }
-                run.status = RunStatus::Aborted;
-                run.finished_at = Some(Timestamp::now());
-            }
-            for part in guard.partitions.values_mut() {
-                if part.run_id == run_id && part.status != PartitionStatus::Completed {
-                    part.lease_owner = None;
-                    part.lease_expires_at = None;
+                for part in guard.partitions.values_mut() {
+                    if part.run_id == run_id && part.status != PartitionStatus::Completed {
+                        part.lease_owner = None;
+                        part.lease_expires_at = None;
+                    }
                 }
-            }
 
-            let mut run = guard
-                .runs
-                .get(&run_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-            run.partitions = guard.run_partitions_for(run_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "run.abort".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({"reason": req.reason}),
+                let mut run = guard
+                    .runs
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                run.partitions = guard.run_partitions_for(run_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.abort".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({"reason": req.reason}),
+                };
+                (run, audit_event)
             };
-            (run, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -2408,38 +2646,120 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_audit(&self) -> Result<AuditListResponse> {
-        let entries = {
+        let (entries, checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
-            log.clone()
+            let total = log.entries.len();
+            let entries = log.entries.clone();
+            let checkpoint = if log.checkpoint.verified_len <= total {
+                log.checkpoint.clone()
+            } else {
+                AuditVerifyCheckpoint::default()
+            };
+            let captured_epoch = log.mutation_epoch;
+            let suffix = if checkpoint.verified_len < total {
+                log.entries[checkpoint.verified_len..total].to_vec()
+            } else {
+                Vec::new()
+            };
+            (entries, checkpoint, captured_epoch, suffix)
         };
-        let keys = {
-            let pqc = self.pqc_read()?;
-            pqc.audit_verifying_keys()
-        };
-        tokio::task::spawn_blocking(move || {
-            let verify = verify_chain_with_pqc(&entries, &keys);
-            AuditListResponse {
-                chain_valid: verify.chain_valid,
-                pqc_verified: verify.pqc_signatures_valid,
-                entries,
+
+        let (chain_valid, pqc_verified) = if suffix.is_empty() {
+            (checkpoint.chain_valid, checkpoint.pqc_verified)
+        } else {
+            let _permit = self.acquire_audit_verify_permit().await?;
+            let keys = {
+                let pqc = self.pqc_read()?;
+                pqc.audit_verifying_keys()
+            };
+            let start_seq = u64::try_from(checkpoint.verified_len)
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .ok_or_else(|| ServerError::Internal("audit sequence overflow".to_owned()))?;
+            let start_prev_hash = checkpoint.last_entry_hash.clone();
+            let new_last_hash = suffix
+                .last()
+                .map(|e| e.entry_hash.clone())
+                .unwrap_or_else(|| start_prev_hash.clone());
+            let new_verified_len = checkpoint.verified_len.saturating_add(suffix.len());
+
+            let verify = tokio::task::spawn_blocking(move || {
+                verify_chain_segment_with_pqc_decoded(&suffix, start_seq, &start_prev_hash, &keys)
+            })
+            .await
+            .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))?;
+
+            let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
+            let combined_pqc_verified =
+                combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
+
+            {
+                let mut log = self.audit_write()?;
+                if log.mutation_epoch == captured_epoch
+                    && log.entries.len() >= new_verified_len
+                    && (log.checkpoint.verified_len > log.entries.len()
+                        || log.checkpoint.verified_len < new_verified_len)
+                {
+                    log.checkpoint = AuditVerifyCheckpoint {
+                        verified_len: new_verified_len,
+                        last_entry_hash: new_last_hash,
+                        chain_valid: combined_chain_valid,
+                        pqc_verified: combined_pqc_verified,
+                    };
+                }
             }
+
+            (combined_chain_valid, combined_pqc_verified)
+        };
+
+        Ok(AuditListResponse {
+            chain_valid,
+            pqc_verified,
+            entries,
         })
-        .await
-        .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
-        let entries = {
+        let _permit = self.acquire_audit_verify_permit().await?;
+        let (entries, captured_epoch) = {
             let log = self.audit_read()?;
-            log.clone()
+            (log.entries.clone(), log.mutation_epoch)
         };
         let keys = {
             let pqc = self.pqc_read()?;
             pqc.audit_verifying_keys()
         };
-        tokio::task::spawn_blocking(move || verify_chain_with_pqc(&entries, &keys))
-            .await
-            .map_err(|e| ServerError::Internal(format!("audit verification task failed: {e}")))
+
+        let checked_len = entries.len();
+        let last_hash = entries
+            .last()
+            .map(|e| e.entry_hash.clone())
+            .unwrap_or_else(|| GENESIS_PREV_HASH.to_owned());
+
+        let verify =
+            tokio::task::spawn_blocking(move || verify_chain_with_pqc_decoded(&entries, &keys))
+                .await
+                .map_err(|e| {
+                    ServerError::Internal(format!("audit verification task failed: {e}"))
+                })?;
+
+        {
+            let mut log = self.audit_write()?;
+            if log.mutation_epoch == captured_epoch
+                && log.entries.len() >= checked_len
+                && (log.checkpoint.verified_len > log.entries.len()
+                    || log.checkpoint.verified_len < checked_len)
+            {
+                log.checkpoint = AuditVerifyCheckpoint {
+                    verified_len: checked_len,
+                    last_entry_hash: last_hash,
+                    chain_valid: verify.chain_valid,
+                    pqc_verified: verify.pqc_signatures_valid,
+                };
+            }
+        }
+
+        Ok(verify)
     }
 
     async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String> {
@@ -2565,7 +2885,7 @@ impl MetadataStore for InMemoryStore {
             pqc.token_verifying_keys()
         };
         let token_owned = secret_string(token.expose_secret().as_str());
-        tokio::task::spawn_blocking(move || verify_pqc_bearer_token(&token_owned, &keys))
+        tokio::task::spawn_blocking(move || verify_pqc_bearer_token_decoded(&token_owned, &keys))
             .await
             .map_err(|e| {
                 ServerError::Internal(format!("PQC token verification task failed: {e}"))
@@ -2588,7 +2908,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let summary = {
+        let (summary, audit_rx) = {
             let _rot_guard = self.pqc_rotate_lock.lock().await;
 
             let (next_kem_ver, next_sig_ver) = {
@@ -2631,6 +2951,7 @@ impl MetadataStore for InMemoryStore {
             .await
             .map_err(|e| ServerError::Internal(format!("PQC key rotation task failed: {e}")))??;
 
+            let audit_permit = self.reserve_audit_slot().await?;
             let now = Timestamp::now();
             let mut pqc = self.pqc_write()?;
 
@@ -2671,26 +2992,27 @@ impl MetadataStore for InMemoryStore {
                 pqc.token_verifying_keys = Arc::new(token_vks);
             }
 
-            pqc.public_keys_response()
+            let summary = pqc.public_keys_response();
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pqc.keys.rotate".to_owned(),
+                resource_kind: "pqc_key".to_owned(),
+                resource_id: summary.audit_signing.key_id.clone(),
+                metadata: json!({
+                    "reason": req.reason,
+                    "rotate_kem": req.rotate_kem,
+                    "rotate_signing": req.rotate_signing,
+                    "credential_kem_key_id": summary.credential_kem.key_id,
+                    "audit_signing_key_id": summary.audit_signing.key_id,
+                    "token_signing_key_id": summary.token_signing.key_id,
+                    "high_risk": true
+                }),
+            });
+            (summary, audit_rx)
         };
 
-        self.append_audit_event(AuditEvent {
-            actor_id: Some(actor.id()),
-            actor_role: actor.primary_role_label(),
-            action: "pqc.keys.rotate".to_owned(),
-            resource_kind: "pqc_key".to_owned(),
-            resource_id: summary.audit_signing.key_id.clone(),
-            metadata: json!({
-                "reason": req.reason,
-                "rotate_kem": req.rotate_kem,
-                "rotate_signing": req.rotate_signing,
-                "credential_kem_key_id": summary.credential_kem.key_id,
-                "audit_signing_key_id": summary.audit_signing.key_id,
-                "token_signing_key_id": summary.token_signing.key_id,
-                "high_risk": true
-            }),
-        })
-        .await?;
+        await_audit_entry(audit_rx).await?;
         Ok(summary)
     }
 
@@ -2737,45 +3059,50 @@ impl MetadataStore for InMemoryStore {
         }
         validate_unique_overrides(&permission_overrides)?;
 
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if guard.users.values().any(|u| u.username == trimmed_user) {
-                return Err(ServerError::Conflict(format!(
-                    "username `{trimmed_user}` already exists"
-                )));
-            }
-            let validated_roles = guard.validate_roles_exist(&roles)?;
+            let (result, audit_event) = {
+                if guard.users.values().any(|u| u.username == trimmed_user) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{trimmed_user}` already exists"
+                    )));
+                }
+                let validated_roles = guard.validate_roles_exist(&roles)?;
 
-            let stored = StoredUser {
-                id: Uuid::new_v4(),
-                username: trimmed_user.to_owned(),
-                display_name: trimmed_display.to_owned(),
-                roles: validated_roles,
-                permission_overrides,
-                active: true,
-                created_at: Timestamp::now(),
-                password_hash: secret_string(password_hash),
+                let stored = StoredUser {
+                    id: Uuid::new_v4(),
+                    username: trimmed_user.to_owned(),
+                    display_name: trimmed_display.to_owned(),
+                    roles: validated_roles,
+                    permission_overrides,
+                    active: true,
+                    created_at: Timestamp::now(),
+                    password_hash: secret_string(password_hash),
+                };
+                let profile = guard.user_profile(&stored);
+                let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
+                guard.users.insert(stored.id, stored);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.create".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: profile.id.to_string(),
+                    metadata: json!({
+                        "username": profile.username,
+                        "roles": profile.roles,
+                        "override_count": profile.permission_overrides.len(),
+                        "transport_crypto": pqc_transport,
+                        "high_risk": high_risk
+                    }),
+                };
+                (profile, audit_event)
             };
-            let profile = guard.user_profile(&stored);
-            let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
-            guard.users.insert(stored.id, stored);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "user.create".to_owned(),
-                resource_kind: "user".to_owned(),
-                resource_id: profile.id.to_string(),
-                metadata: json!({
-                    "username": profile.username,
-                    "roles": profile.roles,
-                    "override_count": profile.permission_overrides.len(),
-                    "transport_crypto": pqc_transport,
-                    "high_risk": high_risk
-                }),
-            };
-            (profile, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -2789,119 +3116,126 @@ impl MetadataStore for InMemoryStore {
             validate_unique_overrides(overrides)?;
         }
 
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let (prev_active, prev_roles, prev_overrides, prev_perms, username) = {
-                let existing = guard.users.get(&user_id).ok_or(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                })?;
-                let perms = guard.effective_permissions_for(
-                    &existing.roles,
-                    &existing.permission_overrides,
-                    None,
-                );
-                (
-                    existing.active,
-                    existing.roles.clone(),
-                    existing.permission_overrides.clone(),
-                    perms,
-                    existing.username.clone(),
-                )
-            };
+            let (result, audit_event) = {
+                let (prev_active, prev_roles, prev_overrides, prev_perms, username) = {
+                    let existing = guard.users.get(&user_id).ok_or(ServerError::NotFound {
+                        resource: "user",
+                        id: user_id.to_string(),
+                    })?;
+                    let perms = guard.effective_permissions_for(
+                        &existing.roles,
+                        &existing.permission_overrides,
+                        None,
+                    );
+                    (
+                        existing.active,
+                        existing.roles.clone(),
+                        existing.permission_overrides.clone(),
+                        perms,
+                        existing.username.clone(),
+                    )
+                };
 
-            let next_active = req.active.unwrap_or(prev_active);
-            let next_roles = match req.roles {
-                Some(ref r) => guard.validate_roles_exist(r)?,
-                None => prev_roles,
-            };
-            let next_overrides = req.permission_overrides.unwrap_or(prev_overrides);
-            let next_perms = guard.effective_permissions_for(&next_roles, &next_overrides, None);
+                let next_active = req.active.unwrap_or(prev_active);
+                let next_roles = match req.roles {
+                    Some(ref r) => guard.validate_roles_exist(r)?,
+                    None => prev_roles,
+                };
+                let next_overrides = req.permission_overrides.unwrap_or(prev_overrides);
+                let next_perms =
+                    guard.effective_permissions_for(&next_roles, &next_overrides, None);
 
-            // Guardrail 1: Self-lockout protection.
-            if user_id == actor.id() {
-                if !next_active {
-                    return Err(ServerError::Conflict(
-                        "self-lockout protection: cannot deactivate your own account".to_owned(),
-                    ));
-                }
-                if !has_full_admin_permissions(&next_perms) {
-                    return Err(ServerError::Conflict(
+                // Guardrail 1: Self-lockout protection.
+                if user_id == actor.id() {
+                    if !next_active {
+                        return Err(ServerError::Conflict(
+                            "self-lockout protection: cannot deactivate your own account"
+                                .to_owned(),
+                        ));
+                    }
+                    if !has_full_admin_permissions(&next_perms) {
+                        return Err(ServerError::Conflict(
                     "self-lockout protection: cannot remove your own users:manage or roles:manage permissions".to_owned(),
                 ));
+                    }
                 }
-            }
 
-            // Guardrail 2: Last-active-admin lockout protection.
-            let current_admins = guard.count_active_full_admins(None, None, None);
-            if current_admins > 0 {
-                let remaining_admins = guard.count_active_full_admins(
-                    None,
-                    Some((user_id, next_active, &next_roles, &next_overrides)),
-                    None,
-                );
-                if remaining_admins == 0 {
-                    return Err(ServerError::Conflict(
+                // Guardrail 2: Last-active-admin lockout protection.
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0 {
+                    let remaining_admins = guard.count_active_full_admins(
+                        None,
+                        Some((user_id, next_active, &next_roles, &next_overrides)),
+                        None,
+                    );
+                    if remaining_admins == 0 {
+                        return Err(ServerError::Conflict(
                     "last-admin protection: at least one active user with users:manage and roles:manage must remain".to_owned(),
                 ));
+                    }
                 }
-            }
 
-            if let Some(ref dn) = req.display_name
-                && dn.trim().is_empty()
-            {
-                return Err(ServerError::Validation(
-                    "display_name must be non-empty".to_owned(),
-                ));
-            }
-
-            let downgraded =
-                !next_active || prev_perms.iter().any(|old_p| !next_perms.contains(old_p));
-            let newly_granted_high_risk = next_perms
-                .iter()
-                .any(|p| p.is_high_risk() && !prev_perms.contains(p));
-
-            if let Some(u) = guard.users.get_mut(&user_id) {
-                if let Some(dn) = req.display_name {
-                    u.display_name = dn.trim().to_owned();
+                if let Some(ref dn) = req.display_name
+                    && dn.trim().is_empty()
+                {
+                    return Err(ServerError::Validation(
+                        "display_name must be non-empty".to_owned(),
+                    ));
                 }
-                u.active = next_active;
-                u.roles = next_roles;
-                u.permission_overrides = next_overrides;
-            }
 
-            let revoked_sessions = if downgraded {
-                guard.revoke_user_tokens_locked(user_id)
-            } else {
-                0
-            };
+                let downgraded =
+                    !next_active || prev_perms.iter().any(|old_p| !next_perms.contains(old_p));
+                let newly_granted_high_risk = next_perms
+                    .iter()
+                    .any(|p| p.is_high_risk() && !prev_perms.contains(p));
 
-            let updated = guard
-                .users
-                .get(&user_id)
-                .map(|u| guard.user_profile(u))
-                .ok_or(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                })?;
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "user.update".to_owned(),
-                resource_kind: "user".to_owned(),
-                resource_id: user_id.to_string(),
-                metadata: json!({
-                    "username": username,
-                    "active": updated.active,
-                    "roles": updated.roles,
-                    "override_count": updated.permission_overrides.len(),
-                    "revoked_sessions": revoked_sessions,
-                    "high_risk": newly_granted_high_risk
-                }),
+                if let Some(u) = guard.users.get_mut(&user_id) {
+                    if let Some(dn) = req.display_name {
+                        u.display_name = dn.trim().to_owned();
+                    }
+                    u.active = next_active;
+                    u.roles = next_roles;
+                    u.permission_overrides = next_overrides;
+                }
+
+                let revoked_sessions = if downgraded {
+                    guard.revoke_user_tokens_locked(user_id)
+                } else {
+                    0
+                };
+
+                let updated = guard
+                    .users
+                    .get(&user_id)
+                    .map(|u| guard.user_profile(u))
+                    .ok_or(ServerError::NotFound {
+                        resource: "user",
+                        id: user_id.to_string(),
+                    })?;
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.update".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "username": username,
+                        "active": updated.active,
+                        "roles": updated.roles,
+                        "override_count": updated.permission_overrides.len(),
+                        "revoked_sessions": revoked_sessions,
+                        "high_risk": newly_granted_high_risk
+                    }),
+                };
+                (updated, audit_event)
             };
-            (updated, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -2912,39 +3246,44 @@ impl MetadataStore for InMemoryStore {
         password_hash: String,
         pqc_transport: &str,
     ) -> Result<RevokeSessionsResponse> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let username = {
-                let user = guard.users.get_mut(&user_id).ok_or(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                })?;
-                user.password_hash = secret_string(password_hash);
-                user.username.clone()
+            let (result, audit_event) = {
+                let username = {
+                    let user = guard.users.get_mut(&user_id).ok_or(ServerError::NotFound {
+                        resource: "user",
+                        id: user_id.to_string(),
+                    })?;
+                    user.password_hash = secret_string(password_hash);
+                    user.username.clone()
+                };
+                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.password_reset".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "username": username,
+                        "revoked_sessions": revoked_count,
+                        "transport_crypto": pqc_transport,
+                        "high_risk": true
+                    }),
+                };
+                (
+                    RevokeSessionsResponse {
+                        user_id,
+                        revoked_count,
+                    },
+                    audit_event,
+                )
             };
-            let revoked_count = guard.revoke_user_tokens_locked(user_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "user.password_reset".to_owned(),
-                resource_kind: "user".to_owned(),
-                resource_id: user_id.to_string(),
-                metadata: json!({
-                    "username": username,
-                    "revoked_sessions": revoked_count,
-                    "transport_crypto": pqc_transport,
-                    "high_risk": true
-                }),
-            };
-            (
-                RevokeSessionsResponse {
-                    user_id,
-                    revoked_count,
-                },
-                audit_event,
-            )
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -2953,37 +3292,42 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         user_id: Uuid,
     ) -> Result<RevokeSessionsResponse> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let username = guard
-                .users
-                .get(&user_id)
-                .map(|u| u.username.clone())
-                .ok_or(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                })?;
-            let revoked_count = guard.revoke_user_tokens_locked(user_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "user.sessions_revoke".to_owned(),
-                resource_kind: "user".to_owned(),
-                resource_id: user_id.to_string(),
-                metadata: json!({
-                    "username": username,
-                    "revoked_count": revoked_count
-                }),
+            let (result, audit_event) = {
+                let username = guard
+                    .users
+                    .get(&user_id)
+                    .map(|u| u.username.clone())
+                    .ok_or(ServerError::NotFound {
+                        resource: "user",
+                        id: user_id.to_string(),
+                    })?;
+                let revoked_count = guard.revoke_user_tokens_locked(user_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.sessions_revoke".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "username": username,
+                        "revoked_count": revoked_count
+                    }),
+                };
+                (
+                    RevokeSessionsResponse {
+                        user_id,
+                        revoked_count,
+                    },
+                    audit_event,
+                )
             };
-            (
-                RevokeSessionsResponse {
-                    user_id,
-                    revoked_count,
-                },
-                audit_event,
-            )
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -2994,48 +3338,55 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let existing_username = guard
-                .users
-                .get(&user_id)
-                .map(|u| u.username.clone())
-                .ok_or(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                })?;
+            let (result, audit_event) = {
+                let existing_username = guard
+                    .users
+                    .get(&user_id)
+                    .map(|u| u.username.clone())
+                    .ok_or(ServerError::NotFound {
+                        resource: "user",
+                        id: user_id.to_string(),
+                    })?;
 
-            let current_admins = guard.count_active_full_admins(None, None, None);
-            if current_admins > 0 && guard.count_active_full_admins(Some(user_id), None, None) == 0
-            {
-                return Err(ServerError::Conflict(
-                    "last-admin protection: cannot delete the last active administrator".to_owned(),
-                ));
-            }
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0
+                    && guard.count_active_full_admins(Some(user_id), None, None) == 0
+                {
+                    return Err(ServerError::Conflict(
+                        "last-admin protection: cannot delete the last active administrator"
+                            .to_owned(),
+                    ));
+                }
 
-            let revoked = guard.revoke_user_tokens_locked(user_id);
-            guard.users.remove(&user_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "user.delete".to_owned(),
-                resource_kind: "user".to_owned(),
-                resource_id: user_id.to_string(),
-                metadata: json!({
-                    "username": existing_username,
-                    "revoked_sessions": revoked,
-                    "high_risk": true
-                }),
+                let revoked = guard.revoke_user_tokens_locked(user_id);
+                guard.users.remove(&user_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.delete".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "username": existing_username,
+                        "revoked_sessions": revoked,
+                        "high_risk": true
+                    }),
+                };
+                (
+                    DeleteUserResponse {
+                        user_id,
+                        deleted: true,
+                    },
+                    audit_event,
+                )
             };
-            (
-                DeleteUserResponse {
-                    user_id,
-                    deleted: true,
-                },
-                audit_event,
-            )
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -3067,43 +3418,48 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            if guard.roles.values().any(|r| r.name == slug) {
-                return Err(ServerError::Conflict(format!(
-                    "role `{slug}` already exists"
-                )));
-            }
+            let (result, audit_event) = {
+                if guard.roles.values().any(|r| r.name == slug) {
+                    return Err(ServerError::Conflict(format!(
+                        "role `{slug}` already exists"
+                    )));
+                }
 
-            let now = Timestamp::now();
-            let high_risk = perms.iter().any(|p| p.is_high_risk());
-            let stored = StoredRole {
-                id: Uuid::new_v4(),
-                name: slug.to_owned(),
-                display_name: display_name.to_owned(),
-                description: req.description.trim().to_owned(),
-                built_in: false,
-                permissions: perms,
-                created_at: now,
-                updated_at: now,
+                let now = Timestamp::now();
+                let high_risk = perms.iter().any(|p| p.is_high_risk());
+                let stored = StoredRole {
+                    id: Uuid::new_v4(),
+                    name: slug.to_owned(),
+                    display_name: display_name.to_owned(),
+                    description: req.description.trim().to_owned(),
+                    built_in: false,
+                    permissions: perms,
+                    created_at: now,
+                    updated_at: now,
+                };
+                let record = guard.role_record(&stored);
+                guard.roles.insert(stored.id, stored);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "role.create".to_owned(),
+                    resource_kind: "role".to_owned(),
+                    resource_id: record.id.to_string(),
+                    metadata: json!({
+                        "name": record.name,
+                        "permissions": record.permissions,
+                        "high_risk": high_risk
+                    }),
+                };
+                (record, audit_event)
             };
-            let record = guard.role_record(&stored);
-            guard.roles.insert(stored.id, stored);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "role.create".to_owned(),
-                resource_kind: "role".to_owned(),
-                resource_id: record.id.to_string(),
-                metadata: json!({
-                    "name": record.name,
-                    "permissions": record.permissions,
-                    "high_risk": high_risk
-                }),
-            };
-            (record, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
@@ -3113,161 +3469,173 @@ impl MetadataStore for InMemoryStore {
         role_id: Uuid,
         req: UpdateRoleRequest,
     ) -> Result<RoleRecord> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let (role_name, prev_perms) = {
-                let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
-                    resource: "role",
-                    id: role_id.to_string(),
-                })?;
-                (role.name.clone(), role.permissions.clone())
-            };
+            let (result, audit_event) = {
+                let (role_name, prev_perms) = {
+                    let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
+                        resource: "role",
+                        id: role_id.to_string(),
+                    })?;
+                    (role.name.clone(), role.permissions.clone())
+                };
 
-            if let Some(ref dn) = req.display_name
-                && dn.trim().is_empty()
-            {
-                return Err(ServerError::Validation(
-                    "role display_name must be non-empty".to_owned(),
-                ));
-            }
-
-            let mut revoked_sessions_total: u32 = 0;
-            let mut newly_granted_high_risk = false;
-
-            if let Some(ref raw_perms) = req.permissions {
-                let next_perms = dedup_permissions(raw_perms);
-                if next_perms.is_empty() {
+                if let Some(ref dn) = req.display_name
+                    && dn.trim().is_empty()
+                {
                     return Err(ServerError::Validation(
-                        "role must retain at least one permission".to_owned(),
+                        "role display_name must be non-empty".to_owned(),
                     ));
                 }
-                if role_name == Role::Admin.as_str() && !has_full_admin_permissions(&next_perms) {
-                    return Err(ServerError::Validation(
+
+                let mut revoked_sessions_total: u32 = 0;
+                let mut newly_granted_high_risk = false;
+
+                if let Some(ref raw_perms) = req.permissions {
+                    let next_perms = dedup_permissions(raw_perms);
+                    if next_perms.is_empty() {
+                        return Err(ServerError::Validation(
+                            "role must retain at least one permission".to_owned(),
+                        ));
+                    }
+                    if role_name == Role::Admin.as_str() && !has_full_admin_permissions(&next_perms)
+                    {
+                        return Err(ServerError::Validation(
                         "built-in admin role must retain users:manage and roles:manage permissions"
                             .to_owned(),
                     ));
-                }
+                    }
 
-                let current_admins = guard.count_active_full_admins(None, None, None);
-                if current_admins > 0
-                    && guard.count_active_full_admins(None, None, Some((role_id, &next_perms))) == 0
-                {
-                    return Err(ServerError::Conflict(
+                    let current_admins = guard.count_active_full_admins(None, None, None);
+                    if current_admins > 0
+                        && guard.count_active_full_admins(None, None, Some((role_id, &next_perms)))
+                            == 0
+                    {
+                        return Err(ServerError::Conflict(
                     "last-admin protection: editing this role would leave zero active administrators"
                         .to_owned(),
                 ));
-                }
+                    }
 
-                let shrunk = prev_perms.iter().any(|p| !next_perms.contains(p));
-                newly_granted_high_risk = next_perms
-                    .iter()
-                    .any(|p| p.is_high_risk() && !prev_perms.contains(p));
+                    let shrunk = prev_perms.iter().any(|p| !next_perms.contains(p));
+                    newly_granted_high_risk = next_perms
+                        .iter()
+                        .any(|p| p.is_high_risk() && !prev_perms.contains(p));
 
-                if let Some(role) = guard.roles.get_mut(&role_id) {
-                    role.permissions = next_perms;
-                    role.updated_at = Timestamp::now();
-                }
+                    if let Some(role) = guard.roles.get_mut(&role_id) {
+                        role.permissions = next_perms;
+                        role.updated_at = Timestamp::now();
+                    }
 
-                if shrunk {
-                    let affected_users: Vec<Uuid> = guard
-                        .users
-                        .values()
-                        .filter(|u| u.roles.iter().any(|r| r == &role_name))
-                        .map(|u| u.id)
-                        .collect();
-                    for uid in affected_users {
-                        revoked_sessions_total = revoked_sessions_total
-                            .saturating_add(guard.revoke_user_tokens_locked(uid));
+                    if shrunk {
+                        let affected_users: Vec<Uuid> = guard
+                            .users
+                            .values()
+                            .filter(|u| u.roles.iter().any(|r| r == &role_name))
+                            .map(|u| u.id)
+                            .collect();
+                        for uid in affected_users {
+                            revoked_sessions_total = revoked_sessions_total
+                                .saturating_add(guard.revoke_user_tokens_locked(uid));
+                        }
                     }
                 }
-            }
 
-            if let Some(role) = guard.roles.get_mut(&role_id) {
-                if let Some(dn) = req.display_name {
-                    role.display_name = dn.trim().to_owned();
-                    role.updated_at = Timestamp::now();
+                if let Some(role) = guard.roles.get_mut(&role_id) {
+                    if let Some(dn) = req.display_name {
+                        role.display_name = dn.trim().to_owned();
+                        role.updated_at = Timestamp::now();
+                    }
+                    if let Some(desc) = req.description {
+                        role.description = desc.trim().to_owned();
+                        role.updated_at = Timestamp::now();
+                    }
                 }
-                if let Some(desc) = req.description {
-                    role.description = desc.trim().to_owned();
-                    role.updated_at = Timestamp::now();
-                }
-            }
 
-            let updated = guard
-                .roles
-                .get(&role_id)
-                .map(|r| guard.role_record(r))
-                .ok_or(ServerError::NotFound {
-                    resource: "role",
-                    id: role_id.to_string(),
-                })?;
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "role.update".to_owned(),
-                resource_kind: "role".to_owned(),
-                resource_id: role_id.to_string(),
-                metadata: json!({
-                    "name": updated.name,
-                    "permissions": updated.permissions,
-                    "revoked_sessions": revoked_sessions_total,
-                    "high_risk": newly_granted_high_risk
-                }),
+                let updated = guard
+                    .roles
+                    .get(&role_id)
+                    .map(|r| guard.role_record(r))
+                    .ok_or(ServerError::NotFound {
+                        resource: "role",
+                        id: role_id.to_string(),
+                    })?;
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "role.update".to_owned(),
+                    resource_kind: "role".to_owned(),
+                    resource_id: role_id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "permissions": updated.permissions,
+                        "revoked_sessions": revoked_sessions_total,
+                        "high_risk": newly_granted_high_risk
+                    }),
+                };
+                (updated, audit_event)
             };
-            (updated, audit_event)
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse> {
-        let (result, audit_event) = {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
             let mut guard = self.write()?;
-            let (role_name, built_in) = {
-                let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
-                    resource: "role",
-                    id: role_id.to_string(),
-                })?;
-                (role.name.clone(), role.built_in)
+            let (result, audit_event) = {
+                let (role_name, built_in) = {
+                    let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
+                        resource: "role",
+                        id: role_id.to_string(),
+                    })?;
+                    (role.name.clone(), role.built_in)
+                };
+
+                if built_in {
+                    return Err(ServerError::Conflict(format!(
+                        "built-in role `{role_name}` cannot be deleted"
+                    )));
+                }
+
+                let assigned_count = guard
+                    .users
+                    .values()
+                    .filter(|u| u.roles.iter().any(|r| r == &role_name))
+                    .count();
+                if assigned_count > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "role `{role_name}` is still assigned to {assigned_count} user(s); reassign them before deleting"
+                    )));
+                }
+
+                guard.roles.remove(&role_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "role.delete".to_owned(),
+                    resource_kind: "role".to_owned(),
+                    resource_id: role_id.to_string(),
+                    metadata: json!({
+                        "name": role_name
+                    }),
+                };
+                (
+                    DeleteRoleResponse {
+                        role_id,
+                        deleted: true,
+                    },
+                    audit_event,
+                )
             };
-
-            if built_in {
-                return Err(ServerError::Conflict(format!(
-                    "built-in role `{role_name}` cannot be deleted"
-                )));
-            }
-
-            let assigned_count = guard
-                .users
-                .values()
-                .filter(|u| u.roles.iter().any(|r| r == &role_name))
-                .count();
-            if assigned_count > 0 {
-                return Err(ServerError::Conflict(format!(
-                    "role `{role_name}` is still assigned to {assigned_count} user(s); reassign them before deleting"
-                )));
-            }
-
-            guard.roles.remove(&role_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "role.delete".to_owned(),
-                resource_kind: "role".to_owned(),
-                resource_id: role_id.to_string(),
-                metadata: json!({
-                    "name": role_name
-                }),
-            };
-            (
-                DeleteRoleResponse {
-                    role_id,
-                    deleted: true,
-                },
-                audit_event,
-            )
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
         };
-        self.append_audit_event(audit_event).await?;
+        await_audit_entry(audit_rx).await?;
         Ok(result)
     }
 }
@@ -3564,14 +3932,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_audit_verification_does_not_stall_store_reads_and_writes() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::time::Instant;
+        use tokio::sync::Barrier;
 
         let store = Arc::new(InMemoryStore::new());
         let op = mk_user(&store, "op_conc", vec![Role::Operator]).await;
 
-        // Populate audit log so each verification takes noticeable CPU time.
-        for i in 0..80_u32 {
+        for i in 0..20_u32 {
             store
                 .append_audit(AuditEvent {
                     actor_id: Some(op.id()),
@@ -3585,20 +3951,50 @@ mod tests {
                 .expect("seed audit");
         }
 
-        let baseline_verify_start = Instant::now();
-        let report = store.verify_audit_log().await.expect("baseline verify");
-        let single_verify_dur = baseline_verify_start.elapsed();
-        assert!(report.chain_valid && report.pqc_signatures_valid);
-        assert_eq!(report.entries_checked, 80);
+        // Deterministic lock-decoupling proof: hold `StoreInner`'s exclusive write lock on a
+        // dedicated OS thread while `verify_audit_log` and `list_audit` run to completion
+        // (would deadlock if either acquired `StoreInner`'s lock).
+        {
+            let (locked_tx, locked_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel::<()>();
+            let lock_store = Arc::clone(&store);
+            let holder = std::thread::spawn(move || {
+                let _exclusive_inner_guard = lock_store.write().expect("lock StoreInner");
+                let _ = locked_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            locked_rx
+                .await
+                .expect("holder acquired StoreInner write lock");
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut audit_tasks = Vec::new();
+            let verify_report = store
+                .verify_audit_log()
+                .await
+                .expect("verify_audit_log must not lock StoreInner");
+            assert!(verify_report.chain_valid && verify_report.pqc_signatures_valid);
+            assert_eq!(verify_report.entries_checked, 20);
+
+            let list_report = store
+                .list_audit()
+                .await
+                .expect("list_audit must not lock StoreInner");
+            assert!(list_report.chain_valid && list_report.pqc_verified);
+            assert_eq!(list_report.entries.len(), 20);
+
+            let _ = release_tx.send(());
+            holder.join().expect("lock holder thread join");
+        }
+
+        // Barrier-synchronized concurrent audit verification alongside store reads & writes.
+        let barrier = Arc::new(Barrier::new(3));
+        let mut tasks = Vec::new();
+
         for idx in 0..2_u8 {
             let s = Arc::clone(&store);
-            let st = Arc::clone(&stop);
-            audit_tasks.push(tokio::spawn(async move {
-                let mut count = 0_u32;
-                loop {
+            let b = Arc::clone(&barrier);
+            tasks.push(tokio::spawn(async move {
+                b.wait().await;
+                for _ in 0..3 {
                     if idx == 0 {
                         let r = s.verify_audit_log().await.expect("verify_audit_log");
                         assert!(r.chain_valid && r.pqc_signatures_valid);
@@ -3606,25 +4002,13 @@ mod tests {
                         let r = s.list_audit().await.expect("list_audit");
                         assert!(r.chain_valid && r.pqc_verified);
                     }
-                    count += 1;
-                    if st.load(Ordering::Relaxed) {
-                        break;
-                    }
                 }
-                count
             }));
         }
 
-        // Let the audit verification tasks enter the blocking pool before issuing store ops.
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-
-        // Run concurrent non-audit reads and writes while audit verification is saturating CPU.
-        let mut read_durations = Vec::new();
-        for i in 0..20_u32 {
-            let t0 = Instant::now();
+        barrier.wait().await;
+        for i in 0..10_u32 {
             let _ = store.list_connections().await.expect("list_connections");
-            read_durations.push(t0.elapsed());
-
             store
                 .create_user(NewUser {
                     username: format!("conc_user_{i}"),
@@ -3636,25 +4020,202 @@ mod tests {
                 .expect("create_user");
         }
 
-        stop.store(true, Ordering::Relaxed);
-        for task in audit_tasks {
-            let runs = task.await.expect("audit task join");
-            assert!(runs >= 1, "audit verification should have run concurrently");
+        for task in tasks {
+            task.await.expect("audit task join");
         }
-
-        read_durations.sort();
-        let median_read = read_durations[read_durations.len() / 2];
-        // A decoupled read of `StoreInner` should be orders of magnitude faster than a full
-        // audit verification pass (which previously held the global read lock).
-        assert!(
-            median_read < single_verify_dur / 4
-                || median_read < std::time::Duration::from_millis(5),
-            "median store read ({median_read:?}) stalled behind audit verification ({single_verify_dur:?})"
-        );
 
         let final_verify = store.verify_audit_log().await.expect("final verify");
         assert!(final_verify.chain_valid);
         assert!(final_verify.pqc_signatures_valid);
+        assert_eq!(final_verify.entries_checked, 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_mutation_still_records_audit_entry_in_commit_order() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll};
+
+        let store = Arc::new(InMemoryStore::new());
+        let op = mk_user(&store, "op_cancel", vec![Role::Operator]).await;
+
+        // Hold `audit_log` write lock so the background audit-signing worker blocks before
+        // completing the queued audit item, while `StoreInner` remains completely unlocked.
+        let audit_hold = store.audit_log.write().expect("hold audit_log");
+
+        {
+            let mut fut = pin!(store.create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "conn-cancelled".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            // Poll once: reserves slot (ready), commits connection under `StoreInner` write lock,
+            // enqueues `AuditEvent` onto the FIFO channel, drops `StoreInner` lock, and suspends
+            // awaiting the `oneshot` reply because the audit worker is paused on `audit_hold`.
+            let poll = fut.as_mut().poll(&mut cx);
+            assert!(
+                matches!(poll, Poll::Pending),
+                "mutation should suspend awaiting audit worker while audit_log is held"
+            );
+            // Drop `fut` here — simulating client disconnect / request cancellation!
+        }
+
+        // Release `audit_log` so the worker can drain the queued event.
+        drop(audit_hold);
+
+        // Enqueue a subsequent dependent mutation; FIFO ordering guarantees the cancelled
+        // `connection.create` audit entry is recorded strictly before this entry.
+        store
+            .upsert_doc(
+                &op,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.after_cancel".to_owned(),
+                    description: "Follow-up mutation".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("follow-up upsert_doc");
+
+        // The committed connection exists AND its audit record was NOT dropped on cancellation.
+        let conns = store.list_connections().await.expect("list_connections");
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].name, "conn-cancelled");
+
+        let audit = store.list_audit().await.expect("list_audit");
+        assert!(audit.chain_valid);
+        assert!(audit.pqc_verified);
+        assert_eq!(audit.entries.len(), 2);
+        assert_eq!(audit.entries[0].seq, 1);
+        assert_eq!(audit.entries[0].action, "connection.create");
+        assert_eq!(audit.entries[1].seq, 2);
+        assert_eq!(audit.entries[1].action, "catalog.doc.upsert");
+    }
+
+    #[tokio::test]
+    async fn audit_verify_semaphore_returns_too_many_requests_when_saturated() {
+        let store = InMemoryStore::with_audit_verify_limits_for_test(1, Duration::ZERO);
+        let steward = mk_user(&store, "steward.limit", vec![Role::DataSteward]).await;
+
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.limit_test".to_owned(),
+                    description: "Limit test".to_owned(),
+                    owner: None,
+                    tags: vec![],
+                },
+            )
+            .await
+            .expect("upsert doc");
+
+        let held_permit = store
+            .audit_verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("acquire test permit");
+
+        let verify_err = store
+            .verify_audit_log()
+            .await
+            .expect_err("saturated verify must return 429");
+        assert!(matches!(verify_err, ServerError::TooManyRequests(_)));
+
+        let list_err = store
+            .list_audit()
+            .await
+            .expect_err("saturated cold list_audit must return 429");
+        assert!(matches!(list_err, ServerError::TooManyRequests(_)));
+
+        drop(held_permit);
+
+        let verify_ok = store.verify_audit_log().await.expect("verify after drop");
+        assert!(verify_ok.chain_valid);
+        assert!(verify_ok.pqc_signatures_valid);
+    }
+
+    #[tokio::test]
+    async fn incremental_audit_checkpoint_advances_and_invalidates_on_tamper() {
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "steward.ckpt", vec![Role::DataSteward]).await;
+
+        for idx in 0..5 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.ckpt_table_{idx}"),
+                        description: format!("Checkpoint table {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+
+        let first = store.list_audit().await.expect("first list_audit");
+        assert!(first.chain_valid);
+        assert!(first.pqc_verified);
+        assert_eq!(first.entries.len(), 5);
+        assert_eq!(store.audit_read().expect("read").checkpoint.verified_len, 5);
+
+        // Warm list_audit succeeds even when the verification semaphore is saturated because
+        // no unverified suffix exists.
+        let held_permits = store
+            .audit_verify_semaphore
+            .clone()
+            .acquire_many_owned(
+                u32::try_from(MAX_CONCURRENT_AUDIT_VERIFICATIONS).expect("fits u32"),
+            )
+            .await
+            .expect("saturate semaphore");
+        let warm = store.list_audit().await.expect("warm list_audit");
+        assert!(warm.chain_valid);
+        assert!(warm.pqc_verified);
+        assert_eq!(warm.entries.len(), 5);
+        drop(held_permits);
+
+        // Appending new entries advances the checkpoint incrementally.
+        for idx in 5..8 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.ckpt_table_{idx}"),
+                        description: format!("Checkpoint table {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+        let after_append = store.list_audit().await.expect("after append");
+        assert!(after_append.chain_valid);
+        assert!(after_append.pqc_verified);
+        assert_eq!(after_append.entries.len(), 8);
+        assert_eq!(store.audit_read().expect("read").checkpoint.verified_len, 8);
+
+        // Tampering an already-checkpointed entry invalidates the checkpoint.
+        store.tamper_audit_for_test(0, "tampered.action");
+        assert_eq!(store.audit_read().expect("read").checkpoint.verified_len, 0);
+        let tampered = store.list_audit().await.expect("after tamper");
+        assert!(!tampered.chain_valid);
+        assert!(!tampered.pqc_verified);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
