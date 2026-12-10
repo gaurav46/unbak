@@ -183,7 +183,11 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
         .write(&ctx, &handle, &p0, batches_stream(vec![p0_b0, p0_b1]))
         .await
         .expect("write p0");
-    assert_eq!(w0.artifact_ids.len(), 2);
+    assert_eq!(
+        w0.artifact_ids.len(),
+        1,
+        "multi-batch partition below target_file_size_bytes must emit one consolidated Parquet file"
+    );
 
     // First attempt for partition 1.
     let w1_first = sink
@@ -268,7 +272,7 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
     let snap = meta.current_snapshot().expect("current snapshot");
     assert_eq!(
         snap.summary.get("added-data-files").map(String::as_str),
-        Some("4")
+        Some("3")
     );
     assert_eq!(
         snap.summary.get("added-records").map(String::as_str),
@@ -302,7 +306,7 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
         .load_current_manifest()
         .expect("load manifest")
         .expect("manifest exists");
-    assert_eq!(manifest.data_files.len(), 4);
+    assert_eq!(manifest.data_files.len(), 3);
 
     let mut read_batches = Vec::new();
     let mut manifest_rows: u64 = 0;
@@ -928,6 +932,12 @@ async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_fil
     assert!(matches!(schema_err, Error::InvalidInput { .. }));
     assert_eq!(budget_abort.stats().in_use, 0);
 
+    // Unrolled partial partition must have removed its active .tmp-* file immediately and never
+    // renamed to the target path.
+    let data_dir = sink
+        .table_location("dbo", "p0_synthetic_patients")
+        .expect("table_location")
+        .join("data");
     let partial_file = deterministic_data_file_path(
         &sink
             .table_location("dbo", "p0_synthetic_patients")
@@ -937,7 +947,19 @@ async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_fil
         0,
     )
     .expect("partial path");
-    assert!(partial_file.exists());
+    assert!(
+        !partial_file.exists(),
+        "unrolled partial partition must not leave a finalized file on mid-partition error"
+    );
+    let tmp_files: Vec<_> = std::fs::read_dir(&data_dir)
+        .expect("read data dir")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        tmp_files.is_empty(),
+        "mid-partition error must remove active .tmp-* file immediately, found: {tmp_files:?}"
+    );
 
     sink.abort(&ctx_abort, h_abort).await.expect("abort run");
     assert!(
@@ -946,7 +968,7 @@ async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_fil
     );
     assert!(
         !partial_file.exists(),
-        "abort must delete partially written Parquet file"
+        "abort must leave no partial Parquet file"
     );
     assert!(
         committed_file.exists(),
@@ -1098,4 +1120,513 @@ proptest! {
         prop_assert!(!ddl.is_empty());
         prop_assert!(ddl.is_ascii());
     }
+}
+
+fn synthetic_rolling_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        LogicalType::Utf8
+            .to_arrow_field("payload", true)
+            .expect("payload"),
+        LogicalType::Float64
+            .to_arrow_field("metric", true)
+            .expect("metric"),
+    ]))
+}
+
+fn synthetic_rolling_batch(
+    schema: &Arc<Schema>,
+    start_id: i64,
+    rows: usize,
+    payload_bytes: usize,
+) -> RecordBatch {
+    use arrow_array::{Float64Array, Int64Array, StringArray};
+
+    let mut ids = Vec::with_capacity(rows);
+    let mut payloads: Vec<Option<String>> = Vec::with_capacity(rows);
+    let mut metrics: Vec<Option<f64>> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let id = start_id + i64::try_from(i).expect("i64");
+        ids.push(id);
+        if i % 10 == 0 {
+            payloads.push(None);
+        } else {
+            // Deterministic varied string so ZSTD does not collapse the entire batch to a few bytes.
+            let mut s = format!("row-{id:08}-");
+            while s.len() < payload_bytes {
+                let n = (id.unsigned_abs().wrapping_mul(6364136223846793005))
+                    .wrapping_add(u64::try_from(s.len()).expect("u64"));
+                s.push_str(&format!("{n:016x}"));
+            }
+            s.truncate(payload_bytes);
+            payloads.push(Some(s));
+        }
+        if i % 7 == 0 {
+            metrics.push(None);
+        } else if i % 11 == 0 {
+            metrics.push(Some(f64::NAN));
+        } else {
+            metrics.push(Some(f64::from(u32::try_from(i).expect("u32")) * 0.5));
+        }
+    }
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(payloads)),
+            Arc::new(Float64Array::from(metrics)),
+        ],
+    )
+    .expect("synthetic batch")
+}
+
+fn make_synthetic_partition(table: &TableId, ordinal: u64) -> Partition {
+    let selection = Selection::new(
+        table.clone(),
+        Projection::new(vec![
+            "id".to_owned(),
+            "payload".to_owned(),
+            "metric".to_owned(),
+        ])
+        .expect("proj"),
+    );
+    Partition::new(
+        "synthetic",
+        selection,
+        PartitionSpec::Range {
+            ordinal,
+            start_offset: ordinal * 10_000,
+            end_offset: (ordinal + 1) * 10_000,
+        },
+        None,
+    )
+}
+
+#[tokio::test]
+async fn rolling_partition_emits_deterministic_files_metrics_retries_and_distributed_commit() {
+    let warehouse = TempWarehouse::new("rolling-multi-file");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let config = IcebergConfig::new(warehouse.path(), "dbo")
+        .with_target_file_size_bytes(8 * 1024)
+        .with_max_row_group_bytes(4 * 1024);
+
+    let worker = IcebergSink::new(config.clone(), Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+        .expect("worker");
+    let coordinator = IcebergSink::new(config, Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+        .expect("coordinator");
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "rolling_events");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("run-roll-01"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let coord_handle = coordinator
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("coord prepare");
+    let worker_handle = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("worker prepare");
+
+    let p0 = make_synthetic_partition(&table, 0);
+    let p1 = make_synthetic_partition(&table, 1);
+
+    // 8 batches × 50 rows = 400 rows per partition; small target_file_size_bytes forces rolling.
+    let p0_batches: Vec<RecordBatch> = (0..8)
+        .map(|i| synthetic_rolling_batch(&schema, i * 50, 50, 128))
+        .collect();
+    let p1_batches: Vec<RecordBatch> = (0..8)
+        .map(|i| synthetic_rolling_batch(&schema, 10_000 + i * 50, 50, 128))
+        .collect();
+
+    let w0_first = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p0,
+            batches_stream(p0_batches.clone()),
+        )
+        .await
+        .expect("write p0 attempt 1");
+    assert!(
+        w0_first.artifact_ids.len() >= 2,
+        "partition exceeding target_file_size_bytes must roll into multiple files, got {}",
+        w0_first.artifact_ids.len()
+    );
+    assert!(w0_first.artifact_ids[0].ends_with("-000000.parquet"));
+    assert!(w0_first.artifact_ids[1].ends_with("-000001.parquet"));
+
+    let first_attempt_bytes: Vec<Vec<u8>> = w0_first
+        .artifact_ids
+        .iter()
+        .map(|p| std::fs::read(p).expect("read attempt 1"))
+        .collect();
+
+    // Retry partition 0: must produce byte-identical files at identical paths.
+    let w0_retry = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p0,
+            batches_stream(p0_batches.clone()),
+        )
+        .await
+        .expect("write p0 retry");
+    assert_eq!(w0_retry, w0_first);
+    let retry_bytes: Vec<Vec<u8>> = w0_retry
+        .artifact_ids
+        .iter()
+        .map(|p| std::fs::read(p).expect("read retry"))
+        .collect();
+    assert_eq!(
+        first_attempt_bytes, retry_bytes,
+        "retried rolling partition must produce byte-identical Parquet files"
+    );
+
+    let w1 = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p1,
+            batches_stream(p1_batches.clone()),
+        )
+        .await
+        .expect("write p1");
+    assert!(w1.artifact_ids.len() >= 2);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // Distributed commit in shuffled order.
+    let commit_info = coordinator
+        .commit(&ctx, coord_handle, vec![w1, w0_retry])
+        .await
+        .expect("distributed commit");
+    assert_eq!(commit_info.partitions_committed, 2);
+    assert_eq!(commit_info.total_rows, 800);
+
+    // Verify exact row counts, byte sizes, null counts, and NaN counts in manifest + on-disk data.
+    let entry = catalog
+        .load_table("dbo", "rolling_events")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+
+    let mut total_manifest_rows = 0_u64;
+    let mut total_payload_nulls = 0_u64;
+    let mut total_metric_nulls = 0_u64;
+    let mut read_batches = Vec::new();
+    for df in &manifest.data_files {
+        let on_disk_len = std::fs::metadata(&df.file_path).expect("stat").len();
+        assert_eq!(df.file_size_in_bytes, on_disk_len);
+        total_manifest_rows += df.record_count;
+        total_payload_nulls += df.column_metrics[1].null_value_count;
+        total_metric_nulls += df.column_metrics[2].null_value_count;
+        let (_s, batches) = read_parquet_batches(Path::new(&df.file_path)).expect("read");
+        read_batches.extend(batches);
+    }
+    assert_eq!(total_manifest_rows, 800);
+    // Each 50-row batch has 5 payload nulls (i % 10 == 0) and 8 metric nulls (i % 7 == 0: 0,7,14,21,28,35,42,49).
+    assert_eq!(total_payload_nulls, 16 * 5);
+    assert_eq!(total_metric_nulls, 16 * 8);
+
+    // Verify exact accumulated NaN counts via same-process rolling commit as well.
+    let same_proc_handle = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("same-proc prepare");
+    let same_proc_w0 = worker
+        .write(
+            &ctx,
+            &same_proc_handle,
+            &p0,
+            batches_stream(p0_batches.clone()),
+        )
+        .await
+        .expect("same-proc write");
+    let same_proc_w1 = worker
+        .write(
+            &ctx,
+            &same_proc_handle,
+            &p1,
+            batches_stream(p1_batches.clone()),
+        )
+        .await
+        .expect("same-proc write p1");
+    worker
+        .commit(&ctx, same_proc_handle, vec![same_proc_w1, same_proc_w0])
+        .await
+        .expect("same-proc commit");
+    let entry2 = catalog
+        .load_table("dbo", "rolling_events")
+        .await
+        .expect("load 2")
+        .expect("exists 2");
+    let meta2 = TableMetadataV2::load_from_file(Path::new(&entry2.metadata_location)).expect("m2");
+    let manifest2 = meta2
+        .load_current_manifest()
+        .expect("manifest 2")
+        .expect("some 2");
+    let total_metric_nans: u64 = manifest2
+        .data_files
+        .iter()
+        .map(|df| df.column_metrics[2].nan_value_count)
+        .sum();
+    // Each 50-row batch has 4 NaN values where i % 11 == 0 and i % 7 != 0 (11, 22, 33, 44).
+    assert_eq!(total_metric_nans, 16 * 4);
+
+    let mut expected_batches = p0_batches;
+    expected_batches.extend(p1_batches);
+    compare_batch_slices(
+        &expected_batches,
+        &read_batches,
+        CompareOrder::SortByKeys(&["id"]),
+    )
+    .expect("distributed rolling snapshot must match all input rows exactly");
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn mid_partition_error_after_roll_cleans_tmp_immediately_and_abort_removes_rolled_files() {
+    let warehouse = TempWarehouse::new("error-after-roll");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo")
+            .with_target_file_size_bytes(4 * 1024)
+            .with_max_row_group_bytes(2 * 1024),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "abort_roll_events");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    // 1. Commit an initial snapshot that must survive abort untouched.
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx1 = Ctx::new(
+        RunId::new("run-keep"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&ctx1, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 1");
+    let p0 = make_synthetic_partition(&table, 0);
+    let w1 = sink
+        .write(
+            &ctx1,
+            &h1,
+            &p0,
+            batches_stream(vec![synthetic_rolling_batch(&schema, 0, 10, 64)]),
+        )
+        .await
+        .expect("write 1");
+    let committed_file = PathBuf::from(&w1.artifact_ids[0]);
+    sink.commit(&ctx1, h1, vec![w1]).await.expect("commit 1");
+    assert!(committed_file.exists());
+
+    // 2. Start a second run where batch 0 rolls file 000000.parquet, batch 1 stays buffered in
+    //    .tmp-*, and batch 2 fails with a schema mismatch.
+    let ctx2 = Ctx::new(
+        RunId::new("run-fail-roll"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h2 = sink
+        .prepare(&ctx2, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 2");
+    let p1 = make_synthetic_partition(&table, 1);
+
+    let big_batch = synthetic_rolling_batch(&schema, 100, 400, 256);
+    let small_batch = synthetic_rolling_batch(&schema, 300, 2, 16);
+    let bad_schema = Arc::new(Schema::new(vec![Field::new(
+        "wrong",
+        DataType::Int32,
+        false,
+    )]));
+    let bad_batch = RecordBatch::new_empty(bad_schema);
+
+    let err = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p1,
+            batches_stream(vec![big_batch, small_batch, bad_batch]),
+        )
+        .await
+        .expect_err("schema mismatch must fail");
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert_eq!(budget.stats().in_use, 0);
+
+    let table_loc = sink
+        .table_location("dbo", "abort_roll_events")
+        .expect("loc");
+    let rolled_file =
+        deterministic_data_file_path(&table_loc, "run-fail-roll", &p1.id, 0).expect("rolled path");
+    assert!(
+        rolled_file.exists(),
+        "batch 0 should have rolled to 000000.parquet before batch 2 failed"
+    );
+
+    // Zero .tmp-* files may remain after error.
+    let data_dir = table_loc.join("data");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&data_dir)
+        .expect("read_dir")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "open .tmp-* file must be deleted immediately on error, found: {leftover_tmps:?}"
+    );
+
+    // Abort deletes already-rolled files from run-fail-roll without touching committed_file.
+    sink.abort(&ctx2, h2).await.expect("abort");
+    assert!(
+        !rolled_file.exists(),
+        "abort must delete already-rolled uncommitted files"
+    );
+    assert!(
+        committed_file.exists(),
+        "abort must never delete previously committed snapshot files"
+    );
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn rolling_writer_reduces_file_count_and_commit_overhead_vs_per_batch_splitting() {
+    use std::time::Instant;
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "bench_events");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    let num_partitions: u64 = 4;
+    let batches_per_partition: usize = 20;
+    let rows_per_batch: usize = 64;
+    let expected_total_rows =
+        num_partitions * u64::try_from(batches_per_partition * rows_per_batch).expect("u64");
+
+    let run_workload = |label: &'static str, target_file_size_bytes: u64| {
+        let schema = Arc::clone(&schema);
+        let table = table.clone();
+        let target = target.clone();
+        async move {
+            let warehouse = TempWarehouse::new(label);
+            let catalog = Arc::new(InMemorySqlCatalog::new("bench_lake").expect("catalog"));
+            let cfg = IcebergConfig::new(warehouse.path(), "dbo")
+                .with_target_file_size_bytes(target_file_size_bytes);
+            let worker =
+                IcebergSink::new(cfg.clone(), Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+                    .expect("worker");
+            let coordinator = IcebergSink::new(cfg, Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+                .expect("coordinator");
+
+            let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new(format!("run-{label}")),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+
+            let coord_handle = coordinator
+                .prepare(&ctx, &target, WriteMode::Raw)
+                .await
+                .expect("coord prepare");
+            let worker_handle = worker
+                .prepare(&ctx, &target, WriteMode::Raw)
+                .await
+                .expect("worker prepare");
+
+            let write_start = Instant::now();
+            let mut writes = Vec::new();
+            for p_idx in 0..num_partitions {
+                let part = make_synthetic_partition(&table, p_idx);
+                let base_id = i64::try_from(p_idx).expect("i64") * 100_000;
+                let batches: Vec<RecordBatch> = (0..batches_per_partition)
+                    .map(|b| {
+                        synthetic_rolling_batch(
+                            &schema,
+                            base_id + i64::try_from(b * rows_per_batch).expect("i64"),
+                            rows_per_batch,
+                            64,
+                        )
+                    })
+                    .collect();
+                let pw = worker
+                    .write(&ctx, &worker_handle, &part, batches_stream(batches))
+                    .await
+                    .expect("write");
+                writes.push(pw);
+            }
+            let write_elapsed = write_start.elapsed();
+
+            let total_files: usize = writes.iter().map(|w| w.artifact_ids.len()).sum();
+
+            let commit_start = Instant::now();
+            let info = coordinator
+                .commit(&ctx, coord_handle, writes)
+                .await
+                .expect("distributed commit");
+            let commit_elapsed = commit_start.elapsed();
+
+            assert_eq!(info.total_rows, expected_total_rows);
+            assert_eq!(budget.stats().in_use, 0);
+
+            (total_files, write_elapsed, commit_elapsed)
+        }
+    };
+
+    // Baseline simulated per-batch splitting (target_file_size_bytes = 1 rolls every batch).
+    let (per_batch_files, per_batch_write, per_batch_commit) =
+        run_workload("per-batch-baseline", 1).await;
+
+    // Rolling default (128 MiB target file size consolidates each partition to 1 file).
+    let (rolling_files, rolling_write, rolling_commit) =
+        run_workload("rolling-default", 128 * 1024 * 1024).await;
+
+    eprintln!(
+        "sink-iceberg benchmark ({num_partitions} partitions x {batches_per_partition} batches): \
+         per-batch files={per_batch_files} write={per_batch_write:?} commit={per_batch_commit:?} | \
+         rolling files={rolling_files} write={rolling_write:?} commit={rolling_commit:?}"
+    );
+
+    // Regression guard: rolling mode must emit 1 file per partition, never 1 file per batch.
+    assert_eq!(
+        per_batch_files,
+        usize::try_from(num_partitions).expect("usize") * batches_per_partition
+    );
+    assert_eq!(
+        rolling_files,
+        usize::try_from(num_partitions).expect("usize")
+    );
+    assert!(
+        rolling_files < per_batch_files,
+        "rolling writer must reduce Parquet file count vs per-batch splitting"
+    );
 }

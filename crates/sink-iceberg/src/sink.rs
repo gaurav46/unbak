@@ -24,12 +24,21 @@ use crate::type_mapper::{
     IcebergSchema, IcebergTypeMapper, sanitize_run_id_segment, validate_ident,
 };
 use crate::writer::{
-    DEFAULT_ZSTD_LEVEL, MAX_ZSTD_LEVEL, MIN_ZSTD_LEVEL, ParquetWriteOptions, inspect_parquet_file,
-    write_parquet_batch,
+    DEFAULT_ZSTD_LEVEL, MAX_ZSTD_LEVEL, MIN_ZSTD_LEVEL, PartitionParquetWriter,
+    PartitionParquetWriterOptions, inspect_parquet_file,
 };
 
 /// Default per-batch Parquet encode budget cap (64 MiB).
 pub const DEFAULT_BATCH_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default target encoded Parquet file size before rolling (128 MiB).
+pub const DEFAULT_TARGET_FILE_SIZE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Maximum allowed target encoded Parquet file size (4 GiB).
+pub const MAX_TARGET_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Default maximum buffered Parquet row-group size in bytes (16 MiB).
+pub const DEFAULT_MAX_ROW_GROUP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Configuration for [`IcebergSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,16 +51,23 @@ pub struct IcebergConfig {
     pub zstd_level: i32,
     /// Maximum per-batch memory reservation in bytes (enforced alongside `ctx.budget()`).
     pub batch_budget_bytes: usize,
+    /// Target encoded Parquet file size in bytes before rolling (`1..=4 GiB`, default `128 MiB`).
+    pub target_file_size_bytes: u64,
+    /// Maximum buffered Parquet row-group size in bytes (`1..=MAX_BUDGET_CAPACITY`, default `16 MiB`).
+    pub max_row_group_bytes: usize,
 }
 
 impl IcebergConfig {
-    /// Construct an [`IcebergConfig`] with default ZSTD level (`3`) and 64 MiB batch budget.
+    /// Construct an [`IcebergConfig`] with default ZSTD level (`3`), 64 MiB batch budget, 128 MiB
+    /// target file size, and 16 MiB max row-group size.
     pub fn new(warehouse_root: impl Into<PathBuf>, default_namespace: impl Into<String>) -> Self {
         Self {
             warehouse_root: warehouse_root.into(),
             default_namespace: default_namespace.into(),
             zstd_level: DEFAULT_ZSTD_LEVEL,
             batch_budget_bytes: DEFAULT_BATCH_BUDGET_BYTES,
+            target_file_size_bytes: DEFAULT_TARGET_FILE_SIZE_BYTES,
+            max_row_group_bytes: DEFAULT_MAX_ROW_GROUP_BYTES,
         }
     }
 
@@ -66,6 +82,20 @@ impl IcebergConfig {
     #[must_use]
     pub const fn with_batch_budget_bytes(mut self, bytes: usize) -> Self {
         self.batch_budget_bytes = bytes;
+        self
+    }
+
+    /// Override the target encoded Parquet file size in bytes before rolling.
+    #[must_use]
+    pub const fn with_target_file_size_bytes(mut self, bytes: u64) -> Self {
+        self.target_file_size_bytes = bytes;
+        self
+    }
+
+    /// Override the maximum buffered Parquet row-group size in bytes.
+    #[must_use]
+    pub const fn with_max_row_group_bytes(mut self, bytes: usize) -> Self {
+        self.max_row_group_bytes = bytes;
         self
     }
 }
@@ -108,8 +138,10 @@ impl IcebergSink {
     ///
     /// # Errors
     /// Returns [`Error::InvalidInput`] if `warehouse_root` is empty, `default_namespace` fails
-    /// identifier validation, `zstd_level` is outside `1..=22`, or `batch_budget_bytes` is zero or
-    /// exceeds [`MAX_BUDGET_CAPACITY`].
+    /// identifier validation, `zstd_level` is outside `1..=22`, `batch_budget_bytes` is zero or
+    /// exceeds [`MAX_BUDGET_CAPACITY`], `target_file_size_bytes` is zero or exceeds
+    /// [`MAX_TARGET_FILE_SIZE_BYTES`], or `max_row_group_bytes` is zero or exceeds
+    /// [`MAX_BUDGET_CAPACITY`].
     pub fn new(config: IcebergConfig, catalog: Arc<dyn LakeCatalog>) -> Result<Self> {
         if config.warehouse_root.as_os_str().is_empty() {
             return Err(Error::data(
@@ -133,6 +165,26 @@ impl IcebergSink {
                 format!(
                     "batch_budget_bytes ({}) must be in 1..={MAX_BUDGET_CAPACITY}",
                     config.batch_budget_bytes
+                ),
+            ));
+        }
+        if config.target_file_size_bytes == 0
+            || config.target_file_size_bytes > MAX_TARGET_FILE_SIZE_BYTES
+        {
+            return Err(Error::data(
+                "IcebergSink::new",
+                format!(
+                    "target_file_size_bytes ({}) must be in 1..={MAX_TARGET_FILE_SIZE_BYTES}",
+                    config.target_file_size_bytes
+                ),
+            ));
+        }
+        if config.max_row_group_bytes == 0 || config.max_row_group_bytes > MAX_BUDGET_CAPACITY {
+            return Err(Error::data(
+                "IcebergSink::new",
+                format!(
+                    "max_row_group_bytes ({}) must be in 1..={MAX_BUDGET_CAPACITY}",
+                    config.max_row_group_bytes
                 ),
             ));
         }
@@ -409,20 +461,37 @@ impl Sink for IcebergSink {
             ));
         }
 
-        let mut batch_seq: u64 = 0;
         let mut rows_written: u64 = 0;
         let mut bytes_written: u64 = 0;
         let mut entries: Vec<DataFileEntry> = Vec::new();
         let mut artifact_ids: Vec<String> = Vec::new();
 
+        let mut writer = PartitionParquetWriter::new(
+            &stage.table_location,
+            ctx.run_id().as_str(),
+            &part.id,
+            stage.arrow_schema.as_ref(),
+            &stage.iceberg_schema,
+            PartitionParquetWriterOptions {
+                zstd_level: self.config.zstd_level,
+                batch_budget_bytes: self.config.batch_budget_bytes,
+                target_file_size_bytes: self.config.target_file_size_bytes,
+                max_row_group_bytes: self.config.max_row_group_bytes,
+            },
+        )?;
+
         loop {
             if ctx.is_cancelled() {
+                writer.abort_active();
                 return Err(Error::Cancelled);
             }
 
             let next_item = tokio::select! {
                 biased;
-                () = ctx.cancel().cancelled() => return Err(Error::Cancelled),
+                () = ctx.cancel().cancelled() => {
+                    writer.abort_active();
+                    return Err(Error::Cancelled);
+                }
                 item = batches.next() => item,
             };
 
@@ -436,20 +505,22 @@ impl Sink for IcebergSink {
                 continue;
             }
 
-            let entry = write_parquet_batch(
-                ctx,
-                &stage.table_location,
-                &part.id,
-                batch_seq,
-                &batch,
-                &stage.iceberg_schema,
-                ParquetWriteOptions {
-                    zstd_level: self.config.zstd_level,
-                    batch_budget_bytes: self.config.batch_budget_bytes,
-                },
-            )
-            .await?;
+            if let Some(entry) = writer.write_batch(ctx, &batch).await? {
+                self.record_created_file(&handle.stage_id, Path::new(&entry.file_path))?;
 
+                rows_written = rows_written
+                    .checked_add(entry.record_count)
+                    .ok_or_else(|| Error::data("IcebergSink::write", "rows_written overflow"))?;
+                bytes_written = bytes_written
+                    .checked_add(entry.file_size_in_bytes)
+                    .ok_or_else(|| Error::data("IcebergSink::write", "bytes_written overflow"))?;
+
+                artifact_ids.push(entry.file_path.clone());
+                entries.push(entry);
+            }
+        }
+
+        if let Some(entry) = writer.finish(ctx).await? {
             self.record_created_file(&handle.stage_id, Path::new(&entry.file_path))?;
 
             rows_written = rows_written
@@ -458,9 +529,6 @@ impl Sink for IcebergSink {
             bytes_written = bytes_written
                 .checked_add(entry.file_size_in_bytes)
                 .ok_or_else(|| Error::data("IcebergSink::write", "bytes_written overflow"))?;
-            batch_seq = batch_seq
-                .checked_add(1)
-                .ok_or_else(|| Error::data("IcebergSink::write", "batch sequence overflow"))?;
 
             artifact_ids.push(entry.file_path.clone());
             entries.push(entry);
@@ -626,6 +694,7 @@ fn build_snapshot_files_blocking(
     metadata_dir: &Path,
     base_meta_path: &Path,
 ) -> Result<(i64, PathBuf, PathBuf, String)> {
+    let canonical_data_dir = std::fs::canonicalize(data_dir)?;
     let mut added_files = Vec::new();
     for write in writes {
         if let Some(staged) = stage.staged_files.get(&write.partition_id) {
@@ -641,7 +710,7 @@ fn build_snapshot_files_blocking(
         // verifying every path stays strictly under `<table_location>/data/`.
         for artifact in &write.artifact_ids {
             let candidate = PathBuf::from(artifact);
-            ensure_path_within_dir(&candidate, data_dir)?;
+            ensure_path_within_canonical_dir(&candidate, &canonical_data_dir)?;
             let entry = inspect_parquet_file(&candidate, &stage.iceberg_schema)?;
             added_files.push(entry);
         }
@@ -695,16 +764,21 @@ fn path_to_utf8(path: &Path, context: &'static str) -> Result<String> {
         .ok_or_else(|| Error::data(context, "filesystem path is not valid UTF-8"))
 }
 
-fn ensure_path_within_dir(candidate: &Path, expected_dir: &Path) -> Result<()> {
-    let canonical_dir = std::fs::canonicalize(expected_dir)?;
+fn ensure_path_within_canonical_dir(candidate: &Path, canonical_dir: &Path) -> Result<()> {
     let canonical_file = std::fs::canonicalize(candidate)?;
-    if !canonical_file.starts_with(&canonical_dir) {
+    if !canonical_file.starts_with(canonical_dir) {
         return Err(Error::data(
             "IcebergSink::commit",
             "artifact path escapes table data directory",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn ensure_path_within_dir(candidate: &Path, expected_dir: &Path) -> Result<()> {
+    let canonical_dir = std::fs::canonicalize(expected_dir)?;
+    ensure_path_within_canonical_dir(candidate, &canonical_dir)
 }
 
 fn validate_batch_schema(expected: &Schema, actual: &Schema) -> Result<()> {
@@ -796,10 +870,14 @@ mod tests {
         let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
         let cfg = IcebergConfig::new("/tmp/unbak_wh", "default_ns")
             .with_zstd_level(5)
-            .with_batch_budget_bytes(1024 * 1024);
+            .with_batch_budget_bytes(1024 * 1024)
+            .with_target_file_size_bytes(32 * 1024 * 1024)
+            .with_max_row_group_bytes(4 * 1024 * 1024);
         let sink = IcebergSink::new(cfg.clone(), Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
             .expect("sink");
         assert_eq!(sink.config(), &cfg);
+        assert_eq!(sink.config().target_file_size_bytes, 32 * 1024 * 1024);
+        assert_eq!(sink.config().max_row_group_bytes, 4 * 1024 * 1024);
         assert_eq!(sink.catalog().catalog_name(), "unbak_lake");
         let dbg = format!("{sink:?}");
         assert!(dbg.contains("IcebergSink"));
@@ -812,7 +890,8 @@ mod tests {
         assert_eq!(ns, "default_ns");
         assert_eq!(tbl, "events");
 
-        // Invalid warehouse_root, namespace, zstd_level, batch_budget_bytes.
+        // Invalid warehouse_root, namespace, zstd_level, batch_budget_bytes,
+        // target_file_size_bytes, and max_row_group_bytes.
         assert!(
             IcebergSink::new(
                 IcebergConfig::new("", "dbo"),
@@ -852,6 +931,36 @@ mod tests {
             IcebergSink::new(
                 IcebergConfig::new("/tmp/wh", "dbo")
                     .with_batch_budget_bytes(MAX_BUDGET_CAPACITY + 1),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo").with_target_file_size_bytes(0),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo")
+                    .with_target_file_size_bytes(MAX_TARGET_FILE_SIZE_BYTES + 1),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo").with_max_row_group_bytes(0),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>
+            )
+            .is_err()
+        );
+        assert!(
+            IcebergSink::new(
+                IcebergConfig::new("/tmp/wh", "dbo")
+                    .with_max_row_group_bytes(MAX_BUDGET_CAPACITY + 1),
                 Arc::clone(&catalog) as Arc<dyn LakeCatalog>
             )
             .is_err()

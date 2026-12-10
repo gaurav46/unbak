@@ -19,9 +19,11 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   `snapshot-log`, `metadata-log`) and companion snapshot data-file manifests (file paths, record
   counts, byte sizes, partition values, and data-safe column metrics) serialized atomically to
   `<location>/metadata/v<seq>-<hash>.metadata.json`.
-- **Parquet/ZSTD Writer (`writer.rs`):** streams Arrow `RecordBatch`es directly into ZSTD-compressed
-  Parquet files with Iceberg `PARQUET:field_id` metadata at run-scoped deterministic partition-keyed
-  paths (`data/<run_segment>-<partition_id>-<batch_seq:06>.parquet`) under `unbak_core::ByteBudget`.
+- **Rolling Parquet/ZSTD Writer (`writer.rs`):** `PartitionParquetWriter` streams multiple Arrow
+  `RecordBatch`es per partition through one ZSTD-compressed `ArrowWriter` with Iceberg
+  `PARQUET:field_id` metadata, rolling at `target_file_size_bytes` (default 128 MiB) to run-scoped
+  deterministic partition-keyed paths (`data/<run_segment>-<partition_id>-<file_seq:06>.parquet`)
+  under `unbak_core::ByteBudget`.
 - **Iceberg Sink (`sink.rs`):** `IcebergSink` implementing `unbak_core::Sink` (`prepare` ->
   `write` -> `commit` / `abort`) with idempotent partition retries, single-coordinator CAS commits,
   duplicate-partition rejection, and clean `abort` rollback of uncommitted staged files.
