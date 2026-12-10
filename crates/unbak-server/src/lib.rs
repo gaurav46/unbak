@@ -23,7 +23,7 @@ pub mod store_memory;
 pub use api::{AppState, build_router};
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
-    verify_chain, verify_chain_with_pqc,
+    verify_chain, verify_chain_with_pqc, verify_chain_with_pqc_b64,
 };
 pub use auth::{
     AuthUser, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash,

@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use unbak_keys::{MlDsa65Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_SIG_ALGORITHM, verify_ml_dsa_65_b64};
+use unbak_keys::{MlDsa65Keypair, MlDsa65VerifyingKey, PQC_AUDIT_SIG_CONTEXT, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
@@ -198,10 +198,10 @@ pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
 }
 
 /// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
-/// across `entries`, resolving historical verifying keys by `pqc_key_id`.
-pub fn verify_chain_with_pqc(
+/// across `entries`, resolving historical pre-decoded verifying keys by `pqc_key_id`.
+pub fn verify_chain_with_pqc<K: AsRef<MlDsa65VerifyingKey>>(
     entries: &[AuditEntry],
-    verifying_keys_b64: &BTreeMap<String, String>,
+    verifying_keys: &BTreeMap<String, K>,
 ) -> AuditVerifyResponse {
     let entries_checked = u64::try_from(entries.len()).unwrap_or(u64::MAX);
     let mut chain_error: Option<String> = None;
@@ -234,7 +234,7 @@ pub fn verify_chain_with_pqc(
 
         signed_entries = signed_entries.saturating_add(1);
 
-        let Some(vk_b64) = verifying_keys_b64.get(key_id) else {
+        let Some(vk) = verifying_keys.get(key_id) else {
             pqc_signatures_valid = false;
             if pqc_error.is_none() {
                 pqc_error = Some(format!(
@@ -245,12 +245,10 @@ pub fn verify_chain_with_pqc(
             continue;
         };
 
-        if let Err(err) = verify_ml_dsa_65_b64(
-            vk_b64,
-            PQC_AUDIT_SIG_CONTEXT,
-            entry.entry_hash.as_bytes(),
-            sig_b64,
-        ) {
+        if let Err(err) =
+            vk.as_ref()
+                .verify_b64(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes(), sig_b64)
+        {
             pqc_signatures_valid = false;
             if pqc_error.is_none() {
                 pqc_error = Some(format!(
@@ -269,6 +267,50 @@ pub fn verify_chain_with_pqc(
         algorithm: PQC_SIG_ALGORITHM.to_owned(),
         error: chain_error.or(pqc_error),
     }
+}
+
+/// Compatibility wrapper around [`verify_chain_with_pqc`] for callers holding base64-encoded
+/// verifying keys. Decodes each verifying key once before verifying all entries.
+pub fn verify_chain_with_pqc_b64(
+    entries: &[AuditEntry],
+    verifying_keys_b64: &BTreeMap<String, String>,
+) -> AuditVerifyResponse {
+    let mut decoded = BTreeMap::new();
+    let mut decode_errors = BTreeMap::new();
+    for (key_id, vk_b64) in verifying_keys_b64 {
+        match MlDsa65VerifyingKey::from_b64(vk_b64) {
+            Ok(vk) => {
+                decoded.insert(key_id.clone(), vk);
+            }
+            Err(err) => {
+                decode_errors.insert(key_id.clone(), err.to_string());
+            }
+        }
+    }
+    if decode_errors.is_empty() {
+        return verify_chain_with_pqc(entries, &decoded);
+    }
+
+    let mut report = verify_chain_with_pqc(entries, &decoded);
+    for entry in entries {
+        if let Some(key_id) = entry.pqc_key_id.as_deref()
+            && let Some(err) = decode_errors.get(key_id)
+        {
+            report.pqc_signatures_valid = false;
+            if report
+                .error
+                .as_deref()
+                .is_none_or(|e| e.contains("unknown PQC key_id"))
+            {
+                report.error = Some(format!(
+                    "audit entry seq {} failed ML-DSA-65 verification: {err}",
+                    entry.seq
+                ));
+            }
+            break;
+        }
+    }
+    report
 }
 
 fn hash_str(hasher: &mut Sha256, value: &str) {
@@ -387,8 +429,8 @@ mod tests {
         .expect("signed entry 2");
 
         let mut keys = BTreeMap::new();
-        keys.insert(kp1.key_id().to_owned(), kp1.verifying_key_b64());
-        keys.insert(kp2.key_id().to_owned(), kp2.verifying_key_b64());
+        keys.insert(kp1.key_id().to_owned(), kp1.verifying_key());
+        keys.insert(kp2.key_id().to_owned(), kp2.verifying_key());
 
         let report = verify_chain_with_pqc(&[e1.clone(), e2.clone()], &keys);
         assert!(report.chain_valid);
@@ -396,6 +438,16 @@ mod tests {
         assert_eq!(report.entries_checked, 2);
         assert_eq!(report.signed_entries, 2);
         assert!(report.error.is_none());
+
+        // Compatibility wrapper with base64 verifying keys verifies identically.
+        let mut keys_b64 = BTreeMap::new();
+        keys_b64.insert(kp1.key_id().to_owned(), kp1.verifying_key_b64());
+        keys_b64.insert(kp2.key_id().to_owned(), kp2.verifying_key_b64());
+        let report_b64 = verify_chain_with_pqc_b64(&[e1.clone(), e2.clone()], &keys_b64);
+        assert!(report_b64.chain_valid);
+        assert!(report_b64.pqc_signatures_valid);
+        assert_eq!(report_b64.entries_checked, 2);
+        assert_eq!(report_b64.signed_entries, 2);
 
         // Corrupted ML-DSA-65 signature is detected even if SHA-256 chain is intact.
         let mut forged = e2.clone();
@@ -407,7 +459,7 @@ mod tests {
 
         // Unknown key_id is flagged cleanly.
         let mut partial_keys = BTreeMap::new();
-        partial_keys.insert(kp1.key_id().to_owned(), kp1.verifying_key_b64());
+        partial_keys.insert(kp1.key_id().to_owned(), kp1.verifying_key());
         let missing_key = verify_chain_with_pqc(&[e1, e2], &partial_keys);
         assert!(missing_key.chain_valid);
         assert!(!missing_key.pqc_signatures_valid);
