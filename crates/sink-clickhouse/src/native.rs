@@ -250,7 +250,7 @@ impl<'a> PreparedNativeBlock<'a> {
     /// [`Error::Invariant`] if the written byte count does not match [`Self::encoded_bytes`].
     pub fn append_to(&self, out: &mut Vec<u8>) -> Result<usize> {
         let start_len = out.len();
-        out.reserve_exact(self.encoded_bytes);
+        out.reserve(self.encoded_bytes);
 
         let write_result = (|| -> Result<()> {
             write_leb128_u64(usize_to_u64(self.columns.len(), "num_columns")?, out);

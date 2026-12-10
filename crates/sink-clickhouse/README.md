@@ -15,8 +15,8 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   widths, and ClickHouse two-half little-endian `UUID` layout.
 - **Stage-and-Swap Sink (`sink.rs`):** `ClickHouseSink` stages writes into
   `<db>.__unbak_stage_<run_id>_<table>`, coalesces multiple encoded `FORMAT Native` blocks into
-  each HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes, budget / 2)`
-  (default `target_insert_bytes = 32 MiB`), tags each flushed payload with a deterministic
+  each HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes)` (default
+  `target_insert_bytes = 32 MiB`), tags each flushed payload with a deterministic
   `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run with atomic
   `EXCHANGE TABLES` followed by staging cleanup.
 
@@ -27,10 +27,13 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
 - **Bounded memory:** every encoded Native block pre-computes its exact byte length and reserves
   permits from `unbak_core::ByteBudget` before appending to the coalesced payload buffer, holding
   all permits across the in-flight HTTP request and releasing them before acquiring permits for the
-  next flush (or on cancellation).
+  next flush (or on cancellation). When sharing a worker `ByteBudget` with an upstream producer,
+  size `target_insert_bytes + max_batch_bytes <= worker_byte_budget` (or set
+  `target_insert_bytes = 1` for uncoalesced single-block inserts).
 - **Data safety:** passwords are stored in `Sensitive<Zeroizing<String>>` (redacted and zeroized on
-  drop), pre-validated into cached sensitive `X-ClickHouse-User` / `X-ClickHouse-Key` headers at
-  sink construction with HTTP redirects disabled (`Policy::none()`), and never placed in URLs or
+  drop), validated for HTTP header syntax at sink construction without caching plaintext in
+  unzeroized buffers, attached via transient sensitive `X-ClickHouse-User` / `X-ClickHouse-Key`
+  headers per request with HTTP redirects disabled (`Policy::none()`), and never placed in URLs or
   logs. HTTP error handling logs only status codes and ClickHouse `X-ClickHouse-Exception-Code`
   headers — never raw response bodies that could quote row values.
 - **Least privilege:** `ClickHouseConfig` separates `insert_credentials` (used by `write`) from

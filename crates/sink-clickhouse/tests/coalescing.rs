@@ -335,7 +335,7 @@ async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_n
 }
 
 #[tokio::test]
-async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens() {
+async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens_across_budgets() {
     let server = MockClickHouseServer::start(Duration::ZERO).await;
     let schema = int64_schema();
 
@@ -349,17 +349,19 @@ async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens() {
         ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(2048),
     )
     .unwrap();
-    let budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
-    let ctx = Ctx::new(
-        RunId::new("run-determinism"),
-        Arc::clone(&budget),
-        CancellationToken::new(),
-    );
     let (part, handle) = test_partition_and_handle();
 
+    // Attempt 1: tight 3 KiB worker budget (where budget / 2 = 1.5 KiB < target_insert_bytes).
+    // Flush boundaries must still follow target_insert_bytes (2 KiB), not budget / 2.
+    let budget1 = Arc::new(ByteBudget::new(3 * 1024).unwrap());
+    let ctx1 = Ctx::new(
+        RunId::new("run-determinism"),
+        Arc::clone(&budget1),
+        CancellationToken::new(),
+    );
     let pw1 = sink
         .write(
-            &ctx,
+            &ctx1,
             &handle,
             &part,
             Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
@@ -369,9 +371,16 @@ async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens() {
     let reqs1 = server.recorded();
     server.clear();
 
+    // Attempt 2: larger 1 MiB worker budget — must emit byte-identical payloads and dedup tokens.
+    let budget2 = Arc::new(ByteBudget::new(1024 * 1024).unwrap());
+    let ctx2 = Ctx::new(
+        RunId::new("run-determinism"),
+        Arc::clone(&budget2),
+        CancellationToken::new(),
+    );
     let pw2 = sink
         .write(
-            &ctx,
+            &ctx2,
             &handle,
             &part,
             Box::pin(stream::iter(batches.into_iter().map(Ok))),
@@ -389,6 +398,8 @@ async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens() {
         assert_eq!(r1.target, r2.target);
         assert_eq!(r1.body, r2.body);
     }
+    assert_eq!(budget1.stats().in_use, 0);
+    assert_eq!(budget2.stats().in_use, 0);
 }
 
 #[tokio::test]
@@ -404,8 +415,8 @@ async fn tight_budget_and_oversized_single_blocks_respect_capacity_without_overr
 
     let (part, handle) = test_partition_and_handle();
 
-    // 1. Tight budget where capacity / 2 < block_bytes <= capacity: single valid block must still
-    //    succeed (one block per flush) and peak_in_use must never exceed capacity.
+    // 1. Tight budget with explicit target_insert_bytes == block_bytes: single valid block per
+    //    flush succeeds and peak_in_use never exceeds capacity.
     let tight_capacity = block_bytes + 64;
     let budget = Arc::new(ByteBudget::new(tight_capacity).unwrap());
     let ctx = Ctx::new(
@@ -413,8 +424,11 @@ async fn tight_budget_and_oversized_single_blocks_respect_capacity_without_overr
         Arc::clone(&budget),
         CancellationToken::new(),
     );
-    let sink = ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
-    let pw = sink
+    let single_block_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(block_bytes),
+    )
+    .unwrap();
+    let pw = single_block_sink
         .write(
             &ctx,
             &handle,
@@ -432,14 +446,31 @@ async fn tight_budget_and_oversized_single_blocks_respect_capacity_without_overr
     assert_eq!(budget.stats().in_use, 0);
     assert!(budget.stats().peak_in_use <= tight_capacity);
 
-    // 2. Single block exceeding budget.capacity() returns Error::BudgetExceeded.
+    // 2. When target_insert_bytes requires coalescing two blocks whose combined size exceeds
+    //    budget.capacity(), write() fails fast with Error::BudgetExceeded rather than
+    //    self-deadlocking or non-deterministically altering flush boundaries.
+    let default_sink =
+        ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    let err = default_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![Ok(batch.clone()), Ok(batch.clone())])),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded { .. }));
+    assert_eq!(budget.stats().in_use, 0);
+
+    // 3. Single block exceeding budget.capacity() returns Error::BudgetExceeded.
     let too_small_budget = Arc::new(ByteBudget::new(block_bytes - 1).unwrap());
     let small_ctx = Ctx::new(
         RunId::new("run-too-small"),
         too_small_budget,
         CancellationToken::new(),
     );
-    let err = sink
+    let err = default_sink
         .write(
             &small_ctx,
             &handle,
@@ -450,7 +481,7 @@ async fn tight_budget_and_oversized_single_blocks_respect_capacity_without_overr
         .unwrap_err();
     assert!(matches!(err, Error::BudgetExceeded { .. }));
 
-    // 3. Single block exceeding batch_budget_bytes returns Error::BudgetExceeded.
+    // 4. Single block exceeding batch_budget_bytes returns Error::BudgetExceeded.
     let capped_sink = ClickHouseSink::new(
         ClickHouseConfig::new(&server.endpoint, "analytics")
             .with_batch_budget_bytes(block_bytes - 1),

@@ -3,7 +3,6 @@
 //! deterministic deduplication tokens.
 
 use std::collections::{BTreeSet, HashMap};
-use std::fmt;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -90,7 +89,13 @@ pub struct ClickHouseConfig {
     /// Maximum encoded Native block size in bytes (enforced alongside `ctx.budget()`).
     pub batch_budget_bytes: usize,
     /// Target byte size for coalescing multiple encoded Native blocks into a single HTTP `INSERT`
-    /// payload (capped at `batch_budget_bytes` and `ctx.budget().capacity() / 2`).
+    /// payload (capped at `batch_budget_bytes`).
+    ///
+    /// Flush boundaries are a pure function of input blocks and this configured threshold so
+    /// retried partitions emit identical `insert_deduplication_token`s across workers. Callers
+    /// sharing a worker [`unbak_core::ByteBudget`] with an upstream producer should ensure
+    /// `target_insert_bytes + max_batch_bytes <= worker_byte_budget` (or set
+    /// `target_insert_bytes = 1` for uncoalesced single-block inserts).
     pub target_insert_bytes: usize,
     /// HTTP timeout applied to each ClickHouse request.
     pub request_timeout: Duration,
@@ -166,39 +171,20 @@ enum CredentialRole {
     Commit,
 }
 
-#[derive(Clone)]
-struct CachedAuthHeaders {
-    user: HeaderValue,
-    key: HeaderValue,
-}
-
-impl CachedAuthHeaders {
-    fn from_credentials(creds: &ClickHouseCredentials) -> Result<Self> {
-        let user = HeaderValue::from_str(&creds.username).map_err(|_| {
-            Error::data(
-                "ClickHouseSink::new",
-                "ClickHouse username contains invalid header bytes",
-            )
-        })?;
-        let mut key =
-            HeaderValue::from_str(creds.password.expose_secret().as_str()).map_err(|_| {
-                Error::data(
-                    "ClickHouseSink::new",
-                    "ClickHouse password contains invalid header bytes",
-                )
-            })?;
-        key.set_sensitive(true);
-        Ok(Self { user, key })
-    }
-}
-
-impl fmt::Debug for CachedAuthHeaders {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachedAuthHeaders")
-            .field("user", &self.user)
-            .field("key", &"<redacted>")
-            .finish()
-    }
+fn validate_credentials_headers(creds: &ClickHouseCredentials) -> Result<()> {
+    let _ = HeaderValue::from_str(&creds.username).map_err(|_| {
+        Error::data(
+            "ClickHouseSink::new",
+            "ClickHouse username contains invalid header bytes",
+        )
+    })?;
+    let _ = HeaderValue::from_str(creds.password.expose_secret().as_str()).map_err(|_| {
+        Error::data(
+            "ClickHouseSink::new",
+            "ClickHouse password contains invalid header bytes",
+        )
+    })?;
+    Ok(())
 }
 
 #[derive(Default)]
@@ -245,8 +231,6 @@ pub struct ClickHouseSink {
     config: ClickHouseConfig,
     base_url: Url,
     quoted_database: String,
-    insert_auth: Option<CachedAuthHeaders>,
-    commit_auth: Option<CachedAuthHeaders>,
     client: Client,
     type_mapper: ClickHouseTypeMapper,
     stages: RwLock<HashMap<String, StageMeta>>,
@@ -319,16 +303,12 @@ impl ClickHouseSink {
         }
         config.target_insert_bytes = config.target_insert_bytes.min(config.batch_budget_bytes);
 
-        let insert_auth = config
-            .insert_credentials
-            .as_ref()
-            .map(CachedAuthHeaders::from_credentials)
-            .transpose()?;
-        let commit_auth = config
-            .commit_credentials
-            .as_ref()
-            .map(CachedAuthHeaders::from_credentials)
-            .transpose()?;
+        if let Some(creds) = &config.insert_credentials {
+            validate_credentials_headers(creds)?;
+        }
+        if let Some(creds) = &config.commit_credentials {
+            validate_credentials_headers(creds)?;
+        }
 
         let client = Client::builder()
             .timeout(config.request_timeout)
@@ -340,8 +320,6 @@ impl ClickHouseSink {
             config,
             base_url,
             quoted_database,
-            insert_auth,
-            commit_auth,
             client,
             type_mapper: ClickHouseTypeMapper,
             stages: RwLock::new(HashMap::new()),
@@ -387,10 +365,14 @@ impl ClickHouseSink {
         Ok(stage)
     }
 
-    fn auth_headers_for(&self, role: CredentialRole) -> Option<&CachedAuthHeaders> {
+    fn credentials_for(&self, role: CredentialRole) -> Option<&ClickHouseCredentials> {
         match role {
-            CredentialRole::Insert => self.insert_auth.as_ref(),
-            CredentialRole::Commit => self.commit_auth.as_ref().or(self.insert_auth.as_ref()),
+            CredentialRole::Insert => self.config.insert_credentials.as_ref(),
+            CredentialRole::Commit => self
+                .config
+                .commit_credentials
+                .as_ref()
+                .or(self.config.insert_credentials.as_ref()),
         }
     }
 
@@ -398,20 +380,22 @@ impl ClickHouseSink {
         &self,
         mut req: reqwest::RequestBuilder,
         role: CredentialRole,
-    ) -> reqwest::RequestBuilder {
-        if let Some(auth) = self.auth_headers_for(role) {
+        context: &'static str,
+    ) -> Result<reqwest::RequestBuilder> {
+        if let Some(creds) = self.credentials_for(role) {
+            let user_val = HeaderValue::from_str(&creds.username).map_err(|_| {
+                Error::data(context, "ClickHouse username contains invalid header bytes")
+            })?;
+            let mut key_val = HeaderValue::from_str(creds.password.expose_secret().as_str())
+                .map_err(|_| {
+                    Error::data(context, "ClickHouse password contains invalid header bytes")
+                })?;
+            key_val.set_sensitive(true);
             req = req
-                .header(HEADER_CH_USER.clone(), auth.user.clone())
-                .header(HEADER_CH_KEY.clone(), auth.key.clone());
+                .header(HEADER_CH_USER.clone(), user_val)
+                .header(HEADER_CH_KEY.clone(), key_val);
         }
-        req
-    }
-
-    fn effective_flush_threshold(&self, budget_capacity: usize) -> usize {
-        self.config
-            .target_insert_bytes
-            .min(self.config.batch_budget_bytes)
-            .min(budget_capacity / 2)
+        Ok(req)
     }
 
     fn build_insert_base_url(&self, stage_table: &str) -> Result<Url> {
@@ -443,7 +427,7 @@ impl ClickHouseSink {
         url.query_pairs_mut()
             .append_pair("database", &self.config.database);
 
-        let req = self.apply_auth_headers(self.client.post(url).body(sql), role);
+        let req = self.apply_auth_headers(self.client.post(url).body(sql), role, context)?;
 
         let response = if observe_cancel {
             tokio::select! {
@@ -484,7 +468,8 @@ impl ClickHouseSink {
                 )
                 .body(payload),
             CredentialRole::Insert,
-        );
+            context,
+        )?;
 
         let response = tokio::select! {
             biased;
@@ -656,7 +641,13 @@ impl Sink for ClickHouseSink {
         let primary_key = self.lookup_stage_pk(&handle.stage_id);
         let part_hex = part.id.to_hex();
         let budget_capacity = ctx.budget().capacity();
-        let flush_threshold = self.effective_flush_threshold(budget_capacity);
+        // Flush boundaries depend solely on fixed sink configuration and input blocks (never on
+        // worker budget capacity or runtime contention) so retries emit identical payloads and
+        // `insert_deduplication_token`s (ADR 0010).
+        let flush_threshold = self
+            .config
+            .target_insert_bytes
+            .min(self.config.batch_budget_bytes);
 
         let mut totals = WriteTotals::default();
         let mut pending = PendingPayload::default();
@@ -699,11 +690,8 @@ impl Sink for ClickHouseSink {
                 Error::data("sink-clickhouse::write", "encoded block length exceeds u64")
             })?;
 
-            let would_exceed = pending
-                .payload
-                .len()
-                .checked_add(block_bytes)
-                .is_none_or(|combined| combined > flush_threshold);
+            let combined = pending.payload.len().checked_add(block_bytes);
+            let would_exceed = combined.is_none_or(|total| total > flush_threshold);
             if !pending.is_empty() && would_exceed {
                 self.flush_pending_payload(
                     ctx,
@@ -713,34 +701,46 @@ impl Sink for ClickHouseSink {
                     &mut totals,
                 )
                 .await?;
+            } else if let Some(total) = combined
+                && total > budget_capacity
+            {
+                // Fail fast rather than self-deadlocking when a deterministic coalesced flush
+                // exceeds the worker's ByteBudget capacity.
+                return Err(Error::BudgetExceeded {
+                    requested: total,
+                    capacity: budget_capacity,
+                });
             }
 
-            let permit = if pending.is_empty() {
-                ctx.budget()
-                    .acquire_cancellable(block_bytes, ctx.cancel())
-                    .await?
-            } else {
-                match ctx.budget().try_acquire(block_bytes)? {
-                    Some(permit) => permit,
-                    None => {
-                        // Release all held permits by flushing before waiting on the shared
-                        // ByteBudget, preventing deadlock with an upstream producer holding
-                        // queued channel permits on the same budget.
-                        self.flush_pending_payload(
-                            ctx,
-                            &insert_base_url,
-                            &part_hex,
-                            &mut pending,
-                            &mut totals,
-                        )
-                        .await?;
-                        ctx.budget()
-                            .acquire_cancellable(block_bytes, ctx.cancel())
-                            .await?
-                    }
-                }
-            };
+            let permit = ctx
+                .budget()
+                .acquire_cancellable(block_bytes, ctx.cancel())
+                .await?;
             pending.push_permit(permit)?;
+
+            let required_len = pending
+                .payload
+                .len()
+                .checked_add(block_bytes)
+                .ok_or_else(|| {
+                    Error::data(
+                        "sink-clickhouse::write",
+                        "coalesced payload length overflow",
+                    )
+                })?;
+            if pending.payload.capacity() < required_len {
+                // Bounded geometric growth capped at `flush_threshold` gives O(N) amortized copies
+                // without over-allocating for small single-batch partitions.
+                let desired_cap = pending
+                    .payload
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(required_len)
+                    .min(flush_threshold.max(required_len));
+                pending
+                    .payload
+                    .reserve_exact(desired_cap.saturating_sub(pending.payload.len()));
+            }
 
             prepared.append_to(&mut pending.payload)?;
 
@@ -751,8 +751,6 @@ impl Sink for ClickHouseSink {
                 Error::data("sink-clickhouse::write", "partition bytes_written overflow")
             })?;
 
-            // Flush immediately once we reach the threshold so we never hold >= flush_threshold
-            // permits across `batches.next()` (preventing deadlock with the worker producer).
             if pending.payload.len() >= flush_threshold {
                 self.flush_pending_payload(
                     ctx,
