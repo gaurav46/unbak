@@ -10,8 +10,8 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use unbak_server::models::Role;
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
-    secret_string,
+    AppState, InMemoryStore, MetadataStore, NewUser, build_router, dummy_password_hash_async,
+    hash_password_async, secret_string,
 };
 
 #[derive(Debug, Parser)]
@@ -40,6 +40,9 @@ struct ServerArgs {
 
 async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
     let store = Arc::new(InMemoryStore::new());
+    // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
+    // for nonexistent accounts do not pay or race on initialization.
+    let _ = dummy_password_hash_async().await?;
 
     if let (Some(username), Some(pw_path)) = (
         args.bootstrap_admin_user.as_ref(),

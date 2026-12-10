@@ -3,21 +3,25 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{AuthUser, ZeroizingSecret, hash_password_async, secret_string};
+use crate::auth::{
+    AuthUser, ZeroizingSecret, argon2_max_concurrency, hash_password_async, secret_string,
+};
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, AuditVerifyResponse,
@@ -47,6 +51,8 @@ pub struct AppState {
     pub store: Arc<dyn MetadataStore>,
     /// Explicit CORS origin allow-list (empty = same-origin only; never wildcard `*`).
     pub allowed_origins: Vec<HeaderValue>,
+    /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
+    pub login_concurrency_limit: usize,
 }
 
 impl AppState {
@@ -56,7 +62,16 @@ impl AppState {
         Self {
             store,
             allowed_origins: Vec::new(),
+            login_concurrency_limit: argon2_max_concurrency(),
         }
+    }
+
+    /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
+    /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[must_use]
+    pub fn with_login_concurrency_limit(mut self, limit: usize) -> Self {
+        self.login_concurrency_limit = limit.max(1);
+        self
     }
 
     /// Configure an explicit CORS origin allow-list (for example local UI dev origins).
@@ -97,16 +112,36 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
     }
 }
 
+async fn login_load_shed(
+    State(semaphore): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return ServerError::TooManyRequests(
+            "login concurrency limit exceeded; retry shortly".to_owned(),
+        )
+        .into_response();
+    };
+    let response = next.run(request).await;
+    drop(permit);
+    response
+}
+
 /// Build the complete Axum [`Router`] with all control-plane endpoints, granular permission RBAC
 /// enforcement, NIST PQC endpoints, explicit-origin CORS middleware, and structured tracing.
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.allowed_origins);
+    let login_semaphore = Arc::new(Semaphore::new(state.login_concurrency_limit.max(1)));
+    let login_route = Router::new()
+        .route("/api/auth/login", post(login))
+        .route_layer(from_fn_with_state(login_semaphore, login_load_shed));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
-        .route("/api/auth/login", post(login))
+        .merge(login_route)
         .route("/api/auth/me", get(get_me))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))

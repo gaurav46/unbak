@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
 use crate::auth::{
-    AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
+    AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes, hash_bearer_token,
     mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
     verify_password_async, verify_pqc_bearer_token,
 };
@@ -649,9 +649,11 @@ impl MetadataStore for InMemoryStore {
                 Ok(profile)
             }
             _ => {
-                let dummy = dummy_password_hash()?;
-                let _ = verify_password_async(password, dummy).await;
-                Err(ServerError::Unauthorized("invalid credentials".to_owned()))
+                let dummy = dummy_password_hash_async().await?;
+                match verify_password_async(password, dummy).await {
+                    Err(err @ ServerError::TooManyRequests(_)) => Err(err),
+                    _ => Err(ServerError::Unauthorized("invalid credentials".to_owned())),
+                }
             }
         }
     }
