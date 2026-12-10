@@ -1619,8 +1619,7 @@ pub struct StartRunRequest {
 pub struct CommitRunRequest {
     /// Sink commit / snapshot / swap identifier.
     pub commit_id: String,
-    /// Whether the post-write canary/leak scan passed.
-    #[serde(default = "default_true")]
+    /// Whether the post-write canary/leak scan passed (required; fail-closed).
     pub leak_scan_passed: bool,
     /// Number of fuzzy/changed backup pages measured.
     #[serde(default)]
@@ -1961,9 +1960,18 @@ mod tests {
         assert!(unmask_dbg.contains("<redacted>"));
         assert!(!unmask_dbg.contains("900-00-0001"));
 
-        let commit_req: CommitRunRequest =
-            serde_json::from_str(r#"{"commit_id":"c1"}"#).expect("commit req");
-        assert!(commit_req.leak_scan_passed);
+        assert!(
+            serde_json::from_str::<CommitRunRequest>(r#"{"commit_id":"c1"}"#).is_err(),
+            "leak_scan_passed must be required (fail-closed)"
+        );
+        let commit_req_ok: CommitRunRequest =
+            serde_json::from_str(r#"{"commit_id":"c1","leak_scan_passed":true}"#)
+                .expect("commit req with leak_scan_passed=true");
+        assert!(commit_req_ok.leak_scan_passed);
+        let commit_req_fail: CommitRunRequest =
+            serde_json::from_str(r#"{"commit_id":"c1","leak_scan_passed":false}"#)
+                .expect("commit req with leak_scan_passed=false");
+        assert!(!commit_req_fail.leak_scan_passed);
 
         let rot_req: RotatePqcKeysRequest =
             serde_json::from_str(r#"{"reason":"quarterly"}"#).expect("rotate pqc req");

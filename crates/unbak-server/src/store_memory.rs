@@ -1869,8 +1869,8 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
-            let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+        {
+            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
                 resource: "run",
                 id: run_id.to_string(),
             })?;
@@ -1880,6 +1880,31 @@ impl MetadataStore for InMemoryStore {
                     run.status
                 )));
             }
+        }
+
+        if !req.leak_scan_passed {
+            guard.append_audit_locked(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "run.commit_rejected".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "commit_id": req.commit_id,
+                    "leak_scan_passed": false,
+                    "reason": "canary leak scan failed"
+                }),
+            })?;
+            return Err(ServerError::Validation(
+                "cannot commit run: canary leak scan failed".to_owned(),
+            ));
+        }
+
+        let (policy_version_id, snapshot_id, key_versions, rows_in, rows_out) = {
+            let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            })?;
             run.status = RunStatus::Committed;
             run.commit_id = Some(req.commit_id.clone());
             run.finished_at = Some(Timestamp::now());
