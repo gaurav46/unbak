@@ -4,7 +4,7 @@ import { errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/hooks';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
-import { shortFingerprint } from '../lib/pqc';
+import { shortFingerprint } from '../lib/pqcCommon';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
 export function LoginScreen() {

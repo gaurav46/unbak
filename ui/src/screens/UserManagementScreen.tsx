@@ -45,7 +45,9 @@ import type {
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
-import { encapsulatePassword, shortFingerprint, verifyAuditEntrySignature } from '../lib/pqc';
+import { shortFingerprint } from '../lib/pqcCommon';
+import { verifyAuditEntrySignature } from '../lib/pqcDsa';
+import { encapsulatePassword } from '../lib/pqcKem';
 
 type AccessTab = 'users' | 'roles' | 'pqc';
 
