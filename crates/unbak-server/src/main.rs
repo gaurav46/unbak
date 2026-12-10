@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use clap::Parser;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_server::models::Role;
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
-    secret_string,
+    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, build_router,
+    dummy_password_hash_async, secret_string,
 };
 
 #[derive(Debug, Parser)]
@@ -38,8 +39,12 @@ struct ServerArgs {
     bootstrap_admin_password_file: Option<std::path::PathBuf>,
 }
 
-async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
+async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Result<axum::Router> {
     let store = Arc::new(InMemoryStore::new());
+    let argon2_limiter = store.argon2_limiter();
+    // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
+    // for nonexistent accounts do not pay or race on initialization.
+    let _ = dummy_password_hash_async().await?;
 
     if let (Some(username), Some(pw_path)) = (
         args.bootstrap_admin_user.as_ref(),
@@ -52,7 +57,7 @@ async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
             )
         })?;
         let trimmed = secret_string(raw_pw.trim_end_matches(&['\r', '\n'][..]));
-        let password_hash = hash_password_async(trimmed).await?;
+        let password_hash = argon2_limiter.hash_password_async(trimmed).await?;
         store
             .create_user(NewUser {
                 username: username.clone(),
@@ -65,11 +70,19 @@ async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
     }
 
     Ok(build_router(
-        AppState::new(store).with_allowed_origins(args.cors_origins.clone()),
+        AppState::new(store)
+            .with_argon2_limiter(argon2_limiter)
+            .with_events(EventHub::new().with_shutdown_token(shutdown))
+            .with_allowed_origins(args.cors_origins.clone()),
     ))
 }
 
-async fn serve_app<F>(bind: SocketAddr, app: axum::Router, shutdown: F) -> anyhow::Result<()>
+async fn serve_app<F>(
+    bind: SocketAddr,
+    app: axum::Router,
+    shutdown_token: CancellationToken,
+    shutdown: F,
+) -> anyhow::Result<()>
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -79,7 +92,10 @@ where
     tracing::info!(addr = %bind, "unbak-server listening");
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(async move {
+            shutdown.await;
+            shutdown_token.cancel();
+        })
         .await
         .context("unbak-server exited with error")?;
     Ok(())
@@ -92,8 +108,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let args = ServerArgs::parse();
-    let app = build_app(&args).await?;
-    serve_app(args.bind, app, shutdown_signal()).await
+    let shutdown_token = CancellationToken::new();
+    let app = build_app(&args, shutdown_token.clone()).await?;
+    serve_app(args.bind, app, shutdown_token, shutdown_signal()).await
 }
 
 async fn shutdown_signal() {
@@ -122,7 +139,11 @@ mod tests {
             missing_pw.to_str().expect("str"),
         ])
         .expect("parse args");
-        assert!(build_app(&bad_args).await.is_err());
+        assert!(
+            build_app(&bad_args, CancellationToken::new())
+                .await
+                .is_err()
+        );
 
         // Valid bootstrap password file + CORS origin builds router and serves until shutdown.
         let pw_path = tmp.join("admin.pw");
@@ -139,10 +160,13 @@ mod tests {
             pw_path.to_str().expect("str"),
         ])
         .expect("parse args");
-        let app = build_app(&args).await.expect("build_app");
+        let shutdown_token = CancellationToken::new();
+        let app = build_app(&args, shutdown_token.clone())
+            .await
+            .expect("build_app");
 
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let handle = tokio::spawn(serve_app(args.bind, app, async move {
+        let handle = tokio::spawn(serve_app(args.bind, app, shutdown_token, async move {
             let _ = rx.await;
         }));
         tokio::task::yield_now().await;

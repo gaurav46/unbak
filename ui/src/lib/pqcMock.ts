@@ -16,7 +16,7 @@ import {
   toArrayBufferView,
   type PqcEnvelope,
 } from './pqcCommon';
-import { PQC_AUDIT_SIG_CONTEXT } from './pqcDsa';
+import { PQC_AUDIT_SIG_CONTEXT_BYTES } from './pqcDsa';
 
 const textDecoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -99,11 +99,12 @@ export function signAuditEntryHash(
   options?: { deterministic?: boolean },
 ): string {
   const msg = textEncoder.encode(entryHash);
-  const context = textEncoder.encode(PQC_AUDIT_SIG_CONTEXT);
   const sig = ml_dsa65.sign(
     msg,
     secretKey,
-    options?.deterministic ? { context, extraEntropy: false } : { context },
+    options?.deterministic
+      ? { context: PQC_AUDIT_SIG_CONTEXT_BYTES, extraEntropy: false }
+      : { context: PQC_AUDIT_SIG_CONTEXT_BYTES },
   );
   return bytesToBase64(sig);
 }

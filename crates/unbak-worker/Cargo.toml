@@ -42,3 +42,8 @@ unbak-keys.workspace = true
 unbak-policy.workspace = true
 unbak-testkit.workspace = true
 unbak-types.workspace = true
+
+[[bench]]
+name = "deid_pipeline_overlap"
+harness = false
+

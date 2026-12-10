@@ -1,6 +1,6 @@
 # unbak-server
 
-Axum control-plane REST API, granular permission RBAC & custom role management, end-to-end NIST post-quantum cryptography (FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65`), four-eyes policy approval workflow, tamper-evident audit log, partition lease queue, and OpenAPI 3.1 specification publisher for unbak ([ADR 0012](../../docs/adr/0012-rbac-permissions-and-pqc.md)).
+Axum control-plane REST & WebSocket API, granular permission RBAC & custom role management, end-to-end NIST post-quantum cryptography (FIPS 203 `ML-KEM-768` + FIPS 204 `ML-DSA-65`), four-eyes policy approval workflow, tamper-evident audit log, partition lease queue, and OpenAPI 3.1 specification publisher for unbak ([ADR 0012](../../docs/adr/0012-rbac-permissions-and-pqc.md), [ADR 0013](../../docs/adr/0013-realtime-websockets-sharedworker.md)).
 
 ## Owner
 
@@ -30,6 +30,21 @@ Axum control-plane REST API, granular permission RBAC & custom role management, 
   - **Four-eyes enforcement:** a policy version author (`author_id`) can never approve their own
     policy version (`author_id != approver_id`), even if a custom role or override grants both
     `policies:author` and `policies:approve`.
+- **Real-time WebSocket event stream (`GET /api/events/ws`, ADR 0013):**
+  - **In-band `ML-DSA-65` authentication & pre-auth hardening:** clients authenticate on the first
+    WebSocket JSON frame within 5 seconds (`WS_AUTH_TIMEOUT`) inside a non-`Clone` `ZeroizingSecret`
+    buffer; bearer tokens never appear in URL query strings. Incoming frames/messages are capped at
+    `16 KiB` (`WS_MAX_MESSAGE_SIZE` / `WS_MAX_FRAME_SIZE`), concurrent connections are bounded per
+    server instance (`DEFAULT_MAX_WS_CONNECTIONS = 1024`, returning HTTP `429`), and invalid,
+    revoked, or timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`).
+  - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
+    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
+    never emits sample values or secrets, re-validates tokens on targeted auth mutations,
+    `RecvError::Lagged` (before `Resync`), `Ping`, and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL`
+    (`60 s`) ticks, pushes live `profile_updated` frames on permission expansion, pushes immediate
+    `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on transient store
+    errors), and observes a `CancellationToken` to close active sockets with `1001 Going Away`
+    during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
@@ -37,6 +52,17 @@ Axum control-plane REST API, granular permission RBAC & custom role management, 
     `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
     the signature and SHA-256 revocation state in `api_tokens`.
+- **Bounded Argon2id concurrency & login load shedding:**
+  - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
+    `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
+    inside `spawn_blocking` so cancelled requests cannot leak capacity before Argon2id frees its
+    19 MiB buffer.
+  - Unauthenticated `POST /api/auth/login` requests enforce route-level load shedding (defaulting to
+    1 permit below the Argon2id cap when cap > 1) and fail-fast verification, returning HTTP `429 Too Many Requests`
+    with `code: "too_many_requests"` and `Retry-After: 1` without exposing user existence.
+  - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
+    wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
+    cannot starve administrative operations, `/healthz`, or worker lease endpoints.
 - **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
   as `phi.direct` (rejected as a validation error).
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.

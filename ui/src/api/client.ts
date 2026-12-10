@@ -75,6 +75,10 @@ export function setBearerToken(token: string | null): void {
   bearerToken = token;
 }
 
+export function getBearerToken(): string | null {
+  return bearerToken;
+}
+
 export function hasBearerToken(): boolean {
   return bearerToken !== null;
 }
@@ -82,6 +86,16 @@ export function hasBearerToken(): boolean {
 /** Called when the server answers 401 to an authenticated request (expired or revoked token). */
 export function setUnauthorizedListener(listener: (() => void) | null): void {
   unauthorizedListener = listener;
+}
+
+/** Build the same-origin `ws:`/`wss:` URL for a WebSocket route under {@link API_BASE}. */
+export function buildWsUrl(
+  route: '/events/ws',
+  locationLike?: Pick<Location, 'protocol' | 'host'>,
+): string {
+  const loc = locationLike ?? window.location;
+  const scheme = loc.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${scheme}//${loc.host}${API_BASE}${route}`;
 }
 
 /** Expand a route template (`/runs/{id}`) into a full URL path with encoded parameters. */
