@@ -534,7 +534,8 @@
           }
         },
         "required": [
-          "commit_id"
+          "commit_id",
+          "leak_scan_passed"
         ],
         "type": "object"
       },

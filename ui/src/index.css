@@ -73,7 +73,9 @@
   --md-on-error-container: #690005;
 
   --md-tertiary-tint: #e8f2fd;
+  --md-tertiary-container: #d2e6fb;
   --md-tertiary-border: #b5d3f2;
+  --md-tertiary: #265d8a;
   --md-on-tertiary-container: #1f4562;
 }
 
@@ -129,7 +131,9 @@
   --md-on-error-container: #ffdad6;
 
   --md-tertiary-tint: #142231;
+  --md-tertiary-container: #1c3247;
   --md-tertiary-border: #2d4960;
+  --md-tertiary: #8ec5f8;
   --md-on-tertiary-container: #cce5ff;
 }
 
@@ -190,40 +194,62 @@
   --color-emerald-100: var(--md-success-container);
   --color-emerald-200: var(--md-success-border);
   --color-emerald-300: var(--md-success-border);
+  --color-emerald-400: var(--md-success);
   --color-emerald-500: var(--md-success);
   --color-emerald-600: var(--md-success);
   --color-emerald-700: var(--md-success-hover);
   --color-emerald-800: var(--md-on-success-container);
   --color-emerald-900: var(--md-on-success-container);
+  --color-emerald-950: var(--md-on-success-container);
 
   --color-amber-50: var(--md-warning-tint);
   --color-amber-100: var(--md-warning-container);
   --color-amber-200: var(--md-warning-border);
   --color-amber-300: var(--md-warning-border);
+  --color-amber-400: var(--md-warning);
   --color-amber-500: var(--md-warning);
   --color-amber-600: var(--md-warning);
   --color-amber-700: var(--md-on-warning-container);
   --color-amber-800: var(--md-on-warning-container);
   --color-amber-900: var(--md-on-warning-container);
+  --color-amber-950: var(--md-on-warning-container);
 
   --color-rose-50: var(--md-error-tint);
   --color-rose-100: var(--md-error-container);
   --color-rose-200: var(--md-error-border);
   --color-rose-300: var(--md-error-border);
+  --color-rose-400: var(--md-error-soft);
   --color-rose-500: var(--md-error-soft);
   --color-rose-600: var(--md-error);
   --color-rose-700: var(--md-error-text);
   --color-rose-800: var(--md-on-error-container);
   --color-rose-900: var(--md-on-error-container);
+  --color-rose-950: var(--md-on-error-container);
 
   --color-sky-50: var(--md-tertiary-tint);
+  --color-sky-100: var(--md-tertiary-container);
   --color-sky-200: var(--md-tertiary-border);
+  --color-sky-300: var(--md-tertiary-border);
+  --color-sky-400: var(--md-tertiary);
+  --color-sky-500: var(--md-tertiary);
+  --color-sky-600: var(--md-tertiary);
+  --color-sky-700: var(--md-on-tertiary-container);
   --color-sky-800: var(--md-on-tertiary-container);
+  --color-sky-900: var(--md-on-tertiary-container);
+  --color-sky-950: var(--md-on-tertiary-container);
 }
 
 @layer base {
   html {
     -webkit-text-size-adjust: 100%;
+    scroll-padding-top: 0px;
+  }
+
+  @media (min-width: 640px) {
+    html {
+      /* Static 5rem fallback clears the sticky header before AppShell measures its exact height. */
+      scroll-padding-top: calc(var(--app-header-offset, 5rem) + 1rem);
+    }
   }
 
   :focus-visible {

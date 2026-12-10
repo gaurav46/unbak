@@ -897,7 +897,7 @@ export interface components {
         CommitRunRequest: {
             commit_id: string;
             fuzzy_pages_measured?: number;
-            leak_scan_passed?: boolean;
+            leak_scan_passed: boolean;
         };
         CompletePartitionRequest: {
             lineage_edges?: components["schemas"]["ReportedLineageEdge"][];

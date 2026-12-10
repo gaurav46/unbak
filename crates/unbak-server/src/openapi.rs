@@ -1357,7 +1357,7 @@ fn build_schemas() -> Value {
         "CommitRunRequest",
         json!({
             "type": "object",
-            "required": ["commit_id"],
+            "required": ["commit_id", "leak_scan_passed"],
             "properties": {
                 "commit_id": { "type": "string" },
                 "leak_scan_passed": { "type": "boolean" },
