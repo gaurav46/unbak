@@ -677,67 +677,90 @@ pub fn decompress_mssqlbak_v2(data: &[u8], max_output_bytes: usize) -> BakResult
     Ok(out)
 }
 
-/// Decompress an entire `MSSQLBAK` v2 container into a `ByteBudget`-accounted buffer while
-/// cooperatively observing `cancel`.
+/// Validated decompression budget plan for an `MSSQLBAK` v2 container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct V2DecompressionPlan {
+    pub(crate) algorithm: CompressionAlgorithm,
+    pub(crate) total_uncompressed: usize,
+    pub(crate) max_chunk_uncomp: usize,
+    pub(crate) total_with_scratch: usize,
+}
+
+impl BakContainer {
+    /// Validate that this container is `MSSQLBAK` v2, enforce `max_output_bytes`, and compute
+    /// the total uncompressed output and chunk-scratch reservation sizes.
+    pub(crate) fn plan_v2_decompression(
+        &self,
+        max_output_bytes: usize,
+    ) -> BakResult<V2DecompressionPlan> {
+        let algorithm = match self.format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
+            ContainerFormat::MtfUncompressed => {
+                return Err(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "expected MSSQLBAK v2 container",
+                });
+            }
+        };
+        let total_uncompressed =
+            usize::try_from(self.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
+                context: "mssqlbak_budgeted_total",
+            })?;
+        if total_uncompressed > max_output_bytes {
+            return Err(BakError::DecompressionBomb {
+                context: "mssqlbak_budgeted_total",
+                actual: total_uncompressed,
+                limit: max_output_bytes,
+            });
+        }
+
+        let max_chunk_uncomp = self
+            .chunks
+            .iter()
+            .filter(|c| c.kind == ChunkKind::Compressed)
+            .map(|c| c.uncompressed_len)
+            .max()
+            .unwrap_or(0);
+        let total_with_scratch =
+            total_uncompressed
+                .checked_add(max_chunk_uncomp)
+                .ok_or(BakError::Overflow {
+                    context: "mssqlbak_budgeted_total_with_scratch",
+                })?;
+
+        Ok(V2DecompressionPlan {
+            algorithm,
+            total_uncompressed,
+            max_chunk_uncomp,
+            total_with_scratch,
+        })
+    }
+}
+
+/// Decompress an already-parsed `MSSQLBAK` v2 container using a pre-acquired [`BudgetPermit`]
+/// covering at least `plan.total_with_scratch` bytes while cooperatively observing `cancel`.
 ///
-/// # Errors
-/// Returns [`BakError::Core`] on budget or cancellation errors, or [`BakError`] on malformed data.
-pub async fn decompress_mssqlbak_v2_budgeted(
+/// Releases `plan.max_chunk_uncomp` bytes from `permit` as soon as the temporary chunk scratch
+/// buffer is dropped.
+pub(crate) fn decompress_mssqlbak_v2_with_permit(
+    container: &BakContainer,
+    plan: &V2DecompressionPlan,
     data: &[u8],
-    max_output_bytes: usize,
-    budget: &ByteBudget,
+    mut permit: BudgetPermit,
     cancel: &CancellationToken,
 ) -> BakResult<(Vec<u8>, BudgetPermit)> {
     if cancel.is_cancelled() {
         return Err(BakError::Core(CoreError::Cancelled));
     }
 
-    let container = BakContainer::parse(data)?;
-    let algorithm = match container.format {
-        ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
-        ContainerFormat::MtfUncompressed => {
-            return Err(BakError::InvalidContainer {
-                offset: 0,
-                detail: "expected MSSQLBAK v2 container",
-            });
-        }
-    };
-    let total =
-        usize::try_from(container.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
-            context: "mssqlbak_budgeted_total",
-        })?;
-    if total > max_output_bytes {
-        return Err(BakError::DecompressionBomb {
-            context: "mssqlbak_budgeted_total",
-            actual: total,
-            limit: max_output_bytes,
-        });
-    }
-
-    let max_chunk_uncomp = container
-        .chunks
-        .iter()
-        .filter(|c| c.kind == ChunkKind::Compressed)
-        .map(|c| c.uncompressed_len)
-        .max()
-        .unwrap_or(0);
-    let total_with_scratch = total
-        .checked_add(max_chunk_uncomp)
-        .ok_or(BakError::Overflow {
-            context: "mssqlbak_budgeted_total_with_scratch",
-        })?;
-
-    let mut permit = budget
-        .acquire_cancellable(total_with_scratch, cancel)
-        .await?;
     let mut xpress_decoder = XpressHuffmanDecoder::new();
-    let mut zstd_decoder = if algorithm == CompressionAlgorithm::Zstd {
+    let mut zstd_decoder = if plan.algorithm == CompressionAlgorithm::Zstd {
         Some(ZstdChunkDecoder::new())
     } else {
         None
     };
-    let mut out = Vec::with_capacity(total);
-    let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
+    let mut out = Vec::with_capacity(plan.total_uncompressed);
+    let mut chunk_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
 
     for chunk in &container.chunks {
         if cancel.is_cancelled() {
@@ -759,7 +782,7 @@ pub async fn decompress_mssqlbak_v2_budgeted(
                 })?;
         match chunk.kind {
             ChunkKind::Compressed => {
-                match algorithm {
+                match plan.algorithm {
                     CompressionAlgorithm::Xpress => {
                         xpress_decoder.decompress_into(
                             payload,
@@ -787,11 +810,34 @@ pub async fn decompress_mssqlbak_v2_budgeted(
 
     // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
     drop(chunk_scratch);
-    if max_chunk_uncomp > 0 {
-        permit.release(max_chunk_uncomp)?;
+    if plan.max_chunk_uncomp > 0 {
+        permit.release(plan.max_chunk_uncomp)?;
     }
 
     Ok((out, permit))
+}
+
+/// Decompress an entire `MSSQLBAK` v2 container into a `ByteBudget`-accounted buffer while
+/// cooperatively observing `cancel`.
+///
+/// # Errors
+/// Returns [`BakError::Core`] on budget or cancellation errors, or [`BakError`] on malformed data.
+pub async fn decompress_mssqlbak_v2_budgeted(
+    data: &[u8],
+    max_output_bytes: usize,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> BakResult<(Vec<u8>, BudgetPermit)> {
+    if cancel.is_cancelled() {
+        return Err(BakError::Core(CoreError::Cancelled));
+    }
+
+    let container = BakContainer::parse(data)?;
+    let plan = container.plan_v2_decompression(max_output_bytes)?;
+    let permit = budget
+        .acquire_cancellable(plan.total_with_scratch, cancel)
+        .await?;
+    decompress_mssqlbak_v2_with_permit(&container, &plan, data, permit, cancel)
 }
 
 #[cfg(test)]

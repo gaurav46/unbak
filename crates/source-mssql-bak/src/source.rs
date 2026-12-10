@@ -30,7 +30,7 @@ use unbak_core::{
 use crate::arrow_builder::ProjectedBatchBuilder;
 use crate::catalog::{DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog};
 use crate::container::{
-    BakContainer, ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, decompress_mssqlbak_v2_budgeted,
+    BakContainer, ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, decompress_mssqlbak_v2_with_permit,
 };
 use crate::error::{BakError, BakResult};
 use crate::fuzzy::{FuzzyBackupReport, measure_fuzzy_backup};
@@ -293,15 +293,63 @@ impl MssqlBakSource {
         match container.format {
             ContainerFormat::MtfUncompressed => Ok((container, MtfBuffer::Shared(raw), raw_permit)),
             ContainerFormat::MssqlBakV2 { .. } => {
-                let max_bytes = self.config.max_uncompressed_bytes;
-                let (mtf_vec, mtf_permit) =
-                    decompress_mssqlbak_v2_budgeted(&raw, max_bytes, ctx.budget(), ctx.cancel())
-                        .await
-                        .map_err(CoreError::from)?;
+                let plan = container
+                    .plan_v2_decompression(self.config.max_uncompressed_bytes)
+                    .map_err(CoreError::from)?;
+                let capacity = ctx.budget().capacity();
+                let raw_bytes = raw_permit.bytes();
+                let Some(combined) = raw_bytes.checked_add(plan.total_with_scratch) else {
+                    drop(raw);
+                    drop(raw_permit);
+                    return Err(CoreError::BudgetExceeded {
+                        requested: usize::MAX,
+                        capacity,
+                    });
+                };
+                if combined > capacity {
+                    drop(raw);
+                    drop(raw_permit);
+                    return Err(CoreError::BudgetExceeded {
+                        requested: combined,
+                        capacity,
+                    });
+                }
+                if ctx.is_cancelled() {
+                    return Err(CoreError::Cancelled);
+                }
+
+                // Attempt a non-blocking acquisition for the decompression working set first.
+                // If permits are not immediately free, release `raw_permit` and acquire a single
+                // combined permit so this task never holds one permit while awaiting another on
+                // the same `ByteBudget`.
+                let combined_permit = if let Some(decomp_permit) =
+                    ctx.budget().try_acquire(plan.total_with_scratch)?
+                {
+                    let mut permit = raw_permit;
+                    permit.merge(decomp_permit)?;
+                    permit
+                } else {
+                    drop(raw_permit);
+                    ctx.budget()
+                        .acquire_cancellable(combined, ctx.cancel())
+                        .await?
+                };
+
+                let (mtf_vec, mut permit) = decompress_mssqlbak_v2_with_permit(
+                    &container,
+                    &plan,
+                    &raw,
+                    combined_permit,
+                    ctx.cancel(),
+                )
+                .map_err(CoreError::from)?;
+
                 // Release the compressed input buffer and its permit immediately once decompressed.
                 drop(raw);
-                drop(raw_permit);
-                Ok((container, MtfBuffer::Owned(mtf_vec), mtf_permit))
+                if raw_bytes > 0 {
+                    permit.release(raw_bytes)?;
+                }
+                Ok((container, MtfBuffer::Owned(mtf_vec), permit))
             }
         }
     }
@@ -1503,4 +1551,154 @@ fn channel_batch_stream(
         },
     );
     Box::pin(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio_util::sync::CancellationToken;
+    use unbak_core::RunId;
+
+    use super::*;
+    use crate::container::{CHUNK_HEADER_SIZE, MSSQLBAK_HEADER_SIZE};
+
+    /// Build a synthetic `MSSQLBAK` v2 container containing one uncompressed chunk of
+    /// `uncomp_sectors * 512` bytes, padded to a 4 KiB boundary.
+    fn build_synthetic_v2_uncompressed_container(uncomp_sectors: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes()); // XPRESS
+
+        // Uncompressed chunk: flags = 0x20, sectors = uncomp_sectors.
+        let w0: u32 = 0x20u32 | (uncomp_sectors << 8);
+        buf.extend_from_slice(&w0.to_le_bytes());
+        buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+
+        let payload_len = usize::try_from(uncomp_sectors)
+            .expect("sectors fits usize")
+            .checked_mul(512)
+            .expect("payload_len overflow");
+        let mut payload = vec![0u8; payload_len];
+        if payload.len() >= 4 {
+            payload[0..4].copy_from_slice(b"TAPE");
+        }
+        buf.extend_from_slice(&payload);
+
+        // Segment end marker (0x24) padded to next 4 KiB boundary.
+        buf.extend_from_slice(&0x24u32.to_le_bytes());
+        let aligned = buf.len().div_ceil(4096) * 4096;
+        buf.resize(aligned, 0);
+        buf
+    }
+
+    struct TempFileGuard(PathBuf);
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    async fn with_timeout<F: std::future::Future>(
+        dur: Duration,
+        fut: F,
+    ) -> Result<F::Output, &'static str> {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(dur);
+            let _ = tx.send(());
+        });
+        tokio::select! {
+            out = fut => Ok(out),
+            _ = rx => Err("timed out"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mssqlbak_v2_discover_fails_fast_when_combined_exceeds_budget() {
+        // 128 sectors = 64 KiB uncompressed, raw file = 68 KiB (<= 96 KiB capacity),
+        // total_with_scratch = 64 KiB (<= 96 KiB capacity), combined = 132 KiB (> 96 KiB).
+        let container_bytes = build_synthetic_v2_uncompressed_container(128);
+        let capacity = 96 * 1024;
+        assert!(container_bytes.len() <= capacity);
+        assert!(64 * 1024 <= capacity);
+        assert!(container_bytes.len() + 64 * 1024 > capacity);
+
+        let fixture_path = std::env::temp_dir().join(format!(
+            "unbak_v2_combined_budget_{}_{}.bak",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos()
+        ));
+        std::fs::write(&fixture_path, &container_bytes).expect("write synthetic fixture");
+        let _guard = TempFileGuard(fixture_path.clone());
+
+        let budget = Arc::new(ByteBudget::new(capacity).expect("create ByteBudget"));
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(
+            RunId::new("verify-deadlock"),
+            Arc::clone(&budget),
+            cancel.clone(),
+        );
+        let source = MssqlBakSource::from_path(&fixture_path);
+
+        let res = with_timeout(Duration::from_secs(2), source.discover(&ctx)).await;
+        assert!(
+            matches!(res, Ok(Err(CoreError::BudgetExceeded { .. }))),
+            "expected fast BudgetExceeded error, got {res:?}"
+        );
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "all ByteBudget permits must be released on BudgetExceeded"
+        );
+    }
+
+    #[tokio::test]
+    async fn mssqlbak_v2_load_mtf_stream_releases_raw_permit_under_contention() {
+        // 16 sectors = 8 KiB uncompressed, raw file = 12 KiB, combined = 20 KiB.
+        let container_bytes = build_synthetic_v2_uncompressed_container(16);
+        let raw_len = container_bytes.len();
+        let total_uncomp = 16 * 512;
+        let combined = raw_len + total_uncomp;
+        let capacity = combined + 4096;
+
+        let budget = Arc::new(ByteBudget::new(capacity).expect("create ByteBudget"));
+        // Hold enough bytes so `load_raw_input` (raw_len) succeeds, but `try_acquire(total_uncomp)`
+        // returns `None`, exercising the drop-raw-permit + combined `acquire_cancellable` path.
+        let contender_bytes = capacity - raw_len - (total_uncomp / 2);
+        let contender_permit = budget
+            .acquire(contender_bytes)
+            .await
+            .expect("acquire contender permit");
+
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(
+            RunId::new("verify-contention"),
+            Arc::clone(&budget),
+            cancel.clone(),
+        );
+        let source = MssqlBakSource::from_bytes(container_bytes);
+
+        let release_handle = tokio::task::spawn_blocking(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(contender_permit);
+        });
+
+        let (_, mtf_buf, mtf_permit) =
+            with_timeout(Duration::from_secs(2), source.load_mtf_stream(&ctx))
+                .await
+                .expect("load_mtf_stream must not deadlock under contention")
+                .expect("load_mtf_stream should succeed once contender releases");
+        release_handle.await.expect("contender task finished");
+
+        assert_eq!(mtf_buf.as_slice().len(), total_uncomp);
+        assert_eq!(mtf_permit.bytes(), total_uncomp);
+        drop(mtf_permit);
+        assert_eq!(budget.stats().in_use, 0);
+    }
 }
