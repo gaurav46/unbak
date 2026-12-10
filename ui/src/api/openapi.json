@@ -1104,6 +1104,14 @@
         ],
         "type": "object"
       },
+      "EventSeverity": {
+        "enum": [
+          "info",
+          "success",
+          "warning"
+        ],
+        "type": "string"
+      },
       "FailPartitionRequest": {
         "properties": {
           "error_detail": {
@@ -1884,6 +1892,116 @@
           "retired_signing_keys"
         ],
         "type": "object"
+      },
+      "RealtimeEvent": {
+        "properties": {
+          "actor_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "actor_role": {
+            "type": "string"
+          },
+          "actor_username": {
+            "type": "string"
+          },
+          "affected_user_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/RealtimeEventKind"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resource_id": {
+            "type": "string"
+          },
+          "resource_kind": {
+            "type": "string"
+          },
+          "screen": {
+            "type": "string"
+          },
+          "seq": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/EventSeverity"
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "seq",
+          "occurred_at",
+          "kind",
+          "screen",
+          "actor_id",
+          "actor_username",
+          "actor_role",
+          "resource_kind",
+          "resource_id",
+          "summary",
+          "severity"
+        ],
+        "type": "object"
+      },
+      "RealtimeEventKind": {
+        "enum": [
+          "connection_created",
+          "sink_created",
+          "snapshot_discovered",
+          "catalog_doc_updated",
+          "classification_reviewed",
+          "sample_unmasked",
+          "policy_created",
+          "policy_version_created",
+          "policy_version_submitted",
+          "policy_version_approved",
+          "policy_version_rejected",
+          "pipeline_created",
+          "run_started",
+          "run_updated",
+          "run_committed",
+          "run_aborted",
+          "user_created",
+          "user_updated",
+          "user_deleted",
+          "user_password_reset",
+          "user_sessions_revoked",
+          "role_created",
+          "role_updated",
+          "role_deleted",
+          "key_created",
+          "key_rotated",
+          "pqc_keys_rotated"
+        ],
+        "type": "string"
       },
       "ReportedLineageEdge": {
         "properties": {
@@ -3612,6 +3730,47 @@
         "summary": "Rotate active ML-KEM-768 and/or ML-DSA-65 keypairs (keys:manage)",
         "tags": [
           "crypto"
+        ]
+      }
+    },
+    "/api/events/ws": {
+      "get": {
+        "operationId": "streamRealtimeEvents",
+        "responses": {
+          "101": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RealtimeEvent"
+                }
+              }
+            },
+            "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth)"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "WebSocket concurrent connection limit exceeded (includes Retry-After)"
+          }
+        },
+        "summary": "Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL)",
+        "tags": [
+          "realtime"
         ]
       }
     },
