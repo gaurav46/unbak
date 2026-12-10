@@ -34,18 +34,37 @@ async function getHeaderAndScrollPaddingMetrics(page: Page) {
   });
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
-  await expect(page.getByText('Loading screen…')).toBeHidden();
+  // Wait for lazy-loaded screen chunks inside <Suspense> to finish mounting before querying #main-content.
+  await expect(page.locator('#main-content')).not.toContainText('Loading screen…');
+  await expect
+    .poll(
+      async () =>
+        page.evaluate((selector) => {
+          const main = document.getElementById('main-content');
+          if (!main) return 0;
+          return Array.from(main.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+            const rect = el.getBoundingClientRect();
+            return (
+              rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden'
+            );
+          }).length;
+        }, FOCUSABLE_SELECTOR),
+      { message: `${context}: expected at least one focusable element in #main-content` },
+    )
+    .toBeGreaterThan(0);
+
   await page.evaluate(() => {
     window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
   });
 
   // Focus the last focusable control inside <main> so Shift+Tab walks upward through <main>.
-  const focusedLast = await page.evaluate(() => {
+  const focusedLast = await page.evaluate((selector) => {
     const main = document.getElementById('main-content');
     if (!main) return false;
-    const selector =
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     const focusables = Array.from(main.querySelectorAll<HTMLElement>(selector)).filter((el) => {
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== 'hidden';
@@ -54,7 +73,7 @@ async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
     if (!last) return false;
     last.focus();
     return true;
-  });
+  }, FOCUSABLE_SELECTOR);
   expect(focusedLast, `${context}: expected at least one focusable element in #main-content`).toBe(
     true,
   );
@@ -192,6 +211,7 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
     await page.setViewportSize({ width: 1280, height: 720 });
     await page.getByRole('button', { name: /catalog explorer/i }).click();
     await expect(page.getByRole('heading', { name: 'Catalog Explorer', level: 1 })).toBeVisible();
+    await expect(page.getByTestId('virtualized-column-grid')).toBeVisible();
 
     const gridMetrics = await page.getByTestId('virtualized-column-grid').evaluate((grid) => {
       const stickyHeader = grid.querySelector('[role="row"]');
