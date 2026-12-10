@@ -30,7 +30,8 @@ use unbak_core::{
 use crate::arrow_builder::ProjectedBatchBuilder;
 use crate::catalog::{DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog};
 use crate::container::{
-    BakContainer, ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, decompress_mssqlbak_v2_budgeted,
+    BakContainer, ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES,
+    decompress_parsed_mssqlbak_v2_budgeted,
 };
 use crate::error::{BakError, BakResult};
 use crate::fuzzy::{FuzzyBackupReport, measure_fuzzy_backup};
@@ -288,18 +289,26 @@ impl MssqlBakSource {
         ctx: &Ctx,
     ) -> CoreResult<(BakContainer, MtfBuffer, BudgetPermit)> {
         let (raw, raw_permit) = self.load_raw_input(ctx).await?;
-        let container = BakContainer::parse(&raw).map_err(CoreError::from)?;
+        let raw_for_parse = Arc::clone(&raw);
+        let container = tokio::task::spawn_blocking(move || BakContainer::parse(&raw_for_parse))
+            .await
+            .map_err(|_| CoreError::transient("source_mssql_bak", "container parse task aborted"))?
+            .map_err(CoreError::from)?;
 
         match container.format {
             ContainerFormat::MtfUncompressed => Ok((container, MtfBuffer::Shared(raw), raw_permit)),
             ContainerFormat::MssqlBakV2 { .. } => {
                 let max_bytes = self.config.max_uncompressed_bytes;
-                let (mtf_vec, mtf_permit) =
-                    decompress_mssqlbak_v2_budgeted(&raw, max_bytes, ctx.budget(), ctx.cancel())
-                        .await
-                        .map_err(CoreError::from)?;
-                // Release the compressed input buffer and its permit immediately once decompressed.
-                drop(raw);
+                let (container, mtf_vec, mtf_permit) = decompress_parsed_mssqlbak_v2_budgeted(
+                    raw,
+                    container,
+                    max_bytes,
+                    ctx.budget(),
+                    ctx.cancel(),
+                )
+                .await
+                .map_err(CoreError::from)?;
+                // Release the compressed input permit immediately once decompressed.
                 drop(raw_permit);
                 Ok((container, MtfBuffer::Owned(mtf_vec), mtf_permit))
             }
@@ -1503,4 +1512,140 @@ fn channel_batch_stream(
         },
     );
     Box::pin(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use tokio_util::sync::CancellationToken;
+    use unbak_core::RunId;
+
+    use super::*;
+    use crate::container::{CHUNK_HEADER_SIZE, MSSQLBAK_HEADER_SIZE};
+
+    fn build_multi_chunk_xpress_bak(num_chunks: usize, chunk_sectors: u32) -> (Vec<u8>, Vec<u8>) {
+        let chunk_len = usize::try_from(chunk_sectors).expect("usize") * 512;
+        let mut table = [0u8; 256];
+        let sym = usize::from(b'A');
+        let byte_idx = sym / 2;
+        if sym % 2 == 0 {
+            table[byte_idx] |= 1;
+        } else {
+            table[byte_idx] |= 1 << 4;
+        }
+        let mut payload = table.to_vec();
+        payload.resize(table.len() + (chunk_len / 8) + 4, 0);
+        let comp_len = u32::try_from(payload.len()).expect("payload len fits u16");
+
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&3u32.to_le_bytes()); // XPRESS
+
+        for _ in 0..num_chunks {
+            let w0: u32 = 0x21u32 | (chunk_sectors << 8) | (comp_len << 16);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            buf.extend_from_slice(&payload);
+        }
+        buf.extend_from_slice(&0x24u32.to_le_bytes());
+        let rem = buf.len() % 4096;
+        if rem != 0 {
+            buf.resize(buf.len() + (4096 - rem), 0);
+        }
+
+        let expected = vec![b'A'; chunk_len * num_chunks];
+        (buf, expected)
+    }
+
+    fn build_multi_chunk_zstd_bak(num_chunks: usize, chunk_sectors: u32) -> (Vec<u8>, Vec<u8>) {
+        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+
+        let chunk_len = usize::try_from(chunk_sectors).expect("usize") * 512;
+        let mut plain = vec![0u8; chunk_len];
+        for (i, b) in plain.iter_mut().enumerate() {
+            *b = u8::try_from((i * 31 + 17) & 0xff).expect("u8");
+        }
+        let comp = compress_to_vec(plain.as_slice(), CompressionLevel::Fastest);
+        let comp_len = u32::try_from(comp.len()).expect("comp len fits u16");
+
+        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        buf[0..8].copy_from_slice(b"MSSQLBAK");
+        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+        buf[12..16].copy_from_slice(&4u32.to_le_bytes()); // ZSTD
+
+        for _ in 0..num_chunks {
+            let w0: u32 = 0x21u32 | (chunk_sectors << 8) | (comp_len << 16);
+            buf.extend_from_slice(&w0.to_le_bytes());
+            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            buf.extend_from_slice(&comp);
+        }
+        buf.extend_from_slice(&0x24u32.to_le_bytes());
+        let rem = buf.len() % 4096;
+        if rem != 0 {
+            buf.resize(buf.len() + (4096 - rem), 0);
+        }
+
+        let mut expected = Vec::with_capacity(chunk_len * num_chunks);
+        for _ in 0..num_chunks {
+            expected.extend_from_slice(&plain);
+        }
+        (buf, expected)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn load_mtf_stream_offloads_xpress_and_zstd_and_cancels_cleanly() {
+        let fixtures = [
+            build_multi_chunk_xpress_bak(32, 16), // 32 * 8 KiB = 256 KiB XPRESS
+            build_multi_chunk_zstd_bak(32, 16),   // 32 * 8 KiB = 256 KiB ZSTD
+        ];
+
+        for (bak, expected) in fixtures {
+            let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+            let cancel = CancellationToken::new();
+            let ctx = Ctx::new(RunId::new("test-offload"), Arc::clone(&budget), cancel);
+            let source = MssqlBakSource::from_bytes(bak.clone());
+
+            let done = Arc::new(AtomicBool::new(false));
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let done_hb = Arc::clone(&done);
+            let ticks_hb = Arc::clone(&ticks);
+            let hb = tokio::spawn(async move {
+                while !done_hb.load(Ordering::Relaxed) {
+                    ticks_hb.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                }
+            });
+
+            let (container, mtf_buf, mtf_permit) =
+                source.load_mtf_stream(&ctx).await.expect("load_mtf_stream");
+            done.store(true, Ordering::Relaxed);
+            hb.await.expect("heartbeat task");
+
+            assert!(
+                ticks.load(Ordering::Relaxed) > 0,
+                "heartbeat task must tick while load_mtf_stream parses and decompresses"
+            );
+            assert_eq!(container.chunks.len(), 32);
+            assert_eq!(mtf_buf.as_slice(), expected.as_slice());
+            // Compressed input permit must already be dropped; only the decompressed MTF permit remains.
+            assert_eq!(mtf_permit.bytes(), expected.len());
+            assert_eq!(budget.stats().in_use, expected.len());
+            drop(mtf_permit);
+            assert_eq!(budget.stats().in_use, 0);
+
+            // Cancelled context stops cleanly with zero leaked budget.
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let cancelled_ctx = Ctx::new(
+                RunId::new("test-offload-cancel"),
+                Arc::clone(&budget),
+                cancelled,
+            );
+            let err = source.load_mtf_stream(&cancelled_ctx).await;
+            assert!(matches!(err, Err(CoreError::Cancelled)));
+            assert_eq!(budget.stats().in_use, 0);
+        }
+    }
 }
