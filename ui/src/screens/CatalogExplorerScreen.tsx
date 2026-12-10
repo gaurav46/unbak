@@ -365,7 +365,7 @@ export function CatalogExplorerScreen({
             data-testid="virtualized-column-grid"
             // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
             tabIndex={0}
-            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto focus-visible:outline-offset-[-2px]"
+            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto scroll-pt-14 focus-visible:outline-offset-[-2px]"
             role="region"
             aria-label="Virtualized column catalog grid"
           >
