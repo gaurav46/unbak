@@ -54,6 +54,22 @@ impl WorkerConfig {
     }
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
 struct BudgetedBatch {
     batch: RecordBatch,
     _permit: BudgetPermit,
@@ -147,7 +163,7 @@ impl WorkerRunner {
         let cancel = ctx.cancel().clone();
         let shared_transforms: Arc<[Arc<dyn Transform>]> = Arc::from(transforms);
 
-        let producer_handle = tokio::spawn(async move {
+        let producer_handle = AbortOnDrop(tokio::spawn(async move {
             let mut stats = PartitionStats::default();
             while let Some(item) = source_stream.next().await {
                 if cancel.is_cancelled() {
@@ -236,7 +252,7 @@ impl WorkerRunner {
             }
             drop(tx);
             Ok(stats)
-        });
+        }));
 
         let (producer_join_res, sink_res) = tokio::join!(producer_handle, sink_fut);
         let mut stats =

@@ -1,17 +1,22 @@
-//! Regression tests verifying that `WorkerRunner::execute_partition` offloads synchronous
-//! `Transform::apply` work via `tokio::task::spawn_blocking` and decouples the producer task
-//! so CPU transforms overlap with async `Sink::write` I/O without stalling Tokio timers.
+//! Deterministic regression tests verifying that `WorkerRunner::execute_partition` offloads
+//! synchronous `Transform::apply` work via `tokio::task::spawn_blocking`, decouples the producer
+//! task so CPU transforms overlap with async `Sink::write` I/O without starving the Tokio
+//! executor, and aborts the spawned producer task if `execute_partition` is dropped.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     ByteBudget, Catalog, CommitInfo, Ctx, Partition, PartitionSpec, PartitionWrite, Projection,
@@ -21,6 +26,9 @@ use unbak_core::{
 use unbak_types::{LogicalType, TypeError};
 use unbak_worker::{WorkerConfig, WorkerError, WorkerRunner};
 
+/// Generous deadlock safety guard for deterministic synchronization tests (not a latency bound).
+const DEADLOCK_GUARD: Duration = Duration::from_secs(5);
+
 fn test_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![Field::new("seq", DataType::Int64, false)]))
 }
@@ -28,6 +36,15 @@ fn test_schema() -> SchemaRef {
 fn test_batch(seq: i64) -> RecordBatch {
     RecordBatch::try_new(test_schema(), vec![Arc::new(Int64Array::from(vec![seq]))])
         .expect("record batch")
+}
+
+fn batch_seq(batch: &RecordBatch) -> i64 {
+    batch
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .expect("Int64Array")
+        .value(0)
 }
 
 fn test_partition(ordinal: u64) -> Partition {
@@ -50,6 +67,37 @@ fn test_stage() -> StageHandle {
         stage_id: "stage-overlap".to_owned(),
         target_table: TableId::new("dbo", "overlap_test"),
         mode: WriteMode::Raw,
+    }
+}
+
+/// Reusable blocking gate signaled from async code without holding a lock across `.await`.
+struct BlockingGate {
+    released: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl BlockingGate {
+    fn new() -> Self {
+        Self {
+            released: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn wait_blocking(&self) {
+        let guard = self.released.lock().expect("gate lock");
+        let _guard = self
+            .cvar
+            .wait_while(guard, |released| !*released)
+            .expect("gate condvar");
+    }
+
+    fn release(&self) {
+        {
+            let mut released = self.released.lock().expect("gate lock");
+            *released = true;
+        }
+        self.cvar.notify_all();
     }
 }
 
@@ -103,7 +151,7 @@ impl Source for SequenceSource {
 struct StubMapper;
 impl TypeMapper for StubMapper {
     fn kind(&self) -> &'static str {
-        "delayed-sink"
+        "recording-sink"
     }
 
     fn to_sink_ddl(
@@ -115,17 +163,35 @@ impl TypeMapper for StubMapper {
     }
 }
 
-struct DelayedRecordingSink {
+/// Shared rendezvous proving `Sink::write` on batch 0 runs concurrently with `Transform::apply`
+/// on batch 1.
+struct OverlapRendezvous {
+    batch1_in_transform: Notify,
+    release_batch1: BlockingGate,
+    overlap_proved: AtomicBool,
+}
+
+impl OverlapRendezvous {
+    fn new() -> Self {
+        Self {
+            batch1_in_transform: Notify::new(),
+            release_batch1: BlockingGate::new(),
+            overlap_proved: AtomicBool::new(false),
+        }
+    }
+}
+
+struct RecordingSink {
     mapper: StubMapper,
-    per_batch_delay: Duration,
+    rendezvous: Option<Arc<OverlapRendezvous>>,
     seen_seqs: Mutex<Vec<i64>>,
 }
 
-impl DelayedRecordingSink {
-    fn new(per_batch_delay: Duration) -> Self {
+impl RecordingSink {
+    fn new(rendezvous: Option<Arc<OverlapRendezvous>>) -> Self {
         Self {
             mapper: StubMapper,
-            per_batch_delay,
+            rendezvous,
             seen_seqs: Mutex::new(Vec::new()),
         }
     }
@@ -136,9 +202,9 @@ impl DelayedRecordingSink {
 }
 
 #[async_trait]
-impl Sink for DelayedRecordingSink {
+impl Sink for RecordingSink {
     fn kind(&self) -> &'static str {
-        "delayed-sink"
+        "recording-sink"
     }
 
     async fn prepare(
@@ -164,18 +230,20 @@ impl Sink for DelayedRecordingSink {
         let mut rows = 0u64;
         while let Some(item) = batches.next().await {
             let batch = item?;
-            let col = batch
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("Int64Array");
+            let seq = batch_seq(&batch);
             {
                 let mut guard = self.seen_seqs.lock().expect("lock");
-                for i in 0..col.len() {
-                    guard.push(col.value(i));
-                }
+                guard.push(seq);
             }
-            tokio::time::sleep(self.per_batch_delay).await;
+            if seq == 0
+                && let Some(rv) = &self.rendezvous
+            {
+                // Deterministically wait for batch 1 to enter synchronous Transform::apply
+                // while we are still inside async Sink::write on batch 0, then release it.
+                rv.batch1_in_transform.notified().await;
+                rv.overlap_proved.store(true, Ordering::SeqCst);
+                rv.release_batch1.release();
+            }
             rows += u64::try_from(batch.num_rows()).unwrap_or(0);
         }
         Ok(PartitionWrite {
@@ -209,13 +277,13 @@ impl Sink for DelayedRecordingSink {
     }
 }
 
-struct BlockingSleepTransform {
-    sleep_per_batch: Duration,
+struct RendezvousTransform {
+    rendezvous: Arc<OverlapRendezvous>,
 }
 
-impl Transform for BlockingSleepTransform {
+impl Transform for RendezvousTransform {
     fn name(&self) -> &'static str {
-        "blocking_sleep_transform"
+        "rendezvous_transform"
     }
 
     fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
@@ -223,7 +291,44 @@ impl Transform for BlockingSleepTransform {
     }
 
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
-        std::thread::sleep(self.sleep_per_batch);
+        if batch_seq(&batch) == 1 {
+            // Announce entry into synchronous Transform::apply and block until Sink::write
+            // on batch 0 observes us concurrently.
+            self.rendezvous.batch1_in_transform.notify_one();
+            self.rendezvous.release_batch1.wait_blocking();
+        }
+        Ok(batch)
+    }
+}
+
+/// Blocks inside synchronous `Transform::apply` once `target_workers` concurrent calls have
+/// entered, waiting for an async Tokio task to release the gate.
+struct ExecutorProbeTransform {
+    target_workers: usize,
+    entered: AtomicUsize,
+    all_entered: Arc<Notify>,
+    release_gate: Arc<BlockingGate>,
+}
+
+impl Transform for ExecutorProbeTransform {
+    fn name(&self) -> &'static str {
+        "executor_probe_transform"
+    }
+
+    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+        Ok(Arc::clone(input))
+    }
+
+    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+        if batch_seq(&batch) == 0 {
+            let count = self.entered.fetch_add(1, Ordering::SeqCst) + 1;
+            if count == self.target_workers {
+                self.all_entered.notify_one();
+            }
+            if count <= self.target_workers {
+                self.release_gate.wait_blocking();
+            }
+        }
         Ok(batch)
     }
 }
@@ -244,10 +349,156 @@ impl Transform for PanickingTransform {
     }
 }
 
+/// Stream that yields one batch, records active `ByteBudget` usage on the second poll, notifies
+/// `parked`, and then pends forever until dropped. Used to verify that dropping
+/// `execute_partition` aborts the spawned producer task and releases resources.
+struct OneBatchThenPendingStream {
+    yielded_first: bool,
+    budget: Arc<ByteBudget>,
+    observed_in_use: Arc<AtomicUsize>,
+    parked: Arc<Notify>,
+    dropped_flag: Arc<AtomicBool>,
+    dropped_notify: Arc<Notify>,
+}
+
+impl Stream for OneBatchThenPendingStream {
+    type Item = unbak_core::Result<RecordBatch>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if !self.yielded_first {
+            self.yielded_first = true;
+            return Poll::Ready(Some(Ok(test_batch(0))));
+        }
+        self.observed_in_use
+            .store(self.budget.stats().in_use, Ordering::SeqCst);
+        self.parked.notify_one();
+        Poll::Pending
+    }
+}
+
+impl Drop for OneBatchThenPendingStream {
+    fn drop(&mut self) {
+        self.dropped_flag.store(true, Ordering::SeqCst);
+        self.dropped_notify.notify_one();
+    }
+}
+
+struct PendingDropSource {
+    budget: Arc<ByteBudget>,
+    observed_in_use: Arc<AtomicUsize>,
+    parked: Arc<Notify>,
+    dropped_flag: Arc<AtomicBool>,
+    dropped_notify: Arc<Notify>,
+}
+
+#[async_trait]
+impl Source for PendingDropSource {
+    fn kind(&self) -> &'static str {
+        "pending-drop-source"
+    }
+
+    async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+        Ok(Catalog::default())
+    }
+
+    async fn sample(
+        &self,
+        _ctx: &Ctx,
+        _req: SampleRequest,
+    ) -> unbak_core::Result<SendableBatchStream> {
+        Ok(Box::pin(futures::stream::empty()))
+    }
+
+    async fn plan(&self, _ctx: &Ctx, _sel: &Selection) -> unbak_core::Result<ReadPlan> {
+        Ok(ReadPlan {
+            mode: ReadMode::Selective,
+            partitions: vec![],
+            estimated_bytes: None,
+            estimated_rows: None,
+            warnings: vec![],
+        })
+    }
+
+    async fn read(&self, _ctx: &Ctx, _part: &Partition) -> unbak_core::Result<SendableBatchStream> {
+        Ok(Box::pin(OneBatchThenPendingStream {
+            yielded_first: false,
+            budget: Arc::clone(&self.budget),
+            observed_in_use: Arc::clone(&self.observed_in_use),
+            parked: Arc::clone(&self.parked),
+            dropped_flag: Arc::clone(&self.dropped_flag),
+            dropped_notify: Arc::clone(&self.dropped_notify),
+        }))
+    }
+
+    fn capabilities(&self) -> SourceCaps {
+        SourceCaps {
+            projection_pushdown: true,
+            ..SourceCaps::default()
+        }
+    }
+}
+
+/// Sink that holds the incoming stream without draining it, keeping any queued `BudgetPermit`
+/// alive until the sink future is dropped.
+struct NeverDrainingSink {
+    mapper: StubMapper,
+}
+
+#[async_trait]
+impl Sink for NeverDrainingSink {
+    fn kind(&self) -> &'static str {
+        "never-draining-sink"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &Ctx,
+        schema: &TargetSchema,
+        mode: WriteMode,
+    ) -> unbak_core::Result<StageHandle> {
+        Ok(StageHandle {
+            stage_id: "stage-drop".to_owned(),
+            target_table: schema.table.clone(),
+            mode,
+        })
+    }
+
+    async fn write(
+        &self,
+        _ctx: &Ctx,
+        _handle: &StageHandle,
+        _part: &Partition,
+        _batches: SendableBatchStream,
+    ) -> unbak_core::Result<PartitionWrite> {
+        std::future::pending::<unbak_core::Result<PartitionWrite>>().await
+    }
+
+    async fn commit(
+        &self,
+        _ctx: &Ctx,
+        handle: StageHandle,
+        writes: Vec<PartitionWrite>,
+    ) -> unbak_core::Result<CommitInfo> {
+        Ok(CommitInfo {
+            commit_id: format!("c-{}", handle.stage_id),
+            partitions_committed: writes.len(),
+            total_rows: writes.iter().map(|w| w.rows_written).sum(),
+            total_bytes: writes.iter().map(|w| w.bytes_written).sum(),
+        })
+    }
+
+    async fn abort(&self, _ctx: &Ctx, _handle: StageHandle) -> unbak_core::Result<()> {
+        Ok(())
+    }
+
+    fn type_mapper(&self) -> &dyn TypeMapper {
+        &self.mapper
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn execute_partition_overlaps_blocking_transform_with_async_sink_io() {
-    const BATCHES: usize = 8;
-    const STEP: Duration = Duration::from_millis(25);
+    const BATCHES: usize = 4;
 
     let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
     let ctx = Ctx::new(
@@ -259,30 +510,30 @@ async fn execute_partition_overlaps_blocking_transform_with_async_sink_io() {
     let source = SequenceSource {
         batch_count: BATCHES,
     };
-    let sink = DelayedRecordingSink::new(STEP);
-    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(BlockingSleepTransform {
-        sleep_per_batch: STEP,
+    let rendezvous = Arc::new(OverlapRendezvous::new());
+    let sink = RecordingSink::new(Some(Arc::clone(&rendezvous)));
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(RendezvousTransform {
+        rendezvous: Arc::clone(&rendezvous),
     })];
 
-    let start = Instant::now();
-    let report = runner
-        .execute_partition(
+    let report = tokio::time::timeout(
+        DEADLOCK_GUARD,
+        runner.execute_partition(
             &ctx,
             &source,
             &transforms,
             &sink,
             &test_stage(),
             &test_partition(0),
-        )
-        .await
-        .expect("partition must succeed");
-    let elapsed = start.elapsed();
+        ),
+    )
+    .await
+    .expect("transform on batch 1 and sink write on batch 0 must overlap without deadlocking")
+    .expect("partition must succeed");
 
-    // Serial execution takes ~8 * (25ms + 25ms) = 400ms.
-    // Overlapped execution takes ~9 * 25ms = 225ms (1 pipeline fill + 8 overlapped steps).
     assert!(
-        elapsed < Duration::from_millis(320),
-        "expected transform and sink I/O to overlap (< 320ms), took {elapsed:?}"
+        rendezvous.overlap_proved.load(Ordering::SeqCst),
+        "Sink::write on batch 0 must observe batch 1 inside Transform::apply"
     );
 
     // Exact FIFO ordering, stats, and zero leaked ByteBudget bytes.
@@ -299,79 +550,67 @@ async fn execute_partition_overlaps_blocking_transform_with_async_sink_io() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn coordinated_pool_keeps_tokio_heartbeat_responsive_when_workers_equal_runtime_threads() {
+async fn coordinated_pool_does_not_starve_tokio_executor_when_workers_equal_runtime_threads() {
     const WORKER_COUNT: usize = 2;
     const PARTITIONS: u64 = 4;
-    const BATCHES_PER_PART: usize = 6;
-    const BLOCKING_STEP: Duration = Duration::from_millis(25);
-    const HEARTBEAT_PERIOD: Duration = Duration::from_millis(10);
+    const BATCHES_PER_PART: usize = 3;
 
     let ctx = Ctx::new(
-        RunId::new("r-heartbeat"),
+        RunId::new("r-non-starvation"),
         Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget")),
         CancellationToken::new(),
     );
     let source = Arc::new(SequenceSource {
         batch_count: BATCHES_PER_PART,
     });
-    let sink = Arc::new(DelayedRecordingSink::new(Duration::from_millis(5)));
+    let sink = Arc::new(RecordingSink::new(None));
+    let all_entered = Arc::new(Notify::new());
+    let release_gate = Arc::new(BlockingGate::new());
     let transforms: Arc<Vec<Arc<dyn Transform>>> =
-        Arc::new(vec![Arc::new(BlockingSleepTransform {
-            sleep_per_batch: BLOCKING_STEP,
+        Arc::new(vec![Arc::new(ExecutorProbeTransform {
+            target_workers: WORKER_COUNT,
+            entered: AtomicUsize::new(0),
+            all_entered: Arc::clone(&all_entered),
+            release_gate: Arc::clone(&release_gate),
         })]);
     let partitions: Vec<Partition> = (0..PARTITIONS).map(test_partition).collect();
 
-    let stop = CancellationToken::new();
-    let stop_clone = stop.clone();
-    let hb_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(HEARTBEAT_PERIOD);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        interval.tick().await;
-        let mut prev = Instant::now();
-        let mut max_gap = Duration::ZERO;
-        let mut ticks = 0usize;
-        loop {
-            tokio::select! {
-                () = stop_clone.cancelled() => break,
-                _ = interval.tick() => {
-                    let now = Instant::now();
-                    max_gap = max_gap.max(now.duration_since(prev));
-                    prev = now;
-                    ticks += 1;
-                }
-            }
-        }
-        (ticks, max_gap)
+    // Wait until all WORKER_COUNT (== worker_threads) workers are simultaneously blocked inside
+    // synchronous Transform::apply, then spawn and await a fresh Tokio task before releasing them.
+    // If Transform::apply ran inline on Tokio worker threads, every runtime thread would be
+    // blocked and this task could never wake or complete.
+    let unblocker = tokio::spawn(async move {
+        all_entered.notified().await;
+        let probe_completed = tokio::spawn(async { true }).await.expect("probe task join");
+        release_gate.release();
+        probe_completed
     });
 
-    let (commit_info, reports) = WorkerRunner::run_coordinated_pool(
-        &ctx,
-        WORKER_COUNT,
-        1024 * 1024,
-        source,
-        transforms,
-        sink,
-        test_stage(),
-        partitions,
+    let (commit_info, reports) = tokio::time::timeout(
+        DEADLOCK_GUARD,
+        WorkerRunner::run_coordinated_pool(
+            &ctx,
+            WORKER_COUNT,
+            1024 * 1024,
+            source,
+            transforms,
+            sink,
+            test_stage(),
+            partitions,
+        ),
     )
     .await
+    .expect("coordinated pool must not starve Tokio executor when workers == worker_threads")
     .expect("coordinated pool must succeed");
 
-    stop.cancel();
-    let (ticks, max_gap) = hb_task.await.expect("heartbeat task join");
+    let probe_completed = tokio::time::timeout(DEADLOCK_GUARD, unblocker)
+        .await
+        .expect("unblocker task must finish")
+        .expect("unblocker task join");
 
+    assert!(probe_completed);
     assert_eq!(commit_info.partitions_committed, PARTITIONS as usize);
     assert_eq!(reports.len(), PARTITIONS as usize);
-    assert!(
-        ticks >= 15,
-        "expected heartbeat to tick continuously during ~300ms run, got only {ticks} ticks"
-    );
-    // Without spawn_blocking, 2 workers on 2 Tokio worker threads stall the runtime for
-    // 6 * 25ms = 150ms+ per partition. With spawn_blocking, 10ms ticks stay responsive.
-    assert!(
-        max_gap < Duration::from_millis(60),
-        "expected no multi-batch heartbeat stall (< 60ms), observed max gap {max_gap:?}"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -384,11 +623,11 @@ async fn panicking_transform_maps_to_task_join_without_hanging_sink_or_leaking_b
     );
     let runner = WorkerRunner::new(WorkerConfig::new("w-panic")).expect("runner");
     let source = SequenceSource { batch_count: 4 };
-    let sink = DelayedRecordingSink::new(Duration::from_millis(5));
+    let sink = RecordingSink::new(None);
     let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(PanickingTransform)];
 
     let res = tokio::time::timeout(
-        Duration::from_secs(5),
+        DEADLOCK_GUARD,
         runner.execute_partition(
             &ctx,
             &source,
@@ -409,5 +648,63 @@ async fn panicking_transform_maps_to_task_join_without_hanging_sink_or_leaking_b
         budget.stats().in_use,
         0,
         "ByteBudget must not leak on panic"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_execute_partition_aborts_producer_and_releases_resources() {
+    let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("r-drop-cancel"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let runner = WorkerRunner::new(WorkerConfig::new("w-drop-cancel")).expect("runner");
+
+    let observed_in_use = Arc::new(AtomicUsize::new(0));
+    let parked = Arc::new(Notify::new());
+    let dropped_flag = Arc::new(AtomicBool::new(false));
+    let dropped_notify = Arc::new(Notify::new());
+    let source = PendingDropSource {
+        budget: Arc::clone(&budget),
+        observed_in_use: Arc::clone(&observed_in_use),
+        parked: Arc::clone(&parked),
+        dropped_flag: Arc::clone(&dropped_flag),
+        dropped_notify: Arc::clone(&dropped_notify),
+    };
+    let sink = NeverDrainingSink { mapper: StubMapper };
+    let transforms: Vec<Arc<dyn Transform>> = vec![];
+    let stage = test_stage();
+    let partition = test_partition(0);
+
+    // Run execute_partition until batch 0 has been buffered with a ByteBudget permit and the
+    // producer task is parked on source_stream.next().await, then drop the future without
+    // cancelling ctx.cancel().
+    tokio::select! {
+        res = runner.execute_partition(&ctx, &source, &transforms, &sink, &stage, &partition) => {
+            panic!("execute_partition unexpectedly completed: {res:?}");
+        }
+        () = parked.notified() => {}
+    }
+
+    assert!(
+        observed_in_use.load(Ordering::SeqCst) > 0,
+        "expected buffered batch 0 to hold a ByteBudget permit before drop"
+    );
+    assert!(
+        !ctx.is_cancelled(),
+        "drop-cancellation must work even without ctx.cancel()"
+    );
+
+    tokio::time::timeout(DEADLOCK_GUARD, dropped_notify.notified())
+        .await
+        .expect(
+            "producer task must be aborted and drop source_stream when execute_partition drops",
+        );
+    assert!(dropped_flag.load(Ordering::SeqCst));
+    assert_eq!(
+        budget.stats().in_use,
+        0,
+        "all ByteBudget permits must be released when execute_partition is dropped"
     );
 }
