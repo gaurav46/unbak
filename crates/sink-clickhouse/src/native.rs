@@ -140,6 +140,161 @@ pub async fn encode_record_batch(
     encode_record_batch_with_options(batch, WriteMode::Raw, &[], None, budget, cancel).await
 }
 
+/// Pre-validated and measured ClickHouse `FORMAT Native` block ready to be appended into a
+/// caller-owned payload buffer after reserving [`Self::encoded_bytes`] from a [`ByteBudget`].
+///
+/// Separating measurement ([`Self::prepare`]) from serialization ([`Self::append_to`]) allows
+/// callers such as [`crate::ClickHouseSink`] to pack multiple blocks back-to-back into a single
+/// contiguous HTTP payload buffer while enforcing exact [`ByteBudget`] reservations before any
+/// payload allocation.
+pub struct PreparedNativeBlock<'a> {
+    columns: Vec<ColumnPlan<'a>>,
+    num_rows: usize,
+    rows_u64: u64,
+    encoded_bytes: usize,
+}
+
+impl<'a> PreparedNativeBlock<'a> {
+    /// Validate `batch` against `mode` and `primary_key` and compute its exact ClickHouse
+    /// `FORMAT Native` encoded byte length without allocating the output payload buffer.
+    ///
+    /// # Errors
+    /// Returns [`Error::Type`] for unsupported column types, [`Error::InvalidInput`] for schema,
+    /// identifier, or nullability mismatches, or [`Error::Invariant`] if schema and column counts
+    /// diverge.
+    pub fn prepare(
+        batch: &'a RecordBatch,
+        mode: WriteMode,
+        primary_key: &[String],
+    ) -> Result<Self> {
+        let schema = batch.schema_ref();
+        let fields = schema.fields();
+        let num_cols = fields.len();
+        let num_rows = batch.num_rows();
+
+        if num_cols != batch.num_columns() {
+            return Err(Error::bug(
+                "RecordBatch schema field count does not match column count",
+            ));
+        }
+
+        let pk_set: BTreeSet<&str> = primary_key.iter().map(String::as_str).collect();
+        let mapper = ClickHouseTypeMapper;
+
+        let mut columns = Vec::with_capacity(num_cols);
+        for (idx, field) in fields.iter().enumerate() {
+            let name = field.name();
+            validate_ident(name, "column")?;
+            let logical = LogicalType::from_arrow_field(field)?;
+            let target_nullable = match mode {
+                WriteMode::Raw => field.is_nullable(),
+                WriteMode::Lake => {
+                    if pk_set.contains(name.as_str()) {
+                        field.is_nullable()
+                    } else {
+                        true
+                    }
+                }
+            };
+
+            let array = batch.column(idx);
+            if !target_nullable && array.null_count() > 0 {
+                return Err(Error::data(
+                    "encode_record_batch",
+                    format!(
+                        "column `{name}` contains {} nulls but target column is non-nullable",
+                        array.null_count()
+                    ),
+                ));
+            }
+
+            let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
+            columns.push(ColumnPlan {
+                name: name.as_str(),
+                logical,
+                target_nullable,
+                ch_type,
+                array: array.as_ref(),
+            });
+        }
+
+        let encoded_bytes = compute_block_byte_len(&columns, num_rows)?;
+        let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
+
+        Ok(Self {
+            columns,
+            num_rows,
+            rows_u64,
+            encoded_bytes,
+        })
+    }
+
+    /// Exact encoded byte length of this block on the ClickHouse `FORMAT Native` wire format.
+    pub fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
+
+    /// Number of logical rows in this block.
+    pub fn rows(&self) -> u64 {
+        self.rows_u64
+    }
+
+    /// Append this block's ClickHouse `FORMAT Native` wire representation directly to `out`.
+    ///
+    /// Callers must reserve [`Self::encoded_bytes`] from a [`ByteBudget`] before calling this
+    /// method. Returns the exact number of bytes appended (equal to [`Self::encoded_bytes`]).
+    /// If an encoding error occurs partway through, `out` is truncated back to its original length.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] for data/range errors (such as Decimal overflow) or
+    /// [`Error::Invariant`] if the written byte count does not match [`Self::encoded_bytes`].
+    pub fn append_to(&self, out: &mut Vec<u8>) -> Result<usize> {
+        let start_len = out.len();
+        out.reserve_exact(self.encoded_bytes);
+
+        let write_result = (|| -> Result<()> {
+            write_leb128_u64(usize_to_u64(self.columns.len(), "num_columns")?, out);
+            write_leb128_u64(self.rows_u64, out);
+
+            for col in &self.columns {
+                write_str_binary(col.name, out)?;
+                write_str_binary(&col.ch_type, out)?;
+
+                if self.num_rows == 0 {
+                    continue;
+                }
+
+                if col.target_nullable {
+                    write_null_map(col.array, self.num_rows, out);
+                }
+
+                write_column_payload(col, self.num_rows, out)?;
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = write_result {
+            out.truncate(start_len);
+            return Err(err);
+        }
+
+        let written = out
+            .len()
+            .checked_sub(start_len)
+            .ok_or_else(|| Error::bug("Native encoder output buffer shrank during append"))?;
+
+        if written != self.encoded_bytes {
+            out.truncate(start_len);
+            return Err(Error::bug(format!(
+                "Native encoder size mismatch: precomputed {} bytes, wrote {written} bytes",
+                self.encoded_bytes
+            )));
+        }
+
+        Ok(written)
+    }
+}
+
 /// Encode an Arrow [`RecordBatch`] into ClickHouse `FORMAT Native` with explicit [`WriteMode`],
 /// primary key metadata (used in [`WriteMode::Lake`] to mark non-PK columns `Nullable`), and an
 /// optional per-block byte cap.
@@ -159,58 +314,8 @@ pub async fn encode_record_batch_with_options(
         return Err(Error::Cancelled);
     }
 
-    let schema = batch.schema();
-    let fields = schema.fields();
-    let num_cols = fields.len();
-    let num_rows = batch.num_rows();
-
-    if num_cols != batch.num_columns() {
-        return Err(Error::bug(
-            "RecordBatch schema field count does not match column count",
-        ));
-    }
-
-    let pk_set: BTreeSet<&str> = primary_key.iter().map(String::as_str).collect();
-    let mapper = ClickHouseTypeMapper;
-
-    let mut columns = Vec::with_capacity(num_cols);
-    for (idx, field) in fields.iter().enumerate() {
-        let name = field.name();
-        validate_ident(name, "column")?;
-        let logical = LogicalType::from_arrow_field(field)?;
-        let target_nullable = match mode {
-            WriteMode::Raw => field.is_nullable(),
-            WriteMode::Lake => {
-                if pk_set.contains(name.as_str()) {
-                    field.is_nullable()
-                } else {
-                    true
-                }
-            }
-        };
-
-        let array = batch.column(idx);
-        if !target_nullable && array.null_count() > 0 {
-            return Err(Error::data(
-                "encode_record_batch",
-                format!(
-                    "column `{name}` contains {} nulls but target column is non-nullable",
-                    array.null_count()
-                ),
-            ));
-        }
-
-        let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
-        columns.push(ColumnPlan {
-            name: name.as_str(),
-            logical,
-            target_nullable,
-            ch_type,
-            array: array.as_ref(),
-        });
-    }
-
-    let exact_bytes = compute_block_byte_len(&columns, num_rows)?;
+    let prepared = PreparedNativeBlock::prepare(batch, mode, primary_key)?;
+    let exact_bytes = prepared.encoded_bytes();
     if let Some(cap) = max_block_bytes
         && exact_bytes > cap
     {
@@ -223,36 +328,12 @@ pub async fn encode_record_batch_with_options(
     let permit = budget.acquire_cancellable(exact_bytes, cancel).await?;
 
     let mut buf = Vec::with_capacity(exact_bytes);
-    write_leb128_u64(usize_to_u64(num_cols, "num_columns")?, &mut buf);
-    write_leb128_u64(usize_to_u64(num_rows, "num_rows")?, &mut buf);
+    prepared.append_to(&mut buf)?;
 
-    for col in &columns {
-        write_str_binary(col.name, &mut buf)?;
-        write_str_binary(&col.ch_type, &mut buf)?;
-
-        if num_rows == 0 {
-            continue;
-        }
-
-        if col.target_nullable {
-            write_null_map(col.array, num_rows, &mut buf);
-        }
-
-        write_column_payload(col, num_rows, &mut buf)?;
-    }
-
-    if buf.len() != exact_bytes {
-        return Err(Error::bug(format!(
-            "Native encoder size mismatch: precomputed {exact_bytes} bytes, wrote {} bytes",
-            buf.len()
-        )));
-    }
-
-    let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
     Ok(EncodedBlock {
         bytes: buf,
         permit,
-        rows: rows_u64,
+        rows: prepared.rows(),
     })
 }
 
@@ -1126,5 +1207,104 @@ mod tests {
             array: &fsb4,
         };
         assert!(write_column_payload(&bad_uuid_plan, 1, &mut out).is_err());
+    }
+
+    #[test]
+    fn prepared_native_block_measures_appends_back_to_back_and_rolls_back_on_error() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("label", true).unwrap(),
+        ]));
+
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec![Some("alpha"), None])),
+            ],
+        )
+        .unwrap();
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![30])),
+                Arc::new(StringArray::from(vec![Some("beta")])),
+            ],
+        )
+        .unwrap();
+
+        let p1 = PreparedNativeBlock::prepare(&b1, WriteMode::Raw, &[]).unwrap();
+        let p2 = PreparedNativeBlock::prepare(&b2, WriteMode::Raw, &[]).unwrap();
+        assert_eq!(p1.rows(), 2);
+        assert_eq!(p2.rows(), 1);
+
+        let mut combined = Vec::new();
+        let w1 = p1.append_to(&mut combined).unwrap();
+        let w2 = p2.append_to(&mut combined).unwrap();
+        assert_eq!(w1, p1.encoded_bytes());
+        assert_eq!(w2, p2.encoded_bytes());
+        assert_eq!(combined.len(), p1.encoded_bytes() + p2.encoded_bytes());
+
+        // Decode both concatenated blocks back-to-back.
+        let (cols1, rest) = read_leb128(&combined);
+        let (rows1, rest) = read_leb128(rest);
+        assert_eq!((cols1, rows1), (2, 2));
+        let (c1_name, rest) = read_str(rest);
+        let (c1_type, rest) = read_str(rest);
+        assert_eq!((c1_name.as_str(), c1_type.as_str()), ("id", "Int64"));
+        assert_eq!(i64::from_le_bytes(rest[0..8].try_into().unwrap()), 10);
+        assert_eq!(i64::from_le_bytes(rest[8..16].try_into().unwrap()), 20);
+        let rest = &rest[16..];
+        let (c2_name, rest) = read_str(rest);
+        let (c2_type, rest) = read_str(rest);
+        assert_eq!(
+            (c2_name.as_str(), c2_type.as_str()),
+            ("label", "Nullable(String)")
+        );
+        assert_eq!(&rest[..2], &[0u8, 1u8]);
+        let (s1, rest) = read_str(&rest[2..]);
+        let (s2, rest) = read_str(rest);
+        assert_eq!((s1.as_str(), s2.as_str()), ("alpha", ""));
+
+        // Second block begins immediately after the first.
+        let (cols2, rest) = read_leb128(rest);
+        let (rows2, rest) = read_leb128(rest);
+        assert_eq!((cols2, rows2), (2, 1));
+        let (c1_name2, rest) = read_str(rest);
+        let (c1_type2, rest) = read_str(rest);
+        assert_eq!((c1_name2.as_str(), c1_type2.as_str()), ("id", "Int64"));
+        assert_eq!(i64::from_le_bytes(rest[0..8].try_into().unwrap()), 30);
+        let rest = &rest[8..];
+        let (c2_name2, rest) = read_str(rest);
+        let (c2_type2, rest) = read_str(rest);
+        assert_eq!(
+            (c2_name2.as_str(), c2_type2.as_str()),
+            ("label", "Nullable(String)")
+        );
+        assert_eq!(rest[0], 0u8);
+        let (s3, rest) = read_str(&rest[1..]);
+        assert_eq!(s3, "beta");
+        assert!(rest.is_empty());
+
+        // Encoding error (Decimal32 range overflow) rolls back `combined` to its prior length.
+        let dec_schema = Arc::new(Schema::new(vec![
+            LogicalType::decimal(9, 2)
+                .unwrap()
+                .to_arrow_field("d32", false)
+                .unwrap(),
+        ]));
+        let bad_dec = RecordBatch::try_new(
+            dec_schema,
+            vec![Arc::new(
+                Decimal128Array::from(vec![i128::from(i32::MAX) + 1])
+                    .with_precision_and_scale(9, 2)
+                    .unwrap(),
+            )],
+        )
+        .unwrap();
+        let bad_prepared = PreparedNativeBlock::prepare(&bad_dec, WriteMode::Raw, &[]).unwrap();
+        let len_before = combined.len();
+        assert!(bad_prepared.append_to(&mut combined).is_err());
+        assert_eq!(combined.len(), len_before);
     }
 }

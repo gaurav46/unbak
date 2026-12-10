@@ -1,0 +1,584 @@
+//! Integration tests for ClickHouse `FORMAT Native` multi-block HTTP insert coalescing,
+//! determinism, tight `ByteBudget` safety, and simulated-RTT throughput benchmarking.
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use arrow_array::{Int64Array, RecordBatch};
+use arrow_schema::Schema;
+use futures::stream;
+use sink_clickhouse::{
+    ClickHouseConfig, ClickHouseSink, DEFAULT_TARGET_INSERT_BYTES, PreparedNativeBlock,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
+use unbak_core::{
+    ByteBudget, Ctx, Error, Partition, PartitionSpec, Projection, RunId, Selection, Sink,
+    StageHandle, TableId, WriteMode,
+};
+use unbak_types::LogicalType;
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    target: String,
+    body: Vec<u8>,
+}
+
+struct MockClickHouseServer {
+    endpoint: String,
+    requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    shutdown: CancellationToken,
+}
+
+impl MockClickHouseServer {
+    async fn start(simulated_rtt: Duration) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("local_addr");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let shutdown = CancellationToken::new();
+
+        let reqs_clone = Arc::clone(&requests);
+        let cancel_clone = shutdown.clone();
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cancel_clone.cancelled() => break,
+                    accept = listener.accept() => {
+                        let Ok((mut stream, _)) = accept else { break };
+                        let reqs = Arc::clone(&reqs_clone);
+                        tokio::spawn(async move {
+                            if let Some(req) = read_http_request(&mut stream).await {
+                                if !simulated_rtt.is_zero() {
+                                    tokio::time::sleep(simulated_rtt).await;
+                                }
+                                reqs.lock().expect("lock").push(req);
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.shutdown().await;
+                            }
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            endpoint: format!("http://{addr}"),
+            requests,
+            shutdown,
+        }
+    }
+
+    fn recorded(&self) -> Vec<RecordedRequest> {
+        self.requests.lock().expect("lock").clone()
+    }
+
+    fn clear(&self) {
+        self.requests.lock().expect("lock").clear();
+    }
+}
+
+impl Drop for MockClickHouseServer {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+    }
+}
+
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<RecordedRequest> {
+    let mut buf = Vec::new();
+    let mut tmp = vec![0u8; 64 * 1024];
+
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let header_text = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next()?;
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next()?;
+    let target = parts.next()?.to_owned();
+
+    let mut headers = HashMap::new();
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let body_start = header_end + 4;
+    let total_needed = body_start + content_length;
+    if buf.capacity() < total_needed {
+        buf.reserve(total_needed - buf.len());
+    }
+    while buf.len() < total_needed {
+        let n = stream.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+
+    let body = buf[body_start..body_start + content_length].to_vec();
+    Some(RecordedRequest { target, body })
+}
+
+fn read_leb128(mut slice: &[u8]) -> (u64, &[u8]) {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let b = slice[0];
+        slice = &slice[1..];
+        value |= u64::from(b & 0x7F) << shift;
+        if b & 0x80 == 0 {
+            return (value, slice);
+        }
+        shift += 7;
+    }
+}
+
+fn read_str(slice: &[u8]) -> (String, &[u8]) {
+    let (len, rest) = read_leb128(slice);
+    let len = usize::try_from(len).expect("len");
+    let s = std::str::from_utf8(&rest[..len]).expect("utf8").to_owned();
+    (s, &rest[len..])
+}
+
+/// Decode a sequence of concatenated single-column `Int64` ClickHouse `FORMAT Native` blocks,
+/// returning `(block_count, decoded_values)`.
+fn decode_concatenated_int64_native_blocks(mut bytes: &[u8]) -> (usize, Vec<i64>) {
+    let mut block_count = 0usize;
+    let mut values = Vec::new();
+    while !bytes.is_empty() {
+        let (num_cols, rest) = read_leb128(bytes);
+        assert_eq!(num_cols, 1, "expected 1 column per block");
+        let (num_rows, rest) = read_leb128(rest);
+        let (col_name, rest) = read_str(rest);
+        let (col_type, rest) = read_str(rest);
+        assert_eq!(col_name, "id");
+        assert_eq!(col_type, "Int64");
+        let rows = usize::try_from(num_rows).expect("rows");
+        let payload_len = rows * 8;
+        assert!(
+            rest.len() >= payload_len,
+            "truncated Native block payload: need {payload_len}, have {}",
+            rest.len()
+        );
+        let (chunks, remainder) = rest[..payload_len].as_chunks::<8>();
+        assert!(remainder.is_empty());
+        for chunk in chunks {
+            values.push(i64::from_le_bytes(*chunk));
+        }
+        bytes = &rest[payload_len..];
+        block_count += 1;
+    }
+    (block_count, values)
+}
+
+fn int64_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+    ]))
+}
+
+fn make_int64_batch(schema: &Arc<Schema>, start: i64, rows: usize) -> RecordBatch {
+    let values: Vec<i64> = (0..rows)
+        .map(|i| start + i64::try_from(i).expect("i64"))
+        .collect();
+    RecordBatch::try_new(Arc::clone(schema), vec![Arc::new(Int64Array::from(values))]).unwrap()
+}
+
+fn test_partition_and_handle() -> (Partition, StageHandle) {
+    let table = TableId::new("analytics", "events");
+    let sel = Selection::new(
+        table.clone(),
+        Projection::new(vec!["id".to_owned()]).unwrap(),
+    );
+    let part = Partition::new(
+        "synthetic-src",
+        sel,
+        PartitionSpec::Range {
+            ordinal: 0,
+            start_offset: 0,
+            end_offset: 10_000_000,
+        },
+        None,
+    );
+    let handle = StageHandle {
+        stage_id: "__unbak_stage_run_coalesce_events".to_owned(),
+        target_table: table,
+        mode: WriteMode::Raw,
+    };
+    (part, handle)
+}
+
+#[tokio::test]
+async fn coalesces_sixteen_4mib_batches_into_at_most_two_http_posts_with_valid_native_blocks() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let sink = ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    assert_eq!(
+        sink.config().target_insert_bytes,
+        DEFAULT_TARGET_INSERT_BYTES
+    );
+
+    let schema = int64_schema();
+    // Target ~4 MiB per batch (524_280 Int64 rows = 4,194,240 bytes + 15-byte Native header =
+    // 4,194,255 bytes <= 4 MiB, matching source connectors' 4 MiB target batch size).
+    let rows_per_batch = 524_280usize;
+    let num_batches = 16usize;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|i| {
+            let start = i64::try_from(i * rows_per_batch).expect("start");
+            make_int64_batch(&schema, start, rows_per_batch)
+        })
+        .collect();
+
+    let single_block_bytes = PreparedNativeBlock::prepare(&batches[0], WriteMode::Raw, &[])
+        .unwrap()
+        .encoded_bytes();
+    assert!(
+        single_block_bytes <= 4 * 1024 * 1024 && single_block_bytes > 4 * 1024 * 1024 - 1024,
+        "expected ~4 MiB encoded block, got {single_block_bytes}"
+    );
+
+    // 64 MiB budget (matches unbak-worker's DEFAULT_BYTE_BUDGET): threshold = 32 MiB.
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-coalesce-16x4m"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let (part, handle) = test_partition_and_handle();
+
+    let pw = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+
+    let reqs = server.recorded();
+    assert!(
+        reqs.len() <= 2,
+        "expected at most 2 coalesced HTTP POST requests for 16 x 4 MiB batches, got {}",
+        reqs.len()
+    );
+    assert_eq!(reqs.len(), 2);
+
+    let part_hex = part.id.to_hex();
+    assert_eq!(
+        pw.artifact_ids,
+        vec![format!("{part_hex}-0"), format!("{part_hex}-1")]
+    );
+    assert_eq!(
+        pw.rows_written,
+        u64::try_from(num_batches * rows_per_batch).unwrap()
+    );
+    assert_eq!(
+        pw.bytes_written,
+        u64::try_from(num_batches * single_block_bytes).unwrap()
+    );
+
+    // Verify ByteBudget accounting.
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(budget.stats().peak_in_use <= budget.capacity());
+    assert!(budget.stats().peak_in_use <= 32 * 1024 * 1024);
+
+    // Decode every concatenated FORMAT Native block across both HTTP POST bodies and verify
+    // every single row value is intact.
+    let mut total_blocks = 0usize;
+    let mut expected_next_val = 0i64;
+    for (idx, req) in reqs.iter().enumerate() {
+        let expected_token = format!("insert_deduplication_token={part_hex}-{idx}");
+        assert!(
+            req.target.contains(&expected_token),
+            "request target `{}` missing `{expected_token}`",
+            req.target
+        );
+        let (blocks, values) = decode_concatenated_int64_native_blocks(&req.body);
+        assert_eq!(blocks, 8);
+        total_blocks += blocks;
+        for v in values {
+            assert_eq!(v, expected_next_val);
+            expected_next_val += 1;
+        }
+    }
+    assert_eq!(total_blocks, num_batches);
+    assert_eq!(
+        expected_next_val,
+        i64::try_from(num_batches * rows_per_batch).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn rerun_produces_byte_identical_payloads_and_deduplication_tokens() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let schema = int64_schema();
+
+    // Create 7 small batches (100 rows each -> ~815 bytes per block) with a 2 KiB flush target so
+    // the stream splits deterministically across multiple flushes (2 + 2 + 2 + 1 = 4 flushes).
+    let batches: Vec<RecordBatch> = (0..7)
+        .map(|i| make_int64_batch(&schema, i64::from(i * 100), 100))
+        .collect();
+
+    let sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(2048),
+    )
+    .unwrap();
+    let budget = Arc::new(ByteBudget::new(64 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-determinism"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let (part, handle) = test_partition_and_handle();
+
+    let pw1 = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let reqs1 = server.recorded();
+    server.clear();
+
+    let pw2 = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let reqs2 = server.recorded();
+
+    assert_eq!(pw1.rows_written, pw2.rows_written);
+    assert_eq!(pw1.bytes_written, pw2.bytes_written);
+    assert_eq!(pw1.artifact_ids, pw2.artifact_ids);
+    assert_eq!(reqs1.len(), 4);
+    assert_eq!(reqs1.len(), reqs2.len());
+    for (r1, r2) in reqs1.iter().zip(reqs2.iter()) {
+        assert_eq!(r1.target, r2.target);
+        assert_eq!(r1.body, r2.body);
+    }
+}
+
+#[tokio::test]
+async fn tight_budget_and_oversized_single_blocks_respect_capacity_without_overrun() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let schema = int64_schema();
+
+    // Each batch has 128 Int64 rows -> 1024 + 14 = 1038 bytes encoded.
+    let batch = make_int64_batch(&schema, 0, 128);
+    let block_bytes = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[])
+        .unwrap()
+        .encoded_bytes();
+
+    let (part, handle) = test_partition_and_handle();
+
+    // 1. Tight budget where capacity / 2 < block_bytes <= capacity: single valid block must still
+    //    succeed (one block per flush) and peak_in_use must never exceed capacity.
+    let tight_capacity = block_bytes + 64;
+    let budget = Arc::new(ByteBudget::new(tight_capacity).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-tight"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let sink = ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    let pw = sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![
+                Ok(batch.clone()),
+                Ok(batch.clone()),
+                Ok(batch.clone()),
+            ])),
+        )
+        .await
+        .unwrap();
+    assert_eq!(pw.rows_written, 384);
+    assert_eq!(server.recorded().len(), 3);
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(budget.stats().peak_in_use <= tight_capacity);
+
+    // 2. Single block exceeding budget.capacity() returns Error::BudgetExceeded.
+    let too_small_budget = Arc::new(ByteBudget::new(block_bytes - 1).unwrap());
+    let small_ctx = Ctx::new(
+        RunId::new("run-too-small"),
+        too_small_budget,
+        CancellationToken::new(),
+    );
+    let err = sink
+        .write(
+            &small_ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![Ok(batch.clone())])),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded { .. }));
+
+    // 3. Single block exceeding batch_budget_bytes returns Error::BudgetExceeded.
+    let capped_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics")
+            .with_batch_budget_bytes(block_bytes - 1),
+    )
+    .unwrap();
+    let err = capped_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(vec![Ok(batch)])),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::BudgetExceeded { .. }));
+}
+
+#[tokio::test]
+async fn regression_coalescing_reduces_http_post_count_versus_uncoalesced() {
+    let server = MockClickHouseServer::start(Duration::ZERO).await;
+    let schema = int64_schema();
+    let batches: Vec<RecordBatch> = (0..12)
+        .map(|i| make_int64_batch(&schema, i64::from(i * 100), 100))
+        .collect();
+    let (part, handle) = test_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-reg"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    // Uncoalesced (target_insert_bytes = 1 forces 1 block per POST).
+    let uncoalesced_sink = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(1),
+    )
+    .unwrap();
+    uncoalesced_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let uncoalesced_posts = server.recorded().len();
+    assert_eq!(uncoalesced_posts, 12);
+    server.clear();
+
+    // Coalesced (default target_insert_bytes = 32 MiB packs all 12 small blocks into 1 POST).
+    let coalesced_sink =
+        ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    coalesced_sink
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let coalesced_posts = server.recorded().len();
+    assert_eq!(coalesced_posts, 1);
+    assert!(coalesced_posts < uncoalesced_posts);
+}
+
+#[tokio::test]
+#[ignore = "before-and-after benchmark with simulated RTT; run with --ignored --nocapture"]
+async fn bench_coalesced_vs_uncoalesced_with_simulated_rtt() {
+    let rtt = Duration::from_millis(15);
+    let server = MockClickHouseServer::start(rtt).await;
+    let schema = int64_schema();
+    let rows_per_batch = 524_280usize;
+    let num_batches = 16usize;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|i| {
+            let start = i64::try_from(i * rows_per_batch).expect("start");
+            make_int64_batch(&schema, start, rows_per_batch)
+        })
+        .collect();
+    let (part, handle) = test_partition_and_handle();
+    let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).unwrap());
+    let ctx = Ctx::new(
+        RunId::new("run-bench"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    // Before (uncoalesced: 1 block per HTTP POST).
+    let uncoalesced = ClickHouseSink::new(
+        ClickHouseConfig::new(&server.endpoint, "analytics").with_target_insert_bytes(1),
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    uncoalesced
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.clone().into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let before_elapsed = t0.elapsed();
+    let before_posts = server.recorded().len();
+    server.clear();
+
+    // After (coalesced: default 32 MiB target_insert_bytes).
+    let coalesced =
+        ClickHouseSink::new(ClickHouseConfig::new(&server.endpoint, "analytics")).unwrap();
+    let t1 = Instant::now();
+    coalesced
+        .write(
+            &ctx,
+            &handle,
+            &part,
+            Box::pin(stream::iter(batches.into_iter().map(Ok))),
+        )
+        .await
+        .unwrap();
+    let after_elapsed = t1.elapsed();
+    let after_posts = server.recorded().len();
+
+    println!(
+        "Benchmark (16 x 4 MiB batches, simulated RTT = {rtt:?}):\n  Before (uncoalesced): {before_posts} HTTP POSTs in {before_elapsed:?}\n  After  (coalesced):   {after_posts} HTTP POSTs in {after_elapsed:?}"
+    );
+    assert_eq!(before_posts, 16);
+    assert_eq!(after_posts, 2);
+    assert!(after_elapsed < before_elapsed);
+}
