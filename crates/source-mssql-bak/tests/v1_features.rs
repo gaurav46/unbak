@@ -1093,10 +1093,11 @@ async fn tight_budget_fails_fast_with_budget_exceeded_instead_of_self_deadlockin
     let mtf = wrap_pages_in_mtf(&pages);
     let plan_ctx = make_ctx(8 * 1024 * 1024);
 
-    // Read budget can hold a single 8 KiB page read window plus only 8 bytes — strictly smaller
-    // than any Arrow `RecordBatch` buffer, which would self-deadlock without `held_by_self`
-    // fail-fast!
-    let tight_ctx = make_ctx(PAGE_SIZE + 8);
+    // 1. Read budget = `PAGE_SIZE + 8`: can hold a single 8 KiB page read window plus only 8 bytes
+    //    (smaller than any Arrow `RecordBatch`), yet `batch_bytes <= budget.capacity()`. Instead of
+    //    failing prematurely with `BudgetExceeded` or self-deadlocking, `decode_page_slots_to_channel`
+    //    routes to `NeedBlockingSend`, drops working permits, and `send_batch_blocking` emits all rows.
+    let tight_ok_ctx = make_ctx(PAGE_SIZE + 8);
     let source = MssqlBakSource::from_bytes(mtf).with_config(MssqlBakConfig {
         target_batch_bytes: 16,
         channel_capacity: 2,
@@ -1110,23 +1111,38 @@ async fn tight_budget_fails_fast_with_budget_exceeded_instead_of_self_deadlockin
     );
     let plan = source.plan(&plan_ctx, &sel).await.expect("plan");
 
+    let batches: Vec<RecordBatch> = source
+        .read(&tight_ok_ctx, &plan.partitions[0])
+        .await
+        .expect("read starts")
+        .try_collect()
+        .await
+        .expect("batch_bytes <= budget.capacity() must succeed via NeedBlockingSend");
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 10);
+    assert!(tight_ok_ctx.budget().stats().peak_in_use <= PAGE_SIZE + 8);
+    assert_eq!(tight_ok_ctx.budget().stats().in_use, 0);
+
+    // 2. Read budget strictly smaller than a single 8 KiB page must fail fast with BudgetExceeded
+    //    instead of self-deadlocking.
+    let too_small_ctx = make_ctx(PAGE_SIZE - 1);
     let err = source
-        .read(&tight_ctx, &plan.partitions[0])
+        .read(&too_small_ctx, &plan.partitions[0])
         .await
         .expect("read starts")
         .try_collect::<Vec<RecordBatch>>()
         .await
-        .expect_err("tight budget must fail fast with BudgetExceeded");
+        .expect_err("budget smaller than one page must fail fast with BudgetExceeded");
     assert!(
         matches!(err, unbak_core::Error::BudgetExceeded { .. }),
         "expected BudgetExceeded, got {err:?}"
     );
 
     for _ in 0..500 {
-        if tight_ctx.budget().stats().in_use == 0 {
+        if too_small_ctx.budget().stats().in_use == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(tight_ctx.budget().stats().in_use, 0);
+    assert_eq!(too_small_ctx.budget().stats().in_use, 0);
 }

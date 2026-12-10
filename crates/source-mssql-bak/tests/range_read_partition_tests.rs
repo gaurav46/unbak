@@ -1556,3 +1556,59 @@ async fn hostile_selective_overflowing_start_extent_returns_error_instead_of_wra
         );
     }
 }
+
+#[tokio::test]
+async fn tight_budget_lob_reassembly_is_budgeted_without_spurious_decompression_bomb_and_batch_routes_to_blocking_send()
+ {
+    // Uncompressed TAPE backup with 1 data page + 1 LOB page (8 KiB) containing valid LOB payloads.
+    let backup = build_multi_chunk_backup(1, 4, 2);
+    let plan_ctx = make_ctx(8 * 1024 * 1024);
+    let sel_both = Selection::new(
+        backup.table_id.clone(),
+        Projection::for_table(&backup.table_id, vec!["id".to_owned(), "note".to_owned()])
+            .expect("proj"),
+    );
+
+    let source = MssqlBakSource::from_bytes(backup.mtf.clone()).with_config(MssqlBakConfig {
+        read_mode: Some(ReadMode::Selective),
+        target_batch_bytes: 32,
+        channel_capacity: 2,
+        ..MssqlBakConfig::default()
+    });
+    let plan = source.plan(&plan_ctx, &sel_both).await.expect("plan");
+
+    // 1. Tight budget equal to `lob_bytes (8 KiB) + PAGE_SIZE (8 KiB) = 16 KiB` leaves 0 bytes
+    //    of headroom for LOB reassembly. Must fail with `CoreError::BudgetExceeded` (never
+    //    `BakError::DecompressionBomb` / `CoreError::InvalidInput`) because LOB reassembly is
+    //    strictly accounted in `ByteBudget` without clamping `max_lob_bytes`.
+    let zero_headroom_ctx = make_ctx(2 * PAGE_SIZE);
+    let err = source
+        .read(&zero_headroom_ctx, &plan.partitions[0])
+        .await
+        .expect("read stream starts")
+        .try_collect::<Vec<RecordBatch>>()
+        .await
+        .expect_err("0 headroom for LOB reassembly must fail with BudgetExceeded");
+    assert!(
+        matches!(err, unbak_core::Error::BudgetExceeded { .. }),
+        "expected CoreError::BudgetExceeded (not DecompressionBomb), got {err:?}"
+    );
+    assert_eq!(zero_headroom_ctx.budget().stats().in_use, 0);
+
+    // 2. Tight budget with `lob_bytes (8 KiB) + PAGE_SIZE (8 KiB) + 256 B` gives just enough
+    //    headroom for the valid LOB payload (~80 B), while `batch_bytes > 256 B` (exceeding
+    //    `budget.capacity() - held_by_self`) yet `batch_bytes <= budget.capacity()`.
+    //    Must succeed cleanly by routing through `NeedBlockingSend` and dropping working permits!
+    let tight_ok_budget = 2 * PAGE_SIZE + 256;
+    let tight_ok_ctx = make_ctx(tight_ok_budget);
+    let batches: Vec<RecordBatch> = source
+        .read(&tight_ok_ctx, &plan.partitions[0])
+        .await
+        .expect("read starts")
+        .try_collect()
+        .await
+        .expect("valid LOB + NeedBlockingSend batch must succeed under tight budget");
+    assert_eq!(extract_id_note_pairs(&batches), backup.expected_rows);
+    assert!(tight_ok_ctx.budget().stats().peak_in_use <= tight_ok_budget);
+    assert_eq!(tight_ok_ctx.budget().stats().in_use, 0);
+}

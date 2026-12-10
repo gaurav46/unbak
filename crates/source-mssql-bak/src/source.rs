@@ -45,8 +45,8 @@ use crate::record::parse_record;
 use crate::record_cd::{is_cd_record, parse_cd_record, parse_cd_record_page};
 use crate::selective::{
     AllocationIndex, DecompressedChunkRun, ExtentRange, PageId, SelectiveReadStats,
-    chunks_overlapping_page, decompress_selected_chunks_from_reader,
-    decompress_selected_chunks_with_permit, plan_selected_chunks, slice_page_from_runs,
+    chunks_overlapping_page, decompress_selected_chunks_with_permit, plan_selected_chunks,
+    slice_page_from_runs,
 };
 use crate::xpress::XpressHuffmanDecoder;
 
@@ -402,8 +402,51 @@ impl MssqlBakSource {
         .map_err(|_| CoreError::transient("source_mssql_bak", "file reload task aborted"))?
     }
 
+    /// Re-read a `BakInput::Custom` backup under a pre-acquired combined [`BudgetPermit`], re-parse
+    /// its container header, and verify that both length and decompression plan match the reserved
+    /// budget.
+    async fn reload_custom_under_combined_permit(
+        reader: Arc<dyn BakReadAt>,
+        expected_raw_bytes: usize,
+        expected_plan: crate::container::V2DecompressionPlan,
+        max_uncompressed_bytes: usize,
+        combined_permit: BudgetPermit,
+    ) -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
+        tokio::task::spawn_blocking(
+            move || -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
+                let expected_u64 = u64::try_from(expected_raw_bytes).map_err(|_| {
+                    CoreError::data("source_mssql_bak", "backup reader length exceeds u64")
+                })?;
+                if reader.len() != expected_u64 {
+                    return Err(CoreError::data(
+                        "source_mssql_bak",
+                        "backup reader size changed while reloading",
+                    ));
+                }
+                let mut buf = vec![0u8; expected_raw_bytes];
+                reader.read_exact_at(0, &mut buf).map_err(CoreError::Io)?;
+                let reloaded_container = BakContainer::parse(&buf).map_err(CoreError::from)?;
+                let reloaded_plan = reloaded_container
+                    .plan_v2_decompression(max_uncompressed_bytes)
+                    .map_err(CoreError::from)?;
+                if reloaded_plan != expected_plan {
+                    return Err(CoreError::data(
+                        "source_mssql_bak",
+                        "backup reader changed while reloading",
+                    ));
+                }
+                Ok((Arc::from(buf), reloaded_container, combined_permit))
+            },
+        )
+        .await
+        .map_err(|_| {
+            CoreError::transient("source_mssql_bak", "custom reader reload task aborted")
+        })?
+    }
+
     /// Materialize the uncompressed MTF byte buffer (either zero-copy view for `TAPE` or
     /// budgeted decompression for `MSSQLBAK` v2), plus the parsed [`BakContainer`].
+    #[allow(clippy::too_many_lines)]
     async fn load_mtf_stream(
         &self,
         ctx: &Ctx,
@@ -485,6 +528,23 @@ impl MssqlBakSource {
                                 .acquire_cancellable(combined, ctx.cancel())
                                 .await?;
                             (raw, container, combined_permit)
+                        }
+                        BakInput::Custom(reader) => {
+                            drop(raw);
+                            drop(raw_permit);
+                            drop(container);
+                            let combined_permit = ctx
+                                .budget()
+                                .acquire_cancellable(combined, ctx.cancel())
+                                .await?;
+                            Self::reload_custom_under_combined_permit(
+                                Arc::clone(reader),
+                                raw_bytes,
+                                plan,
+                                self.config.max_uncompressed_bytes,
+                                combined_permit,
+                            )
+                            .await?
                         }
                     }
                 };
@@ -1097,7 +1157,6 @@ struct StreamingV2WindowPlan {
     decomp_uncomp: usize,
     max_payload_len: usize,
     max_chunk_uncomp: usize,
-    scratch_bytes: usize,
     total_window_and_scratch: usize,
     buf_base_off: u64,
 }
@@ -1162,7 +1221,6 @@ fn build_streaming_v2_window_plan(
             decomp_uncomp: 0,
             max_payload_len: 0,
             max_chunk_uncomp: 0,
-            scratch_bytes: 0,
             total_window_and_scratch: 0,
             buf_base_off: first_chunk.uncompressed_offset,
         });
@@ -1242,7 +1300,6 @@ fn build_streaming_v2_window_plan(
         decomp_uncomp,
         max_payload_len,
         max_chunk_uncomp,
-        scratch_bytes,
         total_window_and_scratch,
         buf_base_off: first_chunk.uncompressed_offset,
     })
@@ -1290,6 +1347,22 @@ fn run_selective_v2_decode(
     let mut combined_chunks = Vec::with_capacity(target_chunks.len() + lob_chunks.len());
     combined_chunks.extend_from_slice(target_chunks);
     combined_chunks.extend_from_slice(lob_chunks);
+    let plan = plan_selected_chunks(&meta.container, &combined_chunks, max_uncomp)?;
+    let desired_lob_scratch = lob_page_offsets
+        .len()
+        .saturating_mul(PAGE_SIZE)
+        .min(max_lob_bytes);
+    let lob_scratch_bytes =
+        desired_lob_scratch.min(budget.capacity().saturating_sub(plan.total_uncomp));
+    let combined_peak =
+        plan.peak_bytes()?
+            .max(
+                plan.total_uncomp
+                    .checked_add(lob_scratch_bytes)
+                    .ok_or(BakError::Overflow {
+                        context: "selective_v2_lob_scratch",
+                    })?,
+            );
 
     let mut builder = ProjectedBatchBuilder::new(projected_schema, projected_cols)?;
     let mut emitted_rows = 0usize;
@@ -1315,22 +1388,29 @@ fn run_selective_v2_decode(
             break;
         }
 
-        // Acquire working permits cooperatively while holding 0 bytes of ByteBudget.
-        let (runs, stats) = decompress_selected_chunks_from_reader(
+        // Acquire working + LOB reassembly reserve permits cooperatively while holding 0 bytes.
+        let mut combined_permit = rt_handle
+            .block_on(budget.acquire_cancellable(combined_peak, cancel))
+            .map_err(BakError::Core)?;
+        let (runs, stats) = decompress_selected_chunks_with_permit(
             reader,
             &meta.container,
-            &combined_chunks,
-            max_uncomp,
-            Some(budget),
+            &plan,
+            Some(&mut combined_permit),
             Some(cancel),
-            Some(rt_handle),
         )?;
+        if combined_permit.bytes() > lob_scratch_bytes {
+            let excess = combined_permit.bytes() - lob_scratch_bytes;
+            combined_permit.release(excess)?;
+        }
+        let lob_scratch_permit = combined_permit;
         last_stats = stats;
 
         let held_by_self = runs
             .iter()
             .map(DecompressedChunkRun::permit_bytes)
-            .fold(0usize, usize::saturating_add);
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(lob_scratch_permit.bytes());
         let effective_batch_bytes =
             compute_effective_batch_bytes(target_batch_bytes, budget, held_by_self, channel_cap);
 
@@ -1381,7 +1461,7 @@ fn run_selective_v2_decode(
                 lob_ref,
                 max_lob_bytes,
                 effective_batch_bytes,
-                held_by_self,
+                lob_scratch_permit.bytes(),
                 resume_slot,
                 max_rows,
                 &mut emitted_rows,
@@ -1410,6 +1490,7 @@ fn run_selective_v2_decode(
 
         // Always drop working permits before any blocking ByteBudget::acquire_cancellable call.
         drop(lob_store);
+        drop(lob_scratch_permit);
         drop(runs);
 
         if let Some(batch) = pending_batch {
@@ -1486,9 +1567,18 @@ fn run_selective_uncompressed_decode(
         .ok_or(BakError::Overflow {
             context: "uncompressed_lob_buffer_len",
         })?;
-    let working_bytes = lob_bytes.checked_add(PAGE_SIZE).ok_or(BakError::Overflow {
+    let base_working_bytes = lob_bytes.checked_add(PAGE_SIZE).ok_or(BakError::Overflow {
         context: "selective_uncompressed_working_bytes",
     })?;
+    let lob_scratch_bytes = lob_bytes
+        .min(max_lob_bytes)
+        .min(budget.capacity().saturating_sub(base_working_bytes));
+    let working_bytes =
+        base_working_bytes
+            .checked_add(lob_scratch_bytes)
+            .ok_or(BakError::Overflow {
+                context: "selective_uncompressed_working_bytes",
+            })?;
 
     let mut page_buf = [0u8; PAGE_SIZE];
     let mut builder = ProjectedBatchBuilder::new(projected_schema, projected_cols)?;
@@ -1564,7 +1654,7 @@ fn run_selective_uncompressed_decode(
                 lob_ref,
                 max_lob_bytes,
                 effective_batch_bytes,
-                held_by_self,
+                lob_scratch_bytes,
                 resume_slot,
                 max_rows,
                 &mut emitted_rows,
@@ -1748,31 +1838,44 @@ fn run_streaming_v2_decode(
                 break;
             }
 
+            let desired_lob_scratch = lob_page_offsets
+                .len()
+                .saturating_mul(PAGE_SIZE)
+                .min(max_lob_bytes);
+            let post_decomp_headroom = budget
+                .capacity()
+                .saturating_sub(lob_uncomp.saturating_add(win_plan.decomp_uncomp));
+            let lob_scratch_bytes = desired_lob_scratch.min(post_decomp_headroom);
+            let keep_after_decomp = win_plan
+                .decomp_uncomp
+                .checked_add(lob_scratch_bytes)
+                .ok_or(BakError::Overflow {
+                    context: "streaming_window_plus_lob_scratch",
+                })?;
+            let win_peak = win_plan.total_window_and_scratch.max(keep_after_decomp);
+
             // Acquire `window_permit` without hold-and-wait on `ByteBudget`:
             // - If LOBs are already loaded, try non-blocking `try_acquire` first (zero re-read).
             // - On contention, drop `lob_runs` (reaching 0 held bytes) and acquire the combined
-            //   peak (`max(lob_peak, lob_uncomp + total_window_and_scratch)`) in a single atomic
-            //   cooperative `acquire_cancellable` call.
+            //   peak (`max(lob_peak, lob_uncomp + win_peak)`) in a single atomic cooperative
+            //   `acquire_cancellable` call.
             let mut window_permit = if lob_plan.runs.is_empty() {
                 rt_handle
-                    .block_on(budget.acquire_cancellable(win_plan.total_window_and_scratch, cancel))
+                    .block_on(budget.acquire_cancellable(win_peak, cancel))
                     .map_err(BakError::Core)?
             } else {
                 let fast_permit = if lob_runs.is_empty() {
                     None
                 } else {
-                    budget
-                        .try_acquire(win_plan.total_window_and_scratch)
-                        .map_err(BakError::Core)?
+                    budget.try_acquire(win_peak).map_err(BakError::Core)?
                 };
                 if let Some(p) = fast_permit {
                     p
                 } else {
                     // Release held LOB permits before waiting so we never hold-and-wait.
                     lob_runs.clear();
-                    let lob_plus_win = lob_uncomp
-                        .checked_add(win_plan.total_window_and_scratch)
-                        .ok_or(BakError::Overflow {
+                    let lob_plus_win =
+                        lob_uncomp.checked_add(win_peak).ok_or(BakError::Overflow {
                             context: "streaming_lob_plus_window",
                         })?;
                     let combined_peak = lob_peak.max(lob_plus_win);
@@ -1787,8 +1890,8 @@ fn run_streaming_v2_decode(
                         Some(cancel),
                     )?;
                     lob_runs = runs;
-                    if combined.bytes() > win_plan.total_window_and_scratch {
-                        let excess = combined.bytes() - win_plan.total_window_and_scratch;
+                    if combined.bytes() > win_peak {
+                        let excess = combined.bytes() - win_peak;
                         combined.release(excess)?;
                     }
                     combined
@@ -1812,11 +1915,13 @@ fn run_streaming_v2_decode(
                 Some(cancel),
             )?;
 
-            // Release temporary compressed read and decompression scratch buffers immediately.
+            // Release temporary compressed read and decompression scratch buffers immediately,
+            // retaining `lob_scratch_bytes` for budgeted single-row LOB reassembly.
             drop(comp_scratch);
             drop(uncomp_scratch);
-            if win_plan.scratch_bytes > 0 {
-                window_permit.release(win_plan.scratch_bytes)?;
+            if window_permit.bytes() > keep_after_decomp {
+                let excess = window_permit.bytes() - keep_after_decomp;
+                window_permit.release(excess)?;
             }
 
             let lob_held = lob_runs
@@ -1889,7 +1994,7 @@ fn run_streaming_v2_decode(
                     lob_ref,
                     max_lob_bytes,
                     effective_batch_bytes,
-                    held_by_self,
+                    lob_scratch_bytes,
                     resume_slot,
                     max_rows,
                     &mut emitted_rows,
@@ -2046,17 +2151,32 @@ fn run_streaming_uncompressed_decode(
                     context: "streaming_uncompressed_read_bytes",
                 })?;
 
-            // Acquire `win_permit` without hold-and-wait on `ByteBudget`:
-            // - Fast path: reuse loaded LOBs via `try_acquire(read_bytes)`.
-            // - Contention path: drop LOB permit (0 held bytes) and acquire `lob_bytes + read_bytes`
-            //   in a single atomic cooperative `acquire_cancellable` call.
+            let lob_scratch_bytes = lob_bytes.min(max_lob_bytes).min(
+                budget
+                    .capacity()
+                    .saturating_sub(lob_bytes.saturating_add(read_bytes)),
+            );
+            let win_and_scratch =
+                read_bytes
+                    .checked_add(lob_scratch_bytes)
+                    .ok_or(BakError::Overflow {
+                        context: "streaming_uncompressed_win_plus_lob_scratch",
+                    })?;
+
+            // Acquire `win_permit` (including `lob_scratch_bytes`) without hold-and-wait on
+            // `ByteBudget`:
+            // - Fast path: reuse loaded LOBs via `try_acquire(win_and_scratch)`.
+            // - Contention path: drop LOB permit (0 held bytes) and acquire
+            //   `lob_bytes + win_and_scratch` in a single atomic cooperative `acquire_cancellable`.
             let win_permit = if lob_bytes == 0 {
                 rt_handle
-                    .block_on(budget.acquire_cancellable(read_bytes, cancel))
+                    .block_on(budget.acquire_cancellable(win_and_scratch, cancel))
                     .map_err(BakError::Core)?
             } else {
                 let fast_permit = if lob_state.is_some() {
-                    budget.try_acquire(read_bytes).map_err(BakError::Core)?
+                    budget
+                        .try_acquire(win_and_scratch)
+                        .map_err(BakError::Core)?
                 } else {
                     None
                 };
@@ -2066,7 +2186,7 @@ fn run_streaming_uncompressed_decode(
                     drop(lob_state.take());
                     let combined_bytes =
                         lob_bytes
-                            .checked_add(read_bytes)
+                            .checked_add(win_and_scratch)
                             .ok_or(BakError::Overflow {
                                 context: "streaming_uncompressed_lob_plus_win",
                             })?;
@@ -2140,7 +2260,7 @@ fn run_streaming_uncompressed_decode(
                     lob_ref,
                     max_lob_bytes,
                     effective_batch_bytes,
-                    held_by_self,
+                    lob_scratch_bytes,
                     resume_slot,
                     max_rows,
                     &mut emitted_rows,
@@ -2246,7 +2366,7 @@ fn decode_page_slots_to_channel(
     lob_store: Option<&LobPageStore<'_>>,
     max_lob_bytes: usize,
     effective_batch_bytes: usize,
-    held_by_self: usize,
+    lob_reserved_bytes: usize,
     resume_slot: Option<u16>,
     max_rows: Option<usize>,
     emitted_rows: &mut usize,
@@ -2266,12 +2386,6 @@ fn decode_page_slots_to_channel(
     let min_slot: u16 = u16::from(page_ci.is_some());
     let start_slot = resume_slot.unwrap_or(min_slot).max(min_slot);
 
-    // Cap per-value LOB reassembly to the remaining budget headroom (LOB pages themselves are
-    // already accounted in `lob_runs`/`lob_buf` permits and output rows in the batch permit).
-    // Passing `None` avoids spurious `BudgetExceeded` from `lob.rs`'s non-blocking `try_acquire`
-    // whenever another concurrent partition is queued in Tokio's FIFO `ByteBudget` semaphore.
-    let effective_max_lob_bytes = max_lob_bytes.min(budget.capacity().saturating_sub(held_by_self));
-
     for slot in start_slot..hdr.slot_count {
         if let Some(limit) = max_rows
             && *emitted_rows >= limit
@@ -2287,25 +2401,38 @@ fn decode_page_slots_to_channel(
             if !cd.is_live_data() {
                 continue;
             }
-            builder.append_page_cd_record_with_lob(
+            builder.append_page_cd_record_with_lob_reserve(
                 &cd,
                 ci,
                 lob_store,
-                effective_max_lob_bytes,
-                None,
+                max_lob_bytes,
+                Some(budget),
+                lob_reserved_bytes,
             )?;
         } else if is_cd_record(rec_slice) {
             let cd = parse_cd_record(rec_slice, cd_bit_mask, hdr.file_id, hdr.page_id, slot)?;
             if !cd.is_live_data() {
                 continue;
             }
-            builder.append_cd_record_with_lob(&cd, lob_store, effective_max_lob_bytes, None)?;
+            builder.append_cd_record_with_lob_reserve(
+                &cd,
+                lob_store,
+                max_lob_bytes,
+                Some(budget),
+                lob_reserved_bytes,
+            )?;
         } else {
             let rec = parse_record(rec_slice, hdr.file_id, hdr.page_id, slot)?;
             if !rec.record_type().is_live_data() {
                 continue;
             }
-            builder.append_record_with_lob(&rec, lob_store, effective_max_lob_bytes, None)?;
+            builder.append_record_with_lob_reserve(
+                &rec,
+                lob_store,
+                max_lob_bytes,
+                Some(budget),
+                lob_reserved_bytes,
+            )?;
         }
 
         *emitted_rows += 1;
@@ -2313,13 +2440,6 @@ fn decode_page_slots_to_channel(
         if builder.estimated_bytes() >= effective_batch_bytes {
             let batch = builder.finish_batch()?;
             let batch_bytes = batch.get_array_memory_size();
-            let max_acquirable = budget.capacity().saturating_sub(held_by_self);
-            if batch_bytes > max_acquirable {
-                return Err(BakError::Core(CoreError::BudgetExceeded {
-                    requested: batch_bytes.saturating_add(held_by_self),
-                    capacity: budget.capacity(),
-                }));
-            }
             match budget.try_acquire(batch_bytes).map_err(BakError::Core)? {
                 Some(permit) => {
                     match send_cancellable(rt_handle, tx, cancel, Ok((batch, permit))) {
