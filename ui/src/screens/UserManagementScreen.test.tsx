@@ -1,7 +1,8 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { formatTimestamp } from '../lib/format';
+import * as pqcVerifyClient from '../lib/pqcVerifyClient';
 import { renderAppAs } from '../test/renderApp';
 
 describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum Security)', () => {
@@ -233,5 +234,88 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     // Format timestamp fallback edge case coverage.
     expect(formatTimestamp('not-a-date')).toBe('not-a-date');
     expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+
+  it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {
+    const user = userEvent.setup();
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolvePending: ((value: pqcVerifyClient.ClientAuditVerifyResult) => void) | null = null;
+
+    const spy = vi
+      .spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker')
+      .mockImplementation((_entries, _keysById, signal) => {
+        signals.push(signal);
+        return new Promise((resolve, reject) => {
+          resolvePending = resolve;
+          signal?.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      });
+
+    try {
+      const rendered = renderAppAs('casey.admin', 'users');
+      await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+      const verifyBtn = screen.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+      await user.click(verifyBtn);
+
+      expect(verifyBtn).toBeDisabled();
+      expect(verifyBtn).toHaveAttribute('aria-busy', 'true');
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+
+      // Rotate PQC keys while verification is in flight -> aborts first run and keeps banner absent.
+      const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+      await user.type(
+        within(rotateForm).getByLabelText(/rotation justification/i),
+        'Rotate mid-verify',
+      );
+      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+      expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+      expect(signals[0]?.aborted).toBe(true);
+      expect(verifyBtn).toBeEnabled();
+      expect(
+        screen.queryByText(/audit signatures verified locally in browser/i),
+      ).not.toBeInTheDocument();
+
+      // Start a second verification and resolve it cleanly.
+      await user.click(verifyBtn);
+      expect(verifyBtn).toBeDisabled();
+      expect(signals).toHaveLength(2);
+      resolvePending!({
+        checked: 2,
+        validCount: 2,
+        allValid: true,
+        bySeq: new Map([
+          [1, true],
+          [2, true],
+        ]),
+      });
+
+      expect(
+        await screen.findByText(/audit signatures verified locally in browser/i),
+      ).toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+
+      // Start a third verification and unmount -> aborts cleanly.
+      await user.click(verifyBtn);
+      expect(signals).toHaveLength(3);
+      expect(signals[2]?.aborted).toBe(false);
+      rendered.unmount();
+      expect(signals[2]?.aborted).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

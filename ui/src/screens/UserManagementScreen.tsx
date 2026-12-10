@@ -1,4 +1,13 @@
-import { useId, useMemo, useState, type FormEvent } from 'react';
+import {
+  memo,
+  startTransition,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -44,7 +53,8 @@ import type {
 } from '../api/types';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
-import { encapsulatePassword, shortFingerprint, verifyAuditEntrySignature } from '../lib/pqc';
+import { encapsulatePassword, shortFingerprint } from '../lib/pqc';
+import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 
 type AccessTab = 'users' | 'roles' | 'pqc';
 
@@ -1969,16 +1979,31 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   const [rotateFeedback, setRotateFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
-  const [clientVerifyResult, setClientVerifyResult] = useState<{
-    checked: number;
-    validCount: number;
-    allValid: boolean;
-    bySeq: Map<number, boolean>;
-  } | null>(null);
+  const [clientVerifyResult, setClientVerifyResult] = useState<ClientAuditVerifyResult | null>(
+    null,
+  );
+  const [isVerifying, setIsVerifying] = useState(false);
+  const verifyAbortRef = useRef<AbortController | null>(null);
+
+  const abortClientVerify = () => {
+    if (verifyAbortRef.current) {
+      verifyAbortRef.current.abort();
+      verifyAbortRef.current = null;
+    }
+    setIsVerifying(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      verifyAbortRef.current?.abort();
+      verifyAbortRef.current = null;
+    };
+  }, []);
 
   const handleRotate = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     setRotateFeedback(null);
+    abortClientVerify();
     try {
       const updated = await rotateKeys.mutateAsync({
         reason: rotateReason.trim(),
@@ -1986,6 +2011,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
         rotate_signing: rotateSigning,
       });
       setRotateReason('');
+      abortClientVerify();
       setClientVerifyResult(null);
       setRotateFeedback({
         kind: 'ok',
@@ -1999,9 +2025,15 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     }
   };
 
-  const handleClientVerify = () => {
+  const handleClientVerify = async () => {
     const entries = auditQuery.data?.entries ?? [];
-    if (!pqcKeys) return;
+    if (!pqcKeys || entries.length === 0) return;
+
+    verifyAbortRef.current?.abort();
+    const controller = new AbortController();
+    verifyAbortRef.current = controller;
+    setIsVerifying(true);
+
     const keysById = new Map<string, string>();
     keysById.set(pqcKeys.audit_signing.key_id, pqcKeys.audit_signing.public_key_b64);
     for (const retired of pqcKeys.retired_signing_keys) {
@@ -2009,27 +2041,31 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
         keysById.set(retired.key_id, retired.public_key_b64);
       }
     }
-    const bySeq = new Map<number, boolean>();
-    let validCount = 0;
-    for (const entry of entries) {
-      const vk = entry.pqc_key_id ? keysById.get(entry.pqc_key_id) : undefined;
-      const ok = Boolean(
-        vk &&
-        entry.pqc_signature_b64 &&
-        verifyAuditEntrySignature(vk, entry.entry_hash, entry.pqc_signature_b64),
-      );
-      bySeq.set(entry.seq, ok);
-      if (ok) validCount += 1;
+
+    try {
+      const result = await verifyAuditEntriesInWorker(entries, keysById, controller.signal);
+      if (!controller.signal.aborted && verifyAbortRef.current === controller) {
+        startTransition(() => {
+          setClientVerifyResult(result);
+        });
+      }
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return;
+      }
+    } finally {
+      if (verifyAbortRef.current === controller) {
+        verifyAbortRef.current = null;
+        setIsVerifying(false);
+      }
     }
-    setClientVerifyResult({
-      checked: entries.length,
-      validCount,
-      allValid: validCount === entries.length,
-      bySeq,
-    });
   };
 
-  const entries: readonly AuditEntry[] = auditQuery.data?.entries ?? [];
+  const entries: readonly AuditEntry[] = useMemo(
+    () => auditQuery.data?.entries ?? [],
+    [auditQuery.data?.entries],
+  );
+  const reversedEntries = useMemo(() => [...entries].reverse(), [entries]);
 
   return (
     <div className="space-y-5">
@@ -2169,8 +2205,9 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={!pqcKeys || entries.length === 0}
-                onClick={handleClientVerify}
+                disabled={!pqcKeys || entries.length === 0 || isVerifying}
+                aria-busy={isVerifying || undefined}
+                onClick={() => void handleClientVerify()}
                 className="inline-flex min-h-10 items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
               >
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
@@ -2230,52 +2267,13 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
             <p className="text-sm text-slate-600">Loading audit log…</p>
           ) : (
             <div className="space-y-2">
-              {[...entries].reverse().map((entry) => {
-                const verifiedLocally = clientVerifyResult?.bySeq.get(entry.seq);
-                return (
-                  <div
-                    key={entry.id}
-                    className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-semibold text-slate-500">#{entry.seq}</span>
-                        <span className="font-mono font-semibold text-slate-900">
-                          {entry.action}
-                        </span>
-                        <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-700">
-                          {formatRoleLabel(entry.actor_role)}
-                        </span>
-                        <span className="text-slate-500">
-                          {entry.resource_kind} ·{' '}
-                          <span className="font-mono">{entry.resource_id.slice(0, 12)}</span>
-                        </span>
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-500 break-all">
-                        SHA-256: {entry.entry_hash.slice(0, 24)}… · Key:{' '}
-                        {entry.pqc_key_id ?? 'unsigned'} · {formatTimestamp(entry.occurred_at)}
-                      </div>
-                    </div>
-
-                    <div className="shrink-0">
-                      {verifiedLocally === true ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
-                          <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                          ML-DSA-65 valid
-                        </span>
-                      ) : verifiedLocally === false ? (
-                        <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-900">
-                          Signature invalid
-                        </span>
-                      ) : (
-                        <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
-                          {entry.pqc_algorithm ?? 'SHA-256 only'}
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+              {reversedEntries.map((entry) => (
+                <AuditEntryRow
+                  key={entry.id}
+                  entry={entry}
+                  verifiedLocally={clientVerifyResult?.bySeq.get(entry.seq)}
+                />
+              ))}
             </div>
           )}
         </section>
@@ -2283,6 +2281,53 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     </div>
   );
 }
+
+const AuditEntryRow = memo(function AuditEntryRow({
+  entry,
+  verifiedLocally,
+}: {
+  entry: AuditEntry;
+  verifiedLocally: boolean | undefined;
+}) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+      <div className="min-w-0 space-y-0.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="font-mono font-semibold text-slate-500">#{entry.seq}</span>
+          <span className="font-mono font-semibold text-slate-900">{entry.action}</span>
+          <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[11px] text-slate-700">
+            {formatRoleLabel(entry.actor_role)}
+          </span>
+          <span className="text-slate-500">
+            {entry.resource_kind} ·{' '}
+            <span className="font-mono">{entry.resource_id.slice(0, 12)}</span>
+          </span>
+        </div>
+        <div className="font-mono text-[11px] text-slate-500 break-all">
+          SHA-256: {entry.entry_hash.slice(0, 24)}… · Key: {entry.pqc_key_id ?? 'unsigned'} ·{' '}
+          {formatTimestamp(entry.occurred_at)}
+        </div>
+      </div>
+
+      <div className="shrink-0">
+        {verifiedLocally === true ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
+            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+            ML-DSA-65 valid
+          </span>
+        ) : verifiedLocally === false ? (
+          <span className="rounded-full bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-900">
+            Signature invalid
+          </span>
+        ) : (
+          <span className="rounded-full bg-slate-200 px-2.5 py-0.5 text-[11px] font-medium text-slate-700">
+            {entry.pqc_algorithm ?? 'SHA-256 only'}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+});
 
 function PqcKeyCard({ title, summary }: { title: string; summary: PqcKeySummary }) {
   return (
