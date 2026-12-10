@@ -818,6 +818,62 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
         assert_eq!(st, StatusCode::OK);
     }
 
+    // Failed leak scan must block commit (422), leave run non-committed, and create no report.
+    let (st, err_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-leak-fail", "leak_scan_passed": false, "fuzzy_pages_measured": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err_body["error"]["code"], "validation_error");
+
+    let (st, run_after_fail) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(run_after_fail["status"], "committed");
+    assert_eq!(run_after_fail["status"], "running");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/compliance-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Omitting leak_scan_passed must fail closed (422) and leave run non-committed.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-missing-scan" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, run_after_omit) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(run_after_omit["status"], "running");
+
     // Commit run -> produces compliance report + lineage.
     let (st, committed) = send_json(
         &h.app,
@@ -1669,7 +1725,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Method::POST,
         &format!("/api/runs/{run_c_id}/commit"),
         Some(&op_tok),
-        Some(json!({ "commit_id": "c-nosnap" })),
+        Some(json!({ "commit_id": "c-nosnap", "leak_scan_passed": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
