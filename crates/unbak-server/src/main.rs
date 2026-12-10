@@ -30,19 +30,19 @@ struct ServerArgs {
     cors_origins: Vec<String>,
 
     /// Optional local dev bootstrap admin username (never use static dev credentials in prod).
-    #[arg(long)]
+    #[arg(long, requires = "bootstrap_admin_password_file")]
     bootstrap_admin_user: Option<String>,
 
     /// Path to a file containing the bootstrap admin password (preferred over CLI flags/env).
-    #[arg(long)]
+    #[arg(long, requires = "bootstrap_admin_user")]
     bootstrap_admin_password_file: Option<std::path::PathBuf>,
 
     /// Optional bootstrap approver username (provisions initial `approver` role under strict SoD).
-    #[arg(long)]
+    #[arg(long, requires = "bootstrap_approver_password_file")]
     bootstrap_approver_user: Option<String>,
 
     /// Path to a file containing the bootstrap approver password.
-    #[arg(long)]
+    #[arg(long, requires = "bootstrap_approver_user")]
     bootstrap_approver_password_file: Option<std::path::PathBuf>,
 }
 
@@ -200,5 +200,37 @@ mod tests {
             .expect("serve exited cleanly");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bootstrap_user_and_password_file_flags_require_their_pair() {
+        assert!(
+            ServerArgs::try_parse_from(["unbak-server", "--bootstrap-admin-user", "bootadmin"])
+                .is_err()
+        );
+        assert!(
+            ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bootstrap-admin-password-file",
+                "/tmp/admin.pw",
+            ])
+            .is_err()
+        );
+        assert!(
+            ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bootstrap-approver-user",
+                "bootapprover",
+            ])
+            .is_err()
+        );
+        assert!(
+            ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bootstrap-approver-password-file",
+                "/tmp/approver.pw",
+            ])
+            .is_err()
+        );
     }
 }

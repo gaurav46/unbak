@@ -21,6 +21,15 @@ Axum control-plane REST API, granular permission RBAC & custom role management, 
   `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
   overrides (`deny` always wins).
 - **Admin safety guardrails:**
+  - **Privilege-subset, non-self-escalation & target-dominance:** user and role mutations
+    re-verify the caller's live permissions under the store write lock (failing closed if deleted
+    or demoted), reject granting any permission the caller does not hold, block self-escalation on
+    one's own account or assigned roles, and require `target_prev_perms ⊆ actor_perms` before
+    modifying/deleting/resetting/revoking sessions on another user or modifying/deleting a role.
+  - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
+    provisions an initial admin without `policies:approve` or `samples:unmask`;
+    `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
+    `approver` account via CLI bootstrap (each user/password-file pair is enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
   - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own

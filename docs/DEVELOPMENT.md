@@ -161,8 +161,12 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user`,
-`--bootstrap-admin-password-file`. Logging is controlled by `RUST_LOG`.
+Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
+`--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
+account), and `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
+provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
+separation of duties). Passing only one flag from either pair returns a CLI argument error. Logging
+is controlled by `RUST_LOG`.
 
 ### 5.3 A worker
 

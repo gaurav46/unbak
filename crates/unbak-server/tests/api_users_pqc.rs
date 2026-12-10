@@ -989,8 +989,115 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    // Role target-dominance in update_role (prevents stripping permissions from `approver` to
+    // bypass user target-dominance, and blocks metadata-only edits on higher-privileged roles).
+    let approver_role_id = Role::Approver.built_in_id();
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{approver_role_id}"),
+        Some(&admin_tok),
+        Some(json!({ "permissions": ["catalog:read"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "bootadmin must not strip permissions from approver role: {body}"
+    );
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{approver_role_id}"),
+        Some(&admin_tok),
+        Some(json!({ "display_name": "Tampered Approver" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "bootadmin must not edit metadata on approver role: {body}"
+    );
+
+    // Delegated role_only_mgr (lacks `catalog:read`) cannot edit metadata or delete a custom role
+    // holding `catalog:read`.
+    let (st, higher_custom_role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "catalog_reader_custom",
+            "display_name": "Catalog Reader Custom",
+            "description": "Custom role with catalog:read",
+            "permissions": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let higher_custom_role: RoleRecord =
+        serde_json::from_value(higher_custom_role_val).expect("parse higher_custom_role");
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{}", higher_custom_role.id),
+        Some(&role_only_tok),
+        Some(json!({ "description": "Edited by lower-privileged role manager" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "role_only_mgr must not edit higher-privileged role metadata: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/roles/{}", higher_custom_role.id),
+        Some(&role_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "role_only_mgr must not delete higher-privileged role: {body}"
+    );
+
+    // Target-dominance in revoke_user_sessions: lower-privileged callers cannot kick sessions of
+    // higher-privileged accounts.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", admin.id),
+        Some(&user_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "user_only_mgr must not revoke bootadmin sessions: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", approver.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "bootadmin must not revoke bootapprover sessions: {body}"
+    );
+
     // Legitimate least-privilege administration still succeeds:
-    // 1. role_only_mgr creates a role with a subset of its own permissions (`roles:manage`).
+    // 1. role_only_mgr creates, edits, and deletes a role with a subset of its own permissions (`roles:manage`).
     let (st, sub_role_val) = send_json(
         &app,
         Method::POST,
@@ -1009,8 +1116,29 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         StatusCode::CREATED,
         "legitimate create_role: {sub_role_val}"
     );
+    let sub_role: RoleRecord = serde_json::from_value(sub_role_val).expect("parse sub_role");
 
-    // 2. user_only_mgr creates, updates, resets password of, and deletes an equal-privilege user.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{}", sub_role.id),
+        Some(&role_only_tok),
+        Some(json!({ "description": "Updated equal-privilege role" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/roles/{}", sub_role.id),
+        Some(&role_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. user_only_mgr creates, updates, resets password of, revokes sessions of, and deletes an equal-privilege user.
     let (st, sub_user_val) = send_json(
         &app,
         Method::POST,
@@ -1048,6 +1176,16 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &format!("/api/users/{}/reset-password", sub_user.id),
         Some(&user_only_tok),
         Some(json!({ "password": "Synthetic-PeerMgr-Pass-2!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", sub_user.id),
+        Some(&user_only_tok),
+        None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);

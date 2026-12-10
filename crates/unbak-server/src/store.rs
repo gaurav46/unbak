@@ -425,6 +425,14 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<RevokeSessionsResponse>;
 
     /// Immediately revoke all active bearer tokens for `user_id`.
+    ///
+    /// # Security invariants
+    /// Implementations must re-verify `actor` atomically under the write lock / transaction
+    /// (failing closed with [`ServerError::Unauthorized`] if deleted/inactive and
+    /// [`ServerError::Forbidden`] if lacking `users:manage`) and enforce target-dominance: the
+    /// target user's current effective permissions must be a subset of `actor`'s current effective
+    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
+    /// if the target holds any permission `actor` lacks.
     async fn revoke_user_sessions(
         &self,
         actor: &AuthUser,
@@ -459,12 +467,16 @@ pub trait MetadataStore: Send + Sync {
     /// permissions are removed.
     ///
     /// # Security invariants
-    /// Implementations must enforce both of the following atomically with the mutation when
-    /// `req.permissions` is present, returning [`ServerError::Forbidden`] on violation:
-    /// - **Non-self-escalation:** Must reject adding any permission to a role currently assigned
-    ///   to `actor`.
-    /// - **Privilege-subset:** Every permission in `next_perms` must be held by `actor`
-    ///   (`next_perms ⊆ actor.permissions`).
+    /// Implementations must re-verify `actor` atomically under the write lock / transaction and
+    /// enforce all of the following, returning [`ServerError::Forbidden`] on violation:
+    /// - **Role target-dominance (always, including metadata-only updates):** Every permission
+    ///   currently on the role must be held by `actor` (`prev_perms ⊆ actor.permissions`),
+    ///   preventing callers from stripping permissions from higher-privileged roles to bypass
+    ///   user target-dominance or editing metadata on roles they do not dominate.
+    /// - **Non-self-escalation (when `req.permissions` is present):** Must reject adding any
+    ///   permission to a role currently assigned to `actor`.
+    /// - **Privilege-subset (when `req.permissions` is present):** Every permission in `next_perms`
+    ///   must be held by `actor` (`next_perms ⊆ actor.permissions`).
     async fn update_role(
         &self,
         actor: &AuthUser,
@@ -473,6 +485,11 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<RoleRecord>;
 
     /// Delete an unassigned custom role (built-in roles and roles assigned to users are rejected).
+    ///
+    /// # Security invariants
+    /// Implementations must re-verify `actor` atomically under the write lock / transaction and
+    /// enforce role target-dominance (`prev_perms ⊆ actor.permissions`), returning
+    /// [`ServerError::Forbidden`] if the role holds any permission `actor` lacks.
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
 }
 
