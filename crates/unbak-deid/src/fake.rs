@@ -1,5 +1,6 @@
 //! Deterministic, entity-consistent synthetic fake value generation (plan §3.4).
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::{LargeStringBuilder, StringBuilder};
@@ -9,7 +10,8 @@ use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FakeKind};
 
 use crate::entity::{
-    DOMAIN_FAKE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, hmac_sha256_framed,
+    DOMAIN_FAKE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, FramedHmacPrefix,
+    hmac_sha256_framed,
 };
 use crate::error::{DeidError, Result};
 
@@ -223,6 +225,18 @@ pub fn generate_fake_opt(
             &[entity_tag, ENTITY_KEY_ABSENT_TAG, column_name.as_bytes()],
         ),
     };
+    let mut buf = String::new();
+    match format_fake_into(kind, &seed, &mut buf) {
+        Some(static_val) => static_val.to_owned(),
+        None => buf,
+    }
+}
+
+/// Format a deterministic synthetic fake value from a 32-byte seed.
+///
+/// Returns `Some(static_str)` directly for static lookup kinds without touching `buf`,
+/// or writes the formatted output into `buf` and returns `None`.
+fn format_fake_into(kind: FakeKind, seed: &[u8; 32], buf: &mut String) -> Option<&'static str> {
     let a = u64::from_be_bytes([
         seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
     ]);
@@ -234,33 +248,52 @@ pub fn generate_fake_opt(
     ]);
 
     match kind {
-        FakeKind::FirstName => pick(&FIRST_NAMES, a).to_owned(),
-        FakeKind::LastName => pick(&LAST_NAMES, a).to_owned(),
-        FakeKind::FullName => format!("{} {}", pick(&FIRST_NAMES, a), pick(&LAST_NAMES, b)),
+        FakeKind::FirstName => Some(pick(&FIRST_NAMES, a)),
+        FakeKind::LastName => Some(pick(&LAST_NAMES, a)),
+        FakeKind::FullName => {
+            buf.clear();
+            buf.push_str(pick(&FIRST_NAMES, a));
+            buf.push(' ');
+            buf.push_str(pick(&LAST_NAMES, b));
+            None
+        }
         FakeKind::Email => {
-            let first = pick(&FIRST_NAMES, a).to_ascii_lowercase();
-            let last = pick(&LAST_NAMES, b).to_ascii_lowercase();
+            buf.clear();
+            for byte in pick(&FIRST_NAMES, a).bytes() {
+                buf.push(char::from(byte.to_ascii_lowercase()));
+            }
+            buf.push('.');
+            for byte in pick(&LAST_NAMES, b).bytes() {
+                buf.push(char::from(byte.to_ascii_lowercase()));
+            }
             let tag = u16::try_from(c & 0xFFFF).unwrap_or(0);
-            format!("{first}.{last}.{tag:04x}@synthetic.invalid")
+            let _ = write!(buf, ".{tag:04x}@synthetic.invalid");
+            None
         }
         FakeKind::Phone => {
             // Strictly within the NANP fictional 555-0100..555-0199 range.
+            buf.clear();
             let line = 100 + (a % 100);
             let area = 200 + (b % 700);
-            format!("({area:03}) 555-{line:04}")
+            let _ = write!(buf, "({area:03}) 555-{line:04}");
+            None
         }
         FakeKind::Address => {
+            buf.clear();
             let number = 100 + (a % 9900);
             let street = pick(&STREET_NAMES, b);
             let suffix = pick(&STREET_SUFFIXES, c);
-            format!("{number} {street} {suffix}")
+            let _ = write!(buf, "{number} {street} {suffix}");
+            None
         }
         FakeKind::Mrn => {
+            buf.clear();
             let num = a % 100_000_000;
-            format!("SYN-MRN-{num:08}")
+            let _ = write!(buf, "SYN-MRN-{num:08}");
+            None
         }
-        FakeKind::City => pick(&CITIES, a).to_owned(),
-        FakeKind::Company => pick(&COMPANIES, a).to_owned(),
+        FakeKind::City => Some(pick(&CITIES, a)),
+        FakeKind::Company => Some(pick(&COMPANIES, a)),
     }
 }
 
@@ -287,6 +320,24 @@ pub fn fake_array(
             actual: entity_keys.len(),
         });
     }
+    if !matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
+        return Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation: "fake",
+            data_type: format!("{:?}", array.data_type()),
+        });
+    }
+
+    let entity_tag = entity_type.domain_tag().as_bytes();
+    let col_bytes = column.as_bytes();
+    let fake_prefix = FramedHmacPrefix::new(key, DOMAIN_FAKE).with_part(entity_tag);
+    let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
+    let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, col_bytes]);
+    let mut absent_buf = String::new();
+    let absent_static = format_fake_into(kind, &absent_seed, &mut absent_buf);
+    let absent_val = absent_static.unwrap_or(absent_buf.as_str());
+    let mut row_buf = String::with_capacity(48);
+
     match array.data_type() {
         DataType::Utf8 => {
             let typed = downcast::<StringArray>(array, column)?;
@@ -294,9 +345,14 @@ pub fn fake_array(
             for (i, entity_opt) in entity_keys.iter().enumerate() {
                 if typed.is_null(i) {
                     builder.append_null();
+                } else if let Some(entity) = entity_opt {
+                    let seed = present_prefix
+                        .finalize_with(&[entity.expose_secret().as_bytes(), col_bytes]);
+                    let val =
+                        format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
+                    builder.append_value(val);
                 } else {
-                    let ekey = entity_opt.as_ref().map(|s| s.expose_secret().as_str());
-                    builder.append_value(generate_fake_opt(kind, entity_type, ekey, column, key));
+                    builder.append_value(absent_val);
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -307,9 +363,14 @@ pub fn fake_array(
             for (i, entity_opt) in entity_keys.iter().enumerate() {
                 if typed.is_null(i) {
                     builder.append_null();
+                } else if let Some(entity) = entity_opt {
+                    let seed = present_prefix
+                        .finalize_with(&[entity.expose_secret().as_bytes(), col_bytes]);
+                    let val =
+                        format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
+                    builder.append_value(val);
                 } else {
-                    let ekey = entity_opt.as_ref().map(|s| s.expose_secret().as_str());
-                    builder.append_value(generate_fake_opt(kind, entity_type, ekey, column, key));
+                    builder.append_value(absent_val);
                 }
             }
             Ok(Arc::new(builder.finish()))
