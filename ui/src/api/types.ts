@@ -84,3 +84,7 @@ export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
 export type AuditEntry = Schemas['AuditEntry'];
 export type AuditListResponse = Schemas['AuditListResponse'];
 export type AuditVerifyResponse = Schemas['AuditVerifyResponse'];
+
+export type RealtimeEventKind = Schemas['RealtimeEventKind'];
+export type EventSeverity = Schemas['EventSeverity'];
+export type RealtimeEvent = Schemas['RealtimeEvent'];

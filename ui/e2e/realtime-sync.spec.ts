@@ -1,0 +1,161 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const PASSWORD = 'demo-password';
+
+async function signIn(page: Page, username: string) {
+  await page.goto('/');
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: /^sign in$/i }).click();
+  await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(username);
+  await expect(page.getByLabel(/live sync status: connected/i)).toBeVisible();
+}
+
+test.describe('Real-time concurrent multi-tab sync and live notifications', () => {
+  test('Steward submits policy draft in Tab 1 -> Approver Approvals queue updates live in Tab 2 and approval notifies Tab 1', async ({
+    context,
+  }) => {
+    const stewardPage = await context.newPage();
+    const approverPage = await context.newPage();
+
+    await signIn(stewardPage, 'alex.steward');
+    await signIn(approverPage, 'morgan.approver');
+
+    await stewardPage.getByRole('button', { name: /policy editor/i }).click();
+    await approverPage.getByRole('button', { name: /approvals/i }).click();
+
+    await expect(
+      stewardPage.getByRole('heading', { name: 'Lower-Env Clinical De-ID' }),
+    ).toBeVisible();
+    await expect(
+      approverPage.getByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 4/i,
+      }),
+    ).toHaveCount(0);
+
+    // Steward adds a row rule, saves draft v4, and submits it for four-eyes approval in Tab 1.
+    await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'RT01'");
+    await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
+    await stewardPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
+    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+      /saved as draft v4/i,
+    );
+    await stewardPage.getByRole('button', { name: /submit v4 for approval/i }).click();
+    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+      /v4 submitted for approval/i,
+    );
+
+    // Tab 2 (Approver) AUTOMATICALLY displays v4 in Approvals without reloading + shows live toast & badge!
+    const v4Card = approverPage.getByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 4/i,
+    });
+    await expect(v4Card).toBeVisible();
+    await expect(
+      approverPage.getByRole('region', {
+        name: /live update:.*submitted.*v4 for four-eyes approval/i,
+      }),
+    ).toBeVisible();
+    await expect(
+      approverPage.getByRole('button', { name: /live notifications \(\d+ unread\)/i }),
+    ).toBeVisible();
+
+    // Approver approves v4 in Tab 2 -> Tab 1 receives live approval notification toast!
+    await v4Card.getByRole('button', { name: /approve policy v4/i }).click();
+    await expect(v4Card.getByText('Approved', { exact: true })).toBeVisible();
+    await expect(
+      stewardPage.getByRole('region', {
+        name: /live update:.*approved policy v4/i,
+      }),
+    ).toBeVisible();
+  });
+
+  test('Operator registers connection and starts a run in Tab 1 -> Viewer sees both live in Tab 2 without reload', async ({
+    context,
+  }) => {
+    const operatorPage = await context.newPage();
+    const viewerPage = await context.newPage();
+
+    await signIn(operatorPage, 'riley.operator');
+    await signIn(viewerPage, 'pat.viewer');
+
+    // Operator adds a source connection in Tab 1.
+    await operatorPage.getByRole('button', { name: /add source/i }).click();
+    const connForm = operatorPage.getByRole('form', { name: /register source connection/i });
+    await connForm.getByLabel(/connection name/i).fill('live-sync-clinical-gcs');
+    await connForm.getByLabel(/config \(json/i).fill('{"uri": "gs://synthetic-live/clinical/"}');
+    await connForm.getByRole('button', { name: /save source connection/i }).click();
+
+    // Viewer's Tab 2 automatically renders the new connection + live toast without reloading!
+    await expect(
+      viewerPage
+        .getByRole('region', { name: /source connections/i })
+        .getByText('live-sync-clinical-gcs'),
+    ).toBeVisible();
+    await expect(
+      viewerPage.getByRole('region', {
+        name: /live update:.*registered source connection "live-sync-clinical-gcs"/i,
+      }),
+    ).toBeVisible();
+
+    // Both navigate to Pipelines & Runs; Operator starts a run -> Viewer auto-discovers the run live!
+    await operatorPage.getByRole('button', { name: /pipelines & runs/i }).click();
+    await viewerPage.getByRole('button', { name: /pipelines & runs/i }).click();
+    await expect(viewerPage.getByText(/start a run, or open one by id/i)).toBeVisible();
+
+    await operatorPage
+      .getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i })
+      .click();
+
+    await expect(
+      viewerPage.getByRole('group', { name: /runs started this session/i }),
+    ).toBeVisible();
+    await expect(viewerPage.locator('article[aria-label^="Run "]')).toBeVisible();
+  });
+
+  test('Admin grants permission live and revokes sessions in Tab 1 -> Viewer updates permissions in place then is immediately signed out in Tab 2', async ({
+    context,
+  }) => {
+    const adminPage = await context.newPage();
+    const viewerPage = await context.newPage();
+
+    await signIn(adminPage, 'casey.admin');
+    await signIn(viewerPage, 'pat.viewer');
+
+    await adminPage.getByRole('button', { name: /users & access/i }).click();
+    await viewerPage.getByRole('button', { name: /users & access/i }).click();
+
+    // Viewer starts without audit:read.
+    await expect(viewerPage.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(
+      viewerPage.getByRole('tab', { name: /post-quantum security & audit/i }),
+    ).toHaveCount(0);
+
+    // Admin grants explicit `audit:read` override to `pat.viewer`.
+    const patCard = adminPage.getByRole('article', { name: /user pat\.viewer/i });
+    await patCard.getByRole('button', { name: /edit access/i }).click();
+    const editForm = patCard.getByRole('form', { name: /edit access for pat\.viewer/i });
+    await editForm.getByLabel(/edit override permission/i).selectOption('audit:read');
+    await editForm.getByLabel(/edit override effect/i).selectOption('grant');
+    await editForm.getByLabel(/edit override reason/i).fill('Live compliance review');
+    await editForm.getByRole('button', { name: /apply override/i }).click();
+    await editForm.getByRole('button', { name: /save user access/i }).click();
+    await expect(adminPage.getByText(/updated access for pat\.viewer/i)).toBeVisible();
+
+    // Viewer's Tab 2 live-unlocks the Post-Quantum Security & Audit tab WITHOUT logout!
+    await expect(
+      viewerPage.getByRole('tab', { name: /post-quantum security & audit/i }),
+    ).toBeVisible();
+    await expect(
+      viewerPage.getByRole('region', {
+        name: /live update: your roles & permissions were updated live/i,
+      }),
+    ).toBeVisible();
+
+    // Admin revokes `pat.viewer`'s sessions -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
+    await patCard.getByRole('button', { name: /revoke sessions/i }).click();
+    await expect(viewerPage.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+    await expect(viewerPage.getByRole('main').getByRole('status')).toContainText(
+      /session expired or was revoked/i,
+    );
+  });
+});

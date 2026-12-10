@@ -118,17 +118,29 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 
 ---
 
-## Final Verified Workspace Snapshot (`feat/user-management-pqc`, 2026-12-07)
+## Post-P4 Milestone · Real-Time WebSockets inside a SharedWorker & Live UI Notifications — **COMPLETE** (2026-12-08)
+
+### Deliverables ([ADR 0013](../adr/0013-realtime-websockets-sharedworker.md))
+
+| Scope | Files / Crates | Highlights |
+|---|---|---|
+| **Server WebSocket event hub** | `crates/unbak-server` (`events.rs`, `auth.rs`, `api.rs`, `openapi.rs`, `tests/api_realtime_ws.rs`), `docs/api/openapi.json` | Authenticated `GET /api/events/ws` with in-band first-frame `ML-DSA-65` bearer auth (5 s timeout, zero tokens in URLs), `EventHub` (`tokio::sync::broadcast`) covering all 27 event kinds across all 7 screens with zero PHI/secrets on the wire, deny-by-default server-side RBAC filtering (`can_receive_event`), live `profile_updated` on permission expansion, immediate `session_revoked` + close `4401` on revocation/downgrade, lag `resync`, and real-TCP integration tests. |
+| **Browser `SharedWorker` multiplexer & fallback** | `ui/src/lib/realtime/` (`types.ts`, `workerCore.ts`, `sharedWorker.ts`, `client.ts`, `mockRealtimeBus.ts`, `realtime.test.ts`), `ui/vite.config.ts` | Vite module `SharedWorker` multiplexing same-session tabs onto 1 WebSocket while isolating different users; transparent Direct WebSocket fallback on iOS/iPadOS Safari; standalone MSW + `BroadcastChannel` parity mirroring server RBAC; Vite `/api` `ws: true` proxy. |
+| **Live cache sync, notifications UI & multi-tab E2E** | `ui/src/context/RealtimeContext.tsx`, `ui/src/context/SessionContext.tsx`, `ui/src/components/RealtimeNotifications.tsx`, `ui/src/screens/PipelinesRunsScreen.tsx`, `ui/src/context/RealtimeContext.test.tsx`, `ui/e2e/realtime-sync.spec.ts` | Automatic TanStack Query cache invalidation across all 7 screens (plus live `SESSION_RUNS_KEY` auto-discovery), header sync status indicator + Notifications Bell & Live Activity popover + accessible `aria-live="polite"` toast stack (Material 3 light/dark, 0 px horizontal overflow on 375 px–3840 px), and 3 multi-tab Playwright E2E specs verifying concurrent Steward ↔ Approver, Operator ↔ Viewer, and Admin live promotion/revocation flows. |
+
+---
+
+## Final Verified Workspace Snapshot (`feat/realtime-ws-sharedworker`, 2026-12-08)
 
 | Verification Gate | Result | Details |
 |---|---|---|
 | Rust workspace crates | **14 crates** | `unbak-types`, `unbak-core`, `unbak-classify`, `unbak-keys`, `unbak-policy`, `unbak-deid`, `unbak-testkit`, `source-mssql-bak`, `source-postgres`, `sink-clickhouse`, `sink-iceberg`, `unbak-server`, `unbak-worker`, `unbak-cli` (`#![forbid(unsafe_code)]`, `edition = "2024"`, Rust `1.100.0`) |
-| Rust test suite (`--all-features --locked`) | **PASS** | **398 passed, 0 failed** across 63 suites (plus **3 live Docker `smoke_*` tests** in CI) |
+| Rust test suite (`--all-features --locked`) | **PASS** | **401 passed, 0 failed** across 64 suites (plus **3 live Docker `smoke_*` tests** in CI) |
 | Formatting, linting & docs | **PASS** | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked` |
 | Supply chain & clean-room (ADR 0007 / 0009) | **PASS** | `cargo deny --all-features --locked check` (`advisories ok, bans ok, licenses ok, sources ok`), pure-Rust PQC (`ml-kem`, `ml-dsa`, `hkdf`), zero `openssl`, zero GPL/AGPL, zero internal names or host paths |
 | Fuzzing (`cargo-fuzz`, 60 s per target in CI) | **PASS** | **7 fuzz targets** (`mssql_type_mapping`, `mssql_xpress`, `mssql_container`, `mssql_page_record`, `mssql_cd_record`, `mssql_page_compression`, `postgres_copy_binary`) |
-| Governance UI (`ui/`) | **PASS** | Prettier `format:check`, ESLint, TypeScript `strict` typecheck, **105 Vitest tests** (18 files), Vite production build, **19 Playwright E2E tests** (smoke, governance flows, PQC admin console, 7 screens × 7 responsive viewports) |
-| Documentation & links | **PASS** | `lychee --offline` (`0 Errors`), ADR `0001`–`0012` current, presentation deck in sync |
+| Governance UI (`ui/`) | **PASS** | Prettier `format:check`, ESLint, TypeScript `strict` typecheck, **113 Vitest tests** (20 files), Vite production build (incl. `SharedWorker` bundle), **22 Playwright E2E tests** (smoke, governance flows, PQC admin console, multi-tab real-time sync & revocation, 7 screens × 7 responsive viewports) |
+| Documentation & links | **PASS** | `lychee --offline` (`0 Errors`), ADR `0001`–`0013` current, presentation deck in sync |
 
 ### Optional Future Ecosystem Extensions (Post-P4)
 

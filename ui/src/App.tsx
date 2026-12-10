@@ -5,6 +5,7 @@ import type { SnapshotSelection } from './components/SnapshotPicker';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
+import { RealtimeProvider } from './context/RealtimeContext';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
 
@@ -71,7 +72,9 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
       <LiveAnnouncerProvider>
         <QueryClientProvider client={queryClient}>
           <SessionProvider initialSession={initialSession}>
-            <AuthenticatedApp initialScreen={initialScreen} />
+            <RealtimeProvider>
+              <AuthenticatedApp initialScreen={initialScreen} />
+            </RealtimeProvider>
           </SessionProvider>
         </QueryClientProvider>
       </LiveAnnouncerProvider>
