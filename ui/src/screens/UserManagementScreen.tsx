@@ -130,7 +130,7 @@ export function UserManagementScreen() {
             <ShieldCheck className="h-5 w-5" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <div className="text-sm font-semibold text-emerald-950">
+            <div className="text-sm font-semibold text-emerald-900">
               End-to-End NIST Post-Quantum Cryptography Active
             </div>
             <div className="text-xs text-emerald-800 break-words">
@@ -1190,7 +1190,7 @@ function EditUserAccessPanel({
                         className={`font-mono truncate ${
                           source && source !== 'deny'
                             ? 'text-slate-900 font-medium'
-                            : 'text-slate-400'
+                            : 'text-slate-500'
                         }`}
                       >
                         {item.permission}
@@ -1904,7 +1904,7 @@ function PermissionMatrixGrid({
               <div
                 key={item.permission}
                 className={`flex items-start gap-2.5 rounded-lg p-1.5 text-xs ${
-                  locked ? 'opacity-75' : 'hover:bg-white'
+                  locked ? 'border border-slate-200 bg-slate-100/70' : 'hover:bg-white'
                 }`}
               >
                 <input
@@ -1932,7 +1932,8 @@ function PermissionMatrixGrid({
                       </span>
                     )}
                     {locked && (
-                      <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                      <span className="inline-flex items-center gap-1 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700">
+                        <Lock className="h-2.5 w-2.5" aria-hidden="true" />
                         Required
                       </span>
                     )}
