@@ -96,6 +96,7 @@ struct ActiveParquetFile {
     tmp_path: PathBuf,
     target_path: PathBuf,
     writer: Option<ArrowWriter<File>>,
+    writer_permit: Option<BudgetPermit>,
     record_count: u64,
     col_null_counts: Vec<u64>,
     col_nan_counts: Vec<u64>,
@@ -108,11 +109,13 @@ impl ActiveParquetFile {
         annotated_schema: SchemaRef,
         props: WriterProperties,
         num_cols: usize,
+        writer_permit: BudgetPermit,
     ) -> Result<Self> {
         let tmp_path = create_unique_tmp_path(&target_path)?;
         let tmp_file = File::create(&tmp_path)?;
         let Ok(writer) = ArrowWriter::try_new(tmp_file, annotated_schema, Some(props)) else {
             let _ = fs::remove_file(&tmp_path);
+            drop(writer_permit);
             return Err(Error::data(
                 "PartitionParquetWriter",
                 "failed to initialize Parquet ArrowWriter",
@@ -122,11 +125,44 @@ impl ActiveParquetFile {
             tmp_path,
             target_path,
             writer: Some(writer),
+            writer_permit: Some(writer_permit),
             record_count: 0,
             col_null_counts: vec![0_u64; num_cols],
             col_nan_counts: vec![0_u64; num_cols],
             finalized: false,
         })
+    }
+
+    fn writer_permit_bytes(&self) -> usize {
+        self.writer_permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
+    fn merge_permit(&mut self, permit: BudgetPermit) -> Result<()> {
+        if let Some(existing) = self.writer_permit.as_mut() {
+            existing.merge(permit)
+        } else {
+            self.writer_permit = Some(permit);
+            Ok(())
+        }
+    }
+
+    fn shrink_permit(&mut self, target_bytes: usize) -> Result<()> {
+        let current = self.writer_permit_bytes();
+        if target_bytes >= current {
+            return Ok(());
+        }
+        let excess = current
+            .checked_sub(target_bytes)
+            .ok_or_else(|| Error::bug("checked_sub failed while shrinking writer BudgetPermit"))?;
+        if excess > 0
+            && let Some(permit) = self.writer_permit.as_mut()
+        {
+            permit.release(excess)?;
+        }
+        if target_bytes == 0 {
+            drop(self.writer_permit.take());
+        }
+        Ok(())
     }
 
     fn write_batch(
@@ -247,11 +283,19 @@ impl ActiveParquetFile {
 
 impl Drop for ActiveParquetFile {
     fn drop(&mut self) {
+        // Drop the ArrowWriter before releasing its BudgetPermit so heap buffers are freed
+        // before bytes are returned to ByteBudget.
         drop(self.writer.take());
+        drop(self.writer_permit.take());
         if !self.finalized {
             let _ = fs::remove_file(&self.tmp_path);
         }
     }
+}
+
+enum ActiveOrPermit {
+    Active(Box<ActiveParquetFile>),
+    InitialPermit(BudgetPermit),
 }
 
 enum BlockingWriteOutcome {
@@ -263,7 +307,7 @@ enum BlockingWriteOutcome {
 }
 
 struct BlockingWriteParams {
-    active: Option<Box<ActiveParquetFile>>,
+    active_or_permit: ActiveOrPermit,
     target_path: PathBuf,
     annotated_schema: SchemaRef,
     annotated_batch: RecordBatch,
@@ -274,28 +318,48 @@ struct BlockingWriteParams {
 }
 
 fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutcome> {
-    let mut file = if let Some(existing) = params.active {
-        existing
-    } else {
-        let props =
-            build_writer_properties(params.zstd_level, params.effective_max_row_group_bytes);
-        Box::new(ActiveParquetFile::open(
-            params.target_path,
-            params.annotated_schema,
-            props,
-            params.iceberg_schema.fields.len(),
-        )?)
+    let BlockingWriteParams {
+        active_or_permit,
+        target_path,
+        annotated_schema,
+        annotated_batch,
+        iceberg_schema,
+        zstd_level,
+        target_file_size_bytes,
+        effective_max_row_group_bytes,
+    } = params;
+
+    let mut file = match active_or_permit {
+        ActiveOrPermit::Active(existing) => existing,
+        ActiveOrPermit::InitialPermit(permit) => {
+            let props = build_writer_properties(zstd_level, effective_max_row_group_bytes);
+            Box::new(ActiveParquetFile::open(
+                target_path,
+                annotated_schema,
+                props,
+                iceberg_schema.fields.len(),
+                permit,
+            )?)
+        }
     };
 
-    let (encoded_bytes, writer_memory_bytes) = file.write_batch(
-        &params.annotated_batch,
-        params.effective_max_row_group_bytes,
-    )?;
+    let (encoded_bytes, writer_memory_bytes) =
+        file.write_batch(&annotated_batch, effective_max_row_group_bytes)?;
 
-    if encoded_bytes >= params.target_file_size_bytes {
-        let entry = file.finish_and_rename(&params.iceberg_schema)?;
+    // Drop the incoming batch before shrinking the permit so transient batch memory is freed
+    // before returning excess bytes to ByteBudget.
+    drop(annotated_batch);
+
+    if encoded_bytes >= target_file_size_bytes {
+        let entry = file.finish_and_rename(&iceberg_schema)?;
         Ok(BlockingWriteOutcome::Rolled(entry))
     } else {
+        let desired_retained = writer_memory_bytes
+            .checked_add(PARQUET_WRITER_OVERHEAD_BYTES)
+            .ok_or_else(|| {
+                Error::data("PartitionParquetWriter", "writer memory estimate overflow")
+            })?;
+        file.shrink_permit(desired_retained)?;
         Ok(BlockingWriteOutcome::Buffered {
             active: file,
             writer_memory_bytes,
@@ -310,12 +374,18 @@ fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutc
 /// `data/<run_segment>-<partition_id>-<file_seq:06>.parquet` file when the encoded size reaches
 /// `target_file_size_bytes` or when [`Self::finish`] is called.
 ///
-/// Memory is validated upfront against both `batch_budget_bytes` and `ctx.budget().capacity()`
-/// before encoding, and reserved non-blockingly for the duration of each blocking Parquet write
-/// without holding [`BudgetPermit`]s across `batches.next().await` or across batches. This
-/// prevents both single-writer self-deadlock and ABBA deadlock with an upstream producer sharing
-/// `ctx.budget()` (such as `WorkerRunner::execute_partition`), while keeping row-group flushes
-/// and Parquet file roll boundaries strictly deterministic (ADR 0010).
+/// Memory is strictly bounded by `ctx.budget()` (`ByteBudget`):
+/// - Every incoming batch is validated upfront against `batch_budget_bytes` and
+///   `ctx.budget().capacity()`, and `buffered_writer_bytes + reserve_bytes <= capacity` is checked
+///   before acquiring incremental delta permits (failing fast with [`Error::BudgetExceeded`]
+///   rather than self-deadlocking).
+/// - The active `ArrowWriter`'s persistent heap memory (`writer.memory_size() +
+///   PARQUET_WRITER_OVERHEAD_BYTES`) remains backed by a [`BudgetPermit`] owned by the active file
+///   across batches, and every permit is moved into the `spawn_blocking` closure so dropping or
+///   cancelling an async future mid-write never releases permits before the blocking thread frees
+///   its buffers.
+/// - Row-group flushes and Parquet file roll boundaries depend strictly on configuration and the
+///   batch stream (never dynamic budget contention), preserving deterministic output (ADR 0010).
 ///
 /// Any unfinalized `.tmp-*` file is deleted immediately on error, cancellation, or drop, and all
 /// [`BudgetPermit`]s acquired from `ctx.budget()` are released cleanly.
@@ -499,18 +569,21 @@ impl PartitionParquetWriter {
             });
         }
 
-        // Reserve projected memory (existing buffered ArrowWriter state + incoming batch)
-        // upfront before `ArrowWriter::write` allocates, clamped to `ctx.budget().capacity()`.
-        // Uses non-blocking acquisition so the sink never parks waiting on permits held by
-        // queued upstream batches in a shared-budget pipeline (e.g. `WorkerRunner`).
-        let projected_bytes = self
+        // Validate total peak memory (existing buffered ArrowWriter state + incoming batch)
+        // against budget capacity upfront so acquiring the incremental delta can never
+        // self-deadlock against the permit already held by `self.active`.
+        let needed_during_write = self
             .buffered_writer_bytes
             .checked_add(reserve_bytes)
             .ok_or_else(|| {
                 Error::data("PartitionParquetWriter", "writer memory estimate overflow")
-            })?
-            .min(budget_capacity);
-        let write_permit = try_acquire_budget_nonblocking(ctx, projected_bytes)?;
+            })?;
+        if needed_during_write > budget_capacity {
+            return Err(Error::BudgetExceeded {
+                requested: needed_during_write,
+                capacity: budget_capacity,
+            });
+        }
 
         let annotated_batch =
             RecordBatch::try_new(Arc::clone(&self.annotated_schema), batch.columns().to_vec())
@@ -523,8 +596,12 @@ impl PartitionParquetWriter {
             self.file_seq,
         )?;
 
+        let active_or_permit = self
+            .prepare_active_or_permit(ctx, needed_during_write)
+            .await?;
+
         let params = BlockingWriteParams {
-            active: self.active.take(),
+            active_or_permit,
             target_path,
             annotated_schema: Arc::clone(&self.annotated_schema),
             annotated_batch,
@@ -534,6 +611,9 @@ impl PartitionParquetWriter {
             effective_max_row_group_bytes: self.effective_max_row_group_bytes,
         };
 
+        // All BudgetPermits are moved inside `params` into the blocking thread so cancelling or
+        // dropping this future mid-write never releases permits while the blocking thread still
+        // holds `ActiveParquetFile` and `annotated_batch`.
         let outcome = tokio::task::spawn_blocking(move || write_batch_blocking(params))
             .await
             .map_err(|_| {
@@ -542,8 +622,6 @@ impl PartitionParquetWriter {
                     "parquet writer task aborted",
                 )
             })??;
-
-        drop(write_permit);
 
         match outcome {
             BlockingWriteOutcome::Rolled(entry) => {
@@ -554,13 +632,50 @@ impl PartitionParquetWriter {
                 Ok(Some(entry))
             }
             BlockingWriteOutcome::Buffered {
-                active,
+                mut active,
                 writer_memory_bytes,
             } => {
+                if let Err(err) =
+                    top_up_active_permit(ctx, &mut active, writer_memory_bytes, budget_capacity)
+                        .await
+                {
+                    drop(active);
+                    return Err(err);
+                }
                 self.active = Some(active);
                 self.buffered_writer_bytes = writer_memory_bytes;
                 Ok(None)
             }
+        }
+    }
+
+    async fn prepare_active_or_permit(
+        &mut self,
+        ctx: &Ctx,
+        needed_during_write: usize,
+    ) -> Result<ActiveOrPermit> {
+        let current_held = self.active.as_ref().map_or(0, |f| f.writer_permit_bytes());
+        let delta = needed_during_write.saturating_sub(current_held);
+        let extra_permit = if delta > 0 {
+            Some(
+                ctx.budget()
+                    .acquire_cancellable(delta, ctx.cancel())
+                    .await?,
+            )
+        } else {
+            None
+        };
+
+        if let Some(mut active) = self.active.take() {
+            if let Some(extra) = extra_permit {
+                active.merge_permit(extra)?;
+            }
+            Ok(ActiveOrPermit::Active(active))
+        } else {
+            let initial = extra_permit.ok_or_else(|| {
+                Error::bug("PartitionParquetWriter missing initial BudgetPermit on open")
+            })?;
+            Ok(ActiveOrPermit::InitialPermit(initial))
         }
     }
 
@@ -582,20 +697,11 @@ impl PartitionParquetWriter {
             self.buffered_writer_bytes = 0;
             return Ok(None);
         };
-
-        let finish_reserve = self
-            .buffered_writer_bytes
-            .max(PARQUET_WRITER_OVERHEAD_BYTES)
-            .min(ctx.budget().capacity());
         self.buffered_writer_bytes = 0;
-        let finish_permit = match try_acquire_budget_nonblocking(ctx, finish_reserve) {
-            Ok(permit) => permit,
-            Err(err) => {
-                drop(active);
-                return Err(err);
-            }
-        };
 
+        // `active` already owns the `BudgetPermit` covering its buffered `ArrowWriter` memory and
+        // moves directly into `spawn_blocking`, releasing the permit only after `ArrowWriter` is
+        // finalized and dropped on the blocking thread.
         let iceberg_schema = self.iceberg_schema.clone();
         let res = tokio::task::spawn_blocking(move || active.finish_and_rename(&iceberg_schema))
             .await
@@ -605,8 +711,6 @@ impl PartitionParquetWriter {
                     "parquet writer finish task aborted",
                 )
             });
-
-        drop(finish_permit);
 
         match res {
             Ok(Ok(entry)) => {
@@ -620,41 +724,33 @@ impl PartitionParquetWriter {
     }
 }
 
-/// Reserve up to `requested_bytes` from `ctx.budget()` without ever blocking on the semaphore.
-///
-/// A consumer stage sharing `ctx.budget()` with an upstream producer channel (such as
-/// `WorkerRunner::execute_partition`) must never park on `ByteBudget::acquire_cancellable`
-/// because queued batches in the channel may already hold permits that only this consumer can
-/// drain. Reserving up to the currently available bytes applies backpressure while encoding
-/// without risking ABBA deadlock.
-fn try_acquire_budget_nonblocking(
+async fn top_up_active_permit(
     ctx: &Ctx,
-    requested_bytes: usize,
-) -> Result<Option<BudgetPermit>> {
-    if ctx.is_cancelled() {
-        return Err(Error::Cancelled);
+    active: &mut ActiveParquetFile,
+    writer_memory_bytes: usize,
+    budget_capacity: usize,
+) -> Result<()> {
+    let desired_retained = writer_memory_bytes
+        .checked_add(PARQUET_WRITER_OVERHEAD_BYTES)
+        .ok_or_else(|| Error::data("PartitionParquetWriter", "writer memory estimate overflow"))?;
+    let held_now = active.writer_permit_bytes();
+    if desired_retained <= held_now {
+        return Ok(());
     }
-    let budget = ctx.budget();
-    if budget.is_closed() {
-        return Err(Error::BudgetClosed);
+    if desired_retained > budget_capacity {
+        return Err(Error::BudgetExceeded {
+            requested: desired_retained,
+            capacity: budget_capacity,
+        });
     }
-    let target = requested_bytes.min(budget.capacity());
-    if target == 0 {
-        return Ok(None);
-    }
-    if let Some(permit) = budget.try_acquire(target)? {
-        return Ok(Some(permit));
-    }
-    for _ in 0..4 {
-        let avail = budget.available().min(target);
-        if avail == 0 {
-            return Ok(None);
-        }
-        if let Some(permit) = budget.try_acquire(avail)? {
-            return Ok(Some(permit));
-        }
-    }
-    Ok(None)
+    let extra_delta = desired_retained
+        .checked_sub(held_now)
+        .ok_or_else(|| Error::bug("checked_sub failed while topping up writer BudgetPermit"))?;
+    let extra = ctx
+        .budget()
+        .acquire_cancellable(extra_delta, ctx.cancel())
+        .await?;
+    active.merge_permit(extra)
 }
 
 /// Encode a single Arrow [`RecordBatch`] into a ZSTD-compressed Parquet file streamed atomically
@@ -722,20 +818,18 @@ pub async fn write_parquet_batch(
     let schema_clone = iceberg_schema.clone();
     let max_row_group_bytes = options.batch_budget_bytes;
 
-    let encode_result = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         encode_and_write_parquet_blocking(
             &target_path,
-            &annotated_batch,
+            annotated_batch,
             &schema_clone,
             zstd,
             max_row_group_bytes,
+            permit,
         )
     })
     .await
-    .map_err(|_| Error::transient("write_parquet_batch", "parquet writer task aborted"))?;
-
-    drop(permit);
-    encode_result
+    .map_err(|_| Error::transient("write_parquet_batch", "parquet writer task aborted"))?
 }
 
 /// Inspect an existing Parquet data file on disk and reconstruct its [`DataFileEntry`] manifest
@@ -836,10 +930,11 @@ fn build_writer_properties(zstd_level: ZstdLevel, max_row_group_bytes: usize) ->
 
 fn encode_and_write_parquet_blocking(
     target_path: &Path,
-    batch: &RecordBatch,
+    batch: RecordBatch,
     iceberg_schema: &IcebergSchema,
     zstd_level: ZstdLevel,
     max_row_group_bytes: usize,
+    permit: BudgetPermit,
 ) -> Result<DataFileEntry> {
     let props = build_writer_properties(zstd_level, max_row_group_bytes);
     let mut active = ActiveParquetFile::open(
@@ -847,8 +942,10 @@ fn encode_and_write_parquet_blocking(
         batch.schema(),
         props,
         iceberg_schema.fields.len(),
+        permit,
     )?;
-    let _ = active.write_batch(batch, max_row_group_bytes)?;
+    let _ = active.write_batch(&batch, max_row_group_bytes)?;
+    drop(batch);
     active.finish_and_rename(iceberg_schema)
 }
 
@@ -1468,7 +1565,16 @@ mod tests {
         .expect("writer");
         assert!(writer.write_batch(&ctx, &b1).await.expect("w1").is_none());
         assert!(writer.has_active_file());
+        assert!(
+            budget.stats().in_use >= PARQUET_WRITER_OVERHEAD_BYTES,
+            "persistent ArrowWriter memory must remain budgeted while active file is open"
+        );
         assert!(writer.write_batch(&ctx, &b2).await.expect("w2").is_none());
+        assert!(
+            budget.stats().in_use >= PARQUET_WRITER_OVERHEAD_BYTES,
+            "persistent ArrowWriter memory must remain budgeted across batches"
+        );
+        assert_eq!(budget.stats().rejections, 0);
         let entry = writer
             .finish(&ctx)
             .await
@@ -1497,6 +1603,10 @@ mod tests {
                 .expect("w")
                 .is_none()
         );
+        assert!(
+            budget.stats().in_use >= PARQUET_WRITER_OVERHEAD_BYTES,
+            "active writer must hold ByteBudget permit before drop"
+        );
         drop(drop_writer);
         assert_eq!(budget.stats().in_use, 0);
         let has_tmp = fs::read_dir(dir.join("data"))
@@ -1515,35 +1625,19 @@ mod tests {
     async fn partition_parquet_writer_never_self_deadlocks_under_tight_budget() {
         let (dir, schema, iceberg_schema, pid, _) = rolling_test_fixture("tight-budget");
 
-        let batch = RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![
-                Arc::new(Int64Array::from((0_i64..64).collect::<Vec<_>>())),
-                Arc::new(StringArray::from(
-                    (0..64)
-                        .map(|i| Some(format!("row-payload-value-{i:04}")))
-                        .collect::<Vec<_>>(),
-                )),
-                Arc::new(Float64Array::from(
-                    (0..64)
-                        .map(|i| Some(f64::from(i) * 0.5))
-                        .collect::<Vec<_>>(),
-                )),
-            ],
-        )
-        .expect("batch");
+        let batch = make_synthetic_writer_batch(&schema, 64, "row-payload");
 
-        // Set budget capacity to barely above ONE batch's reserve_bytes so that
-        // `2 * reserve_bytes > capacity` and `buffered_writer_bytes + reserve_bytes > capacity`.
-        // Holding permits across batches or awaiting `acquire_cancellable` while holding a
-        // writer permit would permanently self-deadlock here.
+        // Configure max_row_group_bytes + single_batch_reserve to fit inside a tight budget
+        // (much smaller than 10 batches total), while keeping ArrowWriter's persistent memory
+        // strictly accounted for across batches.
         let single_batch_reserve = estimate_batch_budget_bytes(&batch).expect("estimate");
-        let tight_capacity = single_batch_reserve + 512;
+        let max_row_group_bytes = single_batch_reserve;
+        let tight_capacity = max_row_group_bytes + single_batch_reserve + 4 * 1024;
         let opts = PartitionParquetWriterOptions {
             zstd_level: DEFAULT_ZSTD_LEVEL,
             batch_budget_bytes: 1024 * 1024,
             target_file_size_bytes: 1024 * 1024,
-            max_row_group_bytes: 256 * 1024,
+            max_row_group_bytes,
         };
 
         let write_ten = |budget: Arc<ByteBudget>| {
@@ -1554,7 +1648,7 @@ mod tests {
             async move {
                 let ctx = Ctx::new(
                     RunId::new("tight-budget-run"),
-                    budget,
+                    Arc::clone(&budget),
                     CancellationToken::new(),
                 );
                 let mut writer = PartitionParquetWriter::new(
@@ -1574,6 +1668,10 @@ mod tests {
                             .expect("write")
                             .is_none()
                     );
+                    assert!(
+                        budget.stats().in_use >= PARQUET_WRITER_OVERHEAD_BYTES,
+                        "open ArrowWriter must remain accounted in ByteBudget across batches"
+                    );
                 }
                 let entry = writer.finish(&ctx).await.expect("finish").expect("entry");
                 let bytes = fs::read(&entry.file_path).expect("read parquet");
@@ -1591,6 +1689,7 @@ mod tests {
 
         assert_eq!(tight_entry.record_count, 640);
         assert_eq!(tight_budget.stats().in_use, 0);
+        assert_eq!(tight_budget.stats().rejections, 0);
         assert!(tight_budget.stats().peak_in_use > 0);
         assert!(tight_budget.stats().peak_in_use <= tight_capacity);
 
@@ -1625,6 +1724,78 @@ mod tests {
             Err(Error::BudgetExceeded { .. })
         ));
         assert_eq!(too_small_budget.stats().in_use, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_synthetic_writer_batch(schema: &SchemaRef, rows: usize, prefix: &str) -> RecordBatch {
+        let n = i64::try_from(rows).expect("rows fits i64");
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(Int64Array::from((0_i64..n).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    (0..rows)
+                        .map(|i| Some(format!("{prefix}-value-{i:08}-padding")))
+                        .collect::<Vec<_>>(),
+                )),
+                Arc::new(Float64Array::from(
+                    (0..rows)
+                        .map(|i| Some(f64::from(u32::try_from(i).expect("u32")) * 0.5))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .expect("synthetic batch")
+    }
+
+    #[tokio::test]
+    async fn partition_parquet_writer_fails_fast_when_buffered_plus_batch_exceeds_budget() {
+        let (dir, schema, iceberg_schema, pid, _) = rolling_test_fixture("guard-budget");
+        let small_batch = make_synthetic_writer_batch(&schema, 64, "small");
+        let large_batch = make_synthetic_writer_batch(&schema, 1024, "large");
+        let single_batch_reserve = estimate_batch_budget_bytes(&small_batch).expect("estimate");
+
+        let guard_budget = Arc::new(ByteBudget::new(200 * 1024).expect("guard budget"));
+        let guard_ctx = Ctx::new(
+            RunId::new("guard-run"),
+            Arc::clone(&guard_budget),
+            CancellationToken::new(),
+        );
+        let mut guard_writer = PartitionParquetWriter::new(
+            &dir,
+            "guard-run",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            PartitionParquetWriterOptions {
+                zstd_level: DEFAULT_ZSTD_LEVEL,
+                batch_budget_bytes: 1024 * 1024,
+                target_file_size_bytes: 1024 * 1024,
+                max_row_group_bytes: 256 * 1024,
+            },
+        )
+        .expect("guard writer");
+
+        let guard_res = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            assert!(
+                guard_writer
+                    .write_batch(&guard_ctx, &small_batch)
+                    .await
+                    .expect("batch 0 fits")
+                    .is_none()
+            );
+            assert!(
+                guard_budget.stats().in_use > single_batch_reserve,
+                "open ArrowWriter row-group buffer must be accounted in ByteBudget"
+            );
+            guard_writer.write_batch(&guard_ctx, &large_batch).await
+        })
+        .await
+        .expect("buffered + next batch > capacity must fail fast, never self-deadlock");
+        assert!(matches!(guard_res, Err(Error::BudgetExceeded { .. })));
+        assert_eq!(guard_budget.stats().in_use, 0);
+        assert!(!guard_writer.has_active_file());
 
         let _ = fs::remove_dir_all(&dir);
     }

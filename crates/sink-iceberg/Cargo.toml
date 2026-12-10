@@ -30,4 +30,3 @@ unbak-types.workspace = true
 proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 unbak-testkit.workspace = true
-unbak-worker.workspace = true

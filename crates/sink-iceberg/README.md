@@ -35,10 +35,11 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
 
 - `#![forbid(unsafe_code)]` and `#![warn(clippy::pedantic)]`; zero `unwrap()`, `expect()`, or
   `panic!` on library paths; checked arithmetic on all size, row, sequence, and counter updates.
-- **Bounded memory:** every Parquet encode/write buffer validates batch size against both
-  `batch_budget_bytes` and `unbak_core::ByteBudget` capacity upfront before allocating, reserves
-  permits without hold-and-wait across batches (preventing self-deadlock and upstream
-  `WorkerRunner` ABBA deadlock), and releases permits on completion, error, or cancellation.
+- **Bounded memory:** every incoming batch and open `ArrowWriter`'s persistent row-group buffer
+  (`writer.memory_size() + PARQUET_WRITER_OVERHEAD_BYTES`) is strictly accounted for via
+  `unbak_core::ByteBudget` permits owned by the active file and moved into `spawn_blocking`
+  closures; upfront capacity validation fails fast with `Error::BudgetExceeded` rather than
+  self-deadlocking, and all permits are released cleanly on completion, error, or cancellation.
 - **Data safety (ADR 0009):** never logs, returns in errors, or persists raw row/cell values in
   metadata or column metrics. Column metrics record only counts and sizes (never min/max value
   bounds).

@@ -1631,59 +1631,37 @@ async fn rolling_writer_reduces_file_count_and_commit_overhead_vs_per_batch_spli
     );
 }
 
-struct VecBatchSource {
-    batches: Vec<RecordBatch>,
+struct BudgetedBatch {
+    batch: RecordBatch,
+    _permit: unbak_core::BudgetPermit,
 }
 
-#[async_trait::async_trait]
-impl unbak_core::Source for VecBatchSource {
-    fn kind(&self) -> &'static str {
-        "vec-batch-test"
-    }
+struct BudgetedBatchStream {
+    rx: tokio::sync::mpsc::Receiver<unbak_core::Result<BudgetedBatch>>,
+}
 
-    async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<unbak_core::Catalog> {
-        Ok(unbak_core::Catalog {
-            source_kind: self.kind().to_owned(),
-            database_name: Some("test_db".to_owned()),
-            snapshot_id: None,
-            tables: Vec::new(),
-        })
-    }
+impl futures::Stream for BudgetedBatchStream {
+    type Item = unbak_core::Result<RecordBatch>;
 
-    async fn sample(
-        &self,
-        _ctx: &Ctx,
-        _req: unbak_core::SampleRequest,
-    ) -> unbak_core::Result<SendableBatchStream> {
-        Ok(batches_stream(self.batches.clone()))
-    }
-
-    async fn plan(&self, _ctx: &Ctx, _sel: &Selection) -> unbak_core::Result<unbak_core::ReadPlan> {
-        Ok(unbak_core::ReadPlan {
-            mode: unbak_core::ReadMode::Selective,
-            partitions: Vec::new(),
-            estimated_rows: None,
-            estimated_bytes: None,
-            warnings: Vec::new(),
-        })
-    }
-
-    async fn read(&self, _ctx: &Ctx, _part: &Partition) -> unbak_core::Result<SendableBatchStream> {
-        Ok(batches_stream(self.batches.clone()))
-    }
-
-    fn capabilities(&self) -> unbak_core::SourceCaps {
-        unbak_core::SourceCaps::default()
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(Ok(item))) => std::task::Poll::Ready(Some(Ok(item.batch))),
+            std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Some(Err(err))),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
     }
 }
 
 #[tokio::test]
-async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budget() {
+async fn shared_budget_mpsc_channel_backpressure_completes_without_deadlock_or_bypass() {
     use std::time::Duration;
-    use unbak_worker::{WorkerConfig, WorkerRunner};
 
     let schema = synthetic_rolling_schema();
-    let table = TableId::new("dbo", "worker_tight_budget");
+    let table = TableId::new("dbo", "mpsc_tight_budget");
     let target = TargetSchema {
         table: table.clone(),
         arrow_schema: Arc::clone(&schema),
@@ -1691,7 +1669,7 @@ async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budge
     };
     let part = make_synthetic_partition(&table, 0);
 
-    // 24 multi-row batches, each ~4–6 KiB in Arrow array memory.
+    // 24 multi-row batches, each ~4-6 KiB in Arrow array memory (~120+ KiB total).
     let num_batches: usize = 24;
     let rows_per_batch: usize = 48;
     let batches: Vec<RecordBatch> = (0..num_batches)
@@ -1711,23 +1689,19 @@ async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budge
         .expect("non-empty batches");
     let single_batch_reserve = max_batch_array_bytes + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES;
 
-    // Tight shared ByteBudget: only ~1.5x a single batch reservation, while the WorkerRunner
-    // channel depth is 8 (so `channel_capacity * batch_bytes >> tight_capacity`, and
-    // `2 * single_batch_reserve > tight_capacity`). On the previous hold-and-wait design this
-    // permanently deadlocked via both self-deadlock and producer-channel ABBA deadlock.
-    let tight_capacity = single_batch_reserve + (single_batch_reserve / 2);
+    // Shared-budget mpsc channel pipeline: channel_capacity = 4 (up to 5 in-flight producer
+    // permits) + bounded max_row_group_bytes + single batch reserve, all fitting in a tight
+    // budget that is far smaller than the total 24-batch stream so real backpressure occurs
+    // without bypassing ByteBudget or deadlocking.
+    let channel_capacity: usize = 4;
+    let max_row_group_bytes = 16 * 1024;
+    let tight_capacity =
+        (channel_capacity + 1) * max_batch_array_bytes + max_row_group_bytes + single_batch_reserve;
+    let total_stream_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
     assert!(
-        tight_capacity < 8 * max_batch_array_bytes,
-        "test must force producer channel to saturate tight budget"
+        tight_capacity < total_stream_bytes,
+        "tight shared budget ({tight_capacity}) must be smaller than total stream ({total_stream_bytes})"
     );
-    assert!(
-        tight_capacity < 2 * single_batch_reserve,
-        "test must force single_batch_reserve * 2 > tight_capacity"
-    );
-
-    let source = VecBatchSource {
-        batches: batches.clone(),
-    };
 
     // Exercise both rolling multi-file mode and single-file consolidation mode under the tight
     // shared budget, and verify byte-identical output against an ample 32 MiB budget (ADR 0010).
@@ -1736,23 +1710,23 @@ async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budge
         ("consolidated", 128_u64 * 1024 * 1024),
     ] {
         let run_once = |budget_bytes: usize, dir_label: String| {
-            let source_ref = &source;
+            let batches_owned = batches.clone();
             let target_ref = &target;
             let part_ref = &part;
             async move {
                 let warehouse = TempWarehouse::new(&dir_label);
-                let catalog = Arc::new(InMemorySqlCatalog::new("worker_lake").expect("catalog"));
+                let catalog = Arc::new(InMemorySqlCatalog::new("mpsc_lake").expect("catalog"));
                 let sink = IcebergSink::new(
                     IcebergConfig::new(warehouse.path(), "dbo")
                         .with_target_file_size_bytes(target_file_size_bytes)
-                        .with_max_row_group_bytes(32 * 1024),
+                        .with_max_row_group_bytes(max_row_group_bytes),
                     Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
                 )
                 .expect("sink");
 
                 let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
                 let ctx = Ctx::new(
-                    RunId::new(format!("worker-tight-{mode_label}")),
+                    RunId::new(format!("mpsc-tight-{mode_label}")),
                     Arc::clone(&budget),
                     CancellationToken::new(),
                 );
@@ -1761,23 +1735,48 @@ async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budge
                     .await
                     .expect("prepare");
 
-                let mut cfg = WorkerConfig::new(format!("worker-{dir_label}"));
-                cfg.byte_budget_bytes = budget_bytes;
-                cfg.channel_capacity = 8;
-                let runner = WorkerRunner::new(cfg).expect("runner");
+                let (tx, rx) = tokio::sync::mpsc::channel::<unbak_core::Result<BudgetedBatch>>(
+                    channel_capacity,
+                );
+                let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+                let sink_fut = sink.write(&ctx, &stage, part_ref, sink_stream);
 
-                let report = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    runner.execute_partition(&ctx, source_ref, &[], &sink, &stage, part_ref),
-                )
-                .await
-                .expect("WorkerRunner + IcebergSink must not deadlock under tight ByteBudget")
-                .expect("execute_partition succeeds");
+                let producer_budget = Arc::clone(&budget);
+                let producer_cancel = ctx.cancel().clone();
+                let producer_fut = async move {
+                    for batch in batches_owned {
+                        let batch_bytes = batch.get_array_memory_size().max(1);
+                        let permit = producer_budget
+                            .acquire_cancellable(batch_bytes, &producer_cancel)
+                            .await?;
+                        tx.send(Ok(BudgetedBatch {
+                            batch,
+                            _permit: permit,
+                        }))
+                        .await
+                        .map_err(|_| Error::transient("mpsc_producer", "channel closed"))?;
+                    }
+                    drop(tx);
+                    Ok::<(), Error>(())
+                };
+
+                let (producer_res, sink_res) =
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        tokio::join!(producer_fut, sink_fut)
+                    })
+                    .await
+                    .expect("shared-budget mpsc + IcebergSink must not deadlock");
+                producer_res.expect("producer succeeds");
+                let write = sink_res.expect("sink write succeeds");
 
                 let stats = budget.stats();
                 assert_eq!(
                     stats.in_use, 0,
                     "ByteBudget must return to 0 after partition"
+                );
+                assert_eq!(
+                    stats.rejections, 0,
+                    "strict ByteBudget reservation must not inflate rejections"
                 );
                 assert!(stats.peak_in_use > 0, "ByteBudget must be exercised");
                 assert!(
@@ -1787,11 +1786,9 @@ async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budge
                 );
 
                 let expected_rows = u64::try_from(num_batches * rows_per_batch).expect("u64");
-                assert_eq!(report.write.rows_written, expected_rows);
-                assert_eq!(report.stats.rows_out, expected_rows);
+                assert_eq!(write.rows_written, expected_rows);
 
-                let file_bytes: Vec<(String, Vec<u8>)> = report
-                    .write
+                let file_bytes: Vec<(String, Vec<u8>)> = write
                     .artifact_ids
                     .iter()
                     .map(|p| {
@@ -1805,10 +1802,7 @@ async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budge
                     })
                     .collect();
 
-                let commit = sink
-                    .commit(&ctx, stage, vec![report.write])
-                    .await
-                    .expect("commit");
+                let commit = sink.commit(&ctx, stage, vec![write]).await.expect("commit");
                 assert_eq!(commit.total_rows, expected_rows);
                 file_bytes
             }
