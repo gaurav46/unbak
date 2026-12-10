@@ -145,7 +145,7 @@ export function CatalogExplorerScreen({
               ariaLabel={`Unsupported type details for ${row.original.name}`}
               scrollContainerRef={scrollContainerRef}
               resetKey={popoverResetKey}
-              triggerClassName="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+              triggerClassName="inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
             >
               <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
               Unsupported
