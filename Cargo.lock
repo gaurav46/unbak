@@ -2161,6 +2161,7 @@ dependencies = [
  "unbak-core",
  "unbak-testkit",
  "unbak-types",
+ "unbak-worker",
 ]
 
 [[package]]

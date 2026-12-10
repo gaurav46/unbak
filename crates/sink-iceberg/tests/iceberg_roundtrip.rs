@@ -1630,3 +1630,213 @@ async fn rolling_writer_reduces_file_count_and_commit_overhead_vs_per_batch_spli
         "rolling writer must reduce Parquet file count vs per-batch splitting"
     );
 }
+
+struct VecBatchSource {
+    batches: Vec<RecordBatch>,
+}
+
+#[async_trait::async_trait]
+impl unbak_core::Source for VecBatchSource {
+    fn kind(&self) -> &'static str {
+        "vec-batch-test"
+    }
+
+    async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<unbak_core::Catalog> {
+        Ok(unbak_core::Catalog {
+            source_kind: self.kind().to_owned(),
+            database_name: Some("test_db".to_owned()),
+            snapshot_id: None,
+            tables: Vec::new(),
+        })
+    }
+
+    async fn sample(
+        &self,
+        _ctx: &Ctx,
+        _req: unbak_core::SampleRequest,
+    ) -> unbak_core::Result<SendableBatchStream> {
+        Ok(batches_stream(self.batches.clone()))
+    }
+
+    async fn plan(&self, _ctx: &Ctx, _sel: &Selection) -> unbak_core::Result<unbak_core::ReadPlan> {
+        Ok(unbak_core::ReadPlan {
+            mode: unbak_core::ReadMode::Selective,
+            partitions: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn read(&self, _ctx: &Ctx, _part: &Partition) -> unbak_core::Result<SendableBatchStream> {
+        Ok(batches_stream(self.batches.clone()))
+    }
+
+    fn capabilities(&self) -> unbak_core::SourceCaps {
+        unbak_core::SourceCaps::default()
+    }
+}
+
+#[tokio::test]
+async fn worker_runner_with_iceberg_sink_completes_under_tight_shared_byte_budget() {
+    use std::time::Duration;
+    use unbak_worker::{WorkerConfig, WorkerRunner};
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "worker_tight_budget");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+    let part = make_synthetic_partition(&table, 0);
+
+    // 24 multi-row batches, each ~4–6 KiB in Arrow array memory.
+    let num_batches: usize = 24;
+    let rows_per_batch: usize = 48;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|b| {
+            synthetic_rolling_batch(
+                &schema,
+                i64::try_from(b * rows_per_batch).expect("i64"),
+                rows_per_batch,
+                64,
+            )
+        })
+        .collect();
+    let max_batch_array_bytes = batches
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .max()
+        .expect("non-empty batches");
+    let single_batch_reserve = max_batch_array_bytes + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES;
+
+    // Tight shared ByteBudget: only ~1.5x a single batch reservation, while the WorkerRunner
+    // channel depth is 8 (so `channel_capacity * batch_bytes >> tight_capacity`, and
+    // `2 * single_batch_reserve > tight_capacity`). On the previous hold-and-wait design this
+    // permanently deadlocked via both self-deadlock and producer-channel ABBA deadlock.
+    let tight_capacity = single_batch_reserve + (single_batch_reserve / 2);
+    assert!(
+        tight_capacity < 8 * max_batch_array_bytes,
+        "test must force producer channel to saturate tight budget"
+    );
+    assert!(
+        tight_capacity < 2 * single_batch_reserve,
+        "test must force single_batch_reserve * 2 > tight_capacity"
+    );
+
+    let source = VecBatchSource {
+        batches: batches.clone(),
+    };
+
+    // Exercise both rolling multi-file mode and single-file consolidation mode under the tight
+    // shared budget, and verify byte-identical output against an ample 32 MiB budget (ADR 0010).
+    for (mode_label, target_file_size_bytes) in [
+        ("rolling", 8_u64 * 1024),
+        ("consolidated", 128_u64 * 1024 * 1024),
+    ] {
+        let run_once = |budget_bytes: usize, dir_label: String| {
+            let source_ref = &source;
+            let target_ref = &target;
+            let part_ref = &part;
+            async move {
+                let warehouse = TempWarehouse::new(&dir_label);
+                let catalog = Arc::new(InMemorySqlCatalog::new("worker_lake").expect("catalog"));
+                let sink = IcebergSink::new(
+                    IcebergConfig::new(warehouse.path(), "dbo")
+                        .with_target_file_size_bytes(target_file_size_bytes)
+                        .with_max_row_group_bytes(32 * 1024),
+                    Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+                )
+                .expect("sink");
+
+                let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+                let ctx = Ctx::new(
+                    RunId::new(format!("worker-tight-{mode_label}")),
+                    Arc::clone(&budget),
+                    CancellationToken::new(),
+                );
+                let stage = sink
+                    .prepare(&ctx, target_ref, WriteMode::Raw)
+                    .await
+                    .expect("prepare");
+
+                let mut cfg = WorkerConfig::new(format!("worker-{dir_label}"));
+                cfg.byte_budget_bytes = budget_bytes;
+                cfg.channel_capacity = 8;
+                let runner = WorkerRunner::new(cfg).expect("runner");
+
+                let report = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    runner.execute_partition(&ctx, source_ref, &[], &sink, &stage, part_ref),
+                )
+                .await
+                .expect("WorkerRunner + IcebergSink must not deadlock under tight ByteBudget")
+                .expect("execute_partition succeeds");
+
+                let stats = budget.stats();
+                assert_eq!(
+                    stats.in_use, 0,
+                    "ByteBudget must return to 0 after partition"
+                );
+                assert!(stats.peak_in_use > 0, "ByteBudget must be exercised");
+                assert!(
+                    stats.peak_in_use <= budget_bytes,
+                    "peak_in_use ({}) must never exceed budget capacity ({budget_bytes})",
+                    stats.peak_in_use
+                );
+
+                let expected_rows = u64::try_from(num_batches * rows_per_batch).expect("u64");
+                assert_eq!(report.write.rows_written, expected_rows);
+                assert_eq!(report.stats.rows_out, expected_rows);
+
+                let file_bytes: Vec<(String, Vec<u8>)> = report
+                    .write
+                    .artifact_ids
+                    .iter()
+                    .map(|p| {
+                        let name = Path::new(p)
+                            .file_name()
+                            .expect("file name")
+                            .to_string_lossy()
+                            .into_owned();
+                        let bytes = std::fs::read(p).expect("read parquet");
+                        (name, bytes)
+                    })
+                    .collect();
+
+                let commit = sink
+                    .commit(&ctx, stage, vec![report.write])
+                    .await
+                    .expect("commit");
+                assert_eq!(commit.total_rows, expected_rows);
+                file_bytes
+            }
+        };
+
+        let tight_files = run_once(tight_capacity, format!("tight-{mode_label}")).await;
+        let large_files = run_once(32 * 1024 * 1024, format!("large-{mode_label}")).await;
+
+        assert!(
+            !tight_files.is_empty(),
+            "{mode_label} must emit at least one Parquet file"
+        );
+        if mode_label == "rolling" {
+            assert!(
+                tight_files.len() >= 2,
+                "rolling mode must emit multiple Parquet files, got {}",
+                tight_files.len()
+            );
+        } else {
+            assert_eq!(
+                tight_files.len(),
+                1,
+                "consolidated mode must emit exactly 1 Parquet file"
+            );
+        }
+        assert_eq!(
+            tight_files, large_files,
+            "{mode_label}: tight shared ByteBudget must produce byte-identical filenames and Parquet bytes as ample budget (ADR 0010)"
+        );
+    }
+}
