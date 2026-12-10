@@ -20,6 +20,14 @@ pub const MIGRATION_0002_UP: &str =
 pub const MIGRATION_0002_DOWN: &str =
     include_str!("../../../migrations/0002_rbac_permissions_pqc.down.sql");
 
+/// Embedded SQL for `migrations/0003_pipeline_policy_bindings.up.sql`.
+pub const MIGRATION_0003_UP: &str =
+    include_str!("../../../migrations/0003_pipeline_policy_bindings.up.sql");
+
+/// Embedded SQL for `migrations/0003_pipeline_policy_bindings.down.sql`.
+pub const MIGRATION_0003_DOWN: &str =
+    include_str!("../../../migrations/0003_pipeline_policy_bindings.down.sql");
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -235,12 +243,6 @@ mod tests {
         // Audit log append-only trigger enforced and reverted.
         assert!(MIGRATION_0001_UP.contains("trg_audit_log_append_only"));
         assert!(MIGRATION_0001_DOWN.contains("DROP TRIGGER IF EXISTS trg_audit_log_append_only"));
-        // Pipelines enforce composite policy binding foreign key.
-        assert!(MIGRATION_0001_UP.contains("UNIQUE (id, connection_id, sink_id, target_mode)"));
-        assert!(
-            MIGRATION_0001_UP
-                .contains("FOREIGN KEY (policy_id, connection_id, sink_id, target_mode)")
-        );
         // Lease SQL uses FOR UPDATE SKIP LOCKED.
         assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE SKIP LOCKED"));
 
@@ -269,5 +271,22 @@ mod tests {
         assert!(RESOLVE_USER_PERMISSIONS_SQL.contains("effect = 'deny'"));
         assert!(REVOKE_USER_TOKENS_SQL.contains("revoked_at = now()"));
         assert!(INSERT_PQC_KEY_SQL.contains("pqc_keys"));
+
+        // Migration 0003: composite policy binding constraints on policies and pipelines.
+        assert!(MIGRATION_0003_UP.contains("ADD CONSTRAINT uq_policies_bindings"));
+        assert!(MIGRATION_0003_UP.contains("UNIQUE (id, connection_id, sink_id, target_mode)"));
+        assert!(MIGRATION_0003_UP.contains("ADD CONSTRAINT fk_pipelines_policy_bindings"));
+        assert!(
+            MIGRATION_0003_UP
+                .contains("FOREIGN KEY (policy_id, connection_id, sink_id, target_mode)")
+        );
+        assert!(
+            MIGRATION_0003_UP
+                .contains("REFERENCES policies (id, connection_id, sink_id, target_mode)")
+        );
+        assert!(
+            MIGRATION_0003_DOWN.contains("DROP CONSTRAINT IF EXISTS fk_pipelines_policy_bindings")
+        );
+        assert!(MIGRATION_0003_DOWN.contains("DROP CONSTRAINT IF EXISTS uq_policies_bindings"));
     }
 }
