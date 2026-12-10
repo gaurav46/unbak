@@ -564,8 +564,8 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               onClick={editDisclosure.toggle}
                               className={`inline-flex min-h-9 items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-semibold ${
                                 isEditing
-                                  ? 'border-indigo-200 bg-indigo-50 text-indigo-900'
-                                  : 'border-slate-300 text-slate-700 hover:bg-slate-50'
+                                  ? 'border-primary bg-indigo-50 text-indigo-900'
+                                  : 'border-outline text-slate-700 hover:bg-slate-50'
                               }`}
                             >
                               {isEditing && (
@@ -579,8 +579,8 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               onClick={resetDisclosure.toggle}
                               className={`inline-flex min-h-9 items-center gap-1 rounded-full border px-3 py-1.5 text-xs font-semibold ${
                                 isResetting
-                                  ? 'border-indigo-200 bg-indigo-50 text-indigo-900'
-                                  : 'border-slate-300 text-slate-700 hover:bg-slate-50'
+                                  ? 'border-primary bg-indigo-50 text-indigo-900'
+                                  : 'border-outline text-slate-700 hover:bg-slate-50'
                               }`}
                             >
                               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
@@ -590,7 +590,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               type="button"
                               disabled={revokeSessions.isPending}
                               onClick={() => void handleRevokeSessions(u)}
-                              className="min-h-9 rounded-full border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                              className="min-h-9 rounded-full border border-outline px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                             >
                               Revoke sessions
                             </button>
@@ -603,7 +603,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                                   : ''
                               }
                               onClick={() => void handleToggleActive(u)}
-                              className="inline-flex min-h-9 items-center gap-1 rounded-full border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                              className="inline-flex min-h-9 items-center gap-1 rounded-full border border-outline px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
                             >
                               {u.active ? (
                                 <>

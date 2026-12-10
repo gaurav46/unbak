@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { InlineConfirmAction } from './InlineConfirmAction';
 
 function ConfirmListHarness() {
@@ -39,6 +39,68 @@ function ConfirmListHarness() {
   );
 }
 
+function DelayedUnmountControlledHarness() {
+  const [confirming, setConfirming] = useState(false);
+  const [mounted, setMounted] = useState(true);
+  const [status, setStatus] = useState<string | null>(null);
+  const statusRef = useRef<HTMLDivElement | null>(null);
+
+  return (
+    <div>
+      {status && (
+        <div ref={statusRef} tabIndex={-1} role="status">
+          {status}
+        </div>
+      )}
+      <button type="button">Other control</button>
+      <button type="button" onClick={() => setMounted(false)}>
+        Unmount row
+      </button>
+      {mounted && (
+        <InlineConfirmAction
+          confirming={confirming}
+          onConfirmingChange={setConfirming}
+          triggerLabel="Delete user"
+          onConfirm={async () => {
+            await Promise.resolve();
+            setConfirming(false);
+            setStatus('Deleted user');
+          }}
+          fallbackFocusRef={statusRef}
+        />
+      )}
+    </div>
+  );
+}
+
+function NonUnmountingUncontrolledHarness({
+  onConfirm,
+}: {
+  onConfirm: () => void | Promise<void>;
+}) {
+  const [mounted, setMounted] = useState(true);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+
+  return (
+    <div>
+      <h2 ref={headingRef} tabIndex={-1}>
+        Section heading
+      </h2>
+      <button type="button">Other control</button>
+      <button type="button" onClick={() => setMounted(false)}>
+        Unmount action
+      </button>
+      {mounted && (
+        <InlineConfirmAction
+          triggerLabel="Reset item"
+          onConfirm={onConfirm}
+          fallbackFocusRef={headingRef}
+        />
+      )}
+    </div>
+  );
+}
+
 describe('InlineConfirmAction', () => {
   it('focuses Cancel on open, restores focus to Delete on Cancel or Escape, and preserves disabled state', async () => {
     const user = userEvent.setup();
@@ -49,10 +111,12 @@ describe('InlineConfirmAction', () => {
     expect(disabledTrigger).toHaveAttribute('title', 'Protected item');
 
     const deleteTrigger = screen.getByRole('button', { name: /delete alpha/i });
+    expect(deleteTrigger.className).toContain('border-rose-600');
     await user.click(deleteTrigger);
 
     const cancelBtn = screen.getByRole('button', { name: /^cancel$/i });
     expect(cancelBtn).toHaveFocus();
+    expect(cancelBtn.className).toContain('border-outline');
 
     // Cancel restores focus to Delete trigger.
     await user.click(cancelBtn);
@@ -72,8 +136,77 @@ describe('InlineConfirmAction', () => {
     await user.click(screen.getByRole('button', { name: /delete alpha/i }));
     await user.click(screen.getByRole('button', { name: /confirm delete/i }));
 
-    expect(screen.queryByTestId('row-alpha')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId('row-alpha')).not.toBeInTheDocument();
+    });
     expect(screen.getByRole('heading', { name: /items/i })).toHaveFocus();
     expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('does not steal focus on a later unmount after confirming already closed', async () => {
+    const user = userEvent.setup();
+    render(<DelayedUnmountControlledHarness />);
+
+    await user.click(screen.getByRole('button', { name: /delete user/i }));
+    await user.click(screen.getByRole('button', { name: /confirm delete/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('status')).toHaveFocus();
+    });
+
+    // User moves focus elsewhere before the row unmounts on refetch/filter/tab change.
+    const otherControl = screen.getByRole('button', { name: /other control/i });
+    otherControl.focus();
+    expect(otherControl).toHaveFocus();
+
+    // Unmounting the row afterward must NOT pull focus back to the status banner.
+    await user.click(screen.getByRole('button', { name: /unmount row/i }));
+    expect(screen.getByRole('status')).not.toHaveFocus();
+  });
+
+  it('closes cleanly in uncontrolled mode when onConfirm resolves without unmounting', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn().mockResolvedValue(undefined);
+    render(<NonUnmountingUncontrolledHarness onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: /reset item/i }));
+    await user.click(screen.getByRole('button', { name: /confirm delete/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /reset item/i })).toBeInTheDocument();
+    });
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    // Re-opening and clicking Cancel restores focus to the trigger (not fallbackFocusRef).
+    await user.click(screen.getByRole('button', { name: /reset item/i }));
+    await user.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(screen.getByRole('button', { name: /reset item/i })).toHaveFocus();
+  });
+
+  it('resets confirmed state when onConfirm throws synchronously or rejects', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn(() => {
+      throw new Error('sync boom');
+    });
+    render(<NonUnmountingUncontrolledHarness onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: /reset item/i }));
+    await user.click(screen.getByRole('button', { name: /confirm delete/i }));
+
+    // Confirmation remains open after a synchronous failure.
+    await waitFor(() => {
+      expect(onConfirm).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByRole('button', { name: /^cancel$/i })).toBeInTheDocument();
+
+    // Clicking Cancel afterward takes the cancel focus branch back to the trigger.
+    await user.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(screen.getByRole('button', { name: /reset item/i })).toHaveFocus();
+
+    // Unmounting afterward does not pull focus to fallbackFocusRef.
+    const otherControl = screen.getByRole('button', { name: /other control/i });
+    otherControl.focus();
+    await user.click(screen.getByRole('button', { name: /unmount action/i }));
+    expect(screen.getByRole('heading', { name: /section heading/i })).not.toHaveFocus();
   });
 });

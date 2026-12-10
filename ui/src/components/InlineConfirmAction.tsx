@@ -62,9 +62,9 @@ export function InlineConfirmAction({
   pending = false,
   onConfirm,
   fallbackFocusRef,
-  triggerClassName = 'inline-flex min-h-9 items-center gap-1 rounded-full border border-rose-200 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40',
+  triggerClassName = 'inline-flex min-h-9 items-center gap-1 rounded-full border border-rose-600 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40',
   confirmClassName = 'min-h-9 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
-  cancelClassName = 'min-h-9 rounded-full border border-slate-300 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50',
+  cancelClassName = 'min-h-9 rounded-full border border-outline px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50',
 }: InlineConfirmActionProps) {
   const [uncontrolledConfirming, setUncontrolledConfirming] = useState(false);
   const isControlled = controlledConfirming !== undefined;
@@ -86,6 +86,7 @@ export function InlineConfirmAction({
   const wasConfirmingRef = useRef(confirming);
   const dismissedByEscapeRef = useRef(false);
   const confirmedRef = useRef(false);
+  const isMountedRef = useRef(true);
 
   const focusFallback = useCallback(() => {
     const target = fallbackFocusRef?.current;
@@ -95,6 +96,11 @@ export function InlineConfirmAction({
     }
     return false;
   }, [fallbackFocusRef]);
+
+  const focusFallbackRef = useRef(focusFallback);
+  useEffect(() => {
+    focusFallbackRef.current = focusFallback;
+  }, [focusFallback]);
 
   useEffect(() => {
     const wasConfirming = wasConfirmingRef.current;
@@ -111,6 +117,7 @@ export function InlineConfirmAction({
       const dismissedByEscape = dismissedByEscapeRef.current;
       const wasConfirmed = confirmedRef.current;
       dismissedByEscapeRef.current = false;
+      confirmedRef.current = false;
 
       if (wasConfirmed) {
         if (!focusFallback()) {
@@ -138,39 +145,52 @@ export function InlineConfirmAction({
   }, [confirming, focusFallback]);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       if (confirmedRef.current) {
-        if (!focusFallback()) {
+        confirmedRef.current = false;
+        if (!focusFallbackRef.current()) {
           // Allow a newly rendered feedback banner in the same commit to mount before focusing.
           queueMicrotask(() => {
-            focusFallback();
+            focusFallbackRef.current();
           });
         }
       }
     };
-  }, [focusFallback]);
+  }, []);
 
   const handleGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === 'Escape' && !event.defaultPrevented) {
       event.preventDefault();
       event.stopPropagation();
       dismissedByEscapeRef.current = true;
+      confirmedRef.current = false;
       setConfirming(false);
     }
   };
 
   const handleConfirmClick = () => {
     confirmedRef.current = true;
-    void Promise.resolve(onConfirm()).then(
-      () => {
-        if (!triggerRef.current?.isConnected) {
-          focusFallback();
-        }
-      },
-      () => {
-        confirmedRef.current = false;
-      },
-    );
+    void Promise.resolve()
+      .then(() => onConfirm())
+      .then(
+        () => {
+          if (!isMountedRef.current) {
+            if (confirmedRef.current) {
+              confirmedRef.current = false;
+              focusFallbackRef.current();
+            }
+            return;
+          }
+          if (!isControlled) {
+            setConfirming(false);
+          }
+        },
+        () => {
+          confirmedRef.current = false;
+        },
+      );
   };
 
   if (!confirming) {
@@ -209,7 +229,10 @@ export function InlineConfirmAction({
       <button
         ref={cancelRef}
         type="button"
-        onClick={() => setConfirming(false)}
+        onClick={() => {
+          confirmedRef.current = false;
+          setConfirming(false);
+        }}
         className={cancelClassName}
       >
         {cancelLabel}
