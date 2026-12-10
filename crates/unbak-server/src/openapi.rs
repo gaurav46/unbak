@@ -169,10 +169,36 @@ fn build_paths() -> Value {
         "/api/crypto/pqc-keys/rotate",
         json!({ "post": op("rotatePqcKeys", "crypto", "Rotate active ML-KEM-768 and/or ML-DSA-65 keypairs (keys:manage)", true, json!([]), Some(req_body("RotatePqcKeysRequest")), "200", ref_schema("PqcPublicKeysResponse")) }),
     );
-    add(
-        "/api/auth/login",
-        json!({ "post": op("login", "auth", "Authenticate with local username and ML-KEM-768 encapsulated password (Argon2id + ML-DSA-65 bearer token)", false, json!([]), Some(req_body("LoginRequest")), "200", ref_schema("LoginResponse")) }),
+    let mut login_op = op(
+        "login",
+        "auth",
+        "Authenticate with local username and ML-KEM-768 encapsulated password (Argon2id + ML-DSA-65 bearer token)",
+        false,
+        json!([]),
+        Some(req_body("LoginRequest")),
+        "200",
+        ref_schema("LoginResponse"),
     );
+    if let Some(responses) = login_op.get_mut("responses").and_then(Value::as_object_mut) {
+        responses.insert(
+            "429".to_owned(),
+            json!({
+                "description": "Too many concurrent login requests (load shed); retry after the indicated delay",
+                "headers": {
+                    "Retry-After": {
+                        "description": "Suggested delay in seconds before retrying the login request",
+                        "schema": { "type": "integer", "minimum": 1 }
+                    }
+                },
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
+    add("/api/auth/login", json!({ "post": login_op }));
     add(
         "/api/auth/me",
         json!({ "get": op("getMe", "auth", "Return current authenticated user profile, assigned roles, and effective permissions", true, json!([]), None, "200", ref_schema("UserProfile")) }),
@@ -1576,6 +1602,13 @@ mod tests {
         assert!(
             paths["/api/audit/verify"]["get"]["responses"]["429"].is_object(),
             "/api/audit/verify must document 429 Too Many Requests"
+        );
+
+        let login_429 = &paths["/api/auth/login"]["post"]["responses"]["429"];
+        assert!(login_429.is_object(), "login must document 429 response");
+        assert!(
+            login_429["headers"]["Retry-After"].is_object(),
+            "login 429 must document Retry-After header"
         );
 
         // Recursively verify every $ref resolves to a defined component schema.

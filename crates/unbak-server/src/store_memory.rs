@@ -25,32 +25,33 @@ use crate::audit::{
     verify_chain_with_pqc,
 };
 use crate::auth::{
-    AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
-    verify_password_async, verify_pqc_bearer_token,
+    Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
+    hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
+    token_hashes_equal, verify_pqc_bearer_token,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
-    LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
+    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest,
+    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
     NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
     reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition, validate_role_slug, validate_username,
+    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -564,6 +565,51 @@ impl StoreInner {
             .and_then(|list| list.last())
             .cloned()
     }
+
+    fn latest_reviewed_classifications_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> BTreeMap<(String, String, String), ClassificationLabel> {
+        let mut map = BTreeMap::new();
+        let mut snapshots: Vec<&SourceSnapshot> = self
+            .snapshots
+            .values()
+            .filter(|s| s.connection_id == connection_id)
+            .collect();
+        snapshots.sort_by(|a, b| {
+            a.discovered_at
+                .cmp(&b.discovered_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for snapshot in snapshots {
+            let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
+                continue;
+            };
+            for table in tables {
+                for col in &table.columns {
+                    let label = self
+                        .latest_classification_for_column(col.id)
+                        .map(|rec| rec.label)
+                        .or_else(|| {
+                            col.classification_label
+                                .as_deref()
+                                .and_then(ClassificationLabel::from_wire_str)
+                        });
+                    if let Some(label) = label {
+                        map.insert(
+                            (
+                                table.schema_name.clone(),
+                                table.table_name.clone(),
+                                col.name.clone(),
+                            ),
+                            label,
+                        );
+                    }
+                }
+            }
+        }
+        map
+    }
 }
 
 #[cfg(test)]
@@ -609,6 +655,7 @@ pub struct InMemoryStore {
     audit_verify_timeout: Duration,
     #[cfg(test)]
     audit_verify_hook: Option<Arc<AuditVerifyTestHook>>,
+    argon2_limiter: Argon2Limiter,
 }
 
 impl Default for InMemoryStore {
@@ -621,12 +668,18 @@ impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
     pub fn new() -> Self {
+        Self::with_argon2_limiter(Argon2Limiter::default())
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             audit_verify_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIT_VERIFICATIONS)),
             audit_verify_timeout: AUDIT_VERIFY_ACQUIRE_TIMEOUT,
             #[cfg(test)]
             audit_verify_hook: None,
+            argon2_limiter,
         }
     }
 
@@ -641,6 +694,7 @@ impl InMemoryStore {
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
             audit_verify_hook: None,
+            argon2_limiter: Argon2Limiter::default(),
         }
     }
 
@@ -652,7 +706,14 @@ impl InMemoryStore {
             audit_verify_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_AUDIT_VERIFICATIONS)),
             audit_verify_timeout: AUDIT_VERIFY_ACQUIRE_TIMEOUT,
             audit_verify_hook: Some(hook),
+            argon2_limiter: Argon2Limiter::default(),
         }
+    }
+
+    /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
+    /// can share the same Argon2id concurrency budget with authenticated admin password hashing.
+    pub fn argon2_limiter(&self) -> Argon2Limiter {
+        self.argon2_limiter.clone()
     }
 
     /// Return the built-in and custom entity types registered in this store.
@@ -833,13 +894,21 @@ impl MetadataStore for InMemoryStore {
         // missing or inactive users) and return a uniform error to prevent user enumeration.
         match lookup {
             Some((profile, hash_copy)) if profile.active => {
-                verify_password_async(password, hash_copy).await?;
+                self.argon2_limiter
+                    .try_verify_password_async(password, hash_copy)
+                    .await?;
                 Ok(profile)
             }
             _ => {
-                let dummy = dummy_password_hash()?;
-                let _ = verify_password_async(password, dummy).await;
-                Err(ServerError::Unauthorized("invalid credentials".to_owned()))
+                let dummy = dummy_password_hash_async().await?;
+                match self
+                    .argon2_limiter
+                    .try_verify_password_async(password, dummy)
+                    .await
+                {
+                    Err(err @ ServerError::TooManyRequests(_)) => Err(err),
+                    _ => Err(ServerError::Unauthorized("invalid credentials".to_owned())),
+                }
             }
         }
     }
@@ -1495,16 +1564,24 @@ impl MetadataStore for InMemoryStore {
         req: CreatePolicyVersionRequest,
     ) -> Result<PolicyVersion> {
         let mut guard = self.write()?;
-        let environment = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?
-            .environment;
+        let (connection_id, environment) = {
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            (policy.connection_id, policy.environment)
+        };
 
-        validate_policy_definition(environment, &req.definition)?;
+        let catalog_classifications =
+            guard.latest_reviewed_classifications_for_connection(connection_id);
+        validate_policy_definition_with_catalog(
+            environment,
+            &req.definition,
+            &catalog_classifications,
+        )?;
         let definition_hash = hash_policy_definition(&req.definition)?;
 
         let policy = guard
@@ -1592,14 +1669,16 @@ impl MetadataStore for InMemoryStore {
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
         let mut guard = self.write()?;
-        let environment = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?
-            .environment;
+        let (connection_id, environment) = {
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            (policy.connection_id, policy.environment)
+        };
 
         let (author_id, pv_state, pv_def) =
             {
@@ -1621,8 +1700,10 @@ impl MetadataStore for InMemoryStore {
             )));
         }
 
-        // Re-validate governance rules right before approval.
-        validate_policy_definition(environment, &pv_def)?;
+        // Re-validate governance rules right before approval against latest catalog classifications.
+        let catalog_classifications =
+            guard.latest_reviewed_classifications_for_connection(connection_id);
+        validate_policy_definition_with_catalog(environment, &pv_def, &catalog_classifications)?;
 
         // Retire any previously approved version of the same policy.
         for ((pid, ver), existing) in &mut guard.policy_versions {

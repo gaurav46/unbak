@@ -1672,6 +1672,17 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Too many concurrent login requests (load shed); retry after the indicated delay */
+            429: {
+                headers: {
+                    /** @description Suggested delay in seconds before retrying the login request */
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
         };
     };
     getMe: {

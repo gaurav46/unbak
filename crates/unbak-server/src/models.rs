@@ -1040,6 +1040,20 @@ impl ClassificationLabel {
             Self::FreeTextPossiblePhi => "free_text_possible_phi",
         }
     }
+
+    /// Parse a canonical wire/database classification label string.
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "phi.direct" => Some(Self::PhiDirect),
+            "phi.quasi" => Some(Self::PhiQuasi),
+            "pii" => Some(Self::Pii),
+            "secret" => Some(Self::Secret),
+            "confidential" => Some(Self::Confidential),
+            "public" => Some(Self::Public),
+            "free_text_possible_phi" => Some(Self::FreeTextPossiblePhi),
+            _ => None,
+        }
+    }
 }
 
 /// Review status of a classification suggestion.

@@ -26,10 +26,11 @@ pub use audit::{
     verify_chain, verify_chain_from, verify_chain_segment_with_pqc, verify_chain_with_pqc,
 };
 pub use auth::{
-    AuthUser, PQC_TOKEN_PREFIX, TOKEN_PREFIX, ZeroizingSecret, dummy_password_hash,
-    enforce_four_eyes, generate_bearer_token, hash_bearer_token, hash_password,
-    hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
-    verify_password, verify_password_async, verify_pqc_bearer_token,
+    Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, TOKEN_PREFIX,
+    ZeroizingSecret, argon2_max_concurrency, default_login_concurrency_limit, dummy_password_hash,
+    dummy_password_hash_async, enforce_four_eyes, generate_bearer_token, hash_bearer_token,
+    hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, verify_password, verify_password_async, verify_pqc_bearer_token,
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
@@ -37,7 +38,8 @@ pub use store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
     NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
     reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_password_strength, validate_policy_definition, validate_role_slug, validate_sql_ident,
+    validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
     validate_username,
 };
 pub use store_memory::InMemoryStore;
