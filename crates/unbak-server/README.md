@@ -45,6 +45,17 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
     the signature and SHA-256 revocation state in `api_tokens`.
+- **Bounded Argon2id concurrency & login load shedding:**
+  - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
+    `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
+    inside `spawn_blocking` so cancelled requests cannot leak capacity before Argon2id frees its
+    19 MiB buffer.
+  - Unauthenticated `POST /api/auth/login` requests enforce route-level load shedding (defaulting to
+    1 permit below the Argon2id cap when cap > 1) and fail-fast verification, returning HTTP `429 Too Many Requests`
+    with `code: "too_many_requests"` and `Retry-After: 1` without exposing user existence.
+  - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
+    wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
+    cannot starve administrative operations, `/healthz`, or worker lease endpoints.
 - **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
   as `phi.direct` (rejected as a validation error).
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.

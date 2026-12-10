@@ -200,7 +200,7 @@ impl<'a> PageDictionary<'a> {
 
 /// Parsed SQL Server `PAGE` Compression Information (`CI`) structure stored at slot 0 of a
 /// `PAGE`-compressed data page.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PageCompressionInfo<'a> {
     file_id: i16,
     page_id: i32,

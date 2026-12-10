@@ -44,14 +44,16 @@ import type {
   UserProfile,
 } from '../api/types';
 import {
-  decapsulatePassword,
-  generateMlDsa65Keypair,
-  generateMlKem768Keypair,
   PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
   PQC_KEM_ALGORITHM,
   PQC_SIG_ALGORITHM,
-  verifyAuditEntrySignature,
-} from '../lib/pqc';
+} from '../lib/pqcCommon';
+import { verifyAuditEntrySignature } from '../lib/pqcDsa';
+import {
+  decapsulatePassword,
+  generateMlDsa65Keypair,
+  generateMlKem768Keypair,
+} from '../lib/pqcMock';
 import { publishMockRealtimePacket, subscribeMockStateSync } from '../lib/realtime/mockRealtimeBus';
 import {
   appendMockAuditEntry,
