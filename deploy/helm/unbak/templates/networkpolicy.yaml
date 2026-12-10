@@ -43,40 +43,34 @@ spec:
           port: {{ .Values.server.listenPort }}
     {{- if .Values.networkPolicy.worker.allowPostgresEgress }}
     # Postgres metadata DB / Iceberg SQL catalog egress
+    {{- $pgPeers := include "unbak.networkPolicy.requirePeers" (dict "config" .Values.networkPolicy.postgres "path" "networkPolicy.postgres" "hint" "or set networkPolicy.worker.allowPostgresEgress=false / networkPolicy.enabled=false") }}
     - ports:
         - protocol: TCP
           port: {{ .Values.postgres.port }}
-      {{- $pgPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.postgres | trim }}
-      {{- if $pgPeers }}
       to:
         {{- $pgPeers | nindent 8 }}
-      {{- end }}
     {{- end }}
     {{- if .Values.networkPolicy.worker.clickhouse.enabled }}
     # ClickHouse sink ingest egress
+    {{- $chPeers := include "unbak.networkPolicy.requirePeers" (dict "config" .Values.networkPolicy.worker.clickhouse "path" "networkPolicy.worker.clickhouse" "hint" "or set networkPolicy.worker.clickhouse.enabled=false if ClickHouse is unused") }}
     - ports:
         - protocol: TCP
           port: {{ .Values.sinks.clickhouse.httpPort }}
         - protocol: TCP
           port: {{ .Values.sinks.clickhouse.nativePort }}
-      {{- $chPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.worker.clickhouse | trim }}
-      {{- if $chPeers }}
       to:
         {{- $chPeers | nindent 8 }}
-      {{- end }}
     {{- end }}
     {{- if .Values.networkPolicy.worker.objectStore.enabled }}
     # Object storage egress (.bak parallel range reads & Iceberg Parquet writes)
+    {{- $objPeers := include "unbak.networkPolicy.requirePeers" (dict "config" .Values.networkPolicy.worker.objectStore "path" "networkPolicy.worker.objectStore" "hint" "or set networkPolicy.worker.objectStore.enabled=false if object storage is unused") }}
     - ports:
         {{- range .Values.networkPolicy.worker.objectStore.ports }}
         - protocol: TCP
           port: {{ . }}
         {{- end }}
-      {{- $objPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.worker.objectStore | trim }}
-      {{- if $objPeers }}
       to:
         {{- $objPeers | nindent 8 }}
-      {{- end }}
     {{- end }}
     {{- with .Values.networkPolicy.worker.extraEgress }}
     {{- toYaml . | nindent 4 }}
@@ -133,24 +127,20 @@ spec:
         - protocol: TCP
           port: {{ .Values.networkPolicy.dns.port }}
     # External Postgres metadata DB egress
+    {{- $serverPgPeers := include "unbak.networkPolicy.requirePeers" (dict "config" .Values.networkPolicy.postgres "path" "networkPolicy.postgres" "hint" "or set networkPolicy.enabled=false for local development") }}
     - ports:
         - protocol: TCP
           port: {{ .Values.postgres.port }}
-      {{- $pgPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.postgres | trim }}
-      {{- if $pgPeers }}
       to:
-        {{- $pgPeers | nindent 8 }}
-      {{- end }}
+        {{- $serverPgPeers | nindent 8 }}
     {{- if .Values.oidc.enabled }}
     # OIDC Identity Provider discovery/token endpoint egress
+    {{- $oidcPeers := include "unbak.networkPolicy.requirePeers" (dict "config" .Values.networkPolicy.server.oidcEgress "path" "networkPolicy.server.oidcEgress" "hint" "required when oidc.enabled is true") }}
     - ports:
         - protocol: TCP
           port: {{ .Values.networkPolicy.server.oidcEgress.port }}
-      {{- $oidcPeers := include "unbak.networkPolicy.peers" .Values.networkPolicy.server.oidcEgress | trim }}
-      {{- if $oidcPeers }}
       to:
         {{- $oidcPeers | nindent 8 }}
-      {{- end }}
     {{- end }}
     {{- with .Values.networkPolicy.server.extraEgress }}
     {{- toYaml . | nindent 4 }}

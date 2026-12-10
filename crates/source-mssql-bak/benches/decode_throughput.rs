@@ -16,14 +16,199 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use source_mssql_bak::{
-    BakContainer, XpressHuffmanDecoder, discover_catalog, extract_mqda_pages,
-    source::decode_projected_from_mtf,
+    BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, PAGE_SYM_ANCHOR_PREFIX,
+    PageCompressionInfo, XpressHuffmanDecoder, discover_catalog, extract_mqda_pages,
+    page_compression::build_ci_bytes, parse_cd_record, parse_cd_record_page,
+    resolve_page_cd_column, source::decode_projected_from_mtf,
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{Projection, TableId};
 
 const TARGET_THROUGHPUT_MB_PER_SEC: f64 = 1400.0; // ~1.4 GB/s (10 TB / 2 h)
 const MIN_BENCH_DURATION: Duration = Duration::from_secs(2);
+const WIDE_CD_BENCH_DURATION: Duration = Duration::from_millis(500);
+
+fn build_synthetic_cd(descriptors: &[u8], short_region: &[u8], long_entries: &[&[u8]]) -> Vec<u8> {
+    let mut rec = Vec::new();
+    rec.push(
+        CD_TAG_PRIMARY
+            | if long_entries.is_empty() {
+                0
+            } else {
+                CD_FLAG_HAS_LONG_DATA
+            },
+    );
+    let count = descriptors.len();
+    if count < 0x80 {
+        rec.push(u8::try_from(count).expect("u8"));
+    } else {
+        rec.push(u8::try_from((count >> 8) & 0x7F).expect("hi") | 0x80);
+        rec.push(u8::try_from(count & 0xFF).expect("lo"));
+    }
+    let mut i = 0;
+    while i < descriptors.len() {
+        let lo = descriptors[i] & 0x0F;
+        let hi = if i + 1 < descriptors.len() {
+            descriptors[i + 1] & 0x0F
+        } else {
+            0
+        };
+        rec.push(lo | (hi << 4));
+        i += 2;
+    }
+    rec.extend_from_slice(short_region);
+    if !long_entries.is_empty() {
+        rec.extend_from_slice(
+            &u16::try_from(long_entries.len())
+                .expect("u16")
+                .to_le_bytes(),
+        );
+        let data_start = rec.len() + long_entries.len() * 2;
+        let mut cursor = data_start;
+        for payload in long_entries {
+            cursor += payload.len();
+            let end_u16 = u16::try_from(cursor).expect("end u16");
+            rec.extend_from_slice(&end_u16.to_le_bytes());
+        }
+        for payload in long_entries {
+            rec.extend_from_slice(payload);
+        }
+    }
+    rec
+}
+
+fn build_wide_row_cd(num_cols: usize) -> (Vec<u8>, Vec<bool>) {
+    let mut descriptors = Vec::with_capacity(num_cols);
+    let mut bit_cols = vec![false; num_cols];
+    let mut short_region = Vec::new();
+    let mut long_storage: Vec<Vec<u8>> = Vec::new();
+
+    for (col, is_bit) in bit_cols.iter_mut().enumerate() {
+        match col % 6 {
+            0 => descriptors.push(0x0), // Null
+            1 => descriptors.push(0x1), // ShortZero
+            2 => {
+                *is_bit = true;
+                descriptors.push(0x2); // Bit(true)
+            }
+            3 => {
+                descriptors.push(0x3); // ShortLen(2)
+                short_region.extend_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+            }
+            4 => {
+                descriptors.push(0x5); // ShortLen(4)
+                short_region.extend_from_slice(&(u32::try_from(col).expect("u32")).to_le_bytes());
+            }
+            _ => {
+                descriptors.push(0xA); // Long (12 bytes)
+                let mut payload = [b'L'; 12];
+                payload[..2].copy_from_slice(&(u16::try_from(col).expect("u16")).to_le_bytes());
+                long_storage.push(payload.to_vec());
+            }
+        }
+    }
+    let long_refs: Vec<&[u8]> = long_storage.iter().map(Vec::as_slice).collect();
+    (
+        build_synthetic_cd(&descriptors, &short_region, &long_refs),
+        bit_cols,
+    )
+}
+
+fn build_wide_page_prefix_cd(num_cols: usize) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
+    // Keep anchor + CI header <= PAGE_SIZE - PAGE_HEADER_SIZE (8096 bytes) even at 4096 columns.
+    // Every 4th column is a 2-byte short prefix in the anchor and a 0xB anchor-prefix symbol in
+    // the data record; remaining columns exercise Null, ShortZero, and Bit.
+    let mut anchor_desc = Vec::with_capacity(num_cols);
+    let mut anchor_short = Vec::new();
+    let mut data_desc = Vec::with_capacity(num_cols);
+    let mut bit_cols = vec![false; num_cols];
+    let mut sym_storage: Vec<[u8; 5]> = Vec::new();
+
+    for (col, is_bit) in bit_cols.iter_mut().enumerate() {
+        match col % 4 {
+            0 => {
+                // Anchor holds 2-byte short prefix; data row references it via 0xB anchor prefix.
+                anchor_desc.push(0x3); // ShortLen(2)
+                anchor_short.extend_from_slice(b"PR");
+                data_desc.push(0xB); // PageSymbol
+                sym_storage.push([
+                    PAGE_SYM_ANCHOR_PREFIX,
+                    2,
+                    0,
+                    u8::try_from(col & 0xFF).expect("u8"),
+                    u8::try_from((col >> 8) & 0xFF).expect("u8"),
+                ]);
+            }
+            1 => {
+                anchor_desc.push(0x0);
+                data_desc.push(0x0);
+            }
+            2 => {
+                *is_bit = true;
+                anchor_desc.push(0x2);
+                data_desc.push(0x2);
+            }
+            _ => {
+                anchor_desc.push(0x1);
+                data_desc.push(0x1);
+            }
+        }
+    }
+
+    let anchor_cd = build_synthetic_cd(&anchor_desc, &anchor_short, &[]);
+    let ci_bytes = build_ci_bytes(Some(&anchor_cd), &[], 1).expect("build wide CI");
+    let sym_refs: Vec<&[u8]> = sym_storage.iter().map(<[u8; 5]>::as_slice).collect();
+    let data_cd = build_synthetic_cd(&data_desc, &[], &sym_refs);
+    (ci_bytes, data_cd, bit_cols)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_wide_cd_benchmarks() {
+    println!("\n=== Wide-CD column lookup benchmark (ROW & PAGE prefix-compressed) ===");
+    for num_cols in [1024usize, 4096usize] {
+        // ROW-compressed wide record: parse once + project all columns per iteration.
+        let (row_rec, row_bits) = build_wide_row_cd(num_cols);
+        let mut row_iters: u64 = 0;
+        let start = Instant::now();
+        while start.elapsed() < WIDE_CD_BENCH_DURATION {
+            let parsed =
+                parse_cd_record(black_box(&row_rec), &row_bits, 1, 1, 0).expect("parse row cd");
+            for col in 0..num_cols {
+                black_box(parsed.column_value(col).expect("row col"));
+            }
+            row_iters += 1;
+        }
+        let row_elapsed = start.elapsed().as_secs_f64();
+        let row_us_per_row = (row_elapsed * 1_000_000.0) / row_iters as f64;
+        println!(
+            "  ROW  {num_cols:4} cols: {row_us_per_row:10.2} us/row ({row_iters} rows in {row_elapsed:.2} s)"
+        );
+
+        // PAGE prefix-compressed wide record: parse CI once (per page) + parse data row and
+        // resolve all columns per iteration (exercises both data record and anchor lookups).
+        let (ci_bytes, data_cd, page_bits) = build_wide_page_prefix_cd(num_cols);
+        let ci = PageCompressionInfo::parse_ci_bytes(&ci_bytes, &page_bits, 1, 1)
+            .expect("parse wide CI");
+        let mut scratch = Vec::new();
+        let mut page_iters: u64 = 0;
+        let start = Instant::now();
+        while start.elapsed() < WIDE_CD_BENCH_DURATION {
+            let parsed = parse_cd_record_page(black_box(&data_cd), &page_bits, 1, 1, 1)
+                .expect("parse page cd");
+            for col in 0..num_cols {
+                black_box(
+                    resolve_page_cd_column(&parsed, &ci, col, &mut scratch).expect("page col"),
+                );
+            }
+            page_iters += 1;
+        }
+        let page_elapsed = start.elapsed().as_secs_f64();
+        let page_us_per_row = (page_elapsed * 1_000_000.0) / page_iters as f64;
+        println!(
+            "  PAGE {num_cols:4} cols: {page_us_per_row:10.2} us/row ({page_iters} rows in {page_elapsed:.2} s)"
+        );
+    }
+}
 
 fn resolve_xpress_bak() -> Option<PathBuf> {
     if let Ok(cache) = env::var("UNBAK_TESTDATA_CACHE") {
@@ -47,9 +232,11 @@ fn resolve_xpress_bak() -> Option<PathBuf> {
 
 #[allow(clippy::cast_precision_loss)]
 fn main() {
+    run_wide_cd_benchmarks();
+
     let Some(bak_path) = resolve_xpress_bak() else {
         eprintln!(
-            "Skipping decode_throughput benchmark: p0_xpress.bak not found \
+            "\nSkipping p0_xpress.bak throughput benchmark: p0_xpress.bak not found \
              (set UNBAK_TESTDATA_CACHE or populate $HOME/.cache/unbak-testdata/p0)."
         );
         return;
