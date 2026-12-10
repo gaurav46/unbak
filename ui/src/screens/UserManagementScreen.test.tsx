@@ -234,4 +234,137 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(formatTimestamp('not-a-date')).toBe('not-a-date');
     expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
   });
+
+  it('maintains keyboard focus, disclosure ARIA state, role aria-pressed, and role fieldsets across Users & Roles tabs', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByText('Alex Chen');
+
+    // New user disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
+    const newUserBtn = screen.getByRole('button', { name: /new user/i });
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
+    const newUserPanelId = newUserBtn.getAttribute('aria-controls');
+    expect(newUserPanelId).toBeTruthy();
+
+    await user.click(newUserBtn);
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'true');
+    const createUserForm = screen.getByRole('form', { name: /create user/i });
+    expect(document.getElementById(newUserPanelId!)).toContainElement(createUserForm);
+    expect(within(createUserForm).getByLabelText(/^username$/i)).toHaveFocus();
+
+    const assignRolesFieldset = within(createUserForm).getByRole('group', {
+      name: /assign roles/i,
+    });
+    expect(assignRolesFieldset.tagName).toBe('FIELDSET');
+
+    await user.click(within(createUserForm).getByRole('button', { name: /^cancel$/i }));
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newUserBtn).toHaveFocus();
+
+    await user.click(newUserBtn);
+    await user.keyboard('{Escape}');
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newUserBtn).toHaveFocus();
+
+    // Edit access disclosure on Alex Chen's card.
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    const editBtn = within(alexCard).getByRole('button', { name: /edit access/i });
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(editBtn);
+    expect(editBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const editForm = within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i });
+    expect(within(editForm).getByLabelText(/display name/i)).toHaveFocus();
+    const assignedRolesFieldset = within(editForm).getByRole('group', {
+      name: /assigned roles/i,
+    });
+    expect(assignedRolesFieldset.tagName).toBe('FIELDSET');
+
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editBtn).toHaveFocus();
+
+    // Reset password disclosure on Alex Chen's card.
+    const resetBtn = within(alexCard).getByRole('button', { name: /reset password/i });
+    expect(resetBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(resetBtn);
+    expect(resetBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(alexCard).getByLabelText(/new password for alex\.steward/i)).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(resetBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(resetBtn).toHaveFocus();
+
+    // Inline delete confirmation on Alex Chen's card: focus moves to Cancel, returns to Delete on Cancel/Escape,
+    // and moves to visible status banner on Confirm delete.
+    const deleteBtn = within(alexCard).getByRole('button', { name: /^delete$/i });
+    await user.click(deleteBtn);
+    expect(within(alexCard).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    await user.click(within(alexCard).getByRole('button', { name: /^cancel$/i }));
+    expect(within(alexCard).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+
+    await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
+    await user.keyboard('{Escape}');
+    expect(within(alexCard).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+
+    await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
+    const userDeletedStatus = await screen.findByRole('status');
+    expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
+    expect(userDeletedStatus).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Switch to Roles & Permissions tab: verify aria-pressed on role list buttons,
+    // New custom role disclosure, and Delete role confirmation focus flow.
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    await screen.findByText(/role definitions & permission matrix/i);
+
+    const roleButtons = within(screen.getByLabelText(/role list/i)).getAllByRole('button');
+    expect(roleButtons.length).toBeGreaterThanOrEqual(2);
+    const [firstRoleBtn, secondRoleBtn, ...otherRoleBtns] = roleButtons;
+    expect(firstRoleBtn).toBeDefined();
+    expect(secondRoleBtn).toBeDefined();
+    expect(firstRoleBtn!).toHaveAttribute('aria-pressed', 'true');
+    for (const btn of [secondRoleBtn!, ...otherRoleBtns]) {
+      expect(btn).toHaveAttribute('aria-pressed', 'false');
+    }
+
+    await user.click(secondRoleBtn!);
+    expect(secondRoleBtn!).toHaveAttribute('aria-pressed', 'true');
+    expect(firstRoleBtn!).toHaveAttribute('aria-pressed', 'false');
+
+    const newRoleBtn = screen.getByRole('button', { name: /new custom role/i });
+    expect(newRoleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(newRoleBtn);
+    expect(newRoleBtn).toHaveAttribute('aria-expanded', 'true');
+    const newRoleForm = screen.getByRole('form', { name: /create custom role/i });
+    expect(within(newRoleForm).getByLabelText(/role slug/i)).toHaveFocus();
+
+    await user.click(within(newRoleForm).getByRole('button', { name: /^cancel$/i }));
+    expect(newRoleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newRoleBtn).toHaveFocus();
+
+    // Create an unassigned custom role so we can test Delete role confirmation focus.
+    await user.click(newRoleBtn);
+    const roleForm = screen.getByRole('form', { name: /create custom role/i });
+    await user.type(within(roleForm).getByLabelText(/role slug/i), 'keyboard_auditor');
+    await user.type(within(roleForm).getByLabelText(/display name/i), 'Keyboard Auditor');
+    await user.click(within(roleForm).getByRole('button', { name: /^create role$/i }));
+
+    const roleEditor = await screen.findByRole('form', { name: /edit role keyboard_auditor/i });
+    await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
+    expect(within(roleEditor).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    await user.click(within(roleEditor).getByRole('button', { name: /^cancel$/i }));
+    expect(within(roleEditor).getByRole('button', { name: /delete role/i })).toHaveFocus();
+
+    await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
+    await user.click(within(roleEditor).getByRole('button', { name: /confirm delete/i }));
+    const roleDeletedStatus = await screen.findByRole('status');
+    expect(roleDeletedStatus).toHaveTextContent(/deleted custom role "keyboard auditor"/i);
+    expect(roleDeletedStatus).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
 });

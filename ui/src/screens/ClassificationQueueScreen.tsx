@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useClassifications, useReviewClassifications, useUnmaskSample } from '../api/hooks';
@@ -9,6 +9,7 @@ import type {
   SuggestionStatus,
   UnmaskSampleResponse,
 } from '../api/types';
+import { InlineDisclosure } from '../components/InlineDisclosure';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
@@ -270,6 +271,7 @@ function SuggestionCard({
   const [reason, setReason] = useState('');
   const [unmaskError, setUnmaskError] = useState<string | null>(null);
   const [unmasked, setUnmasked] = useState<UnmaskSampleResponse | null>(null);
+  const remaskButtonRef = useRef<HTMLButtonElement | null>(null);
 
   // Re-mask automatically so revealed values never linger on screen.
   useEffect(() => {
@@ -407,88 +409,103 @@ function SuggestionCard({
       )}
 
       <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="text-xs font-semibold text-slate-700">
-            {unmasked ? (
-              <span className="inline-flex items-center gap-1.5 text-rose-700">
-                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                Unmasked samples (audit entry {unmasked.audit_entry_id})
-              </span>
-            ) : (
-              <span>Masked samples (server-redacted)</span>
-            )}
-          </div>
+        <InlineDisclosure
+          open={canUnmask && promptOpen && !unmasked}
+          onOpenChange={setPromptOpen}
+          fallbackFocusRef={remaskButtonRef}
+        >
+          {({ open, triggerProps, panelProps, toggle }) => (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-semibold text-slate-700">
+                  {unmasked ? (
+                    <span className="inline-flex items-center gap-1.5 text-rose-700">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      Unmasked samples (audit entry {unmasked.audit_entry_id})
+                    </span>
+                  ) : (
+                    <span>Masked samples (server-redacted)</span>
+                  )}
+                </div>
 
-          {canUnmask ? (
-            unmasked ? (
-              <button
-                type="button"
-                onClick={() => setUnmasked(null)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
-              >
-                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                Re-mask Samples
-              </button>
-            ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  setPromptOpen(true);
-                  setUnmaskError(null);
-                }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
-              >
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                Unmask (Audited)
-              </button>
-            )
-          ) : (
-            <span className="inline-flex items-center gap-1 text-xs text-slate-500">
-              <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-              Unmask restricted to Approver role
-            </span>
-          )}
-        </div>
-
-        {canUnmask && promptOpen && !unmasked && (
-          <div className="rounded-md border border-rose-200 bg-white p-3 space-y-2">
-            <label
-              htmlFor={`unmask-reason-${sug.id}`}
-              className="block text-xs font-semibold text-slate-800"
-            >
-              Audit justification (recorded in the audit log)
-            </label>
-            <div className="flex flex-wrap gap-2">
-              <input
-                id={`unmask-reason-${sug.id}`}
-                type="text"
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
-              />
-              <button
-                type="button"
-                disabled={unmask.isPending || reason.trim().length === 0}
-                onClick={confirmUnmask}
-                className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Confirm Audited Unmask
-              </button>
-              <button
-                type="button"
-                onClick={() => setPromptOpen(false)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-            </div>
-            {unmaskError && (
-              <div role="alert" className="text-xs text-rose-700">
-                {unmaskError}
+                {canUnmask ? (
+                  unmasked ? (
+                    <button
+                      ref={remaskButtonRef}
+                      type="button"
+                      onClick={() => setUnmasked(null)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                    >
+                      <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
+                      Re-mask Samples
+                    </button>
+                  ) : (
+                    <button
+                      {...triggerProps}
+                      type="button"
+                      onClick={() => {
+                        if (!open) setUnmaskError(null);
+                        toggle();
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+                    >
+                      <Eye className="h-3.5 w-3.5" aria-hidden="true" />
+                      Unmask (Audited)
+                    </button>
+                  )
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+                    <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+                    Unmask restricted to Approver role
+                  </span>
+                )}
               </div>
-            )}
-          </div>
-        )}
+
+              {open && (
+                <div
+                  {...panelProps}
+                  className="rounded-md border border-rose-200 bg-white p-3 space-y-2"
+                >
+                  <label
+                    htmlFor={`unmask-reason-${sug.id}`}
+                    className="block text-xs font-semibold text-slate-800"
+                  >
+                    Audit justification (recorded in the audit log)
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      id={`unmask-reason-${sug.id}`}
+                      type="text"
+                      value={reason}
+                      onChange={(e) => setReason(e.target.value)}
+                      className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={unmask.isPending || reason.trim().length === 0}
+                      onClick={confirmUnmask}
+                      className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      Confirm Audited Unmask
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPromptOpen(false)}
+                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {unmaskError && (
+                    <div role="alert" className="text-xs text-rose-700">
+                      {unmaskError}
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
+          )}
+        </InlineDisclosure>
 
         {shownSamples.length === 0 ? (
           <div className="text-xs text-slate-500">Samples are not shown for your role.</div>

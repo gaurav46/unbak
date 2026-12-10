@@ -115,4 +115,38 @@ describe('ConnectionsSnapshotsScreen', () => {
       ]),
     );
   });
+
+  it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Add Source and Add Sink', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+
+    const addSourceBtn = await screen.findByRole('button', { name: /add source/i });
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(addSourceBtn);
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText(/connection name/i)).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn).toHaveFocus();
+
+    await user.click(addSourceBtn);
+    await user.keyboard('{Escape}');
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn).toHaveFocus();
+
+    const addSinkBtn = screen.getByRole('button', { name: /add sink/i });
+    expect(addSinkBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSinkBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(addSinkBtn);
+    expect(addSinkBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText(/sink name/i)).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(addSinkBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSinkBtn).toHaveFocus();
+  });
 });

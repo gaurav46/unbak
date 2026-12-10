@@ -18,6 +18,7 @@ import {
   useSnapshots,
 } from '../api/hooks';
 import type { Connection } from '../api/types';
+import { InlineDisclosure } from '../components/InlineDisclosure';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
@@ -149,116 +150,139 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           aria-labelledby="connections-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Cloud className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <h2 id="connections-heading" className="text-base font-semibold text-slate-900">
-                  Source Connections
-                </h2>
-                <p className="text-xs text-slate-500">Backups and databases unbak reads from</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              disabled={!canRegister}
-              onClick={() => setShowConnForm((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              Add Source
-            </button>
-          </div>
+          <InlineDisclosure open={showConnForm} onOpenChange={setShowConnForm}>
+            {({ open, triggerProps, panelProps, toggle }) => (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Cloud className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <h2
+                        id="connections-heading"
+                        className="text-base font-semibold text-slate-900"
+                      >
+                        Source Connections
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        Backups and databases unbak reads from
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    {...triggerProps}
+                    type="button"
+                    disabled={!canRegister}
+                    onClick={toggle}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add Source
+                  </button>
+                </div>
 
-          {showConnForm && (
-            <form
-              onSubmit={handleCreateConnection}
-              className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
-              aria-label="Register source connection"
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="conn-name" className="block text-xs font-medium text-slate-700">
-                    Connection Name
-                  </label>
-                  <input
-                    id="conn-name"
-                    type="text"
-                    required
-                    value={connName}
-                    onChange={(e) => setConnName(e.target.value)}
-                    placeholder="e.g. clinical-gcs-archive"
-                    className={INPUT_CLASS}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="conn-kind" className="block text-xs font-medium text-slate-700">
-                    Source Kind
-                  </label>
-                  <select
-                    id="conn-kind"
-                    value={connKind}
-                    onChange={(e) => setConnKind(e.target.value)}
-                    className={INPUT_CLASS}
-                  >
-                    {SOURCE_KINDS.map((k) => (
-                      <option key={k.value} value={k.value}>
-                        {k.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="sm:col-span-2">
-                  <label htmlFor="conn-config" className="block text-xs font-medium text-slate-700">
-                    Config (JSON, no secrets)
-                  </label>
-                  <textarea
-                    id="conn-config"
-                    rows={3}
-                    value={connConfig}
-                    onChange={(e) => setConnConfig(e.target.value)}
-                    className={`${INPUT_CLASS} font-mono text-xs`}
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label
-                    htmlFor="conn-secret-id"
-                    className="block text-xs font-medium text-slate-700"
-                  >
-                    Secret ID (optional, from Keys)
-                  </label>
-                  <input
-                    id="conn-secret-id"
-                    type="text"
-                    value={connSecretId}
-                    onChange={(e) => setConnSecretId(e.target.value)}
-                    className={`${INPUT_CLASS} font-mono`}
-                  />
-                </div>
-              </div>
-              {connError && (
-                <div role="alert" className="text-xs text-rose-700">
-                  {connError}
-                </div>
-              )}
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowConnForm(false)}
-                  className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={createConnection.isPending}
-                  className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
-                >
-                  Save Source Connection
-                </button>
-              </div>
-            </form>
-          )}
+                {open && (
+                  <div {...panelProps}>
+                    <form
+                      onSubmit={handleCreateConnection}
+                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
+                      aria-label="Register source connection"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="conn-name"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Connection Name
+                          </label>
+                          <input
+                            id="conn-name"
+                            type="text"
+                            required
+                            value={connName}
+                            onChange={(e) => setConnName(e.target.value)}
+                            placeholder="e.g. clinical-gcs-archive"
+                            className={INPUT_CLASS}
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="conn-kind"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Source Kind
+                          </label>
+                          <select
+                            id="conn-kind"
+                            value={connKind}
+                            onChange={(e) => setConnKind(e.target.value)}
+                            className={INPUT_CLASS}
+                          >
+                            {SOURCE_KINDS.map((k) => (
+                              <option key={k.value} value={k.value}>
+                                {k.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor="conn-config"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Config (JSON, no secrets)
+                          </label>
+                          <textarea
+                            id="conn-config"
+                            rows={3}
+                            value={connConfig}
+                            onChange={(e) => setConnConfig(e.target.value)}
+                            className={`${INPUT_CLASS} font-mono text-xs`}
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor="conn-secret-id"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Secret ID (optional, from Keys)
+                          </label>
+                          <input
+                            id="conn-secret-id"
+                            type="text"
+                            value={connSecretId}
+                            onChange={(e) => setConnSecretId(e.target.value)}
+                            className={`${INPUT_CLASS} font-mono`}
+                          />
+                        </div>
+                      </div>
+                      {connError && (
+                        <div role="alert" className="text-xs text-rose-700">
+                          {connError}
+                        </div>
+                      )}
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowConnForm(false)}
+                          className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={createConnection.isPending}
+                          className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                        >
+                          Save Source Connection
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+              </>
+            )}
+          </InlineDisclosure>
 
           <div className="divide-y divide-slate-100">
             {connectionsQuery.isLoading && (
@@ -295,114 +319,137 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           aria-labelledby="sinks-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <Server className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
-              <div className="min-w-0">
-                <h2 id="sinks-heading" className="text-base font-semibold text-slate-900">
-                  Target Sinks
-                </h2>
-                <p className="text-xs text-slate-500">ClickHouse and Apache Iceberg destinations</p>
-              </div>
-            </div>
-            <button
-              type="button"
-              disabled={!canRegister}
-              onClick={() => setShowSinkForm((prev) => !prev)}
-              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              Add Sink
-            </button>
-          </div>
-
-          {showSinkForm && (
-            <form
-              onSubmit={handleCreateSink}
-              className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
-              aria-label="Register target sink"
-            >
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="sink-name" className="block text-xs font-medium text-slate-700">
-                    Sink Name
-                  </label>
-                  <input
-                    id="sink-name"
-                    type="text"
-                    required
-                    value={sinkName}
-                    onChange={(e) => setSinkName(e.target.value)}
-                    placeholder="e.g. iceberg-sandbox"
-                    className={INPUT_CLASS}
-                  />
-                </div>
-                <div>
-                  <label htmlFor="sink-kind" className="block text-xs font-medium text-slate-700">
-                    Sink Engine
-                  </label>
-                  <select
-                    id="sink-kind"
-                    value={sinkKind}
-                    onChange={(e) => setSinkKind(e.target.value)}
-                    className={INPUT_CLASS}
+          <InlineDisclosure open={showSinkForm} onOpenChange={setShowSinkForm}>
+            {({ open, triggerProps, panelProps, toggle }) => (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-4 sm:px-5 py-3.5 sm:py-4">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <Server className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
+                    <div className="min-w-0">
+                      <h2 id="sinks-heading" className="text-base font-semibold text-slate-900">
+                        Target Sinks
+                      </h2>
+                      <p className="text-xs text-slate-500">
+                        ClickHouse and Apache Iceberg destinations
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    {...triggerProps}
+                    type="button"
+                    disabled={!canRegister}
+                    onClick={toggle}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {SINK_KINDS.map((k) => (
-                      <option key={k.value} value={k.value}>
-                        {k.label}
-                      </option>
-                    ))}
-                  </select>
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add Sink
+                  </button>
                 </div>
-                <div className="sm:col-span-2">
-                  <label htmlFor="sink-url" className="block text-xs font-medium text-slate-700">
-                    Object Store URL (optional)
-                  </label>
-                  <input
-                    id="sink-url"
-                    type="text"
-                    value={sinkUrl}
-                    onChange={(e) => setSinkUrl(e.target.value)}
-                    placeholder="s3://synthetic-warehouse/iceberg/"
-                    className={`${INPUT_CLASS} font-mono`}
-                  />
-                </div>
-                <div className="sm:col-span-2">
-                  <label htmlFor="sink-config" className="block text-xs font-medium text-slate-700">
-                    Sink Config (JSON, no secrets)
-                  </label>
-                  <textarea
-                    id="sink-config"
-                    rows={2}
-                    value={sinkConfig}
-                    onChange={(e) => setSinkConfig(e.target.value)}
-                    className={`${INPUT_CLASS} font-mono text-xs`}
-                  />
-                </div>
-              </div>
-              {sinkError && (
-                <div role="alert" className="text-xs text-rose-700">
-                  {sinkError}
-                </div>
-              )}
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowSinkForm(false)}
-                  className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={createSink.isPending}
-                  className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
-                >
-                  Save Sink
-                </button>
-              </div>
-            </form>
-          )}
+
+                {open && (
+                  <div {...panelProps}>
+                    <form
+                      onSubmit={handleCreateSink}
+                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
+                      aria-label="Register target sink"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label
+                            htmlFor="sink-name"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Sink Name
+                          </label>
+                          <input
+                            id="sink-name"
+                            type="text"
+                            required
+                            value={sinkName}
+                            onChange={(e) => setSinkName(e.target.value)}
+                            placeholder="e.g. iceberg-sandbox"
+                            className={INPUT_CLASS}
+                          />
+                        </div>
+                        <div>
+                          <label
+                            htmlFor="sink-kind"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Sink Engine
+                          </label>
+                          <select
+                            id="sink-kind"
+                            value={sinkKind}
+                            onChange={(e) => setSinkKind(e.target.value)}
+                            className={INPUT_CLASS}
+                          >
+                            {SINK_KINDS.map((k) => (
+                              <option key={k.value} value={k.value}>
+                                {k.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor="sink-url"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Object Store URL (optional)
+                          </label>
+                          <input
+                            id="sink-url"
+                            type="text"
+                            value={sinkUrl}
+                            onChange={(e) => setSinkUrl(e.target.value)}
+                            placeholder="s3://synthetic-warehouse/iceberg/"
+                            className={`${INPUT_CLASS} font-mono`}
+                          />
+                        </div>
+                        <div className="sm:col-span-2">
+                          <label
+                            htmlFor="sink-config"
+                            className="block text-xs font-medium text-slate-700"
+                          >
+                            Sink Config (JSON, no secrets)
+                          </label>
+                          <textarea
+                            id="sink-config"
+                            rows={2}
+                            value={sinkConfig}
+                            onChange={(e) => setSinkConfig(e.target.value)}
+                            className={`${INPUT_CLASS} font-mono text-xs`}
+                          />
+                        </div>
+                      </div>
+                      {sinkError && (
+                        <div role="alert" className="text-xs text-rose-700">
+                          {sinkError}
+                        </div>
+                      )}
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setShowSinkForm(false)}
+                          className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={createSink.isPending}
+                          className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                        >
+                          Save Sink
+                        </button>
+                      </div>
+                    </form>
+                  </div>
+                )}
+              </>
+            )}
+          </InlineDisclosure>
 
           <div className="divide-y divide-slate-100">
             {sinksQuery.isLoading && (

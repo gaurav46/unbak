@@ -1,0 +1,219 @@
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+
+export interface InlineConfirmActionProps {
+  /** Controlled confirmation state. When omitted, the component manages its own open state. */
+  confirming?: boolean;
+  /** Controlled state setter paired with `confirming`. */
+  onConfirmingChange?: (confirming: boolean) => void;
+  /** Label of the initial trigger button (e.g. "Delete" or "Delete role"). */
+  triggerLabel: string;
+  /** Optional icon rendered before `triggerLabel`. */
+  triggerIcon?: ReactNode;
+  /** Tooltip / reason shown on the trigger button (e.g. self-lockout or in-use role notice). */
+  triggerTitle?: string;
+  /** Disables the initial trigger button (e.g. self-lockout or in-use role protection). */
+  triggerDisabled?: boolean;
+  /** Label of the destructive confirm button. Defaults to "Confirm delete". */
+  confirmLabel?: string;
+  /** Label of the cancel button. Defaults to "Cancel". */
+  cancelLabel?: string;
+  /** Accessible group label for the inline confirmation controls. */
+  confirmGroupLabel?: string;
+  /** Disables the confirm button while the deletion mutation is pending. */
+  pending?: boolean;
+  /** Invoked when the user confirms the destructive action. */
+  onConfirm: () => void | Promise<void>;
+  /**
+   * Element to focus if confirming removes the row/trigger from the DOM (e.g. a `role="status"`
+   * feedback banner or section heading with `tabIndex={-1}`).
+   */
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+  triggerClassName?: string;
+  confirmClassName?: string;
+  cancelClassName?: string;
+}
+
+/**
+ * In-place destructive confirmation control (WCAG 2.4.3):
+ * - Activating the trigger swaps in `Confirm delete` and `Cancel` and focuses `Cancel` as the safe
+ *   default.
+ * - Pressing `Cancel` or `Escape` restores focus to the trigger button.
+ * - Confirming moves focus to `fallbackFocusRef` when the row unmounts instead of dropping focus
+ *   to `<body>`.
+ */
+export function InlineConfirmAction({
+  confirming: controlledConfirming,
+  onConfirmingChange,
+  triggerLabel,
+  triggerIcon,
+  triggerTitle,
+  triggerDisabled = false,
+  confirmLabel = 'Confirm delete',
+  cancelLabel = 'Cancel',
+  confirmGroupLabel,
+  pending = false,
+  onConfirm,
+  fallbackFocusRef,
+  triggerClassName = 'inline-flex min-h-9 items-center gap-1 rounded-full border border-rose-200 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40',
+  confirmClassName = 'min-h-9 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
+  cancelClassName = 'min-h-9 rounded-full border border-slate-300 px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50',
+}: InlineConfirmActionProps) {
+  const [uncontrolledConfirming, setUncontrolledConfirming] = useState(false);
+  const isControlled = controlledConfirming !== undefined;
+  const confirming = isControlled ? controlledConfirming : uncontrolledConfirming;
+
+  const setConfirming = useCallback(
+    (next: boolean) => {
+      if (!isControlled) {
+        setUncontrolledConfirming(next);
+      }
+      onConfirmingChange?.(next);
+    },
+    [isControlled, onConfirmingChange],
+  );
+
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const groupRef = useRef<HTMLDivElement | null>(null);
+  const wasConfirmingRef = useRef(confirming);
+  const dismissedByEscapeRef = useRef(false);
+  const confirmedRef = useRef(false);
+
+  const focusFallback = useCallback(() => {
+    const target = fallbackFocusRef?.current;
+    if (target && target.isConnected) {
+      target.focus();
+      return true;
+    }
+    return false;
+  }, [fallbackFocusRef]);
+
+  useEffect(() => {
+    const wasConfirming = wasConfirmingRef.current;
+    wasConfirmingRef.current = confirming;
+
+    if (!wasConfirming && confirming) {
+      dismissedByEscapeRef.current = false;
+      confirmedRef.current = false;
+      cancelRef.current?.focus();
+      return;
+    }
+
+    if (wasConfirming && !confirming) {
+      const dismissedByEscape = dismissedByEscapeRef.current;
+      const wasConfirmed = confirmedRef.current;
+      dismissedByEscapeRef.current = false;
+
+      if (wasConfirmed) {
+        if (!focusFallback()) {
+          // If the row is still mounted (e.g. parent kept it), avoid dropping focus to body.
+          if (document.activeElement === null || document.activeElement === document.body) {
+            triggerRef.current?.focus();
+          }
+        }
+        return;
+      }
+
+      const active = document.activeElement;
+      const focusLostToBody = active === null || active === document.body;
+      const focusInsideGroup =
+        active !== null && groupRef.current !== null && groupRef.current.contains(active);
+
+      if (dismissedByEscape || focusLostToBody || focusInsideGroup) {
+        if (triggerRef.current && triggerRef.current.isConnected && !triggerRef.current.disabled) {
+          triggerRef.current.focus();
+        } else {
+          focusFallback();
+        }
+      }
+    }
+  }, [confirming, focusFallback]);
+
+  useEffect(() => {
+    return () => {
+      if (confirmedRef.current) {
+        if (!focusFallback()) {
+          // Allow a newly rendered feedback banner in the same commit to mount before focusing.
+          queueMicrotask(() => {
+            focusFallback();
+          });
+        }
+      }
+    };
+  }, [focusFallback]);
+
+  const handleGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissedByEscapeRef.current = true;
+      setConfirming(false);
+    }
+  };
+
+  const handleConfirmClick = () => {
+    confirmedRef.current = true;
+    void Promise.resolve(onConfirm()).then(
+      () => {
+        if (!triggerRef.current?.isConnected) {
+          focusFallback();
+        }
+      },
+      () => {
+        confirmedRef.current = false;
+      },
+    );
+  };
+
+  if (!confirming) {
+    return (
+      <button
+        ref={triggerRef}
+        type="button"
+        disabled={triggerDisabled}
+        title={triggerTitle}
+        onClick={() => setConfirming(true)}
+        className={triggerClassName}
+      >
+        {triggerIcon}
+        {triggerLabel}
+      </button>
+    );
+  }
+
+  return (
+    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <div
+      ref={groupRef}
+      role="group"
+      aria-label={confirmGroupLabel ?? `Confirm ${triggerLabel.toLowerCase()}`}
+      onKeyDown={handleGroupKeyDown}
+      className="inline-flex items-center gap-1.5"
+    >
+      <button
+        type="button"
+        disabled={pending}
+        onClick={handleConfirmClick}
+        className={confirmClassName}
+      >
+        {confirmLabel}
+      </button>
+      <button
+        ref={cancelRef}
+        type="button"
+        onClick={() => setConfirming(false)}
+        className={cancelClassName}
+      >
+        {cancelLabel}
+      </button>
+    </div>
+  );
+}

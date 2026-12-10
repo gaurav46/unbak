@@ -1,0 +1,157 @@
+import { useCallback, useEffect, useId, useRef, type KeyboardEvent, type RefObject } from 'react';
+
+const FIRST_FOCUSABLE_SELECTOR = [
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'button:not([disabled])',
+  'a[href]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+export interface UseDisclosureFocusOptions {
+  /** Whether the inline disclosure panel is currently open. */
+  open: boolean;
+  /** Callback invoked when the disclosure should open or close (e.g. on Escape). */
+  onOpenChange: (open: boolean) => void;
+  /** Focus the first interactive control inside the panel after opening. Defaults to true. */
+  focusFirstOnOpen?: boolean;
+  /** Optional fallback element to focus on close if the trigger is unmounted or disabled. */
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
+}
+
+export interface DisclosureTriggerProps {
+  ref: RefObject<HTMLButtonElement | null>;
+  'aria-expanded': boolean;
+  'aria-controls': string;
+  onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
+}
+
+export interface DisclosurePanelProps {
+  id: string;
+  ref: RefObject<HTMLDivElement | null>;
+  onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;
+}
+
+export interface UseDisclosureFocusResult {
+  open: boolean;
+  panelId: string;
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  panelRef: RefObject<HTMLDivElement | null>;
+  triggerProps: DisclosureTriggerProps;
+  panelProps: DisclosurePanelProps;
+  close: () => void;
+  toggle: () => void;
+}
+
+function focusElement(element: HTMLElement | null | undefined): boolean {
+  if (!element || !element.isConnected) return false;
+  if ('disabled' in element && (element as HTMLButtonElement).disabled) return false;
+  element.focus();
+  return document.activeElement === element;
+}
+
+/**
+ * Manages accessible inline disclosure focus and keyboard state (WCAG 2.4.3 & 4.1.2):
+ * - Exposes `aria-expanded` and `aria-controls` on the trigger button.
+ * - Moves focus to the first interactive control inside the panel only after user-triggered open.
+ * - Dismisses on Escape and restores focus to the trigger (or fallback) when closing would
+ *   otherwise drop focus to `<body>`.
+ */
+export function useDisclosureFocus({
+  open,
+  onOpenChange,
+  focusFirstOnOpen = true,
+  fallbackFocusRef,
+}: UseDisclosureFocusOptions): UseDisclosureFocusResult {
+  const panelId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(open);
+  const dismissedByEscapeRef = useRef(false);
+
+  const close = useCallback(() => {
+    onOpenChange(false);
+  }, [onOpenChange]);
+
+  const toggle = useCallback(() => {
+    onOpenChange(!open);
+  }, [onOpenChange, open]);
+
+  const handlePanelKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLDivElement>) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissedByEscapeRef.current = true;
+        onOpenChange(false);
+      }
+    },
+    [onOpenChange],
+  );
+
+  const handleTriggerKeyDown = useCallback(
+    (event: KeyboardEvent<HTMLButtonElement>) => {
+      if (open && event.key === 'Escape' && !event.defaultPrevented) {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissedByEscapeRef.current = true;
+        onOpenChange(false);
+      }
+    },
+    [open, onOpenChange],
+  );
+
+  useEffect(() => {
+    const wasOpen = wasOpenRef.current;
+    wasOpenRef.current = open;
+
+    if (!wasOpen && open) {
+      dismissedByEscapeRef.current = false;
+      if (focusFirstOnOpen && panelRef.current) {
+        const firstInteractive =
+          panelRef.current.querySelector<HTMLElement>(FIRST_FOCUSABLE_SELECTOR);
+        if (firstInteractive) {
+          firstInteractive.focus();
+        }
+      }
+      return;
+    }
+
+    if (wasOpen && !open) {
+      const dismissedByEscape = dismissedByEscapeRef.current;
+      dismissedByEscapeRef.current = false;
+
+      const active = document.activeElement;
+      const focusLostToBody = active === null || active === document.body;
+      const focusInsideClosingPanel =
+        active !== null && panelRef.current !== null && panelRef.current.contains(active);
+
+      if (dismissedByEscape || focusLostToBody || focusInsideClosingPanel) {
+        if (!focusElement(triggerRef.current)) {
+          focusElement(fallbackFocusRef?.current);
+        }
+      }
+    }
+  }, [open, focusFirstOnOpen, fallbackFocusRef]);
+
+  return {
+    open,
+    panelId,
+    triggerRef,
+    panelRef,
+    triggerProps: {
+      ref: triggerRef,
+      'aria-expanded': open,
+      'aria-controls': panelId,
+      onKeyDown: handleTriggerKeyDown,
+    },
+    panelProps: {
+      id: panelId,
+      ref: panelRef,
+      onKeyDown: handlePanelKeyDown,
+    },
+    close,
+    toggle,
+  };
+}
