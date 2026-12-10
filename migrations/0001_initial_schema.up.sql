@@ -262,7 +262,8 @@ CREATE TABLE policies (
     environment   TEXT NOT NULL CHECK (environment IN ('prod-analytics', 'lower-env')),
     target_mode   TEXT NOT NULL CHECK (target_mode IN ('raw', 'lake')),
     created_by    UUID NOT NULL REFERENCES users (id),
-    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (id, connection_id, sink_id, target_mode)
 );
 
 CREATE TABLE policy_versions (
@@ -307,7 +308,9 @@ CREATE TABLE pipelines (
     schedule_cron  TEXT,
     created_by     UUID NOT NULL REFERENCES users (id),
     created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    FOREIGN KEY (policy_id, connection_id, sink_id, target_mode)
+        REFERENCES policies (id, connection_id, sink_id, target_mode)
 );
 
 CREATE TABLE runs (

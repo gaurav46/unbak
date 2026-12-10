@@ -235,6 +235,12 @@ mod tests {
         // Audit log append-only trigger enforced and reverted.
         assert!(MIGRATION_0001_UP.contains("trg_audit_log_append_only"));
         assert!(MIGRATION_0001_DOWN.contains("DROP TRIGGER IF EXISTS trg_audit_log_append_only"));
+        // Pipelines enforce composite policy binding foreign key.
+        assert!(MIGRATION_0001_UP.contains("UNIQUE (id, connection_id, sink_id, target_mode)"));
+        assert!(
+            MIGRATION_0001_UP
+                .contains("FOREIGN KEY (policy_id, connection_id, sink_id, target_mode)")
+        );
         // Lease SQL uses FOR UPDATE SKIP LOCKED.
         assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE SKIP LOCKED"));
 
