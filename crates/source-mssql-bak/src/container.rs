@@ -679,47 +679,102 @@ pub fn decompress_mssqlbak_v2(data: &[u8], max_output_bytes: usize) -> BakResult
     Ok(out)
 }
 
-/// Validate an already-parsed `MSSQLBAK` v2 container against `max_output_bytes` and compute
-/// `(algorithm, total_uncompressed, max_chunk_uncomp, total_with_scratch)`.
-fn prepare_v2_budgeted_plan(
-    container: &BakContainer,
-    max_output_bytes: usize,
-) -> BakResult<(CompressionAlgorithm, usize, usize, usize)> {
-    let algorithm = match container.format {
-        ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
-        ContainerFormat::MtfUncompressed => {
-            return Err(BakError::InvalidContainer {
-                offset: 0,
-                detail: "expected MSSQLBAK v2 container",
+/// Validated decompression budget plan for an `MSSQLBAK` v2 container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct V2DecompressionPlan {
+    pub(crate) algorithm: CompressionAlgorithm,
+    pub(crate) total_uncompressed: usize,
+    pub(crate) max_chunk_uncomp: usize,
+    pub(crate) total_with_scratch: usize,
+}
+
+impl BakContainer {
+    /// Validate that this container is `MSSQLBAK` v2, enforce `max_output_bytes`, verify that the
+    /// checked sum of chunk uncompressed lengths matches `total_uncompressed_bytes` and fits
+    /// within `max_output_bytes`, and compute the total output and chunk-scratch reservation sizes.
+    pub(crate) fn plan_v2_decompression(
+        &self,
+        max_output_bytes: usize,
+    ) -> BakResult<V2DecompressionPlan> {
+        let algorithm = match self.format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm,
+            ContainerFormat::MtfUncompressed => {
+                return Err(BakError::InvalidContainer {
+                    offset: 0,
+                    detail: "expected MSSQLBAK v2 container",
+                });
+            }
+        };
+        let total_uncompressed =
+            usize::try_from(self.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
+                context: "mssqlbak_budgeted_total",
+            })?;
+        if total_uncompressed > max_output_bytes {
+            return Err(BakError::DecompressionBomb {
+                context: "mssqlbak_budgeted_total",
+                actual: total_uncompressed,
+                limit: max_output_bytes,
             });
         }
-    };
-    let total =
-        usize::try_from(container.total_uncompressed_bytes).map_err(|_| BakError::Overflow {
-            context: "mssqlbak_budgeted_total",
-        })?;
-    if total > max_output_bytes {
-        return Err(BakError::DecompressionBomb {
-            context: "mssqlbak_budgeted_total",
-            actual: total,
-            limit: max_output_bytes,
-        });
+
+        let max_chunk_output = algorithm.max_chunk_output();
+        let mut chunk_sum = 0usize;
+        let mut max_chunk_uncomp = 0usize;
+        for chunk in &self.chunks {
+            if matches!(chunk.kind, ChunkKind::Uncompressed | ChunkKind::Sfmb)
+                && chunk.payload_len != chunk.uncompressed_len
+            {
+                return Err(BakError::InvalidContainer {
+                    offset: chunk.payload_offset,
+                    detail: "uncompressed chunk payload_len does not match uncompressed_len",
+                });
+            }
+            if chunk.kind == ChunkKind::Compressed && chunk.uncompressed_len > max_chunk_output {
+                return Err(BakError::DecompressionBomb {
+                    context: "mssqlbak_budgeted_chunk_len",
+                    actual: chunk.uncompressed_len,
+                    limit: max_chunk_output,
+                });
+            }
+            chunk_sum =
+                chunk_sum
+                    .checked_add(chunk.uncompressed_len)
+                    .ok_or(BakError::Overflow {
+                        context: "mssqlbak_budgeted_chunk_sum",
+                    })?;
+            if chunk_sum > max_output_bytes {
+                return Err(BakError::DecompressionBomb {
+                    context: "mssqlbak_budgeted_chunk_sum",
+                    actual: chunk_sum,
+                    limit: max_output_bytes,
+                });
+            }
+            if chunk.kind == ChunkKind::Compressed {
+                max_chunk_uncomp = max_chunk_uncomp.max(chunk.uncompressed_len);
+            }
+        }
+
+        if chunk_sum != total_uncompressed {
+            return Err(BakError::InvalidContainer {
+                offset: 0,
+                detail: "container total_uncompressed_bytes does not match sum of chunk lengths",
+            });
+        }
+
+        let total_with_scratch =
+            total_uncompressed
+                .checked_add(max_chunk_uncomp)
+                .ok_or(BakError::Overflow {
+                    context: "mssqlbak_budgeted_total_with_scratch",
+                })?;
+
+        Ok(V2DecompressionPlan {
+            algorithm,
+            total_uncompressed,
+            max_chunk_uncomp,
+            total_with_scratch,
+        })
     }
-
-    let max_chunk_uncomp = container
-        .chunks
-        .iter()
-        .filter(|c| c.kind == ChunkKind::Compressed)
-        .map(|c| c.uncompressed_len)
-        .max()
-        .unwrap_or(0);
-    let total_with_scratch = total
-        .checked_add(max_chunk_uncomp)
-        .ok_or(BakError::Overflow {
-            context: "mssqlbak_budgeted_total_with_scratch",
-        })?;
-
-    Ok((algorithm, total, max_chunk_uncomp, total_with_scratch))
 }
 
 /// Decompress a single `MSSQLBAK` v2 chunk from `data` and append its bytes into `out`.
@@ -771,6 +826,90 @@ fn decompress_v2_chunk(
     Ok(())
 }
 
+/// Decompress an already-parsed `MSSQLBAK` v2 container backed by `Arc<[u8]>` on Tokio's blocking
+/// thread pool using a pre-acquired [`BudgetPermit`] covering at least
+/// `plan.total_with_scratch + raw_bytes` bytes.
+///
+/// Ownership of `permit` and `data` is moved into the `spawn_blocking` closure so that dropping or
+/// aborting the outer future never releases budget accounting before the blocking thread frees
+/// `out`, `chunk_scratch`, and `data`. Inside the closure, `plan.max_chunk_uncomp` is released
+/// immediately after dropping `chunk_scratch`, and `raw_bytes` is released immediately after
+/// dropping `data`.
+pub(crate) async fn decompress_parsed_mssqlbak_v2_with_permit(
+    data: Arc<[u8]>,
+    container: BakContainer,
+    plan: V2DecompressionPlan,
+    mut permit: BudgetPermit,
+    raw_bytes: usize,
+    cancel: &CancellationToken,
+) -> BakResult<(BakContainer, Vec<u8>, BudgetPermit)> {
+    if cancel.is_cancelled() {
+        return Err(BakError::Core(CoreError::Cancelled));
+    }
+
+    let required_permit_bytes =
+        plan.total_with_scratch
+            .checked_add(raw_bytes)
+            .ok_or(BakError::Overflow {
+                context: "mssqlbak_budgeted_combined_permit",
+            })?;
+    if permit.bytes() < required_permit_bytes {
+        return Err(BakError::Core(CoreError::BudgetExceeded {
+            requested: required_permit_bytes,
+            capacity: permit.bytes(),
+        }));
+    }
+
+    let cancel_blocking = cancel.clone();
+    tokio::task::spawn_blocking(
+        move || -> BakResult<(BakContainer, Vec<u8>, BudgetPermit)> {
+            let mut xpress_decoder = XpressHuffmanDecoder::new();
+            let mut zstd_decoder = if plan.algorithm == CompressionAlgorithm::Zstd {
+                Some(ZstdChunkDecoder::new())
+            } else {
+                None
+            };
+            let mut out = Vec::with_capacity(plan.total_uncompressed);
+            let mut chunk_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
+
+            for chunk in &container.chunks {
+                if cancel_blocking.is_cancelled() {
+                    return Err(BakError::Core(CoreError::Cancelled));
+                }
+                decompress_v2_chunk(
+                    &data,
+                    chunk,
+                    plan.algorithm,
+                    &mut xpress_decoder,
+                    &mut zstd_decoder,
+                    &mut chunk_scratch,
+                    &mut out,
+                )?;
+            }
+
+            // Release temporary chunk-scratch and compressed input reservations right after
+            // dropping their buffers inside the blocking closure.
+            drop(chunk_scratch);
+            if plan.max_chunk_uncomp > 0 {
+                permit.release(plan.max_chunk_uncomp)?;
+            }
+            drop(data);
+            if raw_bytes > 0 {
+                permit.release(raw_bytes)?;
+            }
+
+            Ok((container, out, permit))
+        },
+    )
+    .await
+    .map_err(|_| {
+        BakError::Core(CoreError::transient(
+            "source_mssql_bak",
+            "decompression task aborted",
+        ))
+    })?
+}
+
 /// Decompress an already-parsed `MSSQLBAK` v2 container backed by `Arc<[u8]>` into a
 /// `ByteBudget`-accounted buffer on Tokio's blocking thread pool while cooperatively observing
 /// `cancel`.
@@ -789,57 +928,12 @@ pub async fn decompress_parsed_mssqlbak_v2_budgeted(
         return Err(BakError::Core(CoreError::Cancelled));
     }
 
-    let (algorithm, total, max_chunk_uncomp, total_with_scratch) =
-        prepare_v2_budgeted_plan(&container, max_output_bytes)?;
-
-    let mut permit = budget
-        .acquire_cancellable(total_with_scratch, cancel)
+    let plan = container.plan_v2_decompression(max_output_bytes)?;
+    let permit = budget
+        .acquire_cancellable(plan.total_with_scratch, cancel)
         .await?;
 
-    let cancel_blocking = cancel.clone();
-    let (container, out) =
-        tokio::task::spawn_blocking(move || -> BakResult<(BakContainer, Vec<u8>)> {
-            let mut xpress_decoder = XpressHuffmanDecoder::new();
-            let mut zstd_decoder = if algorithm == CompressionAlgorithm::Zstd {
-                Some(ZstdChunkDecoder::new())
-            } else {
-                None
-            };
-            let mut out = Vec::with_capacity(total);
-            let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
-
-            for chunk in &container.chunks {
-                if cancel_blocking.is_cancelled() {
-                    return Err(BakError::Core(CoreError::Cancelled));
-                }
-                decompress_v2_chunk(
-                    &data,
-                    chunk,
-                    algorithm,
-                    &mut xpress_decoder,
-                    &mut zstd_decoder,
-                    &mut chunk_scratch,
-                    &mut out,
-                )?;
-            }
-
-            drop(chunk_scratch);
-            Ok((container, out))
-        })
-        .await
-        .map_err(|_| {
-            BakError::Core(CoreError::transient(
-                "source_mssql_bak",
-                "decompression task aborted",
-            ))
-        })??;
-
-    // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
-    if max_chunk_uncomp > 0 {
-        permit.release(max_chunk_uncomp)?;
-    }
-
-    Ok((container, out, permit))
+    decompress_parsed_mssqlbak_v2_with_permit(data, container, plan, permit, 0, cancel).await
 }
 
 /// Decompress an entire `MSSQLBAK` v2 container into a `ByteBudget`-accounted buffer while
@@ -858,20 +952,19 @@ pub async fn decompress_mssqlbak_v2_budgeted(
     }
 
     let container = BakContainer::parse(data)?;
-    let (algorithm, total, max_chunk_uncomp, total_with_scratch) =
-        prepare_v2_budgeted_plan(&container, max_output_bytes)?;
+    let plan = container.plan_v2_decompression(max_output_bytes)?;
 
     let mut permit = budget
-        .acquire_cancellable(total_with_scratch, cancel)
+        .acquire_cancellable(plan.total_with_scratch, cancel)
         .await?;
     let mut xpress_decoder = XpressHuffmanDecoder::new();
-    let mut zstd_decoder = if algorithm == CompressionAlgorithm::Zstd {
+    let mut zstd_decoder = if plan.algorithm == CompressionAlgorithm::Zstd {
         Some(ZstdChunkDecoder::new())
     } else {
         None
     };
-    let mut out = Vec::with_capacity(total);
-    let mut chunk_scratch = Vec::with_capacity(max_chunk_uncomp);
+    let mut out = Vec::with_capacity(plan.total_uncompressed);
+    let mut chunk_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
 
     for chunk in &container.chunks {
         if cancel.is_cancelled() {
@@ -880,7 +973,7 @@ pub async fn decompress_mssqlbak_v2_budgeted(
         decompress_v2_chunk(
             data,
             chunk,
-            algorithm,
+            plan.algorithm,
             &mut xpress_decoder,
             &mut zstd_decoder,
             &mut chunk_scratch,
@@ -891,8 +984,8 @@ pub async fn decompress_mssqlbak_v2_budgeted(
 
     // Release the temporary chunk-scratch reservation now that `chunk_scratch` is no longer needed.
     drop(chunk_scratch);
-    if max_chunk_uncomp > 0 {
-        permit.release(max_chunk_uncomp)?;
+    if plan.max_chunk_uncomp > 0 {
+        permit.release(plan.max_chunk_uncomp)?;
     }
 
     Ok((out, permit))
@@ -1304,5 +1397,123 @@ mod tests {
             ));
             assert_eq!(budget.stats().in_use, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn plan_v2_decompression_rejects_forged_chunk_sum_and_length_mismatch() {
+        let (bak, _) = build_multi_chunk_zstd_bak(4, 16); // 4 * 8 KiB = 32 KiB
+        let valid = BakContainer::parse(&bak).expect("parse valid container");
+        assert_eq!(valid.total_uncompressed_bytes, 32 * 1024);
+
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let cancel = CancellationToken::new();
+
+        // 1. Forged container where chunk sum (32 KiB) exceeds `total_uncompressed_bytes` (8 KiB),
+        //    even though `total_uncompressed_bytes <= max_output_bytes`.
+        let mut under_declared = valid.clone();
+        under_declared.total_uncompressed_bytes = 8 * 1024;
+        assert!(matches!(
+            decompress_parsed_mssqlbak_v2_budgeted(
+                Arc::from(bak.as_slice()),
+                under_declared,
+                64 * 1024,
+                &budget,
+                &cancel,
+            )
+            .await,
+            Err(BakError::InvalidContainer { .. })
+        ));
+        assert_eq!(budget.stats().peak_in_use, 0);
+
+        // 2. Forged container where chunk sum (32 KiB) exceeds `max_output_bytes` (16 KiB) while
+        //    `total_uncompressed_bytes` (8 KiB) claims to be within `max_output_bytes`.
+        let mut exceeds_cap = valid.clone();
+        exceeds_cap.total_uncompressed_bytes = 8 * 1024;
+        assert!(matches!(
+            decompress_parsed_mssqlbak_v2_budgeted(
+                Arc::from(bak.as_slice()),
+                exceeds_cap,
+                16 * 1024,
+                &budget,
+                &cancel,
+            )
+            .await,
+            Err(BakError::DecompressionBomb { .. })
+        ));
+        assert_eq!(budget.stats().peak_in_use, 0);
+
+        // 3. Forged container where `total_uncompressed_bytes` exceeds chunk sum.
+        let mut over_declared = valid.clone();
+        over_declared.total_uncompressed_bytes = 64 * 1024;
+        assert!(matches!(
+            over_declared.plan_v2_decompression(128 * 1024),
+            Err(BakError::InvalidContainer { .. })
+        ));
+
+        // 4. Forged uncompressed chunk where `payload_len != uncompressed_len`.
+        let mut bad_uncomp = BakContainer {
+            format: ContainerFormat::MssqlBakV2 {
+                version: 2,
+                algorithm: CompressionAlgorithm::Xpress,
+            },
+            chunks: vec![CompressedChunkDesc {
+                index: 0,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: MSSQLBAK_HEADER_SIZE,
+                payload_len: 4096,
+                uncompressed_offset: 0,
+                uncompressed_len: 512,
+            }],
+            seek_index: Vec::new(),
+            total_uncompressed_bytes: 512,
+        };
+        assert!(matches!(
+            bad_uncomp.plan_v2_decompression(64 * 1024),
+            Err(BakError::InvalidContainer { .. })
+        ));
+        bad_uncomp.chunks[0].kind = ChunkKind::Sfmb;
+        assert!(matches!(
+            bad_uncomp.plan_v2_decompression(64 * 1024),
+            Err(BakError::InvalidContainer { .. })
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dropping_parsed_v2_future_mid_flight_releases_budget_only_when_blocking_finishes() {
+        use std::time::{Duration, Instant};
+
+        let (bak, _) = build_multi_chunk_zstd_bak(32, 16); // 32 * 8 KiB = 256 KiB
+        let container = BakContainer::parse(&bak).expect("parse container");
+        let budget = ByteBudget::new(8 * 1024 * 1024).expect("budget");
+        let cancel = CancellationToken::new();
+
+        {
+            let mut fut = Box::pin(decompress_parsed_mssqlbak_v2_budgeted(
+                Arc::from(bak.as_slice()),
+                container,
+                8 * 1024 * 1024,
+                &budget,
+                &cancel,
+            ));
+            // Poll once so the permit is acquired and `spawn_blocking` is launched, then drop the
+            // future before completion to simulate `tokio::select!` / timeout abort.
+            tokio::select! {
+                biased;
+                _ = &mut fut => {}
+                () = tokio::task::yield_now() => {}
+            }
+            drop(fut);
+        }
+
+        // Wait for the unpreemptable blocking thread to finish and drop its moved `BudgetPermit`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while budget.stats().in_use > 0 {
+            assert!(
+                Instant::now() < deadline,
+                "budget permit leaked after dropping decompression future"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(budget.stats().in_use, 0);
     }
 }
