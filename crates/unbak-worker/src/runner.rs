@@ -54,6 +54,22 @@ impl WorkerConfig {
     }
 }
 
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl<T> std::future::Future for AbortOnDrop<T> {
+    type Output = std::result::Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
 struct BudgetedBatch {
     batch: RecordBatch,
     _permit: BudgetPermit,
@@ -145,8 +161,9 @@ impl WorkerRunner {
 
         let budget = Arc::clone(ctx.budget());
         let cancel = ctx.cancel().clone();
+        let shared_transforms: Arc<[Arc<dyn Transform>]> = Arc::from(transforms);
 
-        let producer_fut = async move {
+        let producer_handle = AbortOnDrop(tokio::spawn(async move {
             let mut stats = PartitionStats::default();
             while let Some(item) = source_stream.next().await {
                 if cancel.is_cancelled() {
@@ -169,18 +186,38 @@ impl WorkerRunner {
                     .rows_in
                     .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
 
-                for transform in transforms {
-                    if cancel.is_cancelled() {
-                        let _ = tx.send(Err(Error::Cancelled)).await;
-                        return Err(WorkerError::Core(Error::Cancelled));
-                    }
-                    batch = match transform.apply(batch) {
-                        Ok(transformed) => transformed,
-                        Err(err) => {
+                if !shared_transforms.is_empty() {
+                    let transforms_for_batch = Arc::clone(&shared_transforms);
+                    let cancel_for_batch = cancel.clone();
+                    let transformed = tokio::task::spawn_blocking(move || {
+                        let mut current = batch;
+                        for transform in transforms_for_batch.iter() {
+                            if cancel_for_batch.is_cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            current = transform.apply(current)?;
+                        }
+                        Ok(current)
+                    })
+                    .await;
+
+                    batch = match transformed {
+                        Ok(Ok(transformed)) => transformed,
+                        Ok(Err(Error::Cancelled)) => {
+                            let _ = tx.send(Err(Error::Cancelled)).await;
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        Ok(Err(err)) => {
                             let _ = tx
                                 .send(Err(Error::data("worker_transform", err.to_string())))
                                 .await;
                             return Err(WorkerError::Core(err));
+                        }
+                        Err(join_err) => {
+                            let _ = tx
+                                .send(Err(Error::bug("worker transform blocking task failed")))
+                                .await;
+                            return Err(WorkerError::TaskJoin(join_err.to_string()));
                         }
                     };
                 }
@@ -215,10 +252,11 @@ impl WorkerRunner {
             }
             drop(tx);
             Ok(stats)
-        };
+        }));
 
-        let (producer_res, sink_res) = tokio::join!(producer_fut, sink_fut);
-        let mut stats = producer_res?;
+        let (producer_join_res, sink_res) = tokio::join!(producer_handle, sink_fut);
+        let mut stats =
+            producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))??;
         let write = sink_res?;
         stats.bytes_written = write.bytes_written;
 

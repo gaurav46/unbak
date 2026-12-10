@@ -20,31 +20,33 @@ use uuid::Uuid;
 
 use crate::audit::{AuditEvent, GENESIS_PREV_HASH, build_signed_entry, verify_chain_with_pqc};
 use crate::auth::{
-    AuthUser, ZeroizingSecret, dummy_password_hash, enforce_four_eyes, hash_bearer_token,
-    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, token_hashes_equal,
-    verify_password_async, verify_pqc_bearer_token,
+    Argon2Limiter, AuthUser, ZeroizingSecret, dummy_password_hash_async, enforce_four_eyes,
+    hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
+    token_hashes_equal, verify_pqc_bearer_token,
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
-    LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
+    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest,
+    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
     hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    validate_object_store_url, validate_policy_definition, validate_role_slug, validate_username,
+    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -557,12 +559,58 @@ impl StoreInner {
             .and_then(|list| list.last())
             .cloned()
     }
+
+    fn latest_reviewed_classifications_for_connection(
+        &self,
+        connection_id: Uuid,
+    ) -> BTreeMap<(String, String, String), ClassificationLabel> {
+        let mut map = BTreeMap::new();
+        let mut snapshots: Vec<&SourceSnapshot> = self
+            .snapshots
+            .values()
+            .filter(|s| s.connection_id == connection_id)
+            .collect();
+        snapshots.sort_by(|a, b| {
+            a.discovered_at
+                .cmp(&b.discovered_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for snapshot in snapshots {
+            let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
+                continue;
+            };
+            for table in tables {
+                for col in &table.columns {
+                    let label = self
+                        .latest_classification_for_column(col.id)
+                        .map(|rec| rec.label)
+                        .or_else(|| {
+                            col.classification_label
+                                .as_deref()
+                                .and_then(ClassificationLabel::from_wire_str)
+                        });
+                    if let Some(label) = label {
+                        map.insert(
+                            (
+                                table.schema_name.clone(),
+                                table.table_name.clone(),
+                                col.name.clone(),
+                            ),
+                            label,
+                        );
+                    }
+                }
+            }
+        }
+        map
+    }
 }
 
 /// Thread-safe in-memory implementation of [`MetadataStore`].
 #[derive(Clone)]
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
+    argon2_limiter: Argon2Limiter,
 }
 
 impl Default for InMemoryStore {
@@ -575,9 +623,21 @@ impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
     pub fn new() -> Self {
+        Self::with_argon2_limiter(Argon2Limiter::default())
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
+            argon2_limiter,
         }
+    }
+
+    /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
+    /// can share the same Argon2id concurrency budget with authenticated admin password hashing.
+    pub fn argon2_limiter(&self) -> Argon2Limiter {
+        self.argon2_limiter.clone()
     }
 
     /// Return the built-in and custom entity types registered in this store.
@@ -739,13 +799,21 @@ impl MetadataStore for InMemoryStore {
         // missing or inactive users) and return a uniform error to prevent user enumeration.
         match lookup {
             Some((profile, hash_copy)) if profile.active => {
-                verify_password_async(password, hash_copy).await?;
+                self.argon2_limiter
+                    .try_verify_password_async(password, hash_copy)
+                    .await?;
                 Ok(profile)
             }
             _ => {
-                let dummy = dummy_password_hash()?;
-                let _ = verify_password_async(password, dummy).await;
-                Err(ServerError::Unauthorized("invalid credentials".to_owned()))
+                let dummy = dummy_password_hash_async().await?;
+                match self
+                    .argon2_limiter
+                    .try_verify_password_async(password, dummy)
+                    .await
+                {
+                    Err(err @ ServerError::TooManyRequests(_)) => Err(err),
+                    _ => Err(ServerError::Unauthorized("invalid credentials".to_owned())),
+                }
             }
         }
     }
@@ -1401,16 +1469,24 @@ impl MetadataStore for InMemoryStore {
         req: CreatePolicyVersionRequest,
     ) -> Result<PolicyVersion> {
         let mut guard = self.write()?;
-        let environment = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?
-            .environment;
+        let (connection_id, environment) = {
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            (policy.connection_id, policy.environment)
+        };
 
-        validate_policy_definition(environment, &req.definition)?;
+        let catalog_classifications =
+            guard.latest_reviewed_classifications_for_connection(connection_id);
+        validate_policy_definition_with_catalog(
+            environment,
+            &req.definition,
+            &catalog_classifications,
+        )?;
         let definition_hash = hash_policy_definition(&req.definition)?;
 
         let policy = guard
@@ -1498,14 +1574,16 @@ impl MetadataStore for InMemoryStore {
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
         let mut guard = self.write()?;
-        let environment = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?
-            .environment;
+        let (connection_id, environment) = {
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            (policy.connection_id, policy.environment)
+        };
 
         let (author_id, pv_state, pv_def) =
             {
@@ -1527,8 +1605,10 @@ impl MetadataStore for InMemoryStore {
             )));
         }
 
-        // Re-validate governance rules right before approval.
-        validate_policy_definition(environment, &pv_def)?;
+        // Re-validate governance rules right before approval against latest catalog classifications.
+        let catalog_classifications =
+            guard.latest_reviewed_classifications_for_connection(connection_id);
+        validate_policy_definition_with_catalog(environment, &pv_def, &catalog_classifications)?;
 
         // Retire any previously approved version of the same policy.
         for ((pid, ver), existing) in &mut guard.policy_versions {
@@ -2452,8 +2532,10 @@ impl MetadataStore for InMemoryStore {
             .filter_map(|p| {
                 guard
                     .policy_versions
-                    .get(&(p.id, p.latest_version))
-                    .map(|pv| {
+                    .range((p.id, 0)..=(p.id, u32::MAX))
+                    .filter(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .max_by_key(|((_, v), _)| *v)
+                    .map(|(_, pv)| {
                         pv.definition
                             .tables
                             .iter()
@@ -3609,6 +3691,274 @@ mod tests {
             matches!(err, ServerError::Unauthorized(_)),
             "expected Unauthorized, got {err:?}"
         );
+    }
+
+    fn mk_table_policy_def(tables: &[(&str, &str)]) -> PolicyDefinition {
+        PolicyDefinition {
+            tables: tables
+                .iter()
+                .map(|(schema, table)| PolicyTableRule {
+                    schema_name: (*schema).to_owned(),
+                    table_name: (*table).to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                    }],
+                    rows: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    async fn setup_lake_policy(
+        store: &InMemoryStore,
+        sink_name: &str,
+    ) -> (AuthUser, AuthUser, Policy) {
+        let op = mk_user(store, "op-duckdb", vec![Role::Operator]).await;
+        let steward = mk_user(store, "steward-duckdb", vec![Role::DataSteward]).await;
+        let approver = mk_user(store, "approver-duckdb", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: format!("src-{sink_name}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: sink_name.to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: format!("policy-{sink_name}"),
+                    description: "lake policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("policy");
+
+        (steward, approver, policy)
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_omit_unapproved_only_policy() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-unapproved").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "draft_only_tbl")]),
+                },
+            )
+            .await
+            .expect("v1 draft");
+
+        // Draft v1 must not appear in DuckDB views.
+        let sql_draft = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render draft");
+        assert!(!sql_draft.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_draft.contains("dbo_draft_only_tbl"));
+        assert!(sql_draft.contains("No published Iceberg tables registered yet"));
+
+        // InReview v1 must not appear in DuckDB views.
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        let sql_review = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render in_review");
+        assert!(!sql_review.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_review.contains("dbo_draft_only_tbl"));
+
+        // Rejected v1 must not appear in DuckDB views.
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "rejected".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v1");
+        let sql_rejected = store
+            .render_duckdb_views("lake-unapproved")
+            .await
+            .expect("render rejected");
+        assert!(!sql_rejected.contains("CREATE OR REPLACE VIEW"));
+        assert!(!sql_rejected.contains("dbo_draft_only_tbl"));
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_keep_approved_v1_when_newer_version_is_unapproved() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-v1-fallback").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v1_approved_tbl")]),
+                },
+            )
+            .await
+            .expect("v1");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        // Create v2 in Draft state; views must still reflect approved v1 only.
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v2_unapproved_tbl")]),
+                },
+            )
+            .await
+            .expect("v2");
+        let sql_with_draft = store
+            .render_duckdb_views("lake-v1-fallback")
+            .await
+            .expect("render with draft v2");
+        assert!(sql_with_draft.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
+        assert!(!sql_with_draft.contains("dbo_v2_unapproved_tbl"));
+
+        // Submit and reject v2; views must still reflect approved v1 only.
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .reject_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "reject v2".to_owned(),
+                },
+            )
+            .await
+            .expect("reject v2");
+        let sql_with_rejected = store
+            .render_duckdb_views("lake-v1-fallback")
+            .await
+            .expect("render with rejected v2");
+        assert!(sql_with_rejected.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
+        assert!(!sql_with_rejected.contains("dbo_v2_unapproved_tbl"));
+    }
+
+    #[tokio::test]
+    async fn duckdb_views_use_highest_approved_version() {
+        let store = InMemoryStore::new();
+        let (steward, approver, policy) = setup_lake_policy(&store, "lake-v2-supersedes").await;
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v1_old_tbl")]),
+                },
+            )
+            .await
+            .expect("v1");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "v2_current_tbl")]),
+                },
+            )
+            .await
+            .expect("v2");
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v2");
+
+        let sql = store
+            .render_duckdb_views("lake-v2-supersedes")
+            .await
+            .expect("render v2");
+        assert!(sql.contains("CREATE OR REPLACE VIEW \"dbo_v2_current_tbl\""));
+        assert!(!sql.contains("dbo_v1_old_tbl"));
     }
 
     fn synthetic_token_hash(seed: u64) -> [u8; 32] {

@@ -10,7 +10,7 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use unbak_server::models::Role;
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
+    AppState, InMemoryStore, MetadataStore, NewUser, build_router, dummy_password_hash_async,
     secret_string,
 };
 
@@ -60,7 +60,7 @@ async fn bootstrap_account(
         )
     })?;
     let trimmed = secret_string(raw_pw.trim_end_matches(&['\r', '\n'][..]));
-    let password_hash = hash_password_async(trimmed).await?;
+    let password_hash = store.argon2_limiter().hash_password_async(trimmed).await?;
     store
         .create_user(NewUser {
             username: username.to_owned(),
@@ -74,6 +74,10 @@ async fn bootstrap_account(
 
 async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
     let store = Arc::new(InMemoryStore::new());
+    let argon2_limiter = store.argon2_limiter();
+    // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
+    // for nonexistent accounts do not pay or race on initialization.
+    let _ = dummy_password_hash_async().await?;
 
     if let (Some(username), Some(pw_path)) = (
         args.bootstrap_admin_user.as_ref(),
@@ -106,7 +110,9 @@ async fn build_app(args: &ServerArgs) -> anyhow::Result<axum::Router> {
     }
 
     Ok(build_router(
-        AppState::new(store).with_allowed_origins(args.cors_origins.clone()),
+        AppState::new(store)
+            .with_argon2_limiter(argon2_limiter)
+            .with_allowed_origins(args.cors_origins.clone()),
     ))
 }
 
