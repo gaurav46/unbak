@@ -343,7 +343,7 @@ export function CatalogExplorerScreen({
           <div
             ref={scrollContainerRef}
             data-testid="virtualized-column-grid"
-            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto"
+            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto scroll-pt-14"
             role="region"
             aria-label="Virtualized column catalog grid"
           >

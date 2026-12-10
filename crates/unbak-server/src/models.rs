@@ -1040,6 +1040,20 @@ impl ClassificationLabel {
             Self::FreeTextPossiblePhi => "free_text_possible_phi",
         }
     }
+
+    /// Parse a canonical wire/database classification label string.
+    pub fn from_wire_str(s: &str) -> Option<Self> {
+        match s {
+            "phi.direct" => Some(Self::PhiDirect),
+            "phi.quasi" => Some(Self::PhiQuasi),
+            "pii" => Some(Self::Pii),
+            "secret" => Some(Self::Secret),
+            "confidential" => Some(Self::Confidential),
+            "public" => Some(Self::Public),
+            "free_text_possible_phi" => Some(Self::FreeTextPossiblePhi),
+            _ => None,
+        }
+    }
 }
 
 /// Review status of a classification suggestion.
@@ -1209,6 +1223,23 @@ pub enum ColumnAction {
     Generalize,
     /// Type cast.
     Cast,
+}
+
+impl ColumnAction {
+    /// Canonical snake_case wire representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Drop => "drop",
+            Self::Null => "null",
+            Self::Redact => "redact",
+            Self::Tokenize => "tokenize",
+            Self::Fake => "fake",
+            Self::DateShift => "date_shift",
+            Self::Generalize => "generalize",
+            Self::Cast => "cast",
+        }
+    }
 }
 
 /// Per-column policy rule entry.
@@ -1622,8 +1653,7 @@ pub struct StartRunRequest {
 pub struct CommitRunRequest {
     /// Sink commit / snapshot / swap identifier.
     pub commit_id: String,
-    /// Whether the post-write canary/leak scan passed.
-    #[serde(default = "default_true")]
+    /// Whether the post-write canary/leak scan passed (required; fail-closed).
     pub leak_scan_passed: bool,
     /// Number of fuzzy/changed backup pages measured.
     #[serde(default)]
@@ -1964,9 +1994,18 @@ mod tests {
         assert!(unmask_dbg.contains("<redacted>"));
         assert!(!unmask_dbg.contains("900-00-0001"));
 
-        let commit_req: CommitRunRequest =
-            serde_json::from_str(r#"{"commit_id":"c1"}"#).expect("commit req");
-        assert!(commit_req.leak_scan_passed);
+        assert!(
+            serde_json::from_str::<CommitRunRequest>(r#"{"commit_id":"c1"}"#).is_err(),
+            "leak_scan_passed must be required (fail-closed)"
+        );
+        let commit_req_ok: CommitRunRequest =
+            serde_json::from_str(r#"{"commit_id":"c1","leak_scan_passed":true}"#)
+                .expect("commit req with leak_scan_passed=true");
+        assert!(commit_req_ok.leak_scan_passed);
+        let commit_req_fail: CommitRunRequest =
+            serde_json::from_str(r#"{"commit_id":"c1","leak_scan_passed":false}"#)
+                .expect("commit req with leak_scan_passed=false");
+        assert!(!commit_req_fail.leak_scan_passed);
 
         let rot_req: RotatePqcKeysRequest =
             serde_json::from_str(r#"{"reason":"quarterly"}"#).expect("rotate pqc req");

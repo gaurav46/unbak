@@ -497,6 +497,204 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
         "expected 422, got {err}"
     );
 
+    // Lower-env policy parity with PolicyCompiler and catalog classifications: all MUST return 422.
+    let invalid_lower_env_defs = [
+        (
+            "cast on phi.direct",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "ssn",
+                            "classification": "phi.direct",
+                            "action": "cast"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "redact on secret",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "api_secret",
+                            "classification": "secret",
+                            "action": "redact"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "cast on free_text_possible_phi",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "clinical_note",
+                            "classification": "free_text_possible_phi",
+                            "action": "cast"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "column_overrides on unlisted column",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "status",
+                            "classification": "public",
+                            "action": "keep"
+                        }],
+                        "rows": [{
+                            "when": "status == 'active'",
+                            "column_overrides": {
+                                "unlisted_ssn": "keep"
+                            }
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "column_overrides on dropped column",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "status",
+                            "classification": "public",
+                            "action": "drop"
+                        }],
+                        "rows": [{
+                            "when": "status == 'active'",
+                            "column_overrides": {
+                                "status": "null"
+                            }
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "generalize on phi.direct",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "ssn",
+                            "classification": "phi.direct",
+                            "action": "generalize"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "generalize on secret",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "api_secret",
+                            "classification": "secret",
+                            "action": "generalize"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "generalize on free_text_possible_phi",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "clinical_note",
+                            "classification": "free_text_possible_phi",
+                            "action": "generalize"
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "column_overrides using drop action",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "status",
+                            "classification": "public",
+                            "action": "keep"
+                        }],
+                        "rows": [{
+                            "when": "status == 'active'",
+                            "column_overrides": {
+                                "status": "drop"
+                            }
+                        }]
+                    }]
+                }
+            }),
+        ),
+        (
+            "mismatched catalog classification downgrade on reviewed phi.direct column",
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [{
+                            "column": "ssn",
+                            "classification": "public",
+                            "action": "keep"
+                        }]
+                    }]
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in invalid_lower_env_defs {
+        let (st, err) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions"),
+            Some(&h.dual_tok),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for `{label}`, got {err}"
+        );
+    }
+
     // Valid lower-env policy version drafted by `steward_approver` (holds BOTH DataSteward + Approver!).
     let (st, pv) = send_json(
         &h.app,
@@ -817,6 +1015,62 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
         .await;
         assert_eq!(st, StatusCode::OK);
     }
+
+    // Failed leak scan must block commit (422), leave run non-committed, and create no report.
+    let (st, err_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-leak-fail", "leak_scan_passed": false, "fuzzy_pages_measured": 0 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err_body["error"]["code"], "validation_error");
+
+    let (st, run_after_fail) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_ne!(run_after_fail["status"], "committed");
+    assert_eq!(run_after_fail["status"], "running");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/compliance-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Omitting leak_scan_passed must fail closed (422) and leave run non-committed.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "snap-missing-scan" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, run_after_omit) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(run_after_omit["status"], "running");
 
     // Commit run -> produces compliance report + lineage.
     let (st, committed) = send_json(
@@ -1669,7 +1923,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Method::POST,
         &format!("/api/runs/{run_c_id}/commit"),
         Some(&op_tok),
-        Some(json!({ "commit_id": "c-nosnap" })),
+        Some(json!({ "commit_id": "c-nosnap", "leak_scan_passed": true })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -1683,6 +1937,322 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn approve_policy_version_rejects_catalog_classification_drift() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "drift-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "drift-sink",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-lake/warehouse"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let col_notes_id = Uuid::new_v4();
+    let snapshot = h
+        .store
+        .register_snapshot(
+            conn_id,
+            "s3://synthetic-baks/drift.bak".to_owned(),
+            Some("SyntheticDB".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec![],
+                estimated_rows: Some(10),
+                estimated_bytes: Some(1024),
+                description: None,
+                columns: vec![CatalogColumnDto {
+                    id: col_notes_id,
+                    ordinal: 0,
+                    name: "notes".to_owned(),
+                    native_type: "nvarchar(200)".to_owned(),
+                    logical_type: "Utf8".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: None,
+                    description: None,
+                }],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    let suggestion = h
+        .store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snapshot.id,
+            column_id: col_notes_id,
+            table_ref: "dbo.patients".to_owned(),
+            column_name: "notes".to_owned(),
+            suggested_label: ClassificationLabel::FreeTextPossiblePhi,
+            detector: "hipaa18.free_text".to_owned(),
+            score: 0.91,
+            match_rate: None,
+            masked_samples: vec!["***".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec!["synthetic note".to_owned()])),
+        })
+        .await
+        .expect("register suggestion");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "drift-lower-env",
+            "description": "Tests approval-time catalog re-validation",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    // Draft and submit while `notes` has not yet been reviewed in the catalog.
+    let (st, pv) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "notes",
+                        "classification": "public",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(pv["version"], 1);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Now review `notes` in the catalog as `free_text_possible_phi`.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/classifications/{}/review", suggestion.id),
+        Some(&h.steward_tok),
+        Some(json!({ "decision": "accept", "rationale": "Contains free-text clinical notes" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Approving v1 MUST now fail with 422 because `notes` conflicts with the reviewed catalog label.
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "attempt approve after reclassification" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 on catalog classification drift at approval, got {err}"
+    );
+
+    // Registering a newer unreviewed snapshot MUST NOT erase the reviewed classification from the
+    // prior snapshot; drafting a downgraded lower-env policy MUST still fail with 422.
+    h.store
+        .register_snapshot(
+            conn_id,
+            "s3://synthetic-baks/drift-v2.bak".to_owned(),
+            Some("SyntheticDB".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec![],
+                estimated_rows: Some(12),
+                estimated_bytes: Some(2048),
+                description: None,
+                columns: vec![CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: 0,
+                    name: "notes".to_owned(),
+                    native_type: "nvarchar(200)".to_owned(),
+                    logical_type: "Utf8".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: None,
+                    description: None,
+                }],
+                foreign_keys: vec![],
+            }],
+        )
+        .await
+        .expect("register newer unreviewed snapshot");
+
+    let (st, err) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "notes",
+                        "classification": "public",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 when newer unreviewed snapshot follows reviewed snapshot, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn create_sink_rejects_embedded_url_credentials_queries_and_fragments() {
+    let h = setup_harness().await;
+
+    let credential_url =
+        "https://svc_user:canary_marker_123@lake.example.invalid/warehouse?sig=canary_sig_456";
+    for (name, object_store_url, config, leak_markers) in [
+        (
+            "lake-userinfo-query",
+            Some(credential_url),
+            json!({}),
+            vec!["canary_marker_123", "canary_sig_456", "svc_user"],
+        ),
+        (
+            "lake-query-only",
+            Some("https://lake.example.invalid/warehouse?sig=canary_sig_789"),
+            json!({}),
+            vec!["canary_sig_789"],
+        ),
+        (
+            "lake-fragment",
+            Some("https://lake.example.invalid/warehouse#canary_frag_101"),
+            json!({}),
+            vec!["canary_frag_101"],
+        ),
+        (
+            "lake-s3-userinfo",
+            Some("s3://ak_canary:sk_canary@bucket/warehouse"),
+            json!({}),
+            vec!["ak_canary", "sk_canary"],
+        ),
+        (
+            "lake-config-url-userinfo",
+            Some("s3://bucket/warehouse"),
+            json!({ "catalog_uri": "https://user:canary_cfg_secret@catalog.example.invalid/v1" }),
+            vec!["canary_cfg_secret"],
+        ),
+    ] {
+        let (status, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/sinks",
+            Some(&h.admin_tok),
+            Some(json!({
+                "name": name,
+                "kind": "iceberg",
+                "object_store_url": object_store_url,
+                "config": config,
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for sink `{name}`, got {status}: {body}"
+        );
+        let serialized = body.to_string();
+        for marker in leak_markers {
+            assert!(
+                !serialized.contains(marker),
+                "error response leaked `{marker}`: {serialized}"
+            );
+        }
+    }
+
+    // None of the rejected sinks should be stored or visible to Viewer users.
+    let (status, sinks) =
+        send_json(&h.app, Method::GET, "/api/sinks", Some(&h.viewer_tok), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(sinks.as_array().map(Vec::len), Some(0));
+
+    // Clean Azure ABFSS URL with container@account (no password, query, or fragment) is accepted.
+    let (status, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "lake-abfs-clean",
+            "kind": "iceberg",
+            "object_store_url": "abfss://warehouse@account.dfs.core.windows.net/iceberg",
+            "config": {},
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "unexpected response: {created}"
+    );
 }
 
 #[tokio::test]

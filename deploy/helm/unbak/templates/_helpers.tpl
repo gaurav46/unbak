@@ -193,9 +193,10 @@ Render NetworkPolicy `to` peer entries from a config map with `cidrs`,
 `namespaceSelector`, and `podSelector`.
 */}}
 {{- define "unbak.networkPolicy.peers" -}}
+{{- if . }}
 {{- range .cidrs }}
 - ipBlock:
-    cidr: {{ .cidr | quote }}
+    cidr: {{ required "networkPolicy peer ipBlock.cidr must not be empty" .cidr | quote }}
     {{- if .except }}
     except:
       {{- range .except }}
@@ -213,4 +214,25 @@ Render NetworkPolicy `to` peer entries from a config map with `cidrs`,
 {{- end }}
 {{ list $selectorPeer | toYaml | trim }}
 {{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Render NetworkPolicy `to` peer entries and fail closed if no explicit peer
+(`cidrs`, `namespaceSelector`, or `podSelector`) is configured.
+Expects a dict with:
+  - config: peer map (`cidrs`, `namespaceSelector`, `podSelector`)
+  - path: values path shown in the error message (e.g. "networkPolicy.postgres")
+  - hint: optional guidance on how to disable the egress rule
+*/}}
+{{- define "unbak.networkPolicy.requirePeers" -}}
+{{- $rendered := include "unbak.networkPolicy.peers" .config | trim -}}
+{{- if not $rendered -}}
+  {{- $msg := printf "%s must configure at least one peer (`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true" .path -}}
+  {{- if .hint -}}
+    {{- $msg = printf "%s (%s)" $msg .hint -}}
+  {{- end -}}
+  {{- fail $msg -}}
+{{- end -}}
+{{- $rendered -}}
 {{- end }}

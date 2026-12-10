@@ -3,22 +3,29 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{AuthUser, ZeroizingSecret, hash_password_async, secret_string};
+use crate::auth::{
+    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
+};
 use crate::error::{Result, ServerError};
+use crate::events::{
+    EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
+};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
@@ -47,16 +54,50 @@ pub struct AppState {
     pub store: Arc<dyn MetadataStore>,
     /// Explicit CORS origin allow-list (empty = same-origin only; never wildcard `*`).
     pub allowed_origins: Vec<HeaderValue>,
+    /// Real-time control-plane broadcast hub backing `GET /api/events/ws`.
+    pub events: EventHub,
+    /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
+    pub login_concurrency_limit: usize,
+    /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
+    pub argon2_limiter: Argon2Limiter,
 }
 
 impl AppState {
     /// Construct a new [`AppState`] wrapping `store` with strict same-origin CORS (no cross-origin
-    /// origins allowed by default).
+    /// origins allowed by default) and a fresh [`EventHub`].
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
         Self {
             store,
             allowed_origins: Vec::new(),
+            events: EventHub::new(),
+            login_concurrency_limit: default_login_concurrency_limit(),
+            argon2_limiter: Argon2Limiter::default(),
         }
+    }
+
+    /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
+    /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[must_use]
+    pub fn with_login_concurrency_limit(mut self, limit: usize) -> Self {
+        self.login_concurrency_limit = limit.max(1);
+        self
+    }
+
+    /// Share an explicit [`Argon2Limiter`] with this [`AppState`] (for example,
+    /// [`crate::InMemoryStore::argon2_limiter`]) so authenticated password hashing and login
+    /// verification share the same per-server Argon2id concurrency budget.
+    #[must_use]
+    pub fn with_argon2_limiter(mut self, limiter: Argon2Limiter) -> Self {
+        self.argon2_limiter = limiter;
+        self
+    }
+
+    /// Replace the default [`EventHub`] with a custom-configured hub (for example to attach a
+    /// graceful-shutdown [`tokio_util::sync::CancellationToken`] or custom connection limits).
+    #[must_use]
+    pub fn with_events(mut self, events: EventHub) -> Self {
+        self.events = events;
+        self
     }
 
     /// Configure an explicit CORS origin allow-list (for example local UI dev origins).
@@ -79,6 +120,32 @@ impl AppState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_event(
+    state: &AppState,
+    actor: &AuthUser,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: impl Into<String>,
+    parent_id: Option<String>,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
+    state.events.publish(RealtimeEventDraft {
+        kind,
+        actor_id: Some(actor.id()),
+        actor_username: actor.profile.username.clone(),
+        actor_role: actor.primary_role_label(),
+        resource_kind: resource_kind.to_owned(),
+        resource_id: resource_id.into(),
+        parent_id,
+        summary,
+        affected_user_ids,
+        severity,
+    });
+}
+
 fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
     let base = CorsLayer::new()
         .allow_methods([
@@ -97,16 +164,38 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
     }
 }
 
+async fn login_load_shed(
+    State(semaphore): State<Arc<Semaphore>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Ok(permit) = semaphore.try_acquire_owned() else {
+        return ServerError::TooManyRequests(
+            "login concurrency limit exceeded; retry shortly".to_owned(),
+        )
+        .into_response();
+    };
+    let response = next.run(request).await;
+    drop(permit);
+    response
+}
+
 /// Build the complete Axum [`Router`] with all control-plane endpoints, granular permission RBAC
-/// enforcement, NIST PQC endpoints, explicit-origin CORS middleware, and structured tracing.
+/// enforcement, NIST PQC endpoints, real-time WebSocket stream, explicit-origin CORS middleware,
+/// and structured tracing.
 pub fn build_router(state: AppState) -> Router {
     let cors = build_cors_layer(&state.allowed_origins);
+    let login_semaphore = Arc::new(Semaphore::new(state.login_concurrency_limit.max(1)));
+    let login_route = Router::new()
+        .route("/api/auth/login", post(login))
+        .route_layer(from_fn_with_state(login_semaphore, login_load_shed));
     Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
+        .route("/api/events/ws", get(ws_events_handler))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
-        .route("/api/auth/login", post(login))
+        .merge(login_route)
         .route("/api/auth/me", get(get_me))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
@@ -220,7 +309,22 @@ async fn rotate_pqc_keys(
     Json(req): Json<RotatePqcKeysRequest>,
 ) -> Result<Json<PqcPublicKeysResponse>> {
     user.require_permission(Permission::KeysManage)?;
-    Ok(Json(state.store.rotate_pqc_keys(&user, req).await?))
+    let updated = state.store.rotate_pqc_keys(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PqcKeysRotated,
+        "pqc_key",
+        updated.credential_kem.key_id.clone(),
+        None,
+        format!(
+            "{} rotated NIST PQC keys (KEM {}, Audit {})",
+            user.profile.username, updated.credential_kem.key_id, updated.audit_signing.key_id
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(updated))
 }
 
 async fn login(
@@ -308,7 +412,7 @@ async fn create_user(
     )
     .await?;
     validate_password_strength(&password)?;
-    let password_hash = hash_password_async(password).await?;
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
     let created = state
         .store
         .create_user_admin(
@@ -321,6 +425,20 @@ async fn create_user(
             pqc_transport,
         )
         .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserCreated,
+        "user",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created user {}",
+            user.profile.username, created.username
+        ),
+        Some(vec![created.id]),
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -331,7 +449,28 @@ async fn update_user(
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<UserProfile>> {
     user.require_permission(Permission::UsersManage)?;
-    Ok(Json(state.store.update_user(&user, user_id, req).await?))
+    let updated = state.store.update_user(&user, user_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserUpdated,
+        "user",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated access for {}{}",
+            user.profile.username,
+            updated.username,
+            if updated.active { "" } else { " (deactivated)" }
+        ),
+        Some(vec![updated.id]),
+        if updated.active {
+            EventSeverity::Info
+        } else {
+            EventSeverity::Warning
+        },
+    );
+    Ok(Json(updated))
 }
 
 async fn delete_user(
@@ -340,7 +479,19 @@ async fn delete_user(
     Path(user_id): Path<Uuid>,
 ) -> Result<Json<DeleteUserResponse>> {
     user.require_permission(Permission::UsersManage)?;
-    Ok(Json(state.store.delete_user(&user, user_id).await?))
+    let deleted = state.store.delete_user(&user, user_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserDeleted,
+        "user",
+        user_id.to_string(),
+        None,
+        format!("{} deleted a user account", user.profile.username),
+        Some(vec![user_id]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
 }
 
 async fn reset_user_password(
@@ -359,13 +510,26 @@ async fn reset_user_password(
     )
     .await?;
     validate_password_strength(&password)?;
-    let password_hash = hash_password_async(password).await?;
-    Ok(Json(
-        state
-            .store
-            .reset_user_password(&user, user_id, password_hash, pqc_transport)
-            .await?,
-    ))
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
+    let res = state
+        .store
+        .reset_user_password(&user, user_id, password_hash, pqc_transport)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserPasswordReset,
+        "user",
+        user_id.to_string(),
+        None,
+        format!(
+            "{} reset a user password and revoked {} active session(s)",
+            user.profile.username, res.revoked_count
+        ),
+        Some(vec![user_id]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(res))
 }
 
 async fn revoke_user_sessions(
@@ -374,9 +538,22 @@ async fn revoke_user_sessions(
     Path(user_id): Path<Uuid>,
 ) -> Result<Json<RevokeSessionsResponse>> {
     user.require_permission(Permission::UsersManage)?;
-    Ok(Json(
-        state.store.revoke_user_sessions(&user, user_id).await?,
-    ))
+    let res = state.store.revoke_user_sessions(&user, user_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user_id.to_string(),
+        None,
+        format!(
+            "{} revoked {} active session(s)",
+            user.profile.username, res.revoked_count
+        ),
+        Some(vec![user_id]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(res))
 }
 
 async fn list_roles(
@@ -394,6 +571,20 @@ async fn create_role(
 ) -> Result<(StatusCode, Json<RoleRecord>)> {
     user.require_permission(Permission::RolesManage)?;
     let created = state.store.create_role(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RoleCreated,
+        "role",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created custom role \"{}\"",
+            user.profile.username, created.display_name
+        ),
+        None,
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -404,7 +595,22 @@ async fn update_role(
     Json(req): Json<UpdateRoleRequest>,
 ) -> Result<Json<RoleRecord>> {
     user.require_permission(Permission::RolesManage)?;
-    Ok(Json(state.store.update_role(&user, role_id, req).await?))
+    let updated = state.store.update_role(&user, role_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RoleUpdated,
+        "role",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated permissions for role \"{}\"",
+            user.profile.username, updated.display_name
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(updated))
 }
 
 async fn delete_role(
@@ -413,7 +619,19 @@ async fn delete_role(
     Path(role_id): Path<Uuid>,
 ) -> Result<Json<DeleteRoleResponse>> {
     user.require_permission(Permission::RolesManage)?;
-    Ok(Json(state.store.delete_role(&user, role_id).await?))
+    let deleted = state.store.delete_role(&user, role_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RoleDeleted,
+        "role",
+        role_id.to_string(),
+        None,
+        format!("{} deleted a custom role", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
 }
 
 async fn list_connections(
@@ -431,6 +649,20 @@ async fn create_connection(
 ) -> Result<(StatusCode, Json<Connection>)> {
     user.require_permission(Permission::ConnectionsManage)?;
     let created = state.store.create_connection(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ConnectionCreated,
+        "connection",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} registered source connection \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -449,6 +681,20 @@ async fn create_sink(
 ) -> Result<(StatusCode, Json<SinkRecord>)> {
     user.require_permission(Permission::ConnectionsManage)?;
     let created = state.store.create_sink(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SinkCreated,
+        "sink",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} registered target sink \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -476,7 +722,22 @@ async fn upsert_doc(
     Json(req): Json<UpsertDocRequest>,
 ) -> Result<Json<DocEntry>> {
     user.require_permission(Permission::DocsWrite)?;
-    Ok(Json(state.store.upsert_doc(&user, req).await?))
+    let saved = state.store.upsert_doc(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::CatalogDocUpdated,
+        "doc",
+        saved.id.to_string(),
+        Some(saved.object_ref.clone()),
+        format!(
+            "{} updated {:?} documentation for {}",
+            user.profile.username, saved.object_kind, saved.object_ref
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(saved))
 }
 
 async fn list_classifications(
@@ -502,12 +763,28 @@ async fn review_classification(
     Json(req): Json<ReviewClassificationRequest>,
 ) -> Result<Json<ClassificationRecord>> {
     user.require_permission(Permission::ClassificationsReview)?;
-    Ok(Json(
-        state
-            .store
-            .review_classification(&user, suggestion_id, req)
-            .await?,
-    ))
+    let decision = format!("{:?}", req.decision).to_lowercase();
+    let reviewed = state
+        .store
+        .review_classification(&user, suggestion_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationReviewed,
+        "classification",
+        reviewed.id.to_string(),
+        Some(reviewed.column_id.to_string()),
+        format!(
+            "{} {} classification ({})",
+            user.profile.username,
+            decision,
+            reviewed.label.as_str()
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(reviewed))
 }
 
 async fn unmask_sample(
@@ -518,9 +795,23 @@ async fn unmask_sample(
 ) -> Result<Json<UnmaskSampleResponse>> {
     // Strictly requires `samples:unmask` (Approver by default, never Viewer/Steward/Operator/Admin).
     user.require_permission(Permission::SamplesUnmask)?;
-    Ok(Json(
-        state.store.unmask_sample(&user, sample_id, req).await?,
-    ))
+    let resp = state.store.unmask_sample(&user, sample_id, req).await?;
+    // SECURITY: NEVER include any sample values in real-time events — metadata only!
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SampleUnmasked,
+        "sample",
+        sample_id.to_string(),
+        None,
+        format!(
+            "{} performed an audited sample unmask",
+            user.profile.username
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(resp))
 }
 
 async fn list_policies(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<Policy>>> {
@@ -535,6 +826,20 @@ async fn create_policy(
 ) -> Result<(StatusCode, Json<Policy>)> {
     user.require_permission(Permission::PoliciesAuthor)?;
     let created = state.store.create_policy(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyCreated,
+        "policy",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created policy \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -549,6 +854,20 @@ async fn create_policy_version(
         .store
         .create_policy_version(&user, policy_id, req)
         .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionCreated,
+        "policy_version",
+        created.id.to_string(),
+        Some(policy_id.to_string()),
+        format!(
+            "{} saved draft policy version v{}",
+            user.profile.username, created.version
+        ),
+        None,
+        EventSeverity::Info,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -558,12 +877,25 @@ async fn submit_policy_version(
     Path((policy_id, version)): Path<(Uuid, u32)>,
 ) -> Result<Json<PolicyVersion>> {
     user.require_permission(Permission::PoliciesAuthor)?;
-    Ok(Json(
-        state
-            .store
-            .submit_policy_version(&user, policy_id, version)
-            .await?,
-    ))
+    let submitted = state
+        .store
+        .submit_policy_version(&user, policy_id, version)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionSubmitted,
+        "policy_version",
+        submitted.id.to_string(),
+        Some(policy_id.to_string()),
+        format!(
+            "{} submitted policy v{} for four-eyes approval",
+            user.profile.username, submitted.version
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(submitted))
 }
 
 async fn approve_policy_version(
@@ -573,12 +905,25 @@ async fn approve_policy_version(
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<PolicyDecisionResponse>> {
     user.require_permission(Permission::PoliciesApprove)?;
-    Ok(Json(
-        state
-            .store
-            .approve_policy_version(&user, policy_id, version, req)
-            .await?,
-    ))
+    let decision = state
+        .store
+        .approve_policy_version(&user, policy_id, version, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionApproved,
+        "policy_version",
+        decision.policy_version.id.to_string(),
+        Some(policy_id.to_string()),
+        format!(
+            "{} approved policy v{}",
+            user.profile.username, decision.policy_version.version
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok(Json(decision))
 }
 
 async fn reject_policy_version(
@@ -588,12 +933,25 @@ async fn reject_policy_version(
     Json(req): Json<ApprovalDecisionRequest>,
 ) -> Result<Json<PolicyDecisionResponse>> {
     user.require_permission(Permission::PoliciesApprove)?;
-    Ok(Json(
-        state
-            .store
-            .reject_policy_version(&user, policy_id, version, req)
-            .await?,
-    ))
+    let decision = state
+        .store
+        .reject_policy_version(&user, policy_id, version, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionRejected,
+        "policy_version",
+        decision.policy_version.id.to_string(),
+        Some(policy_id.to_string()),
+        format!(
+            "{} rejected policy v{}",
+            user.profile.username, decision.policy_version.version
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(decision))
 }
 
 #[derive(Debug, Deserialize)]
@@ -628,6 +986,20 @@ async fn create_pipeline(
 ) -> Result<(StatusCode, Json<Pipeline>)> {
     user.require_permission(Permission::PipelinesManage)?;
     let created = state.store.create_pipeline(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineCreated,
+        "pipeline",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created pipeline \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -648,6 +1020,22 @@ async fn start_run(
 ) -> Result<(StatusCode, Json<Run>)> {
     user.require_permission(Permission::RunsExecute)?;
     let run = state.store.start_run(&user, pipeline_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunStarted,
+        "run",
+        run.id.to_string(),
+        Some(pipeline_id.to_string()),
+        format!(
+            "{} started run {} ({} partitions)",
+            user.profile.username,
+            &run.id.to_string()[..8],
+            run.partitions.len()
+        ),
+        None,
+        EventSeverity::Info,
+    );
     Ok((StatusCode::CREATED, Json(run)))
 }
 
@@ -667,7 +1055,24 @@ async fn commit_run(
     Json(req): Json<CommitRunRequest>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(state.store.commit_run(&user, run_id, req).await?))
+    let run = state.store.commit_run(&user, run_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunCommitted,
+        "run",
+        run.id.to_string(),
+        Some(run.pipeline_id.to_string()),
+        format!(
+            "{} committed run {} ({} rows)",
+            user.profile.username,
+            &run.id.to_string()[..8],
+            run.rows_out
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok(Json(run))
 }
 
 async fn abort_run(
@@ -677,7 +1082,23 @@ async fn abort_run(
     Json(req): Json<AbortRunRequest>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(state.store.abort_run(&user, run_id, req).await?))
+    let run = state.store.abort_run(&user, run_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunAborted,
+        "run",
+        run.id.to_string(),
+        Some(run.pipeline_id.to_string()),
+        format!(
+            "{} aborted run {}",
+            user.profile.username,
+            &run.id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(run))
 }
 
 async fn get_compliance_report(
@@ -708,6 +1129,23 @@ async fn lease_partition(
         .store
         .lease_next_partition(req, Timestamp::now())
         .await?;
+    if let Some(ref leased) = partition {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::RunUpdated,
+            "run",
+            leased.run_id.to_string(),
+            Some(leased.id.to_string()),
+            format!(
+                "Worker leased partition {} for run {}",
+                leased.partition_id,
+                &leased.run_id.to_string()[..8]
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
     Ok(Json(LeasePartitionResponse { partition }))
 }
 
@@ -733,12 +1171,26 @@ async fn complete_partition(
     Json(req): Json<CompletePartitionRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(
-        state
-            .store
-            .complete_partition(partition_row_id, req)
-            .await?,
-    ))
+    let partition = state
+        .store
+        .complete_partition(partition_row_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        partition.run_id.to_string(),
+        Some(partition.id.to_string()),
+        format!(
+            "Partition {} completed for run {}",
+            partition.partition_id,
+            &partition.run_id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(partition))
 }
 
 async fn fail_partition(
@@ -748,9 +1200,23 @@ async fn fail_partition(
     Json(req): Json<FailPartitionRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
-    Ok(Json(
-        state.store.fail_partition(partition_row_id, req).await?,
-    ))
+    let partition = state.store.fail_partition(partition_row_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunUpdated,
+        "run",
+        partition.run_id.to_string(),
+        Some(partition.id.to_string()),
+        format!(
+            "Partition {} failed for run {}",
+            partition.partition_id,
+            &partition.run_id.to_string()[..8]
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(partition))
 }
 
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {
@@ -765,6 +1231,20 @@ async fn create_key(
 ) -> Result<(StatusCode, Json<SecretRef>)> {
     user.require_permission(Permission::KeysManage)?;
     let created = state.store.create_secret(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::KeyCreated,
+        "secret",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created envelope key \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -776,9 +1256,22 @@ async fn rotate_key(
 ) -> Result<Json<SecretRef>> {
     // Strictly requires `keys:manage` to preserve separation of duties between Approvers and Key Admins.
     user.require_permission(Permission::KeysManage)?;
-    Ok(Json(
-        state.store.rotate_secret(&user, secret_id, req).await?,
-    ))
+    let rotated = state.store.rotate_secret(&user, secret_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::KeyRotated,
+        "secret",
+        rotated.id.to_string(),
+        None,
+        format!(
+            "{} rotated envelope key \"{}\" to v{}",
+            user.profile.username, rotated.name, rotated.version
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(rotated))
 }
 
 async fn get_lake_duckdb_views(

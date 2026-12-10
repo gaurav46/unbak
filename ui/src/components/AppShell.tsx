@@ -10,7 +10,8 @@ import {
   SlidersHorizontal,
   UserCog,
 } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 
@@ -88,6 +89,36 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
   const user = useCurrentUser();
   const { logout } = useSession();
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
+  const headerRef = useRef<HTMLElement | null>(null);
+
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    if (!header) return;
+
+    const root = document.documentElement;
+    const updateHeaderOffset = () => {
+      const isSticky = window.getComputedStyle(header).position === 'sticky';
+      if (isSticky) {
+        const height = Math.ceil(header.getBoundingClientRect().height);
+        root.style.setProperty('--app-header-offset', `${height}px`);
+      } else {
+        root.style.setProperty('--app-header-offset', '0px');
+      }
+    };
+
+    updateHeaderOffset();
+
+    const observer =
+      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateHeaderOffset) : null;
+    observer?.observe(header);
+    window.addEventListener('resize', updateHeaderOffset);
+
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', updateHeaderOffset);
+      root.style.removeProperty('--app-header-offset');
+    };
+  }, []);
 
   return (
     <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">
@@ -158,7 +189,10 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
       </aside>
 
       <div className="flex-1 flex flex-col min-w-0">
-        <header className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3">
+        <header
+          ref={headerRef}
+          className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3"
+        >
           <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
             <div className="min-w-0">
               <h1 className="text-lg sm:text-[22px] leading-6 sm:leading-7 font-medium text-on-surface">
@@ -170,6 +204,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+              <RealtimeHeaderControls onNavigate={onSelectScreen} />
               <ThemeSwitcher />
               <div
                 role="region"
@@ -215,6 +250,8 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
           {children}
         </main>
       </div>
+
+      <RealtimeToastStack onNavigate={onSelectScreen} />
     </div>
   );
 }
