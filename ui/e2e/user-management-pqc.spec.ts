@@ -135,4 +135,97 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     );
     await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
   });
+
+  for (const entryCount of [100, 500] as const) {
+    test(`Client-side ML-DSA-65 verification of ${entryCount} audit entries runs off main thread with zero >50ms long tasks`, async ({
+      page,
+    }) => {
+      await signIn(page, 'casey.admin');
+
+      await page.evaluate((count) => {
+        const origFetch = window.fetch.bind(window);
+        window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url =
+            typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+          const method = (
+            init?.method ?? (input instanceof Request ? input.method : 'GET')
+          ).toUpperCase();
+          const res = await origFetch(input, init);
+          if (method === 'GET' && url.endsWith('/api/audit')) {
+            const json = (await res.clone().json()) as {
+              entries: Array<Record<string, unknown>>;
+              chain_valid: boolean;
+              pqc_verified: boolean;
+            };
+            const template = json.entries[0];
+            if (template) {
+              const expanded = Array.from({ length: count }, (_, idx) => ({
+                ...template,
+                id: `bench-audit-${idx + 1}`,
+                seq: idx + 1,
+              }));
+              return new Response(JSON.stringify({ ...json, entries: expanded }), {
+                status: res.status,
+                statusText: res.statusText,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }
+          }
+          return res;
+        };
+      }, entryCount);
+
+      await page.getByRole('button', { name: /users & access/i }).click();
+      await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
+      await expect(page.getByText(`${entryCount} entries`)).toBeVisible();
+
+      // Let initial render settle before observing main-thread long tasks.
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          }),
+      );
+
+      await page.evaluate(() => {
+        const w = window as unknown as {
+          __pqcLongTasks?: number[];
+          __pqcLongTaskObserver?: PerformanceObserver;
+        };
+        w.__pqcLongTasks = [];
+        const observer = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            w.__pqcLongTasks?.push(entry.duration);
+          }
+        });
+        observer.observe({ type: 'longtask', buffered: false });
+        w.__pqcLongTaskObserver = observer;
+      });
+
+      const verifyBtn = page.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+      await verifyBtn.click();
+
+      const statusBanner = page.getByText(/audit signatures verified locally in browser/i);
+      await expect(statusBanner).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByText(`${entryCount}/${entryCount}`)).toBeVisible();
+      await expect(verifyBtn).toBeEnabled();
+
+      const longTasks = await page.evaluate(() => {
+        const w = window as unknown as {
+          __pqcLongTasks?: number[];
+          __pqcLongTaskObserver?: PerformanceObserver;
+        };
+        w.__pqcLongTaskObserver?.disconnect();
+        return w.__pqcLongTasks ?? [];
+      });
+
+      const blockingTasks = longTasks.filter((duration) => duration > 50);
+      expect(
+        blockingTasks,
+        `Expected zero main-thread long tasks > 50ms during ${entryCount}-entry verification, got: ${JSON.stringify(blockingTasks)}`,
+      ).toEqual([]);
+    });
+  }
 });

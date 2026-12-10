@@ -1,17 +1,26 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   base64ToBytes,
   bytesToBase64,
+  PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+  sha256Hex,
+  shortFingerprint,
+} from './pqcCommon';
+import {
+  verifyAuditEntriesBatch,
+  verifyAuditEntrySignature,
+  verifyAuditEntrySignatureWithBytes,
+  type AuditEntryVerificationInput,
+} from './pqcDsa';
+import { encapsulateChallengedPassword, encapsulatePassword } from './pqcKem';
+import {
   decapsulatePassword,
-  encapsulateChallengedPassword,
-  encapsulatePassword,
   generateMlDsa65Keypair,
   generateMlKem768Keypair,
-  PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
-  shortFingerprint,
   signAuditEntryHash,
-  verifyAuditEntrySignature,
-} from './pqc';
+} from './pqcMock';
+import { verifyAuditEntriesInWorker } from './pqcVerifyClient';
+import type { PqcVerifyWorkerRequest, PqcVerifyWorkerResponse } from './pqcVerify.worker';
 
 describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-DSA-65)', () => {
   it('encapsulates and decapsulates passwords via ML-KEM-768 + HKDF-SHA256 + AES-256-GCM', async () => {
@@ -91,8 +100,6 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
   });
 
   it('matches deterministic FIPS 203/204 vectors byte-for-byte with Rust unbak-keys', async () => {
-    const { sha256Hex } = await import('./pqc');
-
     const kemSeed = new Uint8Array(64).fill(0x42);
     const kemKp = await generateMlKem768Keypair(kemSeed);
     expect(kemKp.fingerprintSha256).toBe(
@@ -166,5 +173,202 @@ describe('Browser Post-Quantum Cryptography (FIPS 203 ML-KEM-768 + FIPS 204 ML-D
         'synthetic-challenged-pass-1',
       ),
     ).rejects.toThrow(/non-empty/);
+  });
+
+  it('verifies audit entry batches with rotated keys, missing keys, invalid keys, and tampered hashes', async () => {
+    const keyV1 = await generateMlDsa65Keypair();
+    const keyV2 = await generateMlDsa65Keypair();
+
+    const hash1 = '1'.repeat(64);
+    const hash2 = '2'.repeat(64);
+    const hash3 = '3'.repeat(64);
+    const hash4 = '4'.repeat(64);
+    const hash5 = '5'.repeat(64);
+    const hash6 = '6'.repeat(64);
+
+    const sig1 = signAuditEntryHash(keyV1.secretKey, hash1);
+    const sig2 = signAuditEntryHash(keyV2.secretKey, hash2);
+    const sig3 = signAuditEntryHash(keyV2.secretKey, hash3);
+
+    expect(verifyAuditEntrySignatureWithBytes(keyV1.publicKey, hash1, sig1)).toBe(true);
+    expect(verifyAuditEntrySignatureWithBytes(keyV1.publicKey, hash2, sig1)).toBe(false);
+
+    const entries: AuditEntryVerificationInput[] = [
+      { seq: 1, entry_hash: hash1, pqc_key_id: 'pqc-audit-v1', pqc_signature_b64: sig1 },
+      { seq: 2, entry_hash: hash2, pqc_key_id: 'pqc-audit-v2', pqc_signature_b64: sig2 },
+      // Tampered hash
+      { seq: 3, entry_hash: 'f'.repeat(64), pqc_key_id: 'pqc-audit-v2', pqc_signature_b64: sig3 },
+      // Unknown key id
+      { seq: 4, entry_hash: hash4, pqc_key_id: 'pqc-audit-missing', pqc_signature_b64: sig1 },
+      // Missing signature
+      { seq: 5, entry_hash: hash5, pqc_key_id: 'pqc-audit-v2', pqc_signature_b64: null },
+      // Corrupted base64 public key
+      { seq: 6, entry_hash: hash6, pqc_key_id: 'pqc-audit-corrupt', pqc_signature_b64: sig1 },
+    ];
+
+    const keysById = new Map<string, string>([
+      ['pqc-audit-v1', keyV1.publicKeyB64],
+      ['pqc-audit-v2', keyV2.publicKeyB64],
+      ['pqc-audit-corrupt', 'not-valid-b64!!!'],
+    ]);
+
+    const batch = verifyAuditEntriesBatch(entries, keysById);
+    expect(batch.checked).toBe(6);
+    expect(batch.validCount).toBe(2);
+    expect(batch.allValid).toBe(false);
+    expect(batch.results).toEqual([
+      { seq: 1, valid: true },
+      { seq: 2, valid: true },
+      { seq: 3, valid: false },
+      { seq: 4, valid: false },
+      { seq: 5, valid: false },
+      { seq: 6, valid: false },
+    ]);
+
+    // Also supports plain Record<string, string> keys.
+    const validOnly = verifyAuditEntriesBatch(entries.slice(0, 2), {
+      'pqc-audit-v1': keyV1.publicKeyB64,
+      'pqc-audit-v2': keyV2.publicKeyB64,
+    });
+    expect(validOnly.allValid).toBe(true);
+    expect(validOnly.validCount).toBe(2);
+  });
+
+  it('runs verifyAuditEntriesInWorker via chunked fallback when Worker is unavailable and supports AbortSignal', async () => {
+    const keyV1 = await generateMlDsa65Keypair();
+    const entries: AuditEntryVerificationInput[] = Array.from({ length: 10 }, (_, idx) => {
+      const hash = String(idx + 1).padStart(64, '0');
+      return {
+        seq: idx + 1,
+        entry_hash: hash,
+        pqc_key_id: 'pqc-audit-v1',
+        pqc_signature_b64: signAuditEntryHash(keyV1.secretKey, hash),
+      };
+    });
+    const keysById = new Map<string, string>([['pqc-audit-v1', keyV1.publicKeyB64]]);
+
+    // jsdom has typeof Worker === 'undefined'
+    expect(typeof Worker).toBe('undefined');
+    const result = await verifyAuditEntriesInWorker(entries, keysById);
+    expect(result.checked).toBe(10);
+    expect(result.validCount).toBe(10);
+    expect(result.allValid).toBe(true);
+    expect(result.bySeq.get(1)).toBe(true);
+    expect(result.bySeq.get(10)).toBe(true);
+
+    // Pre-aborted signal rejects immediately with AbortError.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await expect(
+      verifyAuditEntriesInWorker(entries, keysById, preAborted.signal),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+
+    // Mid-flight abort rejects cleanly.
+    const midAbort = new AbortController();
+    const pending = verifyAuditEntriesInWorker(entries, keysById, midAbort.signal);
+    midAbort.abort();
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+  });
+
+  it('uses Web Worker when available, terminates on completion/abort, and falls back on worker error', async () => {
+    const keyV1 = await generateMlDsa65Keypair();
+    const hash = 'c'.repeat(64);
+    const sig = signAuditEntryHash(keyV1.secretKey, hash);
+    const entries: AuditEntryVerificationInput[] = [
+      { seq: 1, entry_hash: hash, pqc_key_id: 'pqc-audit-v1', pqc_signature_b64: sig },
+    ];
+    const keysById = new Map<string, string>([['pqc-audit-v1', keyV1.publicKeyB64]]);
+
+    let mode: 'succeed' | 'hang' | 'error' | 'worker-fail' | 'malformed-null' | 'malformed-shape' =
+      'succeed';
+    const terminateSpy = vi.fn();
+
+    class MockWorker {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      onmessageerror: (() => void) | null = null;
+
+      postMessage(data: PqcVerifyWorkerRequest) {
+        if (mode === 'succeed') {
+          const result = verifyAuditEntriesBatch(data.entries, data.keysById);
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { ok: true, result },
+            } as MessageEvent<PqcVerifyWorkerResponse>);
+          }, 0);
+        } else if (mode === 'error') {
+          setTimeout(() => {
+            this.onerror?.({ preventDefault: vi.fn() } as unknown as ErrorEvent);
+          }, 0);
+        } else if (mode === 'worker-fail') {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { ok: false, error: 'Synthetic worker verification error' },
+            } as MessageEvent<PqcVerifyWorkerResponse>);
+          }, 0);
+        } else if (mode === 'malformed-null') {
+          setTimeout(() => {
+            this.onmessage?.({ data: null } as MessageEvent<unknown>);
+          }, 0);
+        } else if (mode === 'malformed-shape') {
+          setTimeout(() => {
+            this.onmessage?.({
+              data: { ok: true, result: { checked: 'bad' } },
+            } as MessageEvent<unknown>);
+          }, 0);
+        }
+      }
+
+      terminate() {
+        terminateSpy();
+      }
+    }
+
+    vi.stubGlobal('Worker', MockWorker);
+    try {
+      // 1. Normal completion terminates worker.
+      mode = 'succeed';
+      const okResult = await verifyAuditEntriesInWorker(entries, keysById);
+      expect(okResult.allValid).toBe(true);
+      expect(okResult.bySeq.get(1)).toBe(true);
+      expect(terminateSpy).toHaveBeenCalledTimes(1);
+
+      // 2. Abort terminates hanging worker and rejects with AbortError.
+      mode = 'hang';
+      const controller = new AbortController();
+      const abortedPromise = verifyAuditEntriesInWorker(entries, keysById, controller.signal);
+      controller.abort();
+      await expect(abortedPromise).rejects.toMatchObject({ name: 'AbortError' });
+      expect(terminateSpy).toHaveBeenCalledTimes(2);
+
+      // 3. Worker error terminates worker and falls back cleanly to chunked verification.
+      mode = 'error';
+      const fallbackResult = await verifyAuditEntriesInWorker(entries, keysById);
+      expect(fallbackResult.allValid).toBe(true);
+      expect(fallbackResult.bySeq.get(1)).toBe(true);
+      expect(terminateSpy).toHaveBeenCalledTimes(3);
+
+      // 4. Structured `{ ok: false, error }` response rejects with worker error and terminates worker.
+      mode = 'worker-fail';
+      await expect(verifyAuditEntriesInWorker(entries, keysById)).rejects.toThrow(
+        'Synthetic worker verification error',
+      );
+      expect(terminateSpy).toHaveBeenCalledTimes(4);
+
+      // 5. Null or malformed worker payloads reject cleanly instead of leaving the Promise unsettled.
+      mode = 'malformed-null';
+      await expect(verifyAuditEntriesInWorker(entries, keysById)).rejects.toThrow(
+        /Malformed response from audit verification worker/,
+      );
+      expect(terminateSpy).toHaveBeenCalledTimes(5);
+
+      mode = 'malformed-shape';
+      await expect(verifyAuditEntriesInWorker(entries, keysById)).rejects.toThrow(
+        /Malformed response from audit verification worker/,
+      );
+      expect(terminateSpy).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

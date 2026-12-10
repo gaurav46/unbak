@@ -1,17 +1,49 @@
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AppShell, type ScreenId } from './components/AppShell';
 import type { SnapshotSelection } from './components/SnapshotPicker';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
-import { ApprovalsScreen } from './screens/ApprovalsScreen';
-import { CatalogExplorerScreen } from './screens/CatalogExplorerScreen';
-import { ClassificationQueueScreen } from './screens/ClassificationQueueScreen';
-import { ConnectionsSnapshotsScreen } from './screens/ConnectionsSnapshotsScreen';
+import { RealtimeProvider } from './context/RealtimeContext';
 import { LoginScreen } from './screens/LoginScreen';
-import { PipelinesRunsScreen } from './screens/PipelinesRunsScreen';
-import { PolicyEditorScreen } from './screens/PolicyEditorScreen';
-import { UserManagementScreen } from './screens/UserManagementScreen';
+
+const ApprovalsScreen = lazy(() =>
+  import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
+);
+const CatalogExplorerScreen = lazy(() =>
+  import('./screens/CatalogExplorerScreen').then((m) => ({ default: m.CatalogExplorerScreen })),
+);
+const ClassificationQueueScreen = lazy(() =>
+  import('./screens/ClassificationQueueScreen').then((m) => ({
+    default: m.ClassificationQueueScreen,
+  })),
+);
+const ConnectionsSnapshotsScreen = lazy(() =>
+  import('./screens/ConnectionsSnapshotsScreen').then((m) => ({
+    default: m.ConnectionsSnapshotsScreen,
+  })),
+);
+const PipelinesRunsScreen = lazy(() =>
+  import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
+);
+const PolicyEditorScreen = lazy(() =>
+  import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
+);
+const UserManagementScreen = lazy(() =>
+  import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
+);
+
+function ScreenLoadingFallback() {
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      className="flex items-center justify-center py-16 text-sm text-on-surface-variant"
+    >
+      Loading screen…
+    </div>
+  );
+}
 
 export interface AppProps {
   initialScreen?: ScreenId;
@@ -37,7 +69,9 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={initialSession}>
-          <AuthenticatedApp initialScreen={initialScreen} />
+          <RealtimeProvider>
+            <AuthenticatedApp initialScreen={initialScreen} />
+          </RealtimeProvider>
         </SessionProvider>
       </QueryClientProvider>
     </ThemeProvider>
@@ -64,25 +98,27 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   return (
     // Keyed by user so no screen state (e.g. unmasked samples) survives a change of user.
     <AppShell key={user.id} activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
-      {activeScreen === 'connections' && (
-        <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
-      )}
-      {activeScreen === 'catalog' && (
-        <CatalogExplorerScreen
-          selection={snapshotSelection}
-          onChangeSelection={setSnapshotSelection}
-        />
-      )}
-      {activeScreen === 'classifications' && (
-        <ClassificationQueueScreen
-          selection={snapshotSelection}
-          onChangeSelection={setSnapshotSelection}
-        />
-      )}
-      {activeScreen === 'policies' && <PolicyEditorScreen />}
-      {activeScreen === 'approvals' && <ApprovalsScreen />}
-      {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
-      {activeScreen === 'users' && <UserManagementScreen />}
+      <Suspense fallback={<ScreenLoadingFallback />}>
+        {activeScreen === 'connections' && (
+          <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
+        )}
+        {activeScreen === 'catalog' && (
+          <CatalogExplorerScreen
+            selection={snapshotSelection}
+            onChangeSelection={setSnapshotSelection}
+          />
+        )}
+        {activeScreen === 'classifications' && (
+          <ClassificationQueueScreen
+            selection={snapshotSelection}
+            onChangeSelection={setSnapshotSelection}
+          />
+        )}
+        {activeScreen === 'policies' && <PolicyEditorScreen />}
+        {activeScreen === 'approvals' && <ApprovalsScreen />}
+        {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
+        {activeScreen === 'users' && <UserManagementScreen />}
+      </Suspense>
     </AppShell>
   );
 }
