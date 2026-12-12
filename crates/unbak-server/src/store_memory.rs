@@ -2568,9 +2568,14 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
-        let guard = self.read()?;
-        let keys = guard.pqc.token_verifying_keys();
-        verify_pqc_bearer_token(token, &keys)
+        let keys = {
+            let guard = self.read()?;
+            guard.pqc.token_verifying_keys()
+        };
+        let owned_token = secret_string(token.expose_secret().as_str());
+        tokio::task::spawn_blocking(move || verify_pqc_bearer_token(&owned_token, &keys))
+            .await
+            .map_err(|e| ServerError::Internal(format!("PQC token verify task failed: {e}")))?
     }
 
     async fn rotate_pqc_keys(

@@ -708,3 +708,101 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(err_body["error"]["code"], "four_eyes_violation");
 }
+
+#[tokio::test]
+async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_outcomes() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use jiff::{SignedDuration, Timestamp};
+    use unbak_server::TOKEN_PREFIX;
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin = bootstrap_admin(&store, "probe.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // Craft a structurally valid forged unbak_pqt_ token targeting the server's active key_id.
+    let exp = (Timestamp::now() + SignedDuration::from_hours(1)).as_second();
+    let claims_json = json!({
+        "v": 1,
+        "uid": "00000000-0000-0000-0000-000000000000",
+        "exp": exp,
+        "kid": keys.token_signing.key_id,
+        "alg": PQC_SIG_ALGORITHM,
+        "nonce": "0".repeat(64)
+    });
+    let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json.to_string().as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
+    let forged_pqt = format!("{PQC_TOKEN_PREFIX}{claims_b64}.{sig_b64}");
+    let unknown_tok = format!("{TOKEN_PREFIX}{}", "0".repeat(64));
+
+    let (st_pqt, body_pqt) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&forged_pqt), None).await;
+    let (st_tok, body_tok) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&unknown_tok), None).await;
+    assert_eq!(st_pqt, StatusCode::UNAUTHORIZED);
+    assert_eq!(st_tok, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_pqt, body_tok);
+
+    // Valid PQC token succeeds, tampered fails, expired fails, and revoked fails with identical 401.
+    let (st, login_val) = pqc_login(&app, &keys, "probe.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(st, StatusCode::OK);
+    let login: LoginResponse = serde_json::from_value(login_val).expect("login");
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut tampered = login.access_token.clone();
+    let tail = tampered.pop().expect("non-empty");
+    tampered.push(if tail == 'A' { 'B' } else { 'A' });
+    let (st, tampered_body) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&tampered), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(tampered_body, body_tok);
+
+    let expired_tok = store
+        .mint_pqc_session_token(
+            admin.id,
+            "expired-session",
+            Timestamp::now() - SignedDuration::from_secs(5),
+        )
+        .await
+        .expect("mint expired");
+    let (st, expired_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(expired_tok.expose_secret().as_str()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(expired_body, body_tok);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", admin.id),
+        Some(&login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, revoked_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked_body, body_tok);
+}

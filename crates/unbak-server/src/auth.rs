@@ -170,15 +170,53 @@ impl AuthUser {
     }
 }
 
-/// Verify a raw bearer token (both FIPS 204 `ML-DSA-65` signature when prefixed with
-/// [`PQC_TOKEN_PREFIX`] and SHA-256 hash revocation state in [`crate::store::MetadataStore`]).
+async fn authenticate_secret_hash_only(
+    store: &dyn crate::store::MetadataStore,
+    token: &ZeroizingSecret,
+) -> Result<UserProfile> {
+    let token_hash = hash_bearer_token(token);
+    let profile = store.authenticate_token(&token_hash).await?;
+    if !profile.active {
+        return Err(ServerError::Unauthorized(
+            "invalid or expired bearer token".to_owned(),
+        ));
+    }
+    Ok(profile)
+}
+
+/// Verify a raw bearer token against [`crate::store::MetadataStore`] using only its SHA-256 hash
+/// and live user status, without re-running `ML-DSA-65` signature verification.
 ///
-/// Shared between REST [`AuthUser`] extraction and the in-band WebSocket auth handshake so both
-/// transports enforce identical cryptographic and revocation invariants.
+/// Intended for high-frequency WebSocket keepalive revocation/permission re-checks within a short
+/// cooldown window after the connection has already passed full cryptographic authentication.
 ///
 /// # Errors
-/// Returns [`ServerError::Unauthorized`] if the token is empty, fails signature verification,
-/// has been revoked/expired, or belongs to a deactivated user.
+/// Returns [`ServerError::Unauthorized`] if the token is empty, unknown, revoked, expired, or
+/// belongs to a deactivated user.
+pub(crate) async fn authenticate_bearer_token_hash_only(
+    store: &dyn crate::store::MetadataStore,
+    raw_token: &str,
+) -> Result<AuthUser> {
+    if raw_token.is_empty() {
+        return Err(ServerError::Unauthorized("empty bearer token".to_owned()));
+    }
+
+    let token = secret_string(raw_token);
+    let profile = authenticate_secret_hash_only(store, &token).await?;
+    Ok(AuthUser { profile })
+}
+
+/// Verify a raw bearer token (SHA-256 hash revocation state in [`crate::store::MetadataStore`]
+/// followed by FIPS 204 `ML-DSA-65` signature verification when prefixed with [`PQC_TOKEN_PREFIX`]).
+///
+/// Shared between REST [`AuthUser`] extraction and the in-band WebSocket auth handshake so both
+/// transports enforce identical cryptographic and revocation invariants. Checking the O(1) token
+/// hash table and active-user status before cryptographic verification ensures forged or unknown
+/// `unbak_pqt_` headers cannot trigger unauthenticated signature verification.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token is empty, has been revoked/expired, belongs
+/// to a deactivated user, fails signature verification, or has a mismatched subject user ID.
 pub async fn authenticate_bearer_token(
     store: &dyn crate::store::MetadataStore,
     raw_token: &str,
@@ -188,15 +226,14 @@ pub async fn authenticate_bearer_token(
     }
 
     let token = secret_string(raw_token);
+    let profile = authenticate_secret_hash_only(store, &token).await?;
     if raw_token.starts_with(PQC_TOKEN_PREFIX) {
-        store.verify_pqc_token(&token).await?;
-    }
-    let token_hash = hash_bearer_token(&token);
-    let profile = store.authenticate_token(&token_hash).await?;
-    if !profile.active {
-        return Err(ServerError::Unauthorized(
-            "invalid or expired bearer token".to_owned(),
-        ));
+        let verified_uid = store.verify_pqc_token(&token).await?;
+        if verified_uid != profile.id {
+            return Err(ServerError::Unauthorized(
+                "invalid or expired bearer token".to_owned(),
+            ));
+        }
     }
     Ok(AuthUser { profile })
 }
@@ -853,5 +890,557 @@ mod tests {
         let d2 = dummy_password_hash_async().await.expect("dummy async 2");
         assert_eq!(d1.expose_secret().as_str(), d2.expose_secret().as_str());
         assert!(d1.expose_secret().starts_with("$argon2id$"));
+    }
+
+    struct CountingPqcStore {
+        inner: Arc<crate::InMemoryStore>,
+        verify_pqc_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::store::MetadataStore for CountingPqcStore {
+        async fn create_user(&self, _user: crate::NewUser) -> Result<UserProfile> {
+            unimplemented!()
+        }
+        async fn authenticate_password(
+            &self,
+            _username: &str,
+            _password: ZeroizingSecret,
+        ) -> Result<UserProfile> {
+            unimplemented!()
+        }
+        async fn store_token(
+            &self,
+            _user_id: Uuid,
+            _name: &str,
+            _token_hash: [u8; 32],
+            _expires_at: Timestamp,
+        ) -> Result<()> {
+            unimplemented!()
+        }
+        async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
+            self.inner.authenticate_token(token_hash).await
+        }
+        async fn list_connections(&self) -> Result<Vec<crate::models::Connection>> {
+            unimplemented!()
+        }
+        async fn create_connection(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::CreateConnectionRequest,
+        ) -> Result<crate::models::Connection> {
+            unimplemented!()
+        }
+        async fn list_sinks(&self) -> Result<Vec<crate::models::SinkRecord>> {
+            unimplemented!()
+        }
+        async fn create_sink(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::CreateSinkRequest,
+        ) -> Result<crate::models::SinkRecord> {
+            unimplemented!()
+        }
+        async fn list_secrets(&self) -> Result<Vec<crate::models::SecretRef>> {
+            unimplemented!()
+        }
+        async fn create_secret(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::CreateSecretRequest,
+        ) -> Result<crate::models::SecretRef> {
+            unimplemented!()
+        }
+        async fn rotate_secret(
+            &self,
+            _actor: &AuthUser,
+            _secret_id: Uuid,
+            _req: crate::models::RotateSecretRequest,
+        ) -> Result<crate::models::SecretRef> {
+            unimplemented!()
+        }
+        async fn register_snapshot(
+            &self,
+            _connection_id: Uuid,
+            _snapshot_key: String,
+            _database_name: Option<String>,
+            _backup_lsn: Option<String>,
+            _tables: Vec<crate::models::CatalogTableDto>,
+        ) -> Result<crate::models::SourceSnapshot> {
+            unimplemented!()
+        }
+        async fn list_snapshots(
+            &self,
+            _connection_id: Uuid,
+        ) -> Result<Vec<crate::models::SourceSnapshot>> {
+            unimplemented!()
+        }
+        async fn get_catalog(&self, _snapshot_id: Uuid) -> Result<crate::models::CatalogResponse> {
+            unimplemented!()
+        }
+        async fn upsert_doc(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::UpsertDocRequest,
+        ) -> Result<crate::models::DocEntry> {
+            unimplemented!()
+        }
+        async fn register_classification_suggestion(
+            &self,
+            _suggestion: crate::NewClassificationSuggestion,
+        ) -> Result<crate::models::ClassificationSuggestion> {
+            unimplemented!()
+        }
+        async fn list_classifications(
+            &self,
+            _snapshot_id: Uuid,
+            _include_masked_samples: bool,
+        ) -> Result<Vec<crate::models::ClassificationSuggestion>> {
+            unimplemented!()
+        }
+        async fn review_classification(
+            &self,
+            _actor: &AuthUser,
+            _suggestion_id: Uuid,
+            _req: crate::models::ReviewClassificationRequest,
+        ) -> Result<crate::models::ClassificationRecord> {
+            unimplemented!()
+        }
+        async fn unmask_sample(
+            &self,
+            _actor: &AuthUser,
+            _suggestion_id: Uuid,
+            _req: crate::models::UnmaskSampleRequest,
+        ) -> Result<crate::models::UnmaskSampleResponse> {
+            unimplemented!()
+        }
+        async fn list_policies(&self) -> Result<Vec<crate::models::Policy>> {
+            unimplemented!()
+        }
+        async fn create_policy(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::CreatePolicyRequest,
+        ) -> Result<crate::models::Policy> {
+            unimplemented!()
+        }
+        async fn create_policy_version(
+            &self,
+            _actor: &AuthUser,
+            _policy_id: Uuid,
+            _req: crate::models::CreatePolicyVersionRequest,
+        ) -> Result<crate::models::PolicyVersion> {
+            unimplemented!()
+        }
+        async fn submit_policy_version(
+            &self,
+            _actor: &AuthUser,
+            _policy_id: Uuid,
+            _version: u32,
+        ) -> Result<crate::models::PolicyVersion> {
+            unimplemented!()
+        }
+        async fn approve_policy_version(
+            &self,
+            _actor: &AuthUser,
+            _policy_id: Uuid,
+            _version: u32,
+            _req: crate::models::ApprovalDecisionRequest,
+        ) -> Result<crate::models::PolicyDecisionResponse> {
+            unimplemented!()
+        }
+        async fn reject_policy_version(
+            &self,
+            _actor: &AuthUser,
+            _policy_id: Uuid,
+            _version: u32,
+            _req: crate::models::ApprovalDecisionRequest,
+        ) -> Result<crate::models::PolicyDecisionResponse> {
+            unimplemented!()
+        }
+        async fn export_policy(
+            &self,
+            _policy_id: Uuid,
+            _version: Option<u32>,
+        ) -> Result<crate::models::PolicyExport> {
+            unimplemented!()
+        }
+        async fn list_pipelines(&self) -> Result<Vec<crate::models::Pipeline>> {
+            unimplemented!()
+        }
+        async fn create_pipeline(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::CreatePipelineRequest,
+        ) -> Result<crate::models::Pipeline> {
+            unimplemented!()
+        }
+        async fn dry_run_pipeline(
+            &self,
+            _pipeline_id: Uuid,
+        ) -> Result<crate::models::DryRunResponse> {
+            unimplemented!()
+        }
+        async fn start_run(
+            &self,
+            _actor: &AuthUser,
+            _pipeline_id: Uuid,
+            _req: crate::models::StartRunRequest,
+        ) -> Result<crate::models::Run> {
+            unimplemented!()
+        }
+        async fn get_run(&self, _run_id: Uuid) -> Result<crate::models::Run> {
+            unimplemented!()
+        }
+        async fn commit_run(
+            &self,
+            _actor: &AuthUser,
+            _run_id: Uuid,
+            _req: crate::models::CommitRunRequest,
+        ) -> Result<crate::models::Run> {
+            unimplemented!()
+        }
+        async fn abort_run(
+            &self,
+            _actor: &AuthUser,
+            _run_id: Uuid,
+            _req: crate::models::AbortRunRequest,
+        ) -> Result<crate::models::Run> {
+            unimplemented!()
+        }
+        async fn get_compliance_report(
+            &self,
+            _run_id: Uuid,
+        ) -> Result<crate::models::ComplianceReport> {
+            unimplemented!()
+        }
+        async fn get_lineage(&self, _run_id: Uuid) -> Result<Vec<crate::models::LineageEdge>> {
+            unimplemented!()
+        }
+        async fn lease_next_partition(
+            &self,
+            _req: crate::models::LeasePartitionRequest,
+            _now: Timestamp,
+        ) -> Result<Option<crate::models::RunPartition>> {
+            unimplemented!()
+        }
+        async fn heartbeat_partition(
+            &self,
+            _partition_row_id: Uuid,
+            _req: crate::models::HeartbeatRequest,
+            _now: Timestamp,
+        ) -> Result<crate::models::RunPartition> {
+            unimplemented!()
+        }
+        async fn complete_partition(
+            &self,
+            _partition_row_id: Uuid,
+            _req: crate::models::CompletePartitionRequest,
+        ) -> Result<crate::models::RunPartition> {
+            unimplemented!()
+        }
+        async fn fail_partition(
+            &self,
+            _partition_row_id: Uuid,
+            _req: crate::models::FailPartitionRequest,
+        ) -> Result<crate::models::RunPartition> {
+            unimplemented!()
+        }
+        async fn append_audit(
+            &self,
+            _event: crate::AuditEvent,
+        ) -> Result<crate::models::AuditEntry> {
+            unimplemented!()
+        }
+        async fn list_audit(&self) -> Result<crate::models::AuditListResponse> {
+            unimplemented!()
+        }
+        async fn verify_audit_log(&self) -> Result<crate::models::AuditVerifyResponse> {
+            unimplemented!()
+        }
+        async fn render_duckdb_views(&self, _sink_ref: &str) -> Result<String> {
+            unimplemented!()
+        }
+        async fn pqc_public_keys(&self) -> Result<crate::models::PqcPublicKeysResponse> {
+            unimplemented!()
+        }
+        async fn decrypt_pqc_credential(
+            &self,
+            _aad: &str,
+            _envelope: &crate::models::PqcEncryptedEnvelope,
+        ) -> Result<ZeroizingSecret> {
+            unimplemented!()
+        }
+        async fn mint_pqc_session_token(
+            &self,
+            _user_id: Uuid,
+            _name: &str,
+            _expires_at: Timestamp,
+        ) -> Result<ZeroizingSecret> {
+            unimplemented!()
+        }
+        async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
+            self.verify_pqc_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.verify_pqc_token(token).await
+        }
+        async fn rotate_pqc_keys(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::RotatePqcKeysRequest,
+        ) -> Result<crate::models::PqcPublicKeysResponse> {
+            unimplemented!()
+        }
+        async fn list_users(&self) -> Result<Vec<UserProfile>> {
+            unimplemented!()
+        }
+        async fn get_user(&self, _user_id: Uuid) -> Result<UserProfile> {
+            unimplemented!()
+        }
+        async fn create_user_admin(
+            &self,
+            _actor: &AuthUser,
+            _username: String,
+            _display_name: String,
+            _password_hash: String,
+            _roles: Vec<String>,
+            _permission_overrides: Vec<PermissionOverride>,
+            _pqc_transport: &str,
+        ) -> Result<UserProfile> {
+            unimplemented!()
+        }
+        async fn update_user(
+            &self,
+            _actor: &AuthUser,
+            _user_id: Uuid,
+            _req: crate::models::UpdateUserRequest,
+        ) -> Result<UserProfile> {
+            unimplemented!()
+        }
+        async fn reset_user_password(
+            &self,
+            _actor: &AuthUser,
+            _user_id: Uuid,
+            _password_hash: String,
+            _pqc_transport: &str,
+        ) -> Result<crate::models::RevokeSessionsResponse> {
+            unimplemented!()
+        }
+        async fn revoke_user_sessions(
+            &self,
+            _actor: &AuthUser,
+            _user_id: Uuid,
+        ) -> Result<crate::models::RevokeSessionsResponse> {
+            unimplemented!()
+        }
+        async fn delete_user(
+            &self,
+            _actor: &AuthUser,
+            _user_id: Uuid,
+        ) -> Result<crate::models::DeleteUserResponse> {
+            unimplemented!()
+        }
+        async fn list_roles(&self) -> Result<Vec<crate::models::RoleRecord>> {
+            unimplemented!()
+        }
+        async fn create_role(
+            &self,
+            _actor: &AuthUser,
+            _req: crate::models::CreateRoleRequest,
+        ) -> Result<crate::models::RoleRecord> {
+            unimplemented!()
+        }
+        async fn update_role(
+            &self,
+            _actor: &AuthUser,
+            _role_id: Uuid,
+            _req: crate::models::UpdateRoleRequest,
+        ) -> Result<crate::models::RoleRecord> {
+            unimplemented!()
+        }
+        async fn delete_role(
+            &self,
+            _actor: &AuthUser,
+            _role_id: Uuid,
+        ) -> Result<crate::models::DeleteRoleResponse> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn authenticate_bearer_token_checks_hash_before_pqc_and_enforces_uid_match() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::models::UpdateUserRequest;
+        use crate::store::MetadataStore;
+        use crate::{InMemoryStore, NewUser};
+
+        let inner = Arc::new(InMemoryStore::new());
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let store = CountingPqcStore {
+            inner: Arc::clone(&inner),
+            verify_pqc_calls: Arc::clone(&verify_calls),
+        };
+
+        let pw_hash = hash_password_async(secret_string("synthetic-auth-pass-1"))
+            .await
+            .expect("hash");
+        let admin = inner
+            .create_user(NewUser {
+                username: "auth.admin".to_owned(),
+                display_name: "Auth Admin".to_owned(),
+                password_hash: pw_hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let viewer = inner
+            .create_user(NewUser {
+                username: "auth.viewer".to_owned(),
+                display_name: "Auth Viewer".to_owned(),
+                password_hash: pw_hash,
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create viewer");
+        let admin_actor = AuthUser {
+            profile: admin.clone(),
+        };
+
+        // 1. Unknown forged unbak_pqt_ token fails at hash lookup without invoking verify_pqc_token.
+        let keys = inner.pqc_public_keys().await.expect("pqc keys");
+        let forged_claims = PqcTokenClaims {
+            v: 1,
+            uid: Uuid::nil(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(1)).as_second(),
+            kid: keys.token_signing.key_id,
+            alg: PQC_SIG_ALGORITHM.to_owned(),
+            nonce: "0".repeat(64),
+        };
+        let forged_payload =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged_claims).expect("claims json"));
+        let forged_sig = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
+        let forged_pqt = format!("{PQC_TOKEN_PREFIX}{forged_payload}.{forged_sig}");
+        let err = authenticate_bearer_token(&store, &forged_pqt)
+            .await
+            .expect_err("forged pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Valid active unbak_pqt_ token passes hash lookup and calls verify_pqc_token once.
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
+        let viewer_pqt = inner
+            .mint_pqc_session_token(viewer.id, "session", future)
+            .await
+            .expect("mint viewer pqt");
+        let authed = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+            .await
+            .expect("valid pqt must authenticate");
+        assert_eq!(authed.id(), viewer.id);
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Tampered unbak_pqt_ token fails before PQC verify (unknown hash) and also if hash-present.
+        let mut tampered = viewer_pqt.expose_secret().as_str().to_owned();
+        let last = tampered.pop().expect("non-empty");
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        let err = authenticate_bearer_token(&store, &tampered)
+            .await
+            .expect_err("tampered pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+
+        // Even if a tampered token hash existed in the store, PQC verification rejects it uniformly.
+        let tampered_hash = hash_bearer_token(&secret_string(tampered.as_str()));
+        inner
+            .store_token(viewer.id, "tampered-hash", tampered_hash, future)
+            .await
+            .expect("store tampered hash");
+        let err = authenticate_bearer_token(&store, &tampered)
+            .await
+            .expect_err("hash-registered tampered pqt must still fail PQC verify");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 2);
+
+        // 4. UID mismatch between stored token owner and verified PQC claims is rejected uniformly.
+        let admin_pqt = inner
+            .mint_pqc_session_token(admin.id, "admin-session", future)
+            .await
+            .expect("mint admin pqt");
+        // Overwrite token_hash mapping so the store resolves admin's signed token to viewer.id.
+        let admin_hash = hash_bearer_token(&admin_pqt);
+        inner
+            .store_token(viewer.id, "mismatched-owner", admin_hash, future)
+            .await
+            .expect("overwrite token owner");
+        let err = authenticate_bearer_token(&store, admin_pqt.expose_secret().as_str())
+            .await
+            .expect_err("uid mismatch must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
+
+        // 5. Expired token fails at hash lookup without calling verify_pqc_token.
+        let expired_pqt = inner
+            .mint_pqc_session_token(
+                viewer.id,
+                "expired",
+                Timestamp::now() - SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("mint expired");
+        let err = authenticate_bearer_token(&store, expired_pqt.expose_secret().as_str())
+            .await
+            .expect_err("expired pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
+
+        // 6. Revoked token fails at hash lookup without calling verify_pqc_token.
+        inner
+            .revoke_user_sessions(&admin_actor, viewer.id)
+            .await
+            .expect("revoke viewer");
+        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+            .await
+            .expect_err("revoked pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
+
+        // 7. Deactivated user fails active check before verify_pqc_token even if a token hash exists.
+        inner
+            .update_user(
+                &admin_actor,
+                viewer.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: Some(false),
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("deactivate viewer");
+        let viewer_hash = hash_bearer_token(&viewer_pqt);
+        inner
+            .store_token(viewer.id, "stale-inactive-token", viewer_hash, future)
+            .await
+            .expect("store token for inactive user");
+        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+            .await
+            .expect_err("inactive user pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
     }
 }
