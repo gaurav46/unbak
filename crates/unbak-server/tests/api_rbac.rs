@@ -2254,3 +2254,234 @@ async fn create_sink_rejects_embedded_url_credentials_queries_and_fragments() {
         "unexpected response: {created}"
     );
 }
+
+#[tokio::test]
+async fn get_run_lineage_deduplicates_multi_partition_edges_with_stable_schema() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({"name": "lin-src", "kind": "mssql-bak", "config": {}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "lin-lake",
+            "kind": "iceberg",
+            "object_store_url": "s3://bucket/lin-lake",
+            "config": {}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, pol) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "lin-policy",
+            "description": "multi-partition lineage",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = pol["id"].as_str().expect("policy id");
+
+    let (st, pv) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [
+                        {"column": "patient_id", "classification": "phi.direct", "action": "tokenize", "entity_type": "patient", "key_name": "tok-key"},
+                        {"column": "zip3", "classification": "public", "action": "keep"},
+                        {"column": "status", "classification": "public", "action": "keep"}
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let version = pv["version"].as_u64().expect("version");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/{version}/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/{version}/approve"),
+        Some(&h.approver_tok),
+        Some(json!({"comment": "approved"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "lin-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": version,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id = pipe["id"].as_str().expect("pipe id");
+
+    let (st, run) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({"partition_count": 4})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_id = run["id"].as_str().expect("run id");
+
+    let reported_edges = vec![
+        json!({
+            "source_table": "dbo.patients",
+            "source_column": "zip3",
+            "rule": "keep",
+            "dest_table": "dbo.patients",
+            "dest_column": "zip3"
+        }),
+        json!({
+            "source_table": "dbo.patients",
+            "source_column": "patient_id",
+            "rule": "tokenize",
+            "dest_table": "dbo.patients",
+            "dest_column": "patient_id"
+        }),
+        json!({
+            "source_table": "dbo.patients",
+            "source_column": "status",
+            "rule": "keep",
+            "dest_table": "dbo.patients",
+            "dest_column": "status"
+        }),
+    ];
+
+    for idx in 0..4usize {
+        let (st, lease_resp) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&h.operator_tok),
+            Some(json!({
+                "worker_id": format!("worker-{idx}"),
+                "run_id": run_id,
+                "lease_ttl_secs": 60
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let part = &lease_resp["partition"];
+        let part_id = part["id"].as_str().expect("part id");
+        let partition_id = part["partition_id"].as_str().expect("partition_id");
+
+        let mut rotated = reported_edges.clone();
+        rotated.rotate_left(idx % reported_edges.len());
+
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/worker/partitions/{part_id}/complete"),
+            Some(&h.operator_tok),
+            Some(json!({
+                "worker_id": format!("worker-{idx}"),
+                "write_manifest": {
+                    "partition_id": partition_id,
+                    "rows_in": 25,
+                    "rows_out": 25,
+                    "bytes_written": 512,
+                    "artifact_ids": [format!("part-{idx}.parquet")]
+                },
+                "lineage_edges": rotated
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, lineage) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/lineage"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let arr = lineage.as_array().expect("lineage array");
+    assert_eq!(
+        arr.len(),
+        3,
+        "expected 3 deduplicated lineage edges: {lineage}"
+    );
+
+    let cols: Vec<&str> = arr
+        .iter()
+        .map(|item| item["source_column"].as_str().expect("source_column"))
+        .collect();
+    assert_eq!(cols, vec!["patient_id", "status", "zip3"]);
+
+    for item in arr {
+        let obj = item.as_object().expect("edge object");
+        for field in [
+            "id",
+            "run_id",
+            "policy_version_id",
+            "source_table",
+            "source_column",
+            "rule",
+            "dest_table",
+            "dest_column",
+            "created_at",
+        ] {
+            assert!(obj.contains_key(field), "missing expected field `{field}`");
+        }
+        assert_eq!(obj.len(), 9, "unexpected extra fields in LineageEdge JSON");
+        assert_eq!(item["run_id"].as_str(), Some(run_id));
+    }
+}
