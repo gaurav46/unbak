@@ -161,4 +161,128 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(within(card).queryByText('900-12-4821')).not.toBeInTheDocument();
   });
+
+  it('announces filtered single reviews and moves focus to the next pending card and then empty-state heading', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    const statusRegion = await screen.findByTestId('classification-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const filterGroup = screen.getByRole('group', { name: /filter by status/i });
+    await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
+
+    // Keyboard Accept on first pending card (ssn) -> moves focus to next pending card heading.
+    const cardsBefore = screen.getAllByRole('article');
+    expect(cardsBefore.length).toBeGreaterThanOrEqual(2);
+    const [firstCard, secondCard] = cardsBefore;
+    if (!firstCard || !secondCard) throw new Error('Expected at least two pending cards');
+    const secondHeadingBefore = within(secondCard).getByRole('heading', { level: 2 });
+    const secondHeadingText = secondHeadingBefore.textContent ?? '';
+
+    const firstAccept = within(firstCard).getByRole('button', { name: /^accept$/i });
+    firstAccept.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(cardsBefore.length - 1);
+    });
+    expect(statusRegion).toHaveTextContent(/accepted dbo\.Patients\.ssn\./i);
+    expect(document.activeElement).toBe(
+      screen.getByRole('heading', { level: 2, name: secondHeadingText }),
+    );
+
+    // Override on the currently focused card -> moves focus to the next remaining card.
+    const nextCards = screen.getAllByRole('article');
+    const [nextFirstCard] = nextCards;
+    if (!nextFirstCard) throw new Error('Expected a remaining pending card');
+    const overrideBtn = within(nextFirstCard).getByRole('button', { name: /^override$/i });
+    overrideBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(nextCards.length - 1);
+    });
+    expect(statusRegion).toHaveTextContent(/overridden/i);
+    expect(document.activeElement?.tagName).toBe('H2');
+
+    // Clear all remaining pending items via Reject Selected -> announces count and focuses empty-state heading.
+    const remainingCount = screen.getAllByRole('article').length;
+    await user.click(screen.getByRole('button', { name: /toggle select all/i }));
+    const rejectSelected = screen.getByRole('button', {
+      name: new RegExp(`reject selected \\(${remainingCount}\\)`, 'i'),
+    });
+    rejectSelected.focus();
+    await user.keyboard('{Enter}');
+
+    const emptyHeading = await screen.findByRole('heading', {
+      level: 2,
+      name: /no suggestions for this snapshot and filter\./i,
+    });
+    expect(statusRegion).toHaveTextContent(
+      new RegExp(`rejected ${remainingCount} suggestions\\.`, 'i'),
+    );
+    await waitFor(() => {
+      expect(document.activeElement).toBe(emptyHeading);
+    });
+  });
+
+  it('announces bulk Accept Selected count in role="status" and moves focus off disabled button', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const filterGroup = screen.getByRole('group', { name: /filter by status/i });
+    await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
+
+    // Select first two pending cards and activate Accept Selected with Enter.
+    const cards = screen.getAllByRole('article');
+    const [card0, card1, card2] = cards;
+    if (!card0 || !card1 || !card2) throw new Error('Expected at least three pending cards');
+    await user.click(within(card0).getByRole('checkbox'));
+    await user.click(within(card1).getByRole('checkbox'));
+
+    const thirdHeadingText = within(card2).getByRole('heading', { level: 2 }).textContent ?? '';
+    const acceptSelected = screen.getByRole('button', { name: /accept selected \(2\)/i });
+    acceptSelected.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(cards.length - 2);
+    });
+    expect(screen.getByTestId('classification-status-region')).toHaveTextContent(
+      /accepted 2 suggestions\./i,
+    );
+    expect(document.activeElement).toBe(
+      screen.getByRole('heading', { level: 2, name: thirdHeadingText }),
+    );
+  });
+
+  it('exposes role="status" while loading classification suggestions', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const loading = await screen.findByText(/loading classification suggestions…/i);
+    expect(loading).toHaveAttribute('role', 'status');
+    expect(
+      await screen.findByRole('heading', {
+        level: 2,
+        name: /no suggestions for this snapshot and filter\./i,
+      }),
+    ).toBeInTheDocument();
+  });
 });

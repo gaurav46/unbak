@@ -1,0 +1,80 @@
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+
+describe('LiveStatusRegion', () => {
+  it('keeps an empty polite role="status" container mounted before the first announcement', () => {
+    const { rerender } = render(<LiveStatusRegion message={null} testId="shared-live-status" />);
+
+    const status = screen.getByTestId('shared-live-status');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toBeEmptyDOMElement();
+
+    rerender(
+      <LiveStatusRegion
+        message="Approved Lower-Env Clinical De-ID v3. Audit record saved."
+        testId="shared-live-status"
+      />,
+    );
+
+    expect(screen.getByTestId('shared-live-status')).toBe(status);
+    expect(status).toHaveTextContent('Approved Lower-Env Clinical De-ID v3. Audit record saved.');
+  });
+
+  it('renders a dismissible inline confirmation banner for success messages', async () => {
+    const user = userEvent.setup();
+    const onDismiss = vi.fn();
+    render(
+      <LiveStatusRegion
+        message="Accepted dbo.Patients.ssn."
+        tone="success"
+        onDismiss={onDismiss}
+        testId="status-region"
+      />,
+    );
+
+    const status = screen.getByTestId('status-region');
+    expect(status).toHaveTextContent('Accepted dbo.Patients.ssn.');
+
+    await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses role="alert" for error tone while keeping the polite status container mounted and empty', () => {
+    render(
+      <LiveStatusRegion
+        message="4 reviewed, 1 failed: conflict"
+        tone="error"
+        testId="status-region"
+        alertTestId="alert-region"
+      />,
+    );
+
+    const status = screen.getByTestId('status-region');
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toBeEmptyDOMElement();
+
+    const alert = screen.getByTestId('alert-region');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent('4 reviewed, 1 failed: conflict');
+  });
+});
+
+describe('LoadingStatus', () => {
+  it('exposes role="status" with polite live region attributes', () => {
+    const { rerender } = render(<LoadingStatus>Loading approval queue…</LoadingStatus>);
+    const divStatus = screen.getByRole('status');
+    expect(divStatus.tagName).toBe('DIV');
+    expect(divStatus).toHaveAttribute('aria-live', 'polite');
+    expect(divStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(divStatus).toHaveTextContent('Loading approval queue…');
+
+    rerender(<LoadingStatus as="p">Loading run…</LoadingStatus>);
+    const pStatus = screen.getByRole('status');
+    expect(pStatus.tagName).toBe('P');
+    expect(pStatus).toHaveTextContent('Loading run…');
+  });
+});
