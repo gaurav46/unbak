@@ -1,15 +1,21 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { setBearerToken } from '../api/client';
 import type { RealtimeEvent, RealtimeEventKind } from '../api/types';
+import { RealtimeHeaderControls } from '../components/RealtimeNotifications';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { WS_READY_STATE_OPEN, type WebSocketLike, type WsServerFrame } from '../lib/realtime/types';
 import { MOCK_USERS } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { renderAppAs } from '../test/renderApp';
-import { applyRealtimeEventToCache, RealtimeProvider } from './RealtimeContext';
+import {
+  applyRealtimeEventToCache,
+  RealtimeContext,
+  RealtimeProvider,
+  type RealtimeContextValue,
+} from './RealtimeContext';
 import { SessionProvider } from './SessionContext';
 
 function userByName(username: string) {
@@ -42,6 +48,12 @@ function remoteEvent(overrides: Partial<RealtimeEvent>): RealtimeEvent {
 }
 
 describe('RealtimeContext & RealtimeNotifications integration', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    window.localStorage.clear();
+  });
+
   it('keeps the aria-live toast container mounted when empty, pops toasts, navigates, and restores focus on Escape', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'connections');
@@ -283,5 +295,261 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(screen.getByRole('status')).toHaveTextContent(/session expired or was revoked/i);
+  });
+
+  it('exposes role="group" on sync status pill and matches visible bell badge text for 1 and 105 unread', async () => {
+    renderAppAs('alex.steward', 'connections');
+
+    const syncGroup = await screen.findByRole('group', { name: /live sync status: connected/i });
+    expect(syncGroup).toBeInTheDocument();
+
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          summary: 'riley.operator registered source connection gcs-badge-check',
+        }),
+      });
+    });
+
+    const bellOne = await screen.findByRole('button', { name: /live notifications \(1 unread\)/i });
+    expect(bellOne).not.toHaveAttribute('aria-label');
+    const visibleBadgeOne = within(bellOne).getByText('1');
+    expect(visibleBadgeOne).toHaveAttribute('aria-hidden', 'true');
+
+    // Verify 99+ formatting in both the accessible sr-only label and the hidden visual badge.
+    const mockCtx: RealtimeContextValue = {
+      connectionState: 'connected',
+      transportKind: 'mock-bus',
+      feed: [],
+      toasts: [],
+      unreadCount: 105,
+      persistToasts: false,
+      markAllRead: vi.fn(),
+      dismissToast: vi.fn(),
+      pauseToast: vi.fn(),
+      resumeToast: vi.fn(),
+      setPersistToasts: vi.fn(),
+      clearFeed: vi.fn(),
+    };
+    const { unmount } = render(
+      <RealtimeContext.Provider value={mockCtx}>
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeContext.Provider>,
+    );
+    const bellOverflow = screen.getByRole('button', {
+      name: /live notifications \(99\+ unread\)/i,
+    });
+    expect(bellOverflow).not.toHaveAttribute('aria-label');
+    const visibleBadgeOverflow = within(bellOverflow).getByText('99+');
+    expect(visibleBadgeOverflow).toHaveAttribute('aria-hidden', 'true');
+    unmount();
+  });
+
+  it('manages focus on dialog open, Clear activity, dialog jump, toast jump, and keyboard toast dismiss', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+
+    const firstEvent = remoteEvent({
+      kind: 'policy_version_submitted',
+      screen: 'approvals',
+      summary: 'morgan.approver submitted Policy A for approval',
+      severity: 'info',
+    });
+    const secondEvent = remoteEvent({
+      kind: 'connection_created',
+      screen: 'connections',
+      summary: 'riley.operator registered connection B',
+      severity: 'success',
+    });
+
+    act(() => {
+      emitSimulatedRemotePacket({ event: firstEvent });
+      emitSimulatedRemotePacket({ event: secondEvent });
+    });
+
+    // Dismissing the first visible toast via keyboard moves focus to the remaining toast.
+    const toastB = await screen.findByRole('region', {
+      name: /live update: riley\.operator registered connection b/i,
+    });
+    const toastA = screen.getByRole('region', {
+      name: /live update: morgan\.approver submitted policy a/i,
+    });
+    const dismissB = within(toastB).getByRole('button', { name: /dismiss notification/i });
+    dismissB.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.queryByRole('region', {
+        name: /live update: riley\.operator registered connection b/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(toastA.contains(document.activeElement)).toBe(true);
+
+    // Dismissing the last toast moves focus to #main-content.
+    const dismissA = within(toastA).getByRole('button', { name: /dismiss notification/i });
+    dismissA.focus();
+    await user.keyboard('{Enter}');
+    const main = document.getElementById('main-content');
+    expect(main).not.toBeNull();
+    expect(main).toHaveAttribute('tabindex', '-1');
+    expect(main).toHaveFocus();
+
+    // Opening the Live Activity dialog focuses the dialog container itself.
+    const bell = screen.getByRole('button', { name: /live notifications \(2 unread\)/i });
+    await user.click(bell);
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    expect(dialog).toHaveFocus();
+
+    // Jumping from the dialog closes it and moves focus to #main-content.
+    await user.click(within(dialog).getByRole('button', { name: /open approvals/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(main).toHaveFocus();
+
+    // Re-open dialog and verify Clear activity recovers focus to the Close button.
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    const reopenedDialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    expect(reopenedDialog).toHaveFocus();
+    await user.click(within(reopenedDialog).getByRole('button', { name: /clear live activity/i }));
+    expect(
+      within(reopenedDialog).getByRole('button', { name: /close notifications/i }),
+    ).toHaveFocus();
+
+    // Toast "View in <Screen>" also transfers focus to #main-content.
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          kind: 'pipeline_created',
+          screen: 'pipelines',
+          summary: 'riley.operator created pipeline C',
+        }),
+      });
+    });
+    const toastC = await screen.findByRole('region', {
+      name: /live update: riley\.operator created pipeline c/i,
+    });
+    await user.click(within(toastC).getByRole('button', { name: /view in pipelines & runs/i }));
+    expect(main).toHaveFocus();
+  });
+
+  it('pauses toast auto-dismiss while focused (including internal focus moves) and resumes after blur', async () => {
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+
+    vi.useFakeTimers();
+
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          kind: 'policy_version_submitted',
+          screen: 'approvals',
+          summary: 'morgan.approver submitted Pausable Policy v5',
+          severity: 'info',
+        }),
+      });
+    });
+
+    const toast = screen.getByRole('region', {
+      name: /live update: morgan\.approver submitted pausable policy v5/i,
+    });
+    const viewBtn = within(toast).getByRole('button', { name: /view in approvals/i });
+    const dismissBtn = within(toast).getByRole('button', { name: /dismiss notification/i });
+
+    // Advance 3s, then focus inside the toast so the timer pauses with ~3.5s left.
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    fireEvent.focus(viewBtn);
+
+    // Tabbing from View button to Dismiss button within the same toast must NOT resume early.
+    fireEvent.blur(viewBtn, { relatedTarget: dismissBtn });
+    fireEvent.focus(dismissBtn);
+
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(
+      screen.getByRole('region', {
+        name: /live update: morgan\.approver submitted pausable policy v5/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Moving focus outside the toast resumes the remaining ~3.5s timer.
+    fireEvent.blur(dismissBtn, { relatedTarget: document.body });
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(
+      screen.getByRole('region', {
+        name: /live update: morgan\.approver submitted pausable policy v5/i,
+      }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(
+      screen.queryByRole('region', {
+        name: /live update: morgan\.approver submitted pausable policy v5/i,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('persists "Keep toasts open" preference in localStorage and falls back cleanly when storage throws', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+
+    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+    await user.click(bell);
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const toggle = within(dialog).getByRole('button', { name: /keep toasts open/i });
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(window.localStorage.getItem('unbak.realtime.persistToasts')).toBe('true');
+
+    // Remount and confirm persisted preference keeps new toasts open past TOAST_TTL_MS.
+    unmount();
+    const { unmount: unmountSecond } = renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+
+    vi.useFakeTimers();
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          summary: 'riley.operator registered persistent-toast-source',
+        }),
+      });
+    });
+
+    act(() => {
+      vi.advanceTimersByTime(15_000);
+    });
+    expect(
+      screen.getByRole('region', {
+        name: /live update: riley\.operator registered persistent-toast-source/i,
+      }),
+    ).toBeInTheDocument();
+    vi.useRealTimers();
+    unmountSecond();
+
+    // Verify restricted localStorage environments safely fall back to in-memory state.
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage blocked');
+    });
+    vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage blocked');
+    });
+
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    const fallbackToggle = screen.getByRole('button', { name: /keep toasts open/i });
+    expect(fallbackToggle).toHaveAttribute('aria-pressed', 'false');
+    await user.click(fallbackToggle);
+    expect(fallbackToggle).toHaveAttribute('aria-pressed', 'true');
   });
 });

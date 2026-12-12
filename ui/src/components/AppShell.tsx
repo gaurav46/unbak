@@ -245,6 +245,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
 
         <main
           id="main-content"
+          tabIndex={-1}
           className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto"
         >
           {children}
