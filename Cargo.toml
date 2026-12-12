@@ -78,6 +78,7 @@ yaml_serde = { version = "0.10.7", default-features = false, features = ["std"] 
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc", "zeroize_derive"] }
 sink-clickhouse = { path = "crates/sink-clickhouse", version = "0.1.0" }
 source-mssql-bak = { path = "crates/source-mssql-bak", version = "0.1.0" }
+source-postgres = { path = "crates/source-postgres", version = "0.1.0" }
 unbak-classify = { path = "crates/unbak-classify", version = "0.1.0" }
 unbak-core = { path = "crates/unbak-core", version = "0.1.0" }
 unbak-deid = { path = "crates/unbak-deid", version = "0.1.0" }

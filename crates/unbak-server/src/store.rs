@@ -15,17 +15,18 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
-    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
+    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -160,6 +161,40 @@ pub trait MetadataStore: Send + Sync {
 
     /// List snapshots discovered for a connection.
     async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
+
+    /// Enqueue an asynchronous snapshot discovery job for `connection_id` and append an audit entry.
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob>;
+
+    /// List snapshot discovery jobs for `connection_id` ordered newest-first.
+    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>>;
+
+    /// Atomically lease the next pending or expired-lease discovery job for a worker.
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Complete a leased discovery job by registering its snapshot, catalog tables, and masked
+    /// classification suggestions, and appending an audit entry.
+    async fn complete_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse>;
+
+    /// Mark a leased discovery job failed with a sanitized error message and append an audit entry.
+    async fn fail_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob>;
 
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;

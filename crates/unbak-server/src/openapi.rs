@@ -131,6 +131,7 @@ fn req_body(schema_name: &str) -> Value {
 
 fn build_paths() -> Value {
     let id_param = path_param("id", "string", "Resource UUID");
+    let job_id_param = path_param("job_id", "string", "Discovery job UUID");
     let ver_param = path_param("v", "integer", "Policy version number");
     let mut paths = serde_json::Map::new();
     let mut add = |path: &str, item: Value| {
@@ -268,6 +269,14 @@ fn build_paths() -> Value {
         json!({ "get": op("listSnapshots", "catalog", "List snapshots discovered for a connection", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("SourceSnapshot") })) }),
     );
     add(
+        "/api/connections/{id}/discover",
+        json!({ "post": op("enqueueDiscoveryJob", "catalog", "Enqueue an asynchronous worker-driven snapshot discovery scan (connections:manage)", true, json!([id_param.clone()]), None, "202", ref_schema("DiscoveryJob")) }),
+    );
+    add(
+        "/api/connections/{id}/discovery-jobs",
+        json!({ "get": op("listDiscoveryJobs", "catalog", "List asynchronous snapshot discovery jobs for a connection", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("DiscoveryJob") })) }),
+    );
+    add(
         "/api/snapshots/{id}/catalog",
         json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),
     );
@@ -384,6 +393,18 @@ fn build_paths() -> Value {
     add(
         "/api/worker/partitions/{id}/fail",
         json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/worker/discovery/lease",
+        json!({ "post": op("leaseDiscoveryJob", "worker", "Lease the next pending or expired discovery job for a worker (runs:execute)", true, json!([]), Some(req_body("LeaseDiscoveryJobRequest")), "200", ref_schema("LeaseDiscoveryJobResponse")) }),
+    );
+    add(
+        "/api/worker/discovery/{job_id}/complete",
+        json!({ "post": op("completeDiscoveryJob", "worker", "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteDiscoveryJobRequest")), "200", ref_schema("CompleteDiscoveryJobResponse")) }),
+    );
+    add(
+        "/api/worker/discovery/{job_id}/fail",
+        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
     );
     add(
         "/api/keys",
@@ -1606,6 +1627,133 @@ fn build_schemas() -> Value {
                     "items": { "type": "string", "format": "uuid" }
                 },
                 "severity": ref_schema("EventSeverity")
+            }
+        }),
+    );
+
+    add(
+        "DiscoveryJobStatus",
+        json!({
+            "type": "string",
+            "enum": ["pending", "leased", "completed", "failed"]
+        }),
+    );
+    add(
+        "DiscoveryJob",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "connection_id",
+                "status",
+                "tables_discovered",
+                "suggestions_registered",
+                "created_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("DiscoveryJobStatus"),
+                "requested_by": { "type": ["string", "null"], "format": "uuid" },
+                "lease_owner": { "type": ["string", "null"] },
+                "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "tables_discovered": { "type": "integer", "minimum": 0 },
+                "suggestions_registered": { "type": "integer", "minimum": 0 },
+                "error_detail": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "LeaseDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+            }
+        }),
+    );
+    add(
+        "LeasedDiscoveryJob",
+        json!({
+            "type": "object",
+            "required": ["job", "connection"],
+            "properties": {
+                "job": ref_schema("DiscoveryJob"),
+                "connection": ref_schema("Connection")
+            }
+        }),
+    );
+    add(
+        "LeaseDiscoveryJobResponse",
+        json!({
+            "type": "object",
+            "required": ["lease"],
+            "properties": {
+                "lease": {
+                    "oneOf": [
+                        ref_schema("LeasedDiscoveryJob"),
+                        { "type": "null" }
+                    ]
+                }
+            }
+        }),
+    );
+    add(
+        "ReportedClassificationSuggestion",
+        json!({
+            "type": "object",
+            "required": ["table_ref", "column_name", "suggested_label", "detector", "score"],
+            "properties": {
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "suggested_label": ref_schema("ClassificationLabel"),
+                "detector": { "type": "string" },
+                "score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "match_rate": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+                "masked_samples": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "CompleteDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "snapshot_key", "tables"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "snapshot_key": { "type": "string" },
+                "database_name": { "type": ["string", "null"] },
+                "backup_lsn": { "type": ["string", "null"] },
+                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
+                "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") }
+            }
+        }),
+    );
+    add(
+        "CompleteDiscoveryJobResponse",
+        json!({
+            "type": "object",
+            "required": ["job", "snapshot"],
+            "properties": {
+                "job": ref_schema("DiscoveryJob"),
+                "snapshot": ref_schema("SourceSnapshot")
+            }
+        }),
+    );
+    add(
+        "FailDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "error_detail"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "error_detail": { "type": "string" }
             }
         }),
     );

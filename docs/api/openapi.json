@@ -524,6 +524,61 @@
         ],
         "type": "object"
       },
+      "CompleteDiscoveryJobRequest": {
+        "properties": {
+          "backup_lsn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "database_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot_key": {
+            "type": "string"
+          },
+          "suggestions": {
+            "items": {
+              "$ref": "#/components/schemas/ReportedClassificationSuggestion"
+            },
+            "type": "array"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/CatalogTableDto"
+            },
+            "type": "array"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "snapshot_key",
+          "tables"
+        ],
+        "type": "object"
+      },
+      "CompleteDiscoveryJobResponse": {
+        "properties": {
+          "job": {
+            "$ref": "#/components/schemas/DiscoveryJob"
+          },
+          "snapshot": {
+            "$ref": "#/components/schemas/SourceSnapshot"
+          }
+        },
+        "required": [
+          "job",
+          "snapshot"
+        ],
+        "type": "object"
+      },
       "CompletePartitionRequest": {
         "properties": {
           "lineage_edges": {
@@ -961,6 +1016,98 @@
         ],
         "type": "object"
       },
+      "DiscoveryJob": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "lease_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lease_owner": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "requested_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/DiscoveryJobStatus"
+          },
+          "suggestions_registered": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables_discovered": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "connection_id",
+          "status",
+          "tables_discovered",
+          "suggestions_registered",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "DiscoveryJobStatus": {
+        "enum": [
+          "pending",
+          "leased",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
       "DocEntry": {
         "properties": {
           "description": {
@@ -1097,6 +1244,21 @@
         ],
         "type": "string"
       },
+      "FailDiscoveryJobRequest": {
+        "properties": {
+          "error_detail": {
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id",
+          "error_detail"
+        ],
+        "type": "object"
+      },
       "FailPartitionRequest": {
         "properties": {
           "error_detail": {
@@ -1155,6 +1317,43 @@
         ],
         "type": "object"
       },
+      "LeaseDiscoveryJobRequest": {
+        "properties": {
+          "lease_ttl_secs": {
+            "maximum": 3600,
+            "minimum": 5,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "worker_id"
+        ],
+        "type": "object"
+      },
+      "LeaseDiscoveryJobResponse": {
+        "properties": {
+          "lease": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LeasedDiscoveryJob"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "lease"
+        ],
+        "type": "object"
+      },
       "LeasePartitionRequest": {
         "properties": {
           "lease_ttl_secs": {
@@ -1196,6 +1395,21 @@
         },
         "required": [
           "partition"
+        ],
+        "type": "object"
+      },
+      "LeasedDiscoveryJob": {
+        "properties": {
+          "connection": {
+            "$ref": "#/components/schemas/Connection"
+          },
+          "job": {
+            "$ref": "#/components/schemas/DiscoveryJob"
+          }
+        },
+        "required": [
+          "job",
+          "connection"
         ],
         "type": "object"
       },
@@ -1987,6 +2201,49 @@
           "pqc_keys_rotated"
         ],
         "type": "string"
+      },
+      "ReportedClassificationSuggestion": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "detector": {
+            "type": "string"
+          },
+          "masked_samples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "match_rate": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "score": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "suggested_label": {
+            "$ref": "#/components/schemas/ClassificationLabel"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_ref",
+          "column_name",
+          "suggested_label",
+          "detector",
+          "score"
+        ],
+        "type": "object"
       },
       "ReportedLineageEdge": {
         "properties": {
@@ -3425,6 +3682,183 @@
         "summary": "Create a source connection (Operator/Admin)",
         "tags": [
           "connections"
+        ]
+      }
+    },
+    "/api/connections/{id}/discover": {
+      "post": {
+        "operationId": "enqueueDiscoveryJob",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Enqueue an asynchronous worker-driven snapshot discovery scan (connections:manage)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/connections/{id}/discovery-jobs": {
+      "get": {
+        "operationId": "listDiscoveryJobs",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DiscoveryJob"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List asynchronous snapshot discovery jobs for a connection",
+        "tags": [
+          "catalog"
         ]
       }
     },
@@ -6961,6 +7395,286 @@
         "summary": "Immediately revoke all active bearer tokens for a user (users:manage)",
         "tags": [
           "users"
+        ]
+      }
+    },
+    "/api/worker/discovery/lease": {
+      "post": {
+        "operationId": "leaseDiscoveryJob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LeaseDiscoveryJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LeaseDiscoveryJobResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Lease the next pending or expired discovery job for a worker (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/discovery/{job_id}/complete": {
+      "post": {
+        "operationId": "completeDiscoveryJob",
+        "parameters": [
+          {
+            "description": "Discovery job UUID",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteDiscoveryJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompleteDiscoveryJobResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (runs:execute)",
+        "tags": [
+          "worker"
+        ]
+      }
+    },
+    "/api/worker/discovery/{job_id}/fail": {
+      "post": {
+        "operationId": "failDiscoveryJob",
+        "parameters": [
+          {
+            "description": "Discovery job UUID",
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FailDiscoveryJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DiscoveryJob"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)",
+        "tags": [
+          "worker"
         ]
       }
     },
