@@ -4,16 +4,25 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_server::models::Role;
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, build_router,
     dummy_password_hash_async, secret_string,
 };
+
+/// Default timeout for reading HTTP/1 request headers before closing stalled connections.
+const DEFAULT_HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -91,13 +100,86 @@ where
         .with_context(|| format!("failed to bind unbak-server on {bind}"))?;
     tracing::info!(addr = %bind, "unbak-server listening");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown.await;
-            shutdown_token.cancel();
-        })
-        .await
-        .context("unbak-server exited with error")?;
+    serve_listener_with_timeouts(
+        listener,
+        app,
+        shutdown_token,
+        shutdown,
+        DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn serve_listener_with_timeouts<F>(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    shutdown_token: CancellationToken,
+    shutdown: F,
+    header_read_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let mut shutdown = std::pin::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                shutdown_token.cancel();
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to accept incoming TCP connection");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let tower_service = app
+                    .clone()
+                    .map_request(|req: http::Request<Incoming>| req.map(axum::body::Body::new));
+                let hyper_service = TowerToHyperService::new(tower_service);
+
+                let conn_shutdown = shutdown_token.clone();
+                let drain_guard = drain_tx.clone();
+                tokio::spawn(async move {
+                    let _drain_guard = drain_guard;
+                    let mut builder = http1::Builder::new();
+                    builder
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(header_read_timeout);
+
+                    let conn = builder
+                        .serve_connection(io, hyper_service)
+                        .with_upgrades();
+                    tokio::pin!(conn);
+
+                    tokio::select! {
+                        res = &mut conn => {
+                            if let Err(err) = res {
+                                tracing::debug!(peer = %peer_addr, error = %err, "HTTP/1 connection closed with error");
+                            }
+                        }
+                        () = conn_shutdown.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            if let Err(err) = conn.await {
+                                tracing::debug!(peer = %peer_addr, error = %err, "HTTP/1 connection closed during shutdown");
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    drop(drain_tx);
+    let _ = drain_rx.recv().await;
     Ok(())
 }
 
@@ -177,5 +259,83 @@ mod tests {
             .expect("serve exited cleanly");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn serve_listener_closes_stalled_header_connections_after_timeout() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::time::timeout;
+
+        let store = Arc::new(InMemoryStore::new());
+        let shutdown_token = CancellationToken::new();
+        let app = build_router(
+            AppState::new(store)
+                .with_events(EventHub::new().with_shutdown_token(shutdown_token.clone())),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let server_handle = tokio::spawn(serve_listener_with_timeouts(
+            listener,
+            app,
+            shutdown_token,
+            async move {
+                let _ = rx.await;
+            },
+            Duration::from_millis(250),
+        ));
+
+        // Open a connection with incomplete HTTP/1 headers (no terminating CRLFCRLF).
+        let mut stalled = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect stalled");
+        stalled
+            .write_all(b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write partial headers");
+
+        // Normal request must still succeed while the stalled connection is open.
+        let mut health = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect health");
+        health
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .expect("write healthz");
+        let mut health_resp = Vec::new();
+        timeout(Duration::from_secs(2), health.read_to_end(&mut health_resp))
+            .await
+            .expect("healthz deadline")
+            .expect("read healthz");
+        assert!(
+            String::from_utf8_lossy(&health_resp).starts_with("HTTP/1.1 200 OK\r\n"),
+            "expected 200 OK from /healthz"
+        );
+
+        // The stalled header connection must be closed by Hyper after header_read_timeout.
+        let mut buf = [0u8; 256];
+        let read_res = timeout(Duration::from_secs(2), stalled.read(&mut buf))
+            .await
+            .expect("stalled header connection should close after timeout");
+        match read_res {
+            Ok(0) => {} // Clean EOF after Hyper closes connection on header timeout.
+            Ok(n) => {
+                let head = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    head.starts_with("HTTP/1.1 408"),
+                    "unexpected response on stalled header connection: {head}"
+                );
+            }
+            Err(_) => {} // Connection reset by peer is also acceptable.
+        }
+
+        let _ = tx.send(());
+        server_handle
+            .await
+            .expect("join serve task")
+            .expect("serve exited cleanly");
     }
 }
