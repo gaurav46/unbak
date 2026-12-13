@@ -172,6 +172,17 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
+        self.append_record_with_lob_reserve(record, lob_store, max_lob_bytes, budget, 0)
+    }
+
+    pub(crate) fn append_record_with_lob_reserve(
+        &mut self,
+        record: &ParsedRecord<'_>,
+        lob_store: Option<&LobPageStore<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
+    ) -> BakResult<()> {
         let mut row_bytes = 0usize;
 
         for slot in &mut self.slots {
@@ -216,8 +227,12 @@ impl ProjectedBatchBuilder {
                     let store = lob_store.ok_or(BakError::UnsupportedFeature {
                         detail: "complex row-overflow/LOB column encountered without LobPageStore",
                     })?;
-                    let reassembled =
-                        store.resolve_complex_column(var_slice.bytes, max_lob_bytes, budget)?;
+                    let reassembled = store.resolve_complex_column_with_reserve(
+                        var_slice.bytes,
+                        max_lob_bytes,
+                        budget,
+                        lob_reserved_bytes,
+                    )?;
                     let raw = reassembled.as_bytes();
                     row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
                     append_value(
@@ -271,6 +286,17 @@ impl ProjectedBatchBuilder {
         lob_store: Option<&LobPageStore<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
+    ) -> BakResult<()> {
+        self.append_cd_record_with_lob_reserve(record, lob_store, max_lob_bytes, budget, 0)
+    }
+
+    pub(crate) fn append_cd_record_with_lob_reserve(
+        &mut self,
+        record: &ParsedCdRecord<'_>,
+        lob_store: Option<&LobPageStore<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
     ) -> BakResult<()> {
         let mut row_bytes = 0usize;
 
@@ -328,8 +354,12 @@ impl ProjectedBatchBuilder {
                         let store = lob_store.ok_or(BakError::UnsupportedFeature {
                             detail: "complex CD row-overflow/LOB column encountered without LobPageStore",
                         })?;
-                        let reassembled =
-                            store.resolve_complex_column(var_slice.bytes, max_lob_bytes, budget)?;
+                        let reassembled = store.resolve_complex_column_with_reserve(
+                            var_slice.bytes,
+                            max_lob_bytes,
+                            budget,
+                            lob_reserved_bytes,
+                        )?;
                         let raw = reassembled.as_bytes();
                         row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
                         append_cd_value(
@@ -385,6 +415,18 @@ impl ProjectedBatchBuilder {
         lob_store: Option<&LobPageStore<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
+    ) -> BakResult<()> {
+        self.append_page_cd_record_with_lob_reserve(record, ci, lob_store, max_lob_bytes, budget, 0)
+    }
+
+    pub(crate) fn append_page_cd_record_with_lob_reserve(
+        &mut self,
+        record: &ParsedCdRecord<'_>,
+        ci: &PageCompressionInfo<'_>,
+        lob_store: Option<&LobPageStore<'_>>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
     ) -> BakResult<()> {
         let mut row_bytes = 0usize;
 
@@ -446,8 +488,12 @@ impl ProjectedBatchBuilder {
                     let store = lob_store.ok_or(BakError::UnsupportedFeature {
                         detail: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
                     })?;
-                    let reassembled =
-                        store.resolve_complex_column(var_slice.bytes, max_lob_bytes, budget)?;
+                    let reassembled = store.resolve_complex_column_with_reserve(
+                        var_slice.bytes,
+                        max_lob_bytes,
+                        budget,
+                        lob_reserved_bytes,
+                    )?;
                     let raw = reassembled.as_bytes();
                     row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
                     append_cd_value(

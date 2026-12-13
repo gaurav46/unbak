@@ -19,16 +19,27 @@ async fn run_json(args: &[&str]) -> Value {
 
 #[tokio::test]
 async fn catalog_plan_run_openapi_and_lake_views_json_contracts() {
-    // 1. unbak --json catalog
-    let cat = run_json(&["catalog", "--source", "mssql-bak", "--database", "SynthDb"]).await;
+    // 1. unbak --json catalog --demo
+    let cat = run_json(&[
+        "catalog",
+        "--demo",
+        "--source",
+        "mssql-bak",
+        "--database",
+        "SynthDb",
+    ])
+    .await;
     assert_eq!(cat["schema_version"], "1");
     assert_eq!(cat["command"], "catalog");
+    assert_eq!(cat["data"]["mode"], "synthetic");
+    assert_eq!(cat["data"]["synthetic"], true);
     assert_eq!(cat["data"]["source_kind"], "mssql-bak");
     assert_eq!(cat["data"]["tables"][0]["name"], "patients");
 
-    // 2. unbak --json plan (deterministic across invocations)
+    // 2. unbak --json plan --demo (deterministic across invocations)
     let plan_a = run_json(&[
         "plan",
+        "--demo",
         "--source",
         "mssql-bak",
         "--table",
@@ -41,6 +52,7 @@ async fn catalog_plan_run_openapi_and_lake_views_json_contracts() {
     .await;
     let plan_b = run_json(&[
         "plan",
+        "--demo",
         "--source",
         "mssql-bak",
         "--table",
@@ -55,12 +67,26 @@ async fn catalog_plan_run_openapi_and_lake_views_json_contracts() {
         plan_a, plan_b,
         "plan JSON output must be 100% deterministic"
     );
+    assert_eq!(plan_a["schema_version"], "1");
     assert_eq!(plan_a["command"], "plan");
+    assert_eq!(plan_a["data"]["mode"], "synthetic");
+    assert_eq!(plan_a["data"]["synthetic"], true);
     assert_eq!(plan_a["data"]["partition_count"], 4);
+    let warnings = plan_a["data"]["warnings"]
+        .as_array()
+        .expect("plan warnings array");
+    assert!(
+        warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("synthetic") && s.contains("--demo"))
+        }),
+        "plan warnings must disclose --demo synthetic mode: {warnings:?}"
+    );
 
-    // 3. unbak --json run (1 worker vs 4 workers produce identical partition IDs & row counts)
+    // 3. unbak --json run --demo (1 worker vs 4 workers produce identical partition IDs & row counts)
     let run_1 = run_json(&[
         "run",
+        "--demo",
         "--table",
         "dbo.patients",
         "--columns",
@@ -73,6 +99,7 @@ async fn catalog_plan_run_openapi_and_lake_views_json_contracts() {
     .await;
     let run_4 = run_json(&[
         "run",
+        "--demo",
         "--table",
         "dbo.patients",
         "--columns",
@@ -83,6 +110,9 @@ async fn catalog_plan_run_openapi_and_lake_views_json_contracts() {
         "4",
     ])
     .await;
+    assert_eq!(run_1["schema_version"], "1");
+    assert_eq!(run_1["data"]["mode"], "synthetic");
+    assert_eq!(run_1["data"]["synthetic"], true);
     assert_eq!(run_1["data"]["status"], "committed");
     assert_eq!(run_1["data"]["rows_written"], 200);
     assert_eq!(run_1["data"]["rows_written"], run_4["data"]["rows_written"]);
@@ -334,45 +364,159 @@ async fn openapi_output_file_error_arguments_and_binary_invocation() {
     let written = std::fs::read_to_string(&nested_out).expect("read openapi");
     assert!(written.contains("\"3.1.0\""));
 
-    // Invalid plan & run argument paths.
+    // Invalid plan & run argument paths (with --demo enabled).
     assert!(
-        execute(Cli::parse_from(["unbak", "plan", "--partitions", "0"]))
-            .await
-            .is_err()
+        execute(Cli::parse_from([
+            "unbak",
+            "plan",
+            "--demo",
+            "--partitions",
+            "0"
+        ]))
+        .await
+        .is_err()
     );
     assert!(
-        execute(Cli::parse_from(["unbak", "run", "--workers", "0"]))
-            .await
-            .is_err()
+        execute(Cli::parse_from([
+            "unbak",
+            "run",
+            "--demo",
+            "--workers",
+            "0"
+        ]))
+        .await
+        .is_err()
     );
     assert!(
-        execute(Cli::parse_from(["unbak", "run", "--partitions", "0"]))
-            .await
-            .is_err()
+        execute(Cli::parse_from([
+            "unbak",
+            "run",
+            "--demo",
+            "--partitions",
+            "0"
+        ]))
+        .await
+        .is_err()
     );
 
     // Bare table name in plan & lake views defaults schema to `dbo`.
-    let bare_plan = run_json(&["plan", "--table", "patients", "--partitions", "2"]).await;
+    let bare_plan = run_json(&["plan", "--demo", "--table", "patients", "--partitions", "2"]).await;
     assert_eq!(bare_plan["data"]["table"], "dbo.patients");
 
     // Exercise real `unbak` binary in both human and `--json` modes.
     let bin = env!("CARGO_BIN_EXE_unbak");
     let json_run = std::process::Command::new(bin)
-        .args(["--json", "catalog", "--database", "BinSynthDb"])
+        .args(["--json", "catalog", "--demo", "--database", "BinSynthDb"])
         .output()
-        .expect("run unbak --json catalog");
+        .expect("run unbak --json catalog --demo");
     assert!(json_run.status.success());
     let parsed: Value = serde_json::from_slice(&json_run.stdout).expect("valid json stdout");
+    assert_eq!(parsed["schema_version"], "1");
     assert_eq!(parsed["command"], "catalog");
+    assert_eq!(parsed["data"]["mode"], "synthetic");
+    assert_eq!(parsed["data"]["synthetic"], true);
     assert_eq!(parsed["data"]["database_name"], "BinSynthDb");
 
     let human_run = std::process::Command::new(bin)
-        .args(["catalog", "--database", "BinSynthDb"])
+        .args(["catalog", "--demo", "--database", "BinSynthDb"])
         .output()
-        .expect("run unbak catalog");
+        .expect("run unbak catalog --demo");
     assert!(human_run.status.success());
     let stdout = String::from_utf8(human_run.stdout).expect("utf8");
+    assert!(stdout.starts_with("[DEMO / SYNTHETIC]"));
+    assert!(stdout.contains("no real source files were read"));
     assert!(stdout.contains("Catalog BinSynthDb"));
 
+    let plan_human = std::process::Command::new(bin)
+        .args(["plan", "--demo"])
+        .output()
+        .expect("run unbak plan --demo");
+    assert!(plan_human.status.success());
+    let plan_stdout = String::from_utf8(plan_human.stdout).expect("utf8");
+    assert!(plan_stdout.starts_with("[DEMO / SYNTHETIC]"));
+    assert!(plan_stdout.contains("Plan table=dbo.patients"));
+
+    let run_human = std::process::Command::new(bin)
+        .args(["run", "--demo", "--workers", "2", "--partitions", "4"])
+        .output()
+        .expect("run unbak run --demo");
+    assert!(run_human.status.success());
+    let run_stdout = String::from_utf8(run_human.stdout).expect("utf8");
+    assert!(run_stdout.starts_with("[DEMO / SYNTHETIC]"));
+    assert!(run_stdout.contains("Committed commit-cli-stage-cli-local-run"));
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn demo_mode_and_source_kind_fail_closed_in_binary() {
+    let bin = env!("CARGO_BIN_EXE_unbak");
+
+    // Missing --demo must exit 1 with remediation text for catalog, plan, and run.
+    for cmd in ["catalog", "plan", "run"] {
+        let out = std::process::Command::new(bin)
+            .args([cmd])
+            .output()
+            .expect("run unbak without --demo");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "`unbak {cmd}` without --demo must exit with code 1"
+        );
+        let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+        assert!(
+            stderr.contains("--demo"),
+            "stderr for `unbak {cmd}` must mention --demo: {stderr}"
+        );
+        assert!(
+            stderr.contains("docs/DEVELOPMENT.md"),
+            "stderr for `unbak {cmd}` must mention docs/DEVELOPMENT.md: {stderr}"
+        );
+    }
+
+    // Invalid --source (such as a file path) must exit 1 even when --demo is passed.
+    for cmd in ["catalog", "plan", "run"] {
+        let out = std::process::Command::new(bin)
+            .args([cmd, "--demo", "--source", "/nonexistent/prod.bak"])
+            .output()
+            .expect("run unbak with invalid source");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "`unbak {cmd} --demo --source /nonexistent/prod.bak` must exit with code 1"
+        );
+        let stderr = String::from_utf8(out.stderr).expect("utf8 stderr");
+        assert!(
+            stderr.contains("/nonexistent/prod.bak"),
+            "stderr must mention rejected source: {stderr}"
+        );
+        assert!(
+            stderr.contains("mssql-bak") && stderr.contains("postgres"),
+            "stderr must list supported connector kinds: {stderr}"
+        );
+    }
+
+    // Valid `--json run --demo --workers 2 --partitions 4` exits 0 with additive synthetic metadata.
+    let run_json_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "run",
+            "--demo",
+            "--workers",
+            "2",
+            "--partitions",
+            "4",
+        ])
+        .output()
+        .expect("run unbak --json run --demo");
+    assert!(run_json_out.status.success());
+    let parsed: Value = serde_json::from_slice(&run_json_out.stdout).expect("valid json stdout");
+    assert_eq!(parsed["schema_version"], "1");
+    assert_eq!(parsed["command"], "run");
+    assert_eq!(parsed["data"]["mode"], "synthetic");
+    assert_eq!(parsed["data"]["synthetic"], true);
+    assert_eq!(parsed["data"]["status"], "committed");
+    assert_eq!(parsed["data"]["workers"], 2);
+    assert_eq!(parsed["data"]["partitions_committed"], 4);
+    assert_eq!(parsed["data"]["rows_written"], 200);
 }

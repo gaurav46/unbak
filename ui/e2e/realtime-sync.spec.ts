@@ -37,9 +37,13 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'RT01'");
     await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
     await stewardPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(stewardPage.getByRole('status')).toContainText(/saved as draft v4/i);
+    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+      /saved as draft v4/i,
+    );
     await stewardPage.getByRole('button', { name: /submit v4 for approval/i }).click();
-    await expect(stewardPage.getByRole('status')).toContainText(/v4 submitted for approval/i);
+    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+      /v4 submitted for approval/i,
+    );
 
     // Tab 2 (Approver) AUTOMATICALLY displays v4 in Approvals without reloading + shows live toast & badge!
     const v4Card = approverPage.getByRole('article', {
@@ -150,6 +154,8 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     // Admin revokes `pat.viewer`'s sessions -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
     await patCard.getByRole('button', { name: /revoke sessions/i }).click();
     await expect(viewerPage.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
-    await expect(viewerPage.getByRole('status')).toContainText(/session expired or was revoked/i);
+    await expect(viewerPage.getByRole('main').getByRole('status')).toContainText(
+      /session expired or was revoked/i,
+    );
   });
 });
