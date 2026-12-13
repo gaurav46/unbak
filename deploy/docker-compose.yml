@@ -32,6 +32,9 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ../migrations/0001_initial_schema.up.sql:/docker-entrypoint-initdb.d/0001_initial_schema.up.sql:ro
+      - ../migrations/0002_rbac_permissions_pqc.up.sql:/docker-entrypoint-initdb.d/0002_rbac_permissions_pqc.up.sql:ro
+      - ../migrations/0003_pipeline_policy_bindings.up.sql:/docker-entrypoint-initdb.d/0003_pipeline_policy_bindings.up.sql:ro
+      - ../migrations/0004_lineage_edges_unique_index.up.sql:/docker-entrypoint-initdb.d/0004_lineage_edges_unique_index.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s
