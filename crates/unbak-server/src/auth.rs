@@ -170,15 +170,53 @@ impl AuthUser {
     }
 }
 
-/// Verify a raw bearer token (both FIPS 204 `ML-DSA-65` signature when prefixed with
-/// [`PQC_TOKEN_PREFIX`] and SHA-256 hash revocation state in [`crate::store::MetadataStore`]).
+async fn authenticate_secret_hash_only(
+    store: &dyn crate::store::MetadataStore,
+    token: &ZeroizingSecret,
+) -> Result<UserProfile> {
+    let token_hash = hash_bearer_token(token);
+    let profile = store.authenticate_token(&token_hash).await?;
+    if !profile.active {
+        return Err(ServerError::Unauthorized(
+            "invalid or expired bearer token".to_owned(),
+        ));
+    }
+    Ok(profile)
+}
+
+/// Verify a raw bearer token against [`crate::store::MetadataStore`] using only its SHA-256 hash
+/// and live user status, without re-running `ML-DSA-65` signature verification.
 ///
-/// Shared between REST [`AuthUser`] extraction and the in-band WebSocket auth handshake so both
-/// transports enforce identical cryptographic and revocation invariants.
+/// Intended for high-frequency WebSocket keepalive revocation/permission re-checks within a short
+/// cooldown window after the connection has already passed full cryptographic authentication.
 ///
 /// # Errors
-/// Returns [`ServerError::Unauthorized`] if the token is empty, fails signature verification,
-/// has been revoked/expired, or belongs to a deactivated user.
+/// Returns [`ServerError::Unauthorized`] if the token is empty, unknown, revoked, expired, or
+/// belongs to a deactivated user.
+pub(crate) async fn authenticate_bearer_token_hash_only(
+    store: &dyn crate::store::MetadataStore,
+    raw_token: &str,
+) -> Result<AuthUser> {
+    if raw_token.is_empty() {
+        return Err(ServerError::Unauthorized("empty bearer token".to_owned()));
+    }
+
+    let token = secret_string(raw_token);
+    let profile = authenticate_secret_hash_only(store, &token).await?;
+    Ok(AuthUser { profile })
+}
+
+/// Verify a raw bearer token (SHA-256 hash revocation state in [`crate::store::MetadataStore`]
+/// followed by FIPS 204 `ML-DSA-65` signature verification when prefixed with [`PQC_TOKEN_PREFIX`]).
+///
+/// Shared between REST [`AuthUser`] extraction and the in-band WebSocket auth handshake so both
+/// transports enforce identical cryptographic and revocation invariants. Checking the O(1) token
+/// hash table and active-user status before cryptographic verification ensures forged or unknown
+/// `unbak_pqt_` headers cannot trigger unauthenticated signature verification.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token is empty, has been revoked/expired, belongs
+/// to a deactivated user, fails signature verification, or has a mismatched subject user ID.
 pub async fn authenticate_bearer_token(
     store: &dyn crate::store::MetadataStore,
     raw_token: &str,
@@ -188,15 +226,14 @@ pub async fn authenticate_bearer_token(
     }
 
     let token = secret_string(raw_token);
+    let profile = authenticate_secret_hash_only(store, &token).await?;
     if raw_token.starts_with(PQC_TOKEN_PREFIX) {
-        store.verify_pqc_token(&token).await?;
-    }
-    let token_hash = hash_bearer_token(&token);
-    let profile = store.authenticate_token(&token_hash).await?;
-    if !profile.active {
-        return Err(ServerError::Unauthorized(
-            "invalid or expired bearer token".to_owned(),
-        ));
+        let verified_uid = store.verify_pqc_token(&token).await?;
+        if verified_uid != profile.id {
+            return Err(ServerError::Unauthorized(
+                "invalid or expired bearer token".to_owned(),
+            ));
+        }
     }
     Ok(AuthUser { profile })
 }
@@ -897,5 +934,175 @@ mod tests {
         let d2 = dummy_password_hash_async().await.expect("dummy async 2");
         assert_eq!(d1.expose_secret().as_str(), d2.expose_secret().as_str());
         assert!(d1.expose_secret().starts_with("$argon2id$"));
+    }
+
+    #[tokio::test]
+    async fn authenticate_bearer_token_checks_hash_before_pqc_and_enforces_uid_match() {
+        use crate::models::UpdateUserRequest;
+        use crate::store::MetadataStore;
+        use crate::{InMemoryStore, NewUser};
+
+        let store = InMemoryStore::new();
+
+        let pw_hash = hash_password_async(secret_string("synthetic-auth-pass-1"))
+            .await
+            .expect("hash");
+        let admin = store
+            .create_user(NewUser {
+                username: "auth.admin".to_owned(),
+                display_name: "Auth Admin".to_owned(),
+                password_hash: pw_hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let viewer = store
+            .create_user(NewUser {
+                username: "auth.viewer".to_owned(),
+                display_name: "Auth Viewer".to_owned(),
+                password_hash: pw_hash,
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create viewer");
+        let admin_actor = AuthUser {
+            profile: admin.clone(),
+        };
+
+        // 1. Unknown forged unbak_pqt_ token fails at hash lookup without invoking verify_pqc_token.
+        let keys = store.pqc_public_keys().await.expect("pqc keys");
+        let forged_claims = PqcTokenClaims {
+            v: 1,
+            uid: Uuid::nil(),
+            exp: (Timestamp::now() + SignedDuration::from_hours(1)).as_second(),
+            kid: keys.token_signing.key_id,
+            alg: PQC_SIG_ALGORITHM.to_owned(),
+            nonce: "0".repeat(64),
+        };
+        let forged_payload =
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged_claims).expect("claims json"));
+        let forged_sig = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
+        let forged_pqt = format!("{PQC_TOKEN_PREFIX}{forged_payload}.{forged_sig}");
+        let err = authenticate_bearer_token(&store, &forged_pqt)
+            .await
+            .expect_err("forged pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 0);
+
+        // 2. Valid active unbak_pqt_ token passes hash lookup and calls verify_pqc_token once.
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
+        let viewer_pqt = store
+            .mint_pqc_session_token(viewer.id, "session", future)
+            .await
+            .expect("mint viewer pqt");
+        let authed = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+            .await
+            .expect("valid pqt must authenticate");
+        assert_eq!(authed.id(), viewer.id);
+        assert_eq!(store.pqc_verify_count(), 1);
+
+        // 3. Tampered unbak_pqt_ token fails before PQC verify (unknown hash) and also if hash-present.
+        let mut tampered = viewer_pqt.expose_secret().as_str().to_owned();
+        let last = tampered.pop().expect("non-empty");
+        tampered.push(if last == 'A' { 'B' } else { 'A' });
+        let err = authenticate_bearer_token(&store, &tampered)
+            .await
+            .expect_err("tampered pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 1);
+
+        // Even if a tampered token hash existed in the store, PQC verification rejects it uniformly.
+        let tampered_hash = hash_bearer_token(&secret_string(tampered.as_str()));
+        store
+            .store_token(viewer.id, "tampered-hash", tampered_hash, future)
+            .await
+            .expect("store tampered hash");
+        let err = authenticate_bearer_token(&store, &tampered)
+            .await
+            .expect_err("hash-registered tampered pqt must still fail PQC verify");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 2);
+
+        // 4. UID mismatch between stored token owner and verified PQC claims is rejected uniformly.
+        let admin_pqt = store
+            .mint_pqc_session_token(admin.id, "admin-session", future)
+            .await
+            .expect("mint admin pqt");
+        // Overwrite token_hash mapping so the store resolves admin's signed token to viewer.id.
+        let admin_hash = hash_bearer_token(&admin_pqt);
+        store
+            .store_token(viewer.id, "mismatched-owner", admin_hash, future)
+            .await
+            .expect("overwrite token owner");
+        let err = authenticate_bearer_token(&store, admin_pqt.expose_secret().as_str())
+            .await
+            .expect_err("uid mismatch must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 3);
+
+        // 5. Expired token fails at hash lookup without calling verify_pqc_token.
+        let expired_pqt = store
+            .mint_pqc_session_token(
+                viewer.id,
+                "expired",
+                Timestamp::now() - SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("mint expired");
+        let err = authenticate_bearer_token(&store, expired_pqt.expose_secret().as_str())
+            .await
+            .expect_err("expired pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 3);
+
+        // 6. Revoked token fails at hash lookup without calling verify_pqc_token.
+        store
+            .revoke_user_sessions(&admin_actor, viewer.id)
+            .await
+            .expect("revoke viewer");
+        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+            .await
+            .expect_err("revoked pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 3);
+
+        // 7. Deactivated user fails active check before verify_pqc_token even if a token hash exists.
+        store
+            .update_user(
+                &admin_actor,
+                viewer.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: Some(false),
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("deactivate viewer");
+        let viewer_hash = hash_bearer_token(&viewer_pqt);
+        store
+            .store_token(viewer.id, "stale-inactive-token", viewer_hash, future)
+            .await
+            .expect("store token for inactive user");
+        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+            .await
+            .expect_err("inactive user pqt must fail");
+        assert!(
+            matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
+        );
+        assert_eq!(store.pqc_verify_count(), 3);
     }
 }

@@ -51,6 +51,7 @@ import type {
   RoleRecord,
   UserProfile,
 } from '../api/types';
+import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
@@ -366,29 +367,29 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
       {/* Filter & Actions Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
         <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-          <input
+          <TextInput
             type="search"
             aria-label="Search users"
             placeholder="Search username, name, or role…"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            className="w-full sm:w-64 rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
           />
-          <select
+          <Select
             aria-label="Filter by status"
             value={statusFilter}
             onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
-            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="rounded-lg px-3 py-2 text-sm"
           >
             <option value="all">All statuses</option>
             <option value="active">Active only</option>
             <option value="inactive">Inactive only</option>
-          </select>
-          <select
+          </Select>
+          <Select
             aria-label="Filter by role"
             value={roleFilter}
             onChange={(e) => setRoleFilter(e.target.value)}
-            className="rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="rounded-lg px-3 py-2 text-sm"
           >
             <option value="all">All roles</option>
             {roles.map((r) => (
@@ -396,7 +397,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                 {r.display_name}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
 
         <button
@@ -514,43 +515,39 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
+                    <OutlinedButton
                       onClick={() => {
                         setEditingUserId(isEditing ? null : u.id);
                         setResetUserId(null);
                         setConfirmDeleteId(null);
                       }}
-                      className="min-h-9 rounded-full border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      className="min-h-9 rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       {isEditing ? 'Close editor' : 'Edit access'}
-                    </button>
-                    <button
-                      type="button"
+                    </OutlinedButton>
+                    <OutlinedButton
                       onClick={() => {
                         setResetUserId(isResetting ? null : u.id);
                         setEditingUserId(null);
                         setConfirmDeleteId(null);
                       }}
-                      className="inline-flex min-h-9 items-center gap-1 rounded-full border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                      className="inline-flex min-h-9 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
                       Reset password
-                    </button>
-                    <button
-                      type="button"
+                    </OutlinedButton>
+                    <OutlinedButton
                       disabled={revokeSessions.isPending}
                       onClick={() => void handleRevokeSessions(u)}
-                      className="min-h-9 rounded-full border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                      className="min-h-9 rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       Revoke sessions
-                    </button>
-                    <button
-                      type="button"
+                    </OutlinedButton>
+                    <OutlinedButton
                       disabled={isSelf || updateUser.isPending}
                       title={isSelf ? 'Self-lockout protection prevents deactivating yourself' : ''}
                       onClick={() => void handleToggleActive(u)}
-                      className="inline-flex min-h-9 items-center gap-1 rounded-full border border-slate-300 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="inline-flex min-h-9 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
                     >
                       {u.active ? (
                         <>
@@ -563,18 +560,18 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                           Activate
                         </>
                       )}
-                    </button>
+                    </OutlinedButton>
                     {!isConfirmingDelete ? (
-                      <button
-                        type="button"
+                      <OutlinedButton
+                        tone="danger"
                         disabled={isSelf}
                         title={isSelf ? 'Self-lockout protection prevents deleting yourself' : ''}
                         onClick={() => setConfirmDeleteId(u.id)}
-                        className="inline-flex min-h-9 items-center gap-1 rounded-full border border-rose-200 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                        className="inline-flex min-h-9 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         Delete
-                      </button>
+                      </OutlinedButton>
                     ) : (
                       <div className="inline-flex items-center gap-1.5">
                         <button
@@ -585,13 +582,12 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                         >
                           Confirm delete
                         </button>
-                        <button
-                          type="button"
+                        <OutlinedButton
                           onClick={() => setConfirmDeleteId(null)}
-                          className="min-h-9 rounded-full border border-slate-300 px-2.5 py-1.5 text-xs text-slate-600"
+                          className="min-h-9 rounded-full px-2.5 py-1.5 text-xs text-slate-600"
                         >
                           Cancel
-                        </button>
+                        </OutlinedButton>
                       </div>
                     )}
                   </div>
@@ -768,14 +764,14 @@ function CreateUserForm({
           <label htmlFor="new-user-username" className="block text-xs font-medium text-slate-700">
             Username
           </label>
-          <input
+          <TextInput
             id="new-user-username"
             type="text"
             required
             placeholder="taylor.auditor"
             value={username}
             onChange={(e) => setUsername(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
           />
         </div>
         <div>
@@ -785,21 +781,21 @@ function CreateUserForm({
           >
             Display name
           </label>
-          <input
+          <TextInput
             id="new-user-display-name"
             type="text"
             required
             placeholder="Taylor Auditor"
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
           />
         </div>
         <div>
           <label htmlFor="new-user-password" className="block text-xs font-medium text-slate-700">
             Initial password (min 8 chars)
           </label>
-          <input
+          <TextInput
             id="new-user-password"
             type="password"
             required
@@ -807,7 +803,7 @@ function CreateUserForm({
             autoComplete="new-password"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
           />
         </div>
       </div>
@@ -826,12 +822,7 @@ function CreateUserForm({
                     : 'border-slate-200 bg-slate-50 text-slate-700'
                 }`}
               >
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  onChange={() => toggleRole(r.name)}
-                  className="rounded"
-                />
+                <Checkbox checked={checked} onChange={() => toggleRole(r.name)} />
                 <span>{r.display_name}</span>
                 {!r.built_in && (
                   <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
@@ -850,42 +841,42 @@ function CreateUserForm({
           Optional per-user permission overrides (deny always overrides grant)
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-          <select
+          <Select
             aria-label="Override permission"
             value={overridePerm}
             onChange={(e) => setOverridePerm(e.target.value as Permission)}
-            className="sm:col-span-4 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
           >
             {permissions.map((p) => (
               <option key={p.permission} value={p.permission}>
                 {p.permission} — {p.label}
               </option>
             ))}
-          </select>
-          <select
+          </Select>
+          <Select
             aria-label="Override effect"
             value={overrideEffect}
             onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
-            className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
           >
             <option value="grant">Grant (+)</option>
             <option value="deny">Deny (−)</option>
-          </select>
-          <input
+          </Select>
+          <TextInput
             type="text"
             aria-label="Override reason"
             placeholder="Audit justification…"
             value={overrideReason}
             onChange={(e) => setOverrideReason(e.target.value)}
-            className="sm:col-span-4 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
           />
-          <button
-            type="button"
+          <OutlinedButton
+            tone="primary"
             onClick={addOverride}
-            className="sm:col-span-2 rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
           >
             Add override
-          </button>
+          </OutlinedButton>
         </div>
         {overrides.length > 0 && (
           <div className="flex flex-wrap gap-1.5">
@@ -923,8 +914,7 @@ function CreateUserForm({
             High-risk permissions selected: {grantedHighRisk.join(', ')}
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={highRiskConfirmed}
               onChange={(e) => setHighRiskConfirmed(e.target.checked)}
             />
@@ -954,13 +944,12 @@ function CreateUserForm({
           <UserPlus className="h-4 w-4" aria-hidden="true" />
           {pending ? 'Encapsulating & creating…' : 'Create user (ML-KEM-768)'}
         </button>
-        <button
-          type="button"
+        <OutlinedButton
           onClick={onCancel}
-          className="min-h-10 rounded-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700"
+          className="min-h-10 rounded-full px-4 py-2 text-sm font-medium"
         >
           Cancel
-        </button>
+        </OutlinedButton>
       </div>
     </form>
   );
@@ -1052,13 +1041,13 @@ function EditUserAccessPanel({
           >
             Display name
           </label>
-          <input
+          <TextInput
             id={`edit-display-${user.id}`}
             type="text"
             required
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
           />
         </div>
         <div>
@@ -1075,8 +1064,7 @@ function EditUserAccessPanel({
                       : 'border-slate-200 bg-slate-50 text-slate-700'
                   }`}
                 >
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     checked={checked}
                     onChange={() =>
                       setSelectedRoles((prev) =>
@@ -1100,37 +1088,37 @@ function EditUserAccessPanel({
           Per-user permission overrides (deny overrides role &amp; grant)
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-          <select
+          <Select
             aria-label="Edit override permission"
             value={overridePerm}
             onChange={(e) => setOverridePerm(e.target.value as Permission)}
-            className="sm:col-span-4 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
           >
             {permissions.map((p) => (
               <option key={p.permission} value={p.permission}>
                 {p.permission} — {p.label}
               </option>
             ))}
-          </select>
-          <select
+          </Select>
+          <Select
             aria-label="Edit override effect"
             value={overrideEffect}
             onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
-            className="sm:col-span-2 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
           >
             <option value="grant">Grant (+)</option>
             <option value="deny">Deny (−)</option>
-          </select>
-          <input
+          </Select>
+          <TextInput
             type="text"
             aria-label="Edit override reason"
             placeholder="Reason…"
             value={overrideReason}
             onChange={(e) => setOverrideReason(e.target.value)}
-            className="sm:col-span-4 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
           />
-          <button
-            type="button"
+          <OutlinedButton
+            tone="primary"
             onClick={() => {
               setOverrides((prev) => [
                 ...prev.filter((ov) => ov.permission !== overridePerm),
@@ -1138,10 +1126,10 @@ function EditUserAccessPanel({
               ]);
               setOverrideReason('');
             }}
-            className="sm:col-span-2 rounded-lg border border-indigo-300 bg-white px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
           >
             Apply override
-          </button>
+          </OutlinedButton>
         </div>
 
         {overrides.length > 0 && (
@@ -1233,8 +1221,7 @@ function EditUserAccessPanel({
             New high-risk permissions: {newlyGrantedHighRisk.join(', ')}
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={highRiskConfirmed}
               onChange={(e) => setHighRiskConfirmed(e.target.checked)}
             />
@@ -1260,13 +1247,12 @@ function EditUserAccessPanel({
         >
           {pending ? 'Saving…' : 'Save user access'}
         </button>
-        <button
-          type="button"
+        <OutlinedButton
           onClick={onCancel}
-          className="min-h-9 rounded-full border border-slate-300 px-4 py-1.5 text-xs font-medium text-slate-700"
+          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-medium"
         >
           Cancel
-        </button>
+        </OutlinedButton>
       </div>
     </form>
   );
@@ -1314,7 +1300,7 @@ function ResetPasswordPanel({
         <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
           New password for {user.username} (encrypted via ML-KEM-768 · revokes sessions)
         </label>
-        <input
+        <TextInput
           id={`reset-pw-${user.id}`}
           type="password"
           required
@@ -1322,7 +1308,7 @@ function ResetPasswordPanel({
           autoComplete="new-password"
           value={newPassword}
           onChange={(e) => setNewPassword(e.target.value)}
-          className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+          className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
         />
       </div>
       <div className="flex items-center gap-2">
@@ -1333,13 +1319,9 @@ function ResetPasswordPanel({
         >
           {pending ? 'Encapsulating…' : 'Set password (ML-KEM-768)'}
         </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="min-h-9 rounded-full border border-slate-300 px-3 py-1.5 text-xs text-slate-700"
-        >
+        <OutlinedButton onClick={onCancel} className="min-h-9 rounded-full px-3 py-1.5 text-xs">
           Cancel
-        </button>
+        </OutlinedButton>
       </div>
       {error && (
         <div
@@ -1580,14 +1562,14 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
           <label htmlFor="new-role-slug" className="block text-xs font-medium text-slate-700">
             Role slug (lowercase_snake)
           </label>
-          <input
+          <TextInput
             id="new-role-slug"
             type="text"
             required
             placeholder="compliance_auditor"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono"
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm font-mono"
           />
         </div>
         <div>
@@ -1597,14 +1579,14 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
           >
             Display name
           </label>
-          <input
+          <TextInput
             id="new-role-display-name"
             type="text"
             required
             placeholder="Compliance Auditor"
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
           />
         </div>
         <div>
@@ -1614,13 +1596,13 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
           >
             Description
           </label>
-          <input
+          <TextInput
             id="new-role-description"
             type="text"
             placeholder="Inspects catalog, key metadata, and PQC audit logs"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
           />
         </div>
       </div>
@@ -1639,8 +1621,7 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
             High-risk permissions selected: {selectedHighRisk.join(', ')}
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={highRiskConfirmed}
               onChange={(e) => setHighRiskConfirmed(e.target.checked)}
             />
@@ -1666,13 +1647,9 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
         >
           {pending ? 'Creating role…' : 'Create role'}
         </button>
-        <button
-          type="button"
-          onClick={onCancel}
-          className="min-h-10 rounded-full border border-slate-300 px-4 py-2 text-sm text-slate-700"
-        >
+        <OutlinedButton onClick={onCancel} className="min-h-10 rounded-full px-4 py-2 text-sm">
           Cancel
-        </button>
+        </OutlinedButton>
       </div>
     </form>
   );
@@ -1765,8 +1742,8 @@ function RolePermissionEditor({
         {!role.built_in && (
           <div>
             {!confirmDelete ? (
-              <button
-                type="button"
+              <OutlinedButton
+                tone="danger"
                 disabled={role.user_count > 0}
                 title={
                   role.user_count > 0
@@ -1774,11 +1751,11 @@ function RolePermissionEditor({
                     : 'Delete custom role'
                 }
                 onClick={() => setConfirmDelete(true)}
-                className="inline-flex min-h-9 items-center gap-1 rounded-full border border-rose-200 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-40"
+                className="inline-flex min-h-9 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
               >
                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Delete role
-              </button>
+              </OutlinedButton>
             ) : (
               <div className="inline-flex items-center gap-1.5">
                 <button
@@ -1789,13 +1766,12 @@ function RolePermissionEditor({
                 >
                   Confirm delete
                 </button>
-                <button
-                  type="button"
+                <OutlinedButton
                   onClick={() => setConfirmDelete(false)}
-                  className="min-h-9 rounded-full border border-slate-300 px-2.5 py-1.5 text-xs text-slate-600"
+                  className="min-h-9 rounded-full px-2.5 py-1.5 text-xs text-slate-600"
                 >
                   Cancel
-                </button>
+                </OutlinedButton>
               </div>
             )}
           </div>
@@ -1807,25 +1783,25 @@ function RolePermissionEditor({
           <label htmlFor="edit-role-display" className="block text-xs font-medium text-slate-700">
             Display name
           </label>
-          <input
+          <TextInput
             id="edit-role-display"
             type="text"
             required
             value={displayName}
             onChange={(e) => setDisplayName(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
           />
         </div>
         <div>
           <label htmlFor="edit-role-desc" className="block text-xs font-medium text-slate-700">
             Description
           </label>
-          <input
+          <TextInput
             id="edit-role-desc"
             type="text"
             value={description}
             onChange={(e) => setDescription(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-1.5 text-sm"
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
           />
         </div>
       </div>
@@ -1851,8 +1827,7 @@ function RolePermissionEditor({
             Adding high-risk permissions: {newlyGrantedHighRisk.join(', ')}
           </div>
           <label className="flex items-center gap-2 cursor-pointer">
-            <input
-              type="checkbox"
+            <Checkbox
               checked={highRiskConfirmed}
               onChange={(e) => setHighRiskConfirmed(e.target.checked)}
             />
@@ -1918,13 +1893,12 @@ function PermissionMatrixGrid({
                   locked ? 'border border-slate-200 bg-slate-100/70' : 'hover:bg-white'
                 }`}
               >
-                <input
+                <Checkbox
                   id={inputId}
-                  type="checkbox"
                   checked={checked}
                   disabled={locked}
                   onChange={() => onToggle(item.permission)}
-                  className="mt-0.5 rounded"
+                  className="mt-0.5 shrink-0"
                 />
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -2155,16 +2129,11 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
 
           <div className="flex flex-wrap items-center gap-4 text-xs text-slate-700">
             <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={rotateKem}
-                onChange={(e) => setRotateKem(e.target.checked)}
-              />
+              <Checkbox checked={rotateKem} onChange={(e) => setRotateKem(e.target.checked)} />
               Rotate ML-KEM-768 (credential encapsulation)
             </label>
             <label className="inline-flex items-center gap-2 cursor-pointer">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={rotateSigning}
                 onChange={(e) => setRotateSigning(e.target.checked)}
               />
@@ -2180,14 +2149,14 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
               >
                 Rotation justification (recorded in audit log)
               </label>
-              <input
+              <TextInput
                 id="pqc-rotate-reason"
                 type="text"
                 required
                 placeholder="Quarterly scheduled PQC key rotation"
                 value={rotateReason}
                 onChange={(e) => setRotateReason(e.target.value)}
-                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
               />
             </div>
             <button
@@ -2252,14 +2221,13 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
                 <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
                 Verify ML-DSA-65 Signatures (Client-Side)
               </button>
-              <button
-                type="button"
+              <OutlinedButton
                 disabled={serverVerify.isPending}
                 onClick={() => serverVerify.mutate()}
-                className="min-h-10 rounded-full border border-slate-300 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
               >
                 {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
-              </button>
+              </OutlinedButton>
             </div>
           </div>
 
