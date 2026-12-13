@@ -40,18 +40,21 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
     never emits sample values or secrets, re-validates tokens on targeted auth mutations,
-    `RecvError::Lagged` (before `Resync`), `Ping`, and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL`
-    (`60 s`) ticks, pushes live `profile_updated` frames on permission expansion, pushes immediate
-    `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on transient store
-    errors), and observes a `CancellationToken` to close active sockets with `1001 Going Away`
-    during graceful shutdown.
+    `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
+    while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
+    `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
+    `profile_updated` frames on permission expansion, pushes immediate `session_revoked` + close
+    `4401` on revocation/expiry/downgrade (or `1011` on transient store errors), and observes a
+    `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
   - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` decapsulate
     `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
-  - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
-    the signature and SHA-256 revocation state in `api_tokens`.
+  - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and use hash-before-PQC
+    verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
+    offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
+    preventing unauthenticated CPU amplification and store read-lock contention.
 - **Bounded Argon2id concurrency & login load shedding:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`

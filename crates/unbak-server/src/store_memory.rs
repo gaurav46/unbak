@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
@@ -587,6 +588,7 @@ impl StoreInner {
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
     argon2_limiter: Argon2Limiter,
+    pqc_verify_count: Arc<AtomicUsize>,
 }
 
 impl Default for InMemoryStore {
@@ -607,7 +609,14 @@ impl InMemoryStore {
         Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             argon2_limiter,
+            pqc_verify_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Return the number of times [`MetadataStore::verify_pqc_token`] has been invoked on this
+    /// store instance (shared across clones).
+    pub fn pqc_verify_count(&self) -> usize {
+        self.pqc_verify_count.load(Ordering::Relaxed)
     }
 
     /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
@@ -2568,6 +2577,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
+        self.pqc_verify_count.fetch_add(1, Ordering::Relaxed);
         let keys = {
             let guard = self.read()?;
             guard.pqc.token_verifying_keys()

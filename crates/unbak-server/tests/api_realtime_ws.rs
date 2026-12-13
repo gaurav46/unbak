@@ -638,409 +638,8 @@ async fn websocket_closes_cleanly_with_1001_on_graceful_shutdown() {
     }
 }
 
-struct CountingWsStore {
-    inner: Arc<InMemoryStore>,
-    verify_pqc_calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-#[async_trait::async_trait]
-impl MetadataStore for CountingWsStore {
-    async fn create_user(
-        &self,
-        _user: NewUser,
-    ) -> unbak_server::Result<unbak_server::models::UserProfile> {
-        unimplemented!()
-    }
-    async fn authenticate_password(
-        &self,
-        _username: &str,
-        _password: unbak_server::ZeroizingSecret,
-    ) -> unbak_server::Result<unbak_server::models::UserProfile> {
-        unimplemented!()
-    }
-    async fn store_token(
-        &self,
-        _user_id: Uuid,
-        _name: &str,
-        _token_hash: [u8; 32],
-        _expires_at: jiff::Timestamp,
-    ) -> unbak_server::Result<()> {
-        unimplemented!()
-    }
-    async fn authenticate_token(
-        &self,
-        token_hash: &[u8; 32],
-    ) -> unbak_server::Result<unbak_server::models::UserProfile> {
-        self.inner.authenticate_token(token_hash).await
-    }
-    async fn list_connections(
-        &self,
-    ) -> unbak_server::Result<Vec<unbak_server::models::Connection>> {
-        unimplemented!()
-    }
-    async fn create_connection(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::CreateConnectionRequest,
-    ) -> unbak_server::Result<unbak_server::models::Connection> {
-        unimplemented!()
-    }
-    async fn list_sinks(&self) -> unbak_server::Result<Vec<unbak_server::models::SinkRecord>> {
-        unimplemented!()
-    }
-    async fn create_sink(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::CreateSinkRequest,
-    ) -> unbak_server::Result<unbak_server::models::SinkRecord> {
-        unimplemented!()
-    }
-    async fn list_secrets(&self) -> unbak_server::Result<Vec<unbak_server::models::SecretRef>> {
-        unimplemented!()
-    }
-    async fn create_secret(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::CreateSecretRequest,
-    ) -> unbak_server::Result<unbak_server::models::SecretRef> {
-        unimplemented!()
-    }
-    async fn rotate_secret(
-        &self,
-        _actor: &AuthUser,
-        _secret_id: Uuid,
-        _req: unbak_server::models::RotateSecretRequest,
-    ) -> unbak_server::Result<unbak_server::models::SecretRef> {
-        unimplemented!()
-    }
-    async fn register_snapshot(
-        &self,
-        _connection_id: Uuid,
-        _snapshot_key: String,
-        _database_name: Option<String>,
-        _backup_lsn: Option<String>,
-        _tables: Vec<unbak_server::models::CatalogTableDto>,
-    ) -> unbak_server::Result<unbak_server::models::SourceSnapshot> {
-        unimplemented!()
-    }
-    async fn list_snapshots(
-        &self,
-        _connection_id: Uuid,
-    ) -> unbak_server::Result<Vec<unbak_server::models::SourceSnapshot>> {
-        unimplemented!()
-    }
-    async fn get_catalog(
-        &self,
-        _snapshot_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::CatalogResponse> {
-        unimplemented!()
-    }
-    async fn upsert_doc(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::UpsertDocRequest,
-    ) -> unbak_server::Result<unbak_server::models::DocEntry> {
-        unimplemented!()
-    }
-    async fn register_classification_suggestion(
-        &self,
-        _suggestion: unbak_server::NewClassificationSuggestion,
-    ) -> unbak_server::Result<unbak_server::models::ClassificationSuggestion> {
-        unimplemented!()
-    }
-    async fn list_classifications(
-        &self,
-        _snapshot_id: Uuid,
-        _include_masked_samples: bool,
-    ) -> unbak_server::Result<Vec<unbak_server::models::ClassificationSuggestion>> {
-        unimplemented!()
-    }
-    async fn review_classification(
-        &self,
-        _actor: &AuthUser,
-        _suggestion_id: Uuid,
-        _req: unbak_server::models::ReviewClassificationRequest,
-    ) -> unbak_server::Result<unbak_server::models::ClassificationRecord> {
-        unimplemented!()
-    }
-    async fn unmask_sample(
-        &self,
-        _actor: &AuthUser,
-        _suggestion_id: Uuid,
-        _req: unbak_server::models::UnmaskSampleRequest,
-    ) -> unbak_server::Result<unbak_server::models::UnmaskSampleResponse> {
-        unimplemented!()
-    }
-    async fn list_policies(&self) -> unbak_server::Result<Vec<unbak_server::models::Policy>> {
-        unimplemented!()
-    }
-    async fn create_policy(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::CreatePolicyRequest,
-    ) -> unbak_server::Result<unbak_server::models::Policy> {
-        unimplemented!()
-    }
-    async fn create_policy_version(
-        &self,
-        _actor: &AuthUser,
-        _policy_id: Uuid,
-        _req: unbak_server::models::CreatePolicyVersionRequest,
-    ) -> unbak_server::Result<unbak_server::models::PolicyVersion> {
-        unimplemented!()
-    }
-    async fn submit_policy_version(
-        &self,
-        _actor: &AuthUser,
-        _policy_id: Uuid,
-        _version: u32,
-    ) -> unbak_server::Result<unbak_server::models::PolicyVersion> {
-        unimplemented!()
-    }
-    async fn approve_policy_version(
-        &self,
-        _actor: &AuthUser,
-        _policy_id: Uuid,
-        _version: u32,
-        _req: unbak_server::models::ApprovalDecisionRequest,
-    ) -> unbak_server::Result<unbak_server::models::PolicyDecisionResponse> {
-        unimplemented!()
-    }
-    async fn reject_policy_version(
-        &self,
-        _actor: &AuthUser,
-        _policy_id: Uuid,
-        _version: u32,
-        _req: unbak_server::models::ApprovalDecisionRequest,
-    ) -> unbak_server::Result<unbak_server::models::PolicyDecisionResponse> {
-        unimplemented!()
-    }
-    async fn export_policy(
-        &self,
-        _policy_id: Uuid,
-        _version: Option<u32>,
-    ) -> unbak_server::Result<unbak_server::models::PolicyExport> {
-        unimplemented!()
-    }
-    async fn list_pipelines(&self) -> unbak_server::Result<Vec<unbak_server::models::Pipeline>> {
-        unimplemented!()
-    }
-    async fn create_pipeline(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::CreatePipelineRequest,
-    ) -> unbak_server::Result<unbak_server::models::Pipeline> {
-        unimplemented!()
-    }
-    async fn dry_run_pipeline(
-        &self,
-        _pipeline_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::DryRunResponse> {
-        unimplemented!()
-    }
-    async fn start_run(
-        &self,
-        _actor: &AuthUser,
-        _pipeline_id: Uuid,
-        _req: unbak_server::models::StartRunRequest,
-    ) -> unbak_server::Result<unbak_server::models::Run> {
-        unimplemented!()
-    }
-    async fn get_run(&self, _run_id: Uuid) -> unbak_server::Result<unbak_server::models::Run> {
-        unimplemented!()
-    }
-    async fn commit_run(
-        &self,
-        _actor: &AuthUser,
-        _run_id: Uuid,
-        _req: unbak_server::models::CommitRunRequest,
-    ) -> unbak_server::Result<unbak_server::models::Run> {
-        unimplemented!()
-    }
-    async fn abort_run(
-        &self,
-        _actor: &AuthUser,
-        _run_id: Uuid,
-        _req: unbak_server::models::AbortRunRequest,
-    ) -> unbak_server::Result<unbak_server::models::Run> {
-        unimplemented!()
-    }
-    async fn get_compliance_report(
-        &self,
-        _run_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::ComplianceReport> {
-        unimplemented!()
-    }
-    async fn get_lineage(
-        &self,
-        _run_id: Uuid,
-    ) -> unbak_server::Result<Vec<unbak_server::models::LineageEdge>> {
-        unimplemented!()
-    }
-    async fn lease_next_partition(
-        &self,
-        _req: unbak_server::models::LeasePartitionRequest,
-        _now: jiff::Timestamp,
-    ) -> unbak_server::Result<Option<unbak_server::models::RunPartition>> {
-        unimplemented!()
-    }
-    async fn heartbeat_partition(
-        &self,
-        _partition_row_id: Uuid,
-        _req: unbak_server::models::HeartbeatRequest,
-        _now: jiff::Timestamp,
-    ) -> unbak_server::Result<unbak_server::models::RunPartition> {
-        unimplemented!()
-    }
-    async fn complete_partition(
-        &self,
-        _partition_row_id: Uuid,
-        _req: unbak_server::models::CompletePartitionRequest,
-    ) -> unbak_server::Result<unbak_server::models::RunPartition> {
-        unimplemented!()
-    }
-    async fn fail_partition(
-        &self,
-        _partition_row_id: Uuid,
-        _req: unbak_server::models::FailPartitionRequest,
-    ) -> unbak_server::Result<unbak_server::models::RunPartition> {
-        unimplemented!()
-    }
-    async fn append_audit(
-        &self,
-        _event: unbak_server::AuditEvent,
-    ) -> unbak_server::Result<unbak_server::models::AuditEntry> {
-        unimplemented!()
-    }
-    async fn list_audit(&self) -> unbak_server::Result<unbak_server::models::AuditListResponse> {
-        unimplemented!()
-    }
-    async fn verify_audit_log(
-        &self,
-    ) -> unbak_server::Result<unbak_server::models::AuditVerifyResponse> {
-        unimplemented!()
-    }
-    async fn render_duckdb_views(&self, _sink_ref: &str) -> unbak_server::Result<String> {
-        unimplemented!()
-    }
-    async fn pqc_public_keys(
-        &self,
-    ) -> unbak_server::Result<unbak_server::models::PqcPublicKeysResponse> {
-        unimplemented!()
-    }
-    async fn decrypt_pqc_credential(
-        &self,
-        _aad: &str,
-        _envelope: &unbak_server::models::PqcEncryptedEnvelope,
-    ) -> unbak_server::Result<unbak_server::ZeroizingSecret> {
-        unimplemented!()
-    }
-    async fn mint_pqc_session_token(
-        &self,
-        _user_id: Uuid,
-        _name: &str,
-        _expires_at: jiff::Timestamp,
-    ) -> unbak_server::Result<unbak_server::ZeroizingSecret> {
-        unimplemented!()
-    }
-    async fn verify_pqc_token(
-        &self,
-        token: &unbak_server::ZeroizingSecret,
-    ) -> unbak_server::Result<Uuid> {
-        self.verify_pqc_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.verify_pqc_token(token).await
-    }
-    async fn rotate_pqc_keys(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::RotatePqcKeysRequest,
-    ) -> unbak_server::Result<unbak_server::models::PqcPublicKeysResponse> {
-        unimplemented!()
-    }
-    async fn list_users(&self) -> unbak_server::Result<Vec<unbak_server::models::UserProfile>> {
-        unimplemented!()
-    }
-    async fn get_user(
-        &self,
-        _user_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::UserProfile> {
-        unimplemented!()
-    }
-    async fn create_user_admin(
-        &self,
-        _actor: &AuthUser,
-        _username: String,
-        _display_name: String,
-        _password_hash: String,
-        _roles: Vec<String>,
-        _permission_overrides: Vec<unbak_server::models::PermissionOverride>,
-        _pqc_transport: &str,
-    ) -> unbak_server::Result<unbak_server::models::UserProfile> {
-        unimplemented!()
-    }
-    async fn update_user(
-        &self,
-        _actor: &AuthUser,
-        _user_id: Uuid,
-        _req: unbak_server::models::UpdateUserRequest,
-    ) -> unbak_server::Result<unbak_server::models::UserProfile> {
-        unimplemented!()
-    }
-    async fn reset_user_password(
-        &self,
-        _actor: &AuthUser,
-        _user_id: Uuid,
-        _password_hash: String,
-        _pqc_transport: &str,
-    ) -> unbak_server::Result<unbak_server::models::RevokeSessionsResponse> {
-        unimplemented!()
-    }
-    async fn revoke_user_sessions(
-        &self,
-        _actor: &AuthUser,
-        _user_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::RevokeSessionsResponse> {
-        unimplemented!()
-    }
-    async fn delete_user(
-        &self,
-        _actor: &AuthUser,
-        _user_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::DeleteUserResponse> {
-        unimplemented!()
-    }
-    async fn list_roles(&self) -> unbak_server::Result<Vec<unbak_server::models::RoleRecord>> {
-        unimplemented!()
-    }
-    async fn create_role(
-        &self,
-        _actor: &AuthUser,
-        _req: unbak_server::models::CreateRoleRequest,
-    ) -> unbak_server::Result<unbak_server::models::RoleRecord> {
-        unimplemented!()
-    }
-    async fn update_role(
-        &self,
-        _actor: &AuthUser,
-        _role_id: Uuid,
-        _req: unbak_server::models::UpdateRoleRequest,
-    ) -> unbak_server::Result<unbak_server::models::RoleRecord> {
-        unimplemented!()
-    }
-    async fn delete_role(
-        &self,
-        _actor: &AuthUser,
-        _role_id: Uuid,
-    ) -> unbak_server::Result<unbak_server::models::DeleteRoleResponse> {
-        unimplemented!()
-    }
-}
-
 #[tokio::test]
 async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
     use jiff::{SignedDuration, Timestamp};
 
     // Part A: With default cooldown, repeated Pings skip redundant ML-DSA-65 verification
@@ -1074,13 +673,9 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         .await
         .expect("mint token");
 
-    let verify_calls = Arc::new(AtomicUsize::new(0));
-    let counting: Arc<dyn MetadataStore> = Arc::new(CountingWsStore {
-        inner: Arc::clone(&inner),
-        verify_pqc_calls: Arc::clone(&verify_calls),
-    });
+    let store: Arc<dyn MetadataStore> = inner.clone();
     let events = EventHub::new().with_ping_pqc_cooldown(Duration::from_secs(60));
-    let app = build_router(AppState::new(counting).with_events(events));
+    let app = build_router(AppState::new(store).with_events(events));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     tokio::spawn(async move {
@@ -1099,7 +694,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         read_ws_frame(&mut ws).await,
         WsServerFrame::Authenticated { user_id, .. } if user_id == viewer.id
     ));
-    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.pqc_verify_count(), 1);
 
     let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
     for _ in 0..5 {
@@ -1109,7 +704,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         assert!(matches!(read_ws_frame(&mut ws).await, WsServerFrame::Pong));
     }
     // Cooldown prevented 5 redundant ML-DSA-65 verifications.
-    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.pqc_verify_count(), 1);
 
     // Revoking the session is still enforced immediately on the very next Ping.
     let admin_actor = AuthUser { profile: admin };
@@ -1125,7 +720,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         WsServerFrame::SessionRevoked { .. }
     ));
     expect_close_code(&mut ws, WS_CLOSE_UNAUTHORIZED).await;
-    assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.pqc_verify_count(), 1);
 
     // Part B: With zero cooldown, each Ping re-runs full PQC signature verification.
     let token_2 = inner
@@ -1136,13 +731,10 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         )
         .await
         .expect("mint token 2");
-    let verify_calls_zero = Arc::new(AtomicUsize::new(0));
-    let counting_zero: Arc<dyn MetadataStore> = Arc::new(CountingWsStore {
-        inner: Arc::clone(&inner),
-        verify_pqc_calls: Arc::clone(&verify_calls_zero),
-    });
+    let baseline = inner.pqc_verify_count();
+    let store_zero: Arc<dyn MetadataStore> = inner.clone();
     let zero_hub = EventHub::new().with_ping_pqc_cooldown(Duration::ZERO);
-    let app_zero = build_router(AppState::new(counting_zero).with_events(zero_hub));
+    let app_zero = build_router(AppState::new(store_zero).with_events(zero_hub));
     let listener_2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
     let addr_2 = listener_2.local_addr().expect("local addr 2");
     tokio::spawn(async move {
@@ -1161,7 +753,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         read_ws_frame(&mut ws_2).await,
         WsServerFrame::Authenticated { .. }
     ));
-    assert_eq!(verify_calls_zero.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.pqc_verify_count() - baseline, 1);
 
     for _ in 0..2 {
         ws_2.send(Message::Text(ping_json.clone().into()))
@@ -1172,5 +764,5 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
             WsServerFrame::Pong
         ));
     }
-    assert_eq!(verify_calls_zero.load(Ordering::SeqCst), 3);
+    assert_eq!(inner.pqc_verify_count() - baseline, 3);
 }
