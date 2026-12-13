@@ -660,7 +660,29 @@ async fn update_role(
     ApiJson(req): ApiJson<UpdateRoleRequest>,
 ) -> Result<Json<RoleRecord>> {
     user.require_permission(Permission::RolesManage)?;
+    let permissions_requested = req.permissions.is_some();
     let updated = state.store.update_role(&user, role_id, req).await?;
+    let affected_user_ids = if permissions_requested {
+        match state.store.list_users().await {
+            Ok(users) => Some(
+                users
+                    .into_iter()
+                    .filter(|u| u.roles.iter().any(|r| r == &updated.name))
+                    .map(|u| u.id)
+                    .collect(),
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    role_id = %updated.id,
+                    error = %err,
+                    "failed to list users after role update; falling back to broadcast revalidation"
+                );
+                None
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
     emit_event(
         &state,
         &user,
@@ -672,7 +694,7 @@ async fn update_role(
             "{} updated permissions for role \"{}\"",
             user.profile.username, updated.display_name
         ),
-        None,
+        affected_user_ids,
         EventSeverity::Warning,
     );
     Ok(Json(updated))
@@ -693,7 +715,7 @@ async fn delete_role(
         role_id.to_string(),
         None,
         format!("{} deleted a custom role", user.profile.username),
-        None,
+        Some(Vec::new()),
         EventSeverity::Warning,
     );
     Ok(Json(deleted))

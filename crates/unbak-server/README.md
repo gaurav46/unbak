@@ -58,13 +58,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
-    never emits sample values or secrets, re-validates tokens on targeted auth mutations,
-    `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
-    while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
-    `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
-    `profile_updated` frames on permission expansion, pushes immediate `session_revoked` + close
-    `4401` on revocation/expiry/downgrade (or `1011` on transient store errors), and observes a
-    `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
+    never emits sample values or secrets, performs full `ML-DSA-65` verification on initial auth
+    and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via the stored
+    SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted` scoped to
+    assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
+    `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks (resetting the recheck timer after each
+    successful check or rotation), pushes live `profile_updated` frames on permission expansion,
+    pushes immediate `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on
+    transient store errors), and observes a `CancellationToken` to close active sockets with
+    `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly

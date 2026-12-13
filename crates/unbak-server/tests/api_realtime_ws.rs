@@ -23,11 +23,12 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tower::ServiceExt as _;
-use unbak_server::models::Role;
+use unbak_server::models::{Permission, Role};
 use unbak_server::{
     AppState, AuthUser, EventHub, EventSeverity, InMemoryStore, MetadataStore, NewUser,
     RealtimeEventDraft, RealtimeEventKind, WS_CLOSE_GOING_AWAY, WS_CLOSE_TRY_AGAIN_LATER,
-    WS_CLOSE_UNAUTHORIZED, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, build_router,
+    WS_CLOSE_UNAUTHORIZED, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame,
+    authenticate_bearer_token, authenticate_token_hash, build_router, hash_bearer_token,
     hash_password, secret_string,
 };
 use uuid::Uuid;
@@ -655,8 +656,8 @@ async fn websocket_closes_cleanly_with_1001_on_graceful_shutdown() {
 async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
     use jiff::{SignedDuration, Timestamp};
 
-    // Part A: With default cooldown, repeated Pings skip redundant ML-DSA-65 verification
-    // while still catching immediate session revocation via authenticate_token.
+    // Part A: Steady-state Ping, periodic recheck_interval, Lagged, and auth-event revalidations
+    // use O(1) token-hash lookup without calling verify_pqc_token, while still enforcing revocation.
     let inner = Arc::new(InMemoryStore::new());
     let admin = inner
         .create_user(NewUser {
@@ -687,8 +688,8 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         .expect("mint token");
 
     let store: Arc<dyn MetadataStore> = inner.clone();
-    let events = EventHub::new().with_ping_pqc_cooldown(Duration::from_secs(60));
-    let app = build_router(AppState::new(store).with_events(events));
+    let events = EventHub::new().with_auth_recheck_interval(Duration::from_millis(40));
+    let app = build_router(AppState::new(store).with_events(events.clone()));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     tokio::spawn(async move {
@@ -708,6 +709,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         WsServerFrame::Authenticated { user_id, .. } if user_id == viewer.id
     ));
     assert_eq!(inner.pqc_verify_count(), 1);
+    assert_eq!(inner.token_auth_count(), 1);
 
     let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
     for _ in 0..5 {
@@ -716,10 +718,86 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
             .expect("send ping");
         assert!(matches!(read_ws_frame(&mut ws).await, WsServerFrame::Pong));
     }
-    // Cooldown prevented 5 redundant ML-DSA-65 verifications.
+    // Steady-state pings run O(1) token-hash revalidation with zero PQC verifications.
+    assert_eq!(inner.pqc_verify_count(), 1);
+    assert_eq!(inner.token_auth_count(), 6);
+
+    // Waiting for periodic recheck_interval runs authenticate_token without verify_pqc_token.
+    let before_tick = inner.token_auth_count();
+    timeout(Duration::from_secs(2), async {
+        while inner.token_auth_count() == before_tick {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("periodic recheck_interval should fire");
     assert_eq!(inner.pqc_verify_count(), 1);
 
-    // Revoking the session is still enforced immediately on the very next Ping.
+    // Targeted auth event runs authenticate_token without verify_pqc_token.
+    let before_event = inner.token_auth_count();
+    events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::UserUpdated,
+        actor_id: Some(admin.id),
+        actor_username: "ws.ping.admin".to_owned(),
+        actor_role: "admin".to_owned(),
+        resource_kind: "user".to_owned(),
+        resource_id: viewer.id.to_string(),
+        parent_id: None,
+        summary: "Targeted user update".to_owned(),
+        affected_user_ids: Some(vec![viewer.id]),
+        severity: EventSeverity::Info,
+    });
+    ws.send(Message::Text(ping_json.clone().into()))
+        .await
+        .expect("sync ping after auth event");
+    assert!(matches!(read_ws_frame(&mut ws).await, WsServerFrame::Pong));
+    assert!(inner.token_auth_count() >= before_event + 2);
+    assert_eq!(inner.pqc_verify_count(), 1);
+
+    // Overflowing the broadcast ring buffer (Lagged) runs authenticate_token without verify_pqc_token.
+    // Publish an admin-only event kind so the viewer receives only `Resync` without 512 queued `Event` frames.
+    for idx in 0..600_u32 {
+        events.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::UserCreated,
+            actor_id: Some(admin.id),
+            actor_username: "ws.ping.admin".to_owned(),
+            actor_role: "admin".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: format!("user-{idx}"),
+            parent_id: None,
+            summary: format!("burst {idx}"),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        });
+    }
+    assert!(matches!(
+        read_ws_frame(&mut ws).await,
+        WsServerFrame::Resync { skipped } if skipped > 0
+    ));
+    assert_eq!(inner.pqc_verify_count(), 1);
+
+    // Part B: In-band WsClientFrame::Auth rotation runs full ML-DSA-65 verification and rejects
+    // invalid signatures even if their token hash exists in the store.
+    let token_2 = inner
+        .mint_pqc_session_token(
+            viewer.id,
+            "ws-ping-rotated",
+            Timestamp::now() + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect("mint token 2");
+    ws.send(Message::Text(
+        auth_frame_json(token_2.expose_secret().as_str()).into(),
+    ))
+    .await
+    .expect("send in-band auth rotation");
+    assert!(matches!(
+        read_ws_frame(&mut ws).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == viewer.id
+    ));
+    assert_eq!(inner.pqc_verify_count(), 2);
+
+    // Revoking the rotated session is enforced immediately on the very next Ping without PQC verify.
     let admin_actor = AuthUser { profile: admin };
     inner
         .revoke_user_sessions(&admin_actor, viewer.id)
@@ -733,51 +811,44 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         WsServerFrame::SessionRevoked { .. }
     ));
     expect_close_code(&mut ws, WS_CLOSE_UNAUTHORIZED).await;
-    assert_eq!(inner.pqc_verify_count(), 1);
+    assert_eq!(inner.pqc_verify_count(), 2);
 
-    // Part B: With zero cooldown, each Ping re-runs full PQC signature verification.
-    let token_2 = inner
+    // Tampered token with a seeded hash fails full ML-DSA-65 verification on initial Auth.
+    let token_3 = inner
         .mint_pqc_session_token(
             viewer.id,
-            "ws-ping-zero-cooldown",
+            "ws-tamper-base",
             Timestamp::now() + SignedDuration::from_hours(1),
         )
         .await
-        .expect("mint token 2");
-    let baseline = inner.pqc_verify_count();
-    let store_zero: Arc<dyn MetadataStore> = inner.clone();
-    let zero_hub = EventHub::new().with_ping_pqc_cooldown(Duration::ZERO);
-    let app_zero = build_router(AppState::new(store_zero).with_events(zero_hub));
-    let listener_2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
-    let addr_2 = listener_2.local_addr().expect("local addr 2");
-    tokio::spawn(async move {
-        let _ = axum::serve(listener_2, app_zero).await;
-    });
-
-    let (mut ws_2, _) = connect_async(format!("ws://{addr_2}/api/events/ws"))
+        .expect("mint token 3");
+    let mut tampered = token_3.expose_secret().as_str().to_owned();
+    let last = tampered.pop().expect("non-empty token");
+    tampered.push(if last == 'A' { 'B' } else { 'A' });
+    let tampered_hash = hash_bearer_token(&secret_string(tampered.as_str()));
+    inner
+        .store_token(
+            viewer.id,
+            "seeded-tampered",
+            tampered_hash,
+            Timestamp::now() + SignedDuration::from_hours(1),
+        )
         .await
-        .expect("connect 2");
-    ws_2.send(Message::Text(
-        auth_frame_json(token_2.expose_secret().as_str()).into(),
-    ))
-    .await
-    .expect("send auth 2");
-    assert!(matches!(
-        read_ws_frame(&mut ws_2).await,
-        WsServerFrame::Authenticated { .. }
-    ));
-    assert_eq!(inner.pqc_verify_count() - baseline, 1);
+        .expect("seed tampered hash");
 
-    for _ in 0..2 {
-        ws_2.send(Message::Text(ping_json.clone().into()))
-            .await
-            .expect("send ping 2");
-        assert!(matches!(
-            read_ws_frame(&mut ws_2).await,
-            WsServerFrame::Pong
-        ));
-    }
-    assert_eq!(inner.pqc_verify_count() - baseline, 3);
+    let (mut ws_bad, _) = connect_async(format!("ws://{addr}/api/events/ws"))
+        .await
+        .expect("connect bad");
+    ws_bad
+        .send(Message::Text(auth_frame_json(&tampered).into()))
+        .await
+        .expect("send tampered auth");
+    assert!(matches!(
+        read_ws_frame(&mut ws_bad).await,
+        WsServerFrame::Error { ref code, .. } if code == "unauthorized"
+    ));
+    expect_close_code(&mut ws_bad, WS_CLOSE_UNAUTHORIZED).await;
+    assert_eq!(inner.pqc_verify_count(), 3);
 }
 
 fn ws_request_with_origin(
@@ -1043,4 +1114,352 @@ async fn websocket_fanout_delivers_identical_preserialized_wire_json_to_subscrib
     assert_eq!(admin_raw, expected_json);
     assert_eq!(viewer_1_raw, expected_json);
     assert_eq!(viewer_2_raw, expected_json);
+}
+
+#[tokio::test]
+async fn websocket_ping_resets_recheck_interval_without_overlapping_ticks() {
+    let hub = EventHub::new().with_auth_recheck_interval(Duration::from_millis(140));
+    let srv = spawn_test_server_with_hub(hub).await;
+    let viewer_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+
+    let (mut ws, _) = connect_async(&srv.ws_url).await.expect("connect");
+    ws.send(Message::Text(auth_frame_json(&viewer_token).into()))
+        .await
+        .expect("send auth");
+    assert!(matches!(
+        read_ws_frame(&mut ws).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == srv.viewer_id
+    ));
+
+    let auth_before_pings = srv.store.token_auth_count();
+    let pqc_before_pings = srv.store.pqc_verify_count();
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
+
+    // Send 4 pings spaced 55ms apart (220ms total > 140ms auth_recheck_interval).
+    // If recheck_interval were not reset on Ping, at least one overlapping server tick would fire.
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        ws.send(Message::Text(ping_json.clone().into()))
+            .await
+            .expect("send ping");
+        assert!(matches!(read_ws_frame(&mut ws).await, WsServerFrame::Pong));
+    }
+
+    assert_eq!(
+        srv.store.token_auth_count() - auth_before_pings,
+        4,
+        "expected exactly one authenticate_token per ping and zero overlapping recheck ticks"
+    );
+    assert_eq!(srv.store.pqc_verify_count(), pqc_before_pings);
+
+    // Once the socket goes silent past auth_recheck_interval, the periodic recheck still fires.
+    let auth_before_silent = srv.store.token_auth_count();
+    timeout(Duration::from_secs(2), async {
+        while srv.store.token_auth_count() == auth_before_silent {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("silent socket should still trigger periodic recheck_interval");
+    assert_eq!(srv.store.pqc_verify_count(), pqc_before_pings);
+}
+
+#[tokio::test]
+async fn websocket_role_events_target_only_assigned_users_and_skip_metadata_or_delete() {
+    let srv = spawn_test_server().await;
+    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+    let viewer_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+
+    // Create a custom role and a second user assigned to that custom role.
+    let (status, created_role) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_token),
+        Some(json!({
+            "name": "custom_analyst",
+            "display_name": "Custom Analyst",
+            "description": "Synthetic analyst role",
+            "permissions": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let role_id = created_role["id"].as_str().expect("role id").to_owned();
+
+    let (status, created_user) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "ws.analyst",
+            "display_name": "WS Analyst",
+            "password": "analyst-pass-123",
+            "roles": ["custom_analyst"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let analyst_id: Uuid = created_user["id"]
+        .as_str()
+        .expect("analyst id")
+        .parse()
+        .expect("uuid");
+    let analyst_token = login(&srv.app, "ws.analyst", "analyst-pass-123").await;
+
+    // Create a second unassigned custom role to verify RoleDeleted targeting.
+    let (status, unused_role) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_token),
+        Some(json!({
+            "name": "unused_temp_role",
+            "display_name": "Unused Temp Role",
+            "description": "Disposable synthetic role",
+            "permissions": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let unused_role_id = unused_role["id"]
+        .as_str()
+        .expect("unused role id")
+        .to_owned();
+
+    // Connect 3 WebSocket clients: admin, unaffected viewer, and affected analyst.
+    let (mut admin_ws, _) = connect_async(&srv.ws_url).await.expect("admin connect");
+    let (mut viewer_ws, _) = connect_async(&srv.ws_url).await.expect("viewer connect");
+    let (mut analyst_ws, _) = connect_async(&srv.ws_url).await.expect("analyst connect");
+    for (ws, tok, uid) in [
+        (&mut admin_ws, &admin_token, srv.admin_id),
+        (&mut viewer_ws, &viewer_token, srv.viewer_id),
+        (&mut analyst_ws, &analyst_token, analyst_id),
+    ] {
+        ws.send(Message::Text(auth_frame_json(tok).into()))
+            .await
+            .expect("send auth");
+        assert!(matches!(
+            read_ws_frame(ws).await,
+            WsServerFrame::Authenticated { user_id, .. } if user_id == uid
+        ));
+    }
+
+    let mut raw_events = srv.events.subscribe();
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
+
+    // 1. Metadata-only role update emits affected_user_ids: Some([]) and triggers 0 WS revalidations.
+    let auth_before = srv.store.token_auth_count();
+    let pqc_before = srv.store.pqc_verify_count();
+    let (status, _) = http_json(
+        &srv.app,
+        Method::PATCH,
+        &format!("/api/roles/{role_id}"),
+        Some(&admin_token),
+        Some(json!({ "display_name": "Custom Analyst Renamed" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let meta_ev = raw_events.recv().await.expect("role metadata event");
+    assert_eq!(meta_ev.event.kind, RealtimeEventKind::RoleUpdated);
+    assert_eq!(meta_ev.event.affected_user_ids, Some(Vec::new()));
+    // Admin receives the RoleUpdated event frame; synchronize all sockets via Ping/Pong.
+    assert!(matches!(
+        read_ws_frame(&mut admin_ws).await,
+        WsServerFrame::Event { ref event } if event.kind == RealtimeEventKind::RoleUpdated
+    ));
+    // Only the single HTTP PATCH request authenticated a token (1 token_auth, 1 pqc_verify); 0 WS revalidations.
+    assert_eq!(srv.store.token_auth_count() - auth_before, 1);
+    assert_eq!(srv.store.pqc_verify_count() - pqc_before, 1);
+
+    // 2. Permission-expanding role update targets ONLY analyst_id and sends ProfileUpdated.
+    let auth_before = srv.store.token_auth_count();
+    let pqc_before = srv.store.pqc_verify_count();
+    let (status, _) = http_json(
+        &srv.app,
+        Method::PATCH,
+        &format!("/api/roles/{role_id}"),
+        Some(&admin_token),
+        Some(json!({ "permissions": ["catalog:read", "audit:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let expand_ev = raw_events.recv().await.expect("role expand event");
+    assert_eq!(expand_ev.event.kind, RealtimeEventKind::RoleUpdated);
+    assert_eq!(expand_ev.event.affected_user_ids, Some(vec![analyst_id]));
+
+    // Analyst receives ProfileUpdated with the newly granted permission, followed by the RoleUpdated event.
+    assert!(matches!(
+        read_ws_frame(&mut analyst_ws).await,
+        WsServerFrame::ProfileUpdated { ref user }
+            if user.id == analyst_id && user.permissions.contains(&Permission::AuditRead)
+    ));
+    assert!(matches!(
+        read_ws_frame(&mut analyst_ws).await,
+        WsServerFrame::Event { ref event } if event.kind == RealtimeEventKind::RoleUpdated
+    ));
+    assert!(matches!(
+        read_ws_frame(&mut admin_ws).await,
+        WsServerFrame::Event { ref event } if event.kind == RealtimeEventKind::RoleUpdated
+    ));
+    // 1 HTTP PATCH auth + 1 analyst WS revalidation = 2 token_auths (NOT 4); 1 PQC verify (HTTP only, 0 WS).
+    assert_eq!(srv.store.token_auth_count() - auth_before, 2);
+    assert_eq!(srv.store.pqc_verify_count() - pqc_before, 1);
+
+    // 3. Permission-shrinking role update revokes ONLY analyst_ws; viewer_ws stays open and healthy.
+    let (status, _) = http_json(
+        &srv.app,
+        Method::PATCH,
+        &format!("/api/roles/{role_id}"),
+        Some(&admin_token),
+        Some(json!({ "permissions": ["catalog:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let shrink_ev = raw_events.recv().await.expect("role shrink event");
+    assert_eq!(shrink_ev.event.kind, RealtimeEventKind::RoleUpdated);
+    assert_eq!(shrink_ev.event.affected_user_ids, Some(vec![analyst_id]));
+
+    assert!(matches!(
+        read_ws_frame(&mut analyst_ws).await,
+        WsServerFrame::SessionRevoked { .. }
+    ));
+    expect_close_code(&mut analyst_ws, WS_CLOSE_UNAUTHORIZED).await;
+    assert!(matches!(
+        read_ws_frame(&mut admin_ws).await,
+        WsServerFrame::Event { ref event } if event.kind == RealtimeEventKind::RoleUpdated
+    ));
+
+    // Unaffected viewer socket remains open.
+    viewer_ws
+        .send(Message::Text(ping_json.into()))
+        .await
+        .expect("viewer ping");
+    assert!(matches!(
+        read_ws_frame(&mut viewer_ws).await,
+        WsServerFrame::Pong
+    ));
+
+    // 4. Role deletion emits affected_user_ids: Some([]) and triggers 0 WS revalidations.
+    let auth_before = srv.store.token_auth_count();
+    let pqc_before = srv.store.pqc_verify_count();
+    let (status, _) = http_json(
+        &srv.app,
+        Method::DELETE,
+        &format!("/api/roles/{unused_role_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let del_ev = raw_events.recv().await.expect("role deleted event");
+    assert_eq!(del_ev.event.kind, RealtimeEventKind::RoleDeleted);
+    assert_eq!(del_ev.event.affected_user_ids, Some(Vec::new()));
+    assert!(matches!(
+        read_ws_frame(&mut admin_ws).await,
+        WsServerFrame::Event { ref event } if event.kind == RealtimeEventKind::RoleDeleted
+    ));
+    // 1 HTTP DELETE auth + 0 WS revalidations.
+    assert_eq!(srv.store.token_auth_count() - auth_before, 1);
+    assert_eq!(srv.store.pqc_verify_count() - pqc_before, 1);
+}
+
+#[tokio::test]
+async fn benchmark_ws_revalidation_and_role_update_burst_1024_connections() {
+    use jiff::{SignedDuration, Timestamp};
+    use std::time::Instant;
+
+    const TOTAL_CONNECTIONS: usize = 1024;
+    const AFFECTED_ROLE_HOLDERS: usize = 8;
+
+    let store = InMemoryStore::new();
+    let user = store
+        .create_user(NewUser {
+            username: "bench.viewer".to_owned(),
+            display_name: "Bench Viewer".to_owned(),
+            password_hash: hash_password(&secret_string("bench-pass-123")).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create user");
+
+    let expires = Timestamp::now() + SignedDuration::from_hours(1);
+    let token = store
+        .mint_pqc_session_token(user.id, "bench-token", expires)
+        .await
+        .expect("mint token");
+    let raw = token.expose_secret().as_str().to_owned();
+    let token_hash = hash_bearer_token(&token);
+
+    // Baseline (Before): full ML-DSA-65 bearer revalidation across 1,024 connections.
+    let pqc_before_start = store.pqc_verify_count();
+    let mut before_latencies = Vec::with_capacity(TOTAL_CONNECTIONS);
+    let before_total_start = Instant::now();
+    for _ in 0..TOTAL_CONNECTIONS {
+        let t0 = Instant::now();
+        let _ = authenticate_bearer_token(&store, &raw)
+            .await
+            .expect("baseline auth");
+        before_latencies.push(t0.elapsed());
+    }
+    let before_total = before_total_start.elapsed();
+    let before_pqc_verifications = store.pqc_verify_count() - pqc_before_start;
+    before_latencies.sort_unstable();
+    let before_p95 = before_latencies[(TOTAL_CONNECTIONS * 95) / 100];
+
+    // Optimized (After - steady-state 1,024 idle revalidations): O(1) token-hash revalidation.
+    let pqc_after_idle_start = store.pqc_verify_count();
+    let mut after_idle_latencies = Vec::with_capacity(TOTAL_CONNECTIONS);
+    let after_idle_start = Instant::now();
+    for _ in 0..TOTAL_CONNECTIONS {
+        let t0 = Instant::now();
+        let _ = authenticate_token_hash(&store, &token_hash)
+            .await
+            .expect("hash auth");
+        after_idle_latencies.push(t0.elapsed());
+    }
+    let after_idle_total = after_idle_start.elapsed();
+    let after_idle_pqc_verifications = store.pqc_verify_count() - pqc_after_idle_start;
+    after_idle_latencies.sort_unstable();
+    let after_idle_p95 = after_idle_latencies[(TOTAL_CONNECTIONS * 95) / 100];
+
+    // Optimized (After - targeted role-update burst): O(A) hash-only revalidations for affected role holders.
+    let pqc_after_role_start = store.pqc_verify_count();
+    let mut after_role_latencies = Vec::with_capacity(AFFECTED_ROLE_HOLDERS);
+    let after_role_start = Instant::now();
+    for _ in 0..AFFECTED_ROLE_HOLDERS {
+        let t0 = Instant::now();
+        let _ = authenticate_token_hash(&store, &token_hash)
+            .await
+            .expect("targeted role hash auth");
+        after_role_latencies.push(t0.elapsed());
+    }
+    let after_role_total = after_role_start.elapsed();
+    let after_role_pqc_verifications = store.pqc_verify_count() - pqc_after_role_start;
+    after_role_latencies.sort_unstable();
+    let after_role_p95 = after_role_latencies[(AFFECTED_ROLE_HOLDERS * 95) / 100];
+
+    eprintln!(
+        "=== WS Revalidation Benchmark ({TOTAL_CONNECTIONS} connections, {AFFECTED_ROLE_HOLDERS} role holders) ===\n\
+         Before (full ML-DSA-65 x {TOTAL_CONNECTIONS}): total={before_total:?}, p95={before_p95:?}, pqc_verifications={before_pqc_verifications}\n\
+         After  (hash-only x {TOTAL_CONNECTIONS}):      total={after_idle_total:?}, p95={after_idle_p95:?}, pqc_verifications={after_idle_pqc_verifications}\n\
+         After  (targeted role x {AFFECTED_ROLE_HOLDERS}):      total={after_role_total:?}, p95={after_role_p95:?}, pqc_verifications={after_role_pqc_verifications}"
+    );
+
+    assert_eq!(before_pqc_verifications, TOTAL_CONNECTIONS);
+    assert_eq!(after_idle_pqc_verifications, 0);
+    assert_eq!(after_role_pqc_verifications, 0);
+    assert!(
+        after_idle_total < before_total,
+        "hash-only revalidation ({after_idle_total:?}) must be faster than full ML-DSA-65 ({before_total:?})"
+    );
+    assert!(
+        after_role_total < before_total,
+        "targeted role-update burst ({after_role_total:?}) must be faster than full broadcast ({before_total:?})"
+    );
 }
