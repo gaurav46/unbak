@@ -4,6 +4,8 @@
 //! Reference: Microsoft Tape Format (MTF) Specification Version 1.00a and clean-room analysis
 //! documented in `docs/formats/mssql-bak-container.md`.
 
+use std::ops::ControlFlow;
+
 use crate::error::{BakError, BakResult};
 use crate::page::PAGE_SIZE;
 
@@ -157,14 +159,15 @@ impl MtfStreamHeader {
 /// Zero-copy visitor invoking `on_page(mtf_byte_offset, page_slice)` for every 8 KiB SQL Server
 /// page carried inside `MQDA` streams of an uncompressed MTF byte buffer.
 ///
-/// Validates all MTF DBLK and STREAM boundaries, rejects encrypted streams in P0, and enforces
-/// strict forward progress and loop caps.
+/// Stops visiting immediately when `on_page` returns `Ok(ControlFlow::Break(()))`.
+/// Validates all MTF DBLK and STREAM boundaries visited before termination, rejects encrypted
+/// streams in P0, and enforces strict forward progress and loop caps.
 ///
 /// # Errors
 /// Returns [`BakError`] if the MTF structure is corrupt, truncated, or exceeds loop caps.
 pub fn iter_mqda_pages_with_offsets<'a, F>(mtf_bytes: &'a [u8], mut on_page: F) -> BakResult<()>
 where
-    F: FnMut(u64, &'a [u8]) -> BakResult<()>,
+    F: FnMut(u64, &'a [u8]) -> BakResult<ControlFlow<()>>,
 {
     let mut off = 0usize;
     let mut blocks_visited = 0usize;
@@ -241,7 +244,10 @@ where
             });
         }
 
-        off = visit_dblk_streams(mtf_bytes, s_off, &mut on_page)?;
+        match visit_dblk_streams(mtf_bytes, s_off, &mut on_page)? {
+            ControlFlow::Continue(next_off) => off = next_off,
+            ControlFlow::Break(()) => break,
+        }
     }
 
     Ok(())
@@ -251,9 +257,9 @@ fn visit_dblk_streams<'a, F>(
     mtf_bytes: &'a [u8],
     mut s_off: usize,
     on_page: &mut F,
-) -> BakResult<usize>
+) -> BakResult<ControlFlow<(), usize>>
 where
-    F: FnMut(u64, &'a [u8]) -> BakResult<()>,
+    F: FnMut(u64, &'a [u8]) -> BakResult<ControlFlow<()>>,
 {
     let mut streams_visited = 0usize;
 
@@ -317,7 +323,9 @@ where
                     let page_off_u64 = u64::try_from(page_off).map_err(|_| BakError::Overflow {
                         context: "mqda_page_offset_u64",
                     })?;
-                    on_page(page_off_u64, page.as_slice())?;
+                    if on_page(page_off_u64, page.as_slice())?.is_break() {
+                        return Ok(ControlFlow::Break(()));
+                    }
                 }
             }
         }
@@ -332,12 +340,12 @@ where
         }
 
         if &stream.tag == b"SPAD" {
-            return Ok(aligned_next);
+            return Ok(ControlFlow::Continue(aligned_next));
         }
         s_off = aligned_next;
     }
 
-    Ok(s_off)
+    Ok(ControlFlow::Continue(s_off))
 }
 
 /// Zero-copy visitor invoking `on_page` for every 8 KiB SQL Server page carried inside `MQDA`
@@ -349,7 +357,10 @@ pub fn iter_mqda_pages<'a, F>(mtf_bytes: &'a [u8], mut on_page: F) -> BakResult<
 where
     F: FnMut(&'a [u8]) -> BakResult<()>,
 {
-    iter_mqda_pages_with_offsets(mtf_bytes, |_off, page| on_page(page))
+    iter_mqda_pages_with_offsets(mtf_bytes, |_off, page| {
+        on_page(page)?;
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 /// Collect zero-copy references to all 8 KiB SQL Server pages found inside `MQDA` streams of
@@ -459,5 +470,26 @@ mod tests {
             extract_mqda_pages(&enc),
             Err(BakError::UnsupportedFeature { .. })
         ));
+    }
+
+    #[test]
+    fn control_flow_break_stops_visiting_immediately() {
+        let mut page1 = [0u8; PAGE_SIZE];
+        page1[0] = 1;
+        page1[32..36].copy_from_slice(&1i32.to_le_bytes());
+
+        // Append corrupt non-ASCII trailing DBLK bytes right after the first block.
+        // Without immediate ControlFlow::Break, visiting the next DBLK would fail with InvalidMtf.
+        let mut mtf = craft_mtf_with_one_page(&page1);
+        mtf.extend_from_slice(&[0xffu8; 64]);
+
+        let mut visited = 0usize;
+        iter_mqda_pages_with_offsets(&mtf, |_off, page| {
+            visited += 1;
+            assert_eq!(page, page1.as_slice());
+            Ok(ControlFlow::Break(()))
+        })
+        .expect("break must terminate before trailing corrupt DBLK");
+        assert_eq!(visited, 1);
     }
 }

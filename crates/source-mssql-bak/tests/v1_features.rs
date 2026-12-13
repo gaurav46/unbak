@@ -1017,7 +1017,6 @@ async fn cancellation_unblocks_full_bounded_channel_and_releases_all_budget() {
     pages.push(build_data_page(601, 256, 1, 80, lsn, &recs));
 
     let mtf = wrap_pages_in_mtf(&pages);
-    let mtf_len = mtf.len();
     let ctx = make_ctx(8 * 1024 * 1024);
 
     let source = MssqlBakSource::from_bytes(mtf).with_config(MssqlBakConfig {
@@ -1039,22 +1038,23 @@ async fn cancellation_unblocks_full_bounded_channel_and_releases_all_budget() {
     let first = stream.next().await.expect("first batch").expect("ok");
     assert!(first.num_rows() > 0);
     std::thread::sleep(std::time::Duration::from_millis(25));
+    let in_use_while_parked = ctx.budget().stats().in_use;
     assert!(
-        ctx.budget().stats().in_use >= mtf_len,
-        "producer should still hold mtf_permit while blocked on full channel"
+        in_use_while_parked >= PAGE_SIZE,
+        "producer should still hold its bounded read-window permit while blocked on full channel (in_use={in_use_while_parked})"
     );
 
-    // Cancel WITHOUT dropping `stream`: producer must immediately unblock and release `mtf_permit`!
+    // Cancel WITHOUT dropping `stream`: producer must immediately unblock and release its window permit!
     ctx.cancel().cancel();
     for _ in 0..500 {
-        if ctx.budget().stats().in_use < mtf_len {
+        if ctx.budget().stats().in_use < PAGE_SIZE {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
     assert!(
-        ctx.budget().stats().in_use < mtf_len,
-        "cancellation must unblock full channel and release producer mtf_permit (in_use={})",
+        ctx.budget().stats().in_use < PAGE_SIZE,
+        "cancellation must unblock full channel and release producer window permit (in_use={})",
         ctx.budget().stats().in_use
     );
 
@@ -1091,11 +1091,13 @@ async fn tight_budget_fails_fast_with_budget_exceeded_instead_of_self_deadlockin
     pages.push(build_data_page(701, 256, 1, 80, lsn, &recs));
 
     let mtf = wrap_pages_in_mtf(&pages);
-    let mtf_len = mtf.len();
+    let plan_ctx = make_ctx(8 * 1024 * 1024);
 
-    // Budget can hold `mtf_permit` (`mtf_len` bytes) plus only 8 bytes — strictly smaller than
-    // any Arrow `RecordBatch` buffer, which would self-deadlock without `held_by_self` fail-fast!
-    let tight_ctx = make_ctx(mtf_len + 8);
+    // 1. Read budget = `PAGE_SIZE + 8`: can hold a single 8 KiB page read window plus only 8 bytes
+    //    (smaller than any Arrow `RecordBatch`), yet `batch_bytes <= budget.capacity()`. Instead of
+    //    failing prematurely with `BudgetExceeded` or self-deadlocking, `decode_page_slots_to_channel`
+    //    routes to `NeedBlockingSend`, drops working permits, and `send_batch_blocking` emits all rows.
+    let tight_ok_ctx = make_ctx(PAGE_SIZE + 8);
     let source = MssqlBakSource::from_bytes(mtf).with_config(MssqlBakConfig {
         target_batch_bytes: 16,
         channel_capacity: 2,
@@ -1107,25 +1109,40 @@ async fn tight_budget_fails_fast_with_budget_exceeded_instead_of_self_deadlockin
         table_id.clone(),
         Projection::for_table(&table_id, vec!["id".to_owned()]).expect("proj"),
     );
-    let plan = source.plan(&tight_ctx, &sel).await.expect("plan");
+    let plan = source.plan(&plan_ctx, &sel).await.expect("plan");
 
+    let batches: Vec<RecordBatch> = source
+        .read(&tight_ok_ctx, &plan.partitions[0])
+        .await
+        .expect("read starts")
+        .try_collect()
+        .await
+        .expect("batch_bytes <= budget.capacity() must succeed via NeedBlockingSend");
+    let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    assert_eq!(total_rows, 10);
+    assert!(tight_ok_ctx.budget().stats().peak_in_use <= PAGE_SIZE + 8);
+    assert_eq!(tight_ok_ctx.budget().stats().in_use, 0);
+
+    // 2. Read budget strictly smaller than a single 8 KiB page must fail fast with BudgetExceeded
+    //    instead of self-deadlocking.
+    let too_small_ctx = make_ctx(PAGE_SIZE - 1);
     let err = source
-        .read(&tight_ctx, &plan.partitions[0])
+        .read(&too_small_ctx, &plan.partitions[0])
         .await
         .expect("read starts")
         .try_collect::<Vec<RecordBatch>>()
         .await
-        .expect_err("tight budget must fail fast with BudgetExceeded");
+        .expect_err("budget smaller than one page must fail fast with BudgetExceeded");
     assert!(
         matches!(err, unbak_core::Error::BudgetExceeded { .. }),
         "expected BudgetExceeded, got {err:?}"
     );
 
     for _ in 0..500 {
-        if tight_ctx.budget().stats().in_use == 0 {
+        if too_small_ctx.budget().stats().in_use == 0 {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(tight_ctx.budget().stats().in_use, 0);
+    assert_eq!(too_small_ctx.budget().stats().in_use, 0);
 }
