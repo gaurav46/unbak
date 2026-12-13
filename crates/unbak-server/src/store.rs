@@ -15,11 +15,13 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
@@ -194,6 +196,48 @@ pub trait MetadataStore: Send + Sync {
 
     /// List snapshots discovered for a connection.
     async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
+
+    /// Enqueue an asynchronous snapshot discovery job for `connection_id` and append an audit entry.
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob>;
+
+    /// List snapshot discovery jobs for `connection_id` ordered newest-first.
+    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>>;
+
+    /// Atomically lease the next pending or expired-lease discovery job for a worker.
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Renew an active discovery job lease owned by a worker.
+    async fn heartbeat_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: HeartbeatDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<DiscoveryJob>;
+
+    /// Complete a leased discovery job by registering its snapshot, catalog tables, and masked
+    /// classification suggestions, and appending an audit entry.
+    async fn complete_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse>;
+
+    /// Mark a leased discovery job failed with a sanitized error message and append an audit entry.
+    async fn fail_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob>;
 
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
@@ -995,12 +1039,16 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
     walk(config, "")
 }
 
-/// Maximum character length persisted for `RunPartition.error_detail` (and other user-visible
-/// operational error summaries).
+/// Maximum character length persisted for operator-visible error detail strings (such as
+/// `DiscoveryJob.error_detail` and `RunPartition.error_detail`).
 pub const MAX_ERROR_DETAIL_CHARS: usize = 512;
 
 /// Placeholder substituted for scrubbed secrets, credentials, and tokens in error details.
 const REDACTED_ERROR_PLACEHOLDER: &str = "<redacted>";
+
+/// Legacy opaque bearer token prefix scrubbed from error details even after `#118` removed
+/// legacy opaque bearer issuance.
+const LEGACY_TOKEN_PREFIX: &str = "unbak_tok_";
 
 /// Sanitize and length-bound an operator-visible error detail string before persistence
 /// (`docs/CODING_GUIDELINES.md` §1).
@@ -1060,7 +1108,6 @@ fn scrub_uri_userinfo(input: &str) -> String {
 
     while let Some(rel) = input[cursor..].find("://") {
         let sep_idx = cursor + rel;
-        // Walk backwards from `://` to verify a valid URI scheme precedes it.
         let prefix = &input[cursor..sep_idx];
         let scheme_start_rel = prefix
             .char_indices()
@@ -1112,7 +1159,7 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn scrub_unbak_tokens(input: &str) -> String {
-    let prefixes = [crate::auth::PQC_TOKEN_PREFIX, "unbak_tok_"];
+    let prefixes = [LEGACY_TOKEN_PREFIX, crate::auth::PQC_TOKEN_PREFIX];
     let mut out = String::with_capacity(input.len());
     let mut iter = input.char_indices().peekable();
 
@@ -1162,7 +1209,6 @@ fn scrub_auth_schemes(input: &str) -> String {
 
         if let Some(scheme) = matched_scheme {
             let after_scheme = &rest[scheme.len()..];
-            // Expect whitespace (e.g. `Bearer <tok>`) or `:`/`=` followed by optional spaces.
             let mut sep_len = 0;
             let mut saw_sep = false;
             for ch in after_scheme.chars() {
@@ -1205,7 +1251,6 @@ fn is_ident_key_char(ch: char) -> bool {
 fn consume_quoted_value(s: &str, quote: char) -> usize {
     let mut escaped = false;
     let mut iter = s.char_indices();
-    // Skip opening quote.
     let _ = iter.next();
     for (idx, ch) in iter {
         if escaped {
@@ -1825,30 +1870,21 @@ mod tests {
 
     #[test]
     fn sanitize_error_detail_scrubs_credentials_tokens_control_chars_and_bounds_length() {
-        // Benign value-free error messages remain intact.
         assert_eq!(
             sanitize_error_detail("sink write timeout after 30s on stage_9f4a21c8"),
             "sink write timeout after 30s on stage_9f4a21c8"
         );
-
-        // Control characters and newlines are stripped / normalized to single spaces.
         assert_eq!(
             sanitize_error_detail("  line1\r\n\tline2\x00\x1b[31m  "),
             "line1 line2[31m"
         );
-
-        // URI userinfo (including multi-byte UTF-8 before scheme and '@' inside password).
         let uri_sanitized = sanitize_error_detail(
             "connect failed — postgres://svc_user:canary_p@ss@db.example.invalid:5432/app",
         );
-        assert!(
-            uri_sanitized.contains("postgres://<redacted>@db.example.invalid:5432/app"),
-            "expected redacted URI userinfo: {uri_sanitized}"
-        );
+        assert!(uri_sanitized.contains("postgres://<redacted>@db.example.invalid:5432/app"));
         assert!(!uri_sanitized.contains("svc_user"));
         assert!(!uri_sanitized.contains("canary_p@ss"));
 
-        // Bearer / Basic authorization headers and unbak token prefixes.
         let auth_sanitized = sanitize_error_detail(
             "upstream 401 Authorization: Bearer synthetic_jwt_canary_123; Basic dXNlcjpwYXNz; tok=unbak_tok_deadbeef0123; pqc=unbak_pqt_payload.signature_xyz",
         );
@@ -1866,7 +1902,6 @@ mod tests {
         assert!(auth_sanitized.contains("Bearer <redacted>"));
         assert!(auth_sanitized.contains("Basic <redacted>"));
 
-        // FORBIDDEN_CONFIG_CREDENTIAL_TOKENS key=value and key:value (quoted and unquoted).
         let kv_sanitized = sanitize_error_detail(
             r#"config error password=canary_pw_a api-key: "canary_key_b" sas_token=canary_sas_c connection_string="Server=db.example.invalid;Password=canary_pw_d""#,
         );
@@ -1881,7 +1916,6 @@ mod tests {
         assert!(kv_sanitized.contains("sas_token=<redacted>"));
         assert!(kv_sanitized.contains(r#"connection_string="<redacted>""#));
 
-        // Length cap enforces MAX_ERROR_DETAIL_CHARS on multi-byte UTF-8 input.
         let oversized = "é".repeat(MAX_ERROR_DETAIL_CHARS + 50);
         let bounded = sanitize_error_detail(&oversized);
         assert_eq!(bounded.chars().count(), MAX_ERROR_DETAIL_CHARS);

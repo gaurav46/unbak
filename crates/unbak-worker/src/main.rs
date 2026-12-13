@@ -56,9 +56,12 @@ async fn run_worker(
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     let runner = WorkerRunner::new(cfg)?;
 
-    tracing::info!(worker_id = %args.worker_id, "unbak-worker starting lease loop");
+    tracing::info!(
+        worker_id = %args.worker_id,
+        "unbak-worker starting discovery and partition lease loop"
+    );
     let completed = runner
-        .run_lease_loop(&client, None, &cancel, max_idle_polls, |part| async move {
+        .run_lease_loop_with_discovery(&client, None, &cancel, max_idle_polls, |part| async move {
             tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
             let manifest = PartitionWriteManifest {
                 partition_id: part.partition_id.clone(),
@@ -71,10 +74,7 @@ async fn run_worker(
         })
         .await?;
 
-    tracing::info!(
-        completed_partitions = completed,
-        "unbak-worker stopped cleanly"
-    );
+    tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
     Ok(completed)
 }
 
@@ -158,6 +158,7 @@ mod tests {
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
 
+        let discovery_empty = http_json(r#"{"lease":null}"#);
         let responses = Arc::new(Mutex::new(VecDeque::from(vec![
             http_json(
                 &serde_json::to_string(&LeasePartitionResponse {
@@ -176,15 +177,23 @@ mod tests {
         let addr = listener.local_addr().expect("addr");
         let server_task = tokio::spawn(async move {
             loop {
-                let next = responses.lock().expect("lock").pop_front();
-                let Some(resp) = next else {
+                if responses.lock().expect("lock").is_empty() {
                     break;
-                };
+                }
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
                 let mut buf = vec![0u8; 4096];
-                let _ = sock.read(&mut buf).await;
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("POST /api/worker/discovery/lease ") {
+                    discovery_empty.clone()
+                } else {
+                    let Some(next) = responses.lock().expect("lock").pop_front() else {
+                        break;
+                    };
+                    next
+                };
                 let _ = sock.write_all(resp.as_bytes()).await;
                 let _ = sock.shutdown().await;
             }

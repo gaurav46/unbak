@@ -1705,6 +1705,143 @@ pub struct FailPartitionRequest {
     pub retryable: bool,
 }
 
+/// Lifecycle state of an asynchronous worker-driven snapshot discovery job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryJobStatus {
+    /// Queued and waiting for an active worker to claim the lease.
+    Pending,
+    /// Claimed by a worker that is actively scanning the source.
+    Leased,
+    /// Completed with snapshot metadata and masked classification suggestions registered.
+    Completed,
+    /// Failed with a sanitized, value-free error diagnostic.
+    Failed,
+}
+
+/// Asynchronous snapshot discovery job queued for a registered source connection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveryJob {
+    /// Unique discovery job identifier.
+    pub id: Uuid,
+    /// Owning source connection ID.
+    pub connection_id: Uuid,
+    /// Current lifecycle status.
+    pub status: DiscoveryJobStatus,
+    /// User ID that requested the scan.
+    pub requested_by: Option<Uuid>,
+    /// Worker ID that currently holds or last held the lease.
+    pub lease_owner: Option<String>,
+    /// Lease expiration timestamp while `status == Leased`.
+    pub lease_expires_at: Option<Timestamp>,
+    /// Registered snapshot ID once `status == Completed`.
+    pub snapshot_id: Option<Uuid>,
+    /// Number of catalog tables registered by this job.
+    pub tables_discovered: u32,
+    /// Number of masked classification suggestions registered by this job.
+    pub suggestions_registered: u32,
+    /// Sanitized, value-free error diagnostic when `status == Failed`.
+    pub error_detail: Option<String>,
+    /// Job enqueue timestamp.
+    pub created_at: Timestamp,
+    /// Timestamp when a worker first leased the job.
+    pub started_at: Option<Timestamp>,
+    /// Completion or failure timestamp.
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /api/worker/discovery/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseDiscoveryJobRequest {
+    /// Unique worker instance identifier.
+    pub worker_id: String,
+    /// Lease duration in seconds (clamped to `[5, 3600]`, default `60`).
+    pub lease_ttl_secs: Option<i64>,
+}
+
+/// Request body for `POST /api/worker/discovery/{job_id}/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatDiscoveryJobRequest {
+    /// Worker ID that owns the active discovery lease.
+    pub worker_id: String,
+    /// Renewed lease duration in seconds (clamped to `[5, 3600]`, default `60`).
+    pub lease_ttl_secs: Option<i64>,
+}
+
+/// A leased discovery job paired with its non-secret source connection descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeasedDiscoveryJob {
+    /// Leased discovery job metadata.
+    pub job: DiscoveryJob,
+    /// Non-secret source connection descriptor (`secret_id` reference only, never plaintext).
+    pub connection: Connection,
+}
+
+/// Response returned by `POST /api/worker/discovery/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaseDiscoveryJobResponse {
+    /// Leased discovery job and connection metadata, or `null` if the queue is empty.
+    pub lease: Option<LeasedDiscoveryJob>,
+}
+
+/// Masked classification suggestion reported by a worker upon discovery completion.
+///
+/// Never carries raw sample values or credentials.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReportedClassificationSuggestion {
+    /// Schema-qualified table name (`schema.table`).
+    pub table_ref: String,
+    /// Column name within `table_ref`.
+    pub column_name: String,
+    /// Suggested sensitivity label.
+    pub suggested_label: ClassificationLabel,
+    /// Detector or value profiler identifier.
+    pub detector: String,
+    /// Calibrated confidence score in `[0.0, 1.0]`.
+    pub score: f64,
+    /// Optional sample match rate in `[0.0, 1.0]`.
+    pub match_rate: Option<f64>,
+    /// Steward-safe masked sample previews (never raw values).
+    #[serde(default)]
+    pub masked_samples: Vec<String>,
+}
+
+/// Request body for `POST /api/worker/discovery/{job_id}/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteDiscoveryJobRequest {
+    /// Worker ID that owns the active discovery lease.
+    pub worker_id: String,
+    /// Deterministic snapshot key within the connection.
+    pub snapshot_key: String,
+    /// Optional discovered source database name.
+    pub database_name: Option<String>,
+    /// Optional discovered backup LSN or point-in-time marker.
+    pub backup_lsn: Option<String>,
+    /// Discovered catalog tables, columns, and foreign keys.
+    pub tables: Vec<CatalogTableDto>,
+    /// Masked classification suggestions derived from bounded worker sampling.
+    #[serde(default)]
+    pub suggestions: Vec<ReportedClassificationSuggestion>,
+}
+
+/// Response returned by `POST /api/worker/discovery/{job_id}/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompleteDiscoveryJobResponse {
+    /// Completed discovery job record.
+    pub job: DiscoveryJob,
+    /// Newly registered source snapshot.
+    pub snapshot: SourceSnapshot,
+}
+
+/// Request body for `POST /api/worker/discovery/{job_id}/fail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailDiscoveryJobRequest {
+    /// Worker ID that owns the active discovery lease.
+    pub worker_id: String,
+    /// Sanitized, value-free failure diagnostic.
+    pub error_detail: String,
+}
+
 /// Column compliance summary inside a [`ComplianceReport`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ComplianceColumnSummary {
