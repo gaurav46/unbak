@@ -5,6 +5,7 @@
 # - Bounded emptyDir scratch with explicit sizeLimit for encrypted LOB spill files.
 # - Dedicated read-only KEK mount at /run/secrets/unbak/kek/kek.json (UNBAK_KEK_FILE).
 {{- include "unbak.validateSecretMountPaths" . }}
+{{- include "unbak.validateWorkerConfig" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -56,18 +57,18 @@ spec:
             - {{ printf "--server-url=http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
             - "--worker-id=$(UNBAK_WORKER_ID)"
             - "--token-file"
-            - {{ .Values.worker.auth.mountPath | quote }}
+            - {{ clean .Values.worker.auth.mountPath | quote }}
             - {{ printf "--memory-limit-bytes=%d" (int64 .Values.worker.byteBudgetBytes) | quote }}
-            - {{ printf "--poll-interval-ms=%d" (int64 (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000)) | quote }}
+            - {{ printf "--poll-interval-ms=%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) | quote }}
           securityContext:
             {{- toYaml .Values.worker.securityContext | nindent 12 }}
           env:
             - name: UNBAK_SERVER_URL
               value: {{ printf "http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
             - name: UNBAK_WORKER_TOKEN_FILE
-              value: {{ .Values.worker.auth.mountPath | quote }}
+              value: {{ clean .Values.worker.auth.mountPath | quote }}
             - name: UNBAK_KEK_FILE
-              value: {{ .Values.kek.mountPath | quote }}
+              value: {{ clean .Values.kek.mountPath | quote }}
             - name: UNBAK_BYTE_BUDGET_BYTES
               value: {{ printf "%d" (int64 .Values.worker.byteBudgetBytes) | quote }}
             - name: UNBAK_SCRATCH_DIR
@@ -103,10 +104,10 @@ spec:
             {{- toYaml .Values.worker.resources | nindent 12 }}
           volumeMounts:
             - name: kek
-              mountPath: {{ dir .Values.kek.mountPath | quote }}
+              mountPath: {{ dir (clean .Values.kek.mountPath) | quote }}
               readOnly: true
             - name: worker-auth
-              mountPath: {{ dir .Values.worker.auth.mountPath | quote }}
+              mountPath: {{ dir (clean .Values.worker.auth.mountPath) | quote }}
               readOnly: true
             - name: scratch
               mountPath: {{ .Values.worker.ephemeralScratch.mountPath | quote }}
@@ -118,7 +119,7 @@ spec:
             optional: false
             items:
               - key: {{ .Values.kek.keyName | quote }}
-                path: {{ base .Values.kek.mountPath | quote }}
+                path: {{ base (clean .Values.kek.mountPath) | quote }}
         - name: worker-auth
           secret:
             secretName: {{ include "unbak.worker.authSecretName" . }}
@@ -126,7 +127,7 @@ spec:
             optional: false
             items:
               - key: {{ .Values.worker.auth.keyName | quote }}
-                path: {{ base .Values.worker.auth.mountPath | quote }}
+                path: {{ base (clean .Values.worker.auth.mountPath) | quote }}
         - name: scratch
           emptyDir:
             sizeLimit: {{ .Values.worker.ephemeralScratch.sizeLimit }}

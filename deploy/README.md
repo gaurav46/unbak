@@ -166,8 +166,8 @@ worker:
     keyName: "token"
     mountPath: "/run/secrets/unbak/worker/token"
     defaultMode: 288
-  # 4 GiB ByteBudget (--memory-limit-bytes) paired with 6 GiB container memory limit (Goal G3)
-  byteBudgetBytes: 4294967296
+  # ~4 GiB ByteBudget (u32::MAX = unbak_core::MAX_BUDGET_CAPACITY) paired with 6 GiB container memory limit (Goal G3)
+  byteBudgetBytes: 4294967295
   ephemeralScratch:
     mountPath: "/var/tmp/unbak"
     sizeLimit: 10Gi
@@ -270,7 +270,7 @@ helm upgrade --install unbak deploy/helm/unbak \
   --wait
 ```
 
-The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, or `worker.auth.existingSecretName` is omitted, or if any of those Secret names collide (enforcing Risk R7 blast-radius separation at render time). It also fails closed at render time if the parent directories of `kek.mountPath` and `worker.auth.mountPath` are identical or nested inside each other (both Secrets are mounted read-only without `subPath`, so they must live in sibling directories such as `/run/secrets/unbak/kek/kek.json` and `/run/secrets/unbak/worker/token`). Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
+The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, or `worker.auth.existingSecretName` is omitted, or if any of those Secret names collide (enforcing Risk R7 blast-radius separation at render time). It also fails closed at render time if `kek.mountPath` or `worker.auth.mountPath` is relative, ends with `/`, or shares/nests parent directories (both Secrets are mounted read-only without `subPath`, so they must live in sibling directories such as `/run/secrets/unbak/kek/kek.json` and `/run/secrets/unbak/worker/token`), or if `worker.byteBudgetBytes` is outside `1..=4294967295` (`unbak_core::MAX_BUDGET_CAPACITY`) or `worker.concurrency.leasePollIntervalSeconds < 0.001`. Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
 
 > **Transport security (mTLS / TLS):** By default, `unbak-worker` reaches `unbak-server` over the cluster-internal `ClusterIP` Service carrying its bearer token (`--token-file /run/secrets/unbak/worker/token`). Production clusters **must** enforce CNI/service-mesh mTLS (Cilium, Istio, or Linkerd) or enable TLS on `unbak-server` so worker bearer tokens and wrapped-secret responses are encrypted in transit.
 
@@ -379,7 +379,7 @@ Summary sizing target: **30–64 worker cores across 4–8× 8-core pods** (`wor
 | Tier | Sizing | Key Requirements & Notes |
 |---|---|---|
 | **Control plane (`unbak-server`)** | **2–3 pods** × 2 vCPU, 2 GiB RAM | Stateless; never touches row data. Handles API, RBAC, planning coordination, lease heartbeats, and `/metrics`. |
-| **Worker pool (`unbak-worker`)** | **4–8 pods** × 8 vCPU, 6 GiB RAM limit (**30–64 cores total**) | Set `worker.byteBudgetBytes: 4294967296` (4 GiB `--memory-limit-bytes`) leaving ~2 GiB for fixed runtime/Arrow overhead (Goal G3). Bound `ephemeralScratch.sizeLimit: 10Gi` per pod. Place on nodes with ≥ 10 Gbps network bandwidth. |
+| **Worker pool (`unbak-worker`)** | **4–8 pods** × 8 vCPU, 6 GiB RAM limit (**30–64 cores total**) | Set `worker.byteBudgetBytes: 4294967295` (`u32::MAX`, ~4 GiB `--memory-limit-bytes`, matching `unbak_core::MAX_BUDGET_CAPACITY`) leaving ~2 GiB for fixed runtime/Arrow overhead (Goal G3). Bound `ephemeralScratch.sizeLimit: 10Gi` per pod. Place on nodes with ≥ 10 Gbps network bandwidth. |
 | **Metadata DB (PostgreSQL 16+)** | **Primary + HA standby**, 4–8 vCPU, 16 GiB RAM, NVMe/SSD | Stores `run_partition` (`SKIP LOCKED` queue), `secrets` (wrapped DEKs), `audit_log`, policies, and `iceberg` SQL catalog. |
 | **Source object storage (`.bak` stripes)** | **≥ 1.5 GB/s sustained parallel range-read throughput** | Stripe 10 TB SQL Server backups across **16–64 `.bak` files** on S3, Azure Blob/ADLS Gen2, GCS, or distributed MinIO so workers issue concurrent HTTP range reads across independent partitions without hitting single-prefix throttling (Risk R3). Co-locate workers in the same region and use VPC gateway endpoints (avoid NAT gateways). |
 | **Sink option A: ClickHouse** | **8–16 ingest nodes** (at ~0.2–0.5 GB/s per shard) | Workers stream `FORMAT Native` into stage tables with dedup tokens; coordinator runs a single atomic `REPLACE PARTITION` / `EXCHANGE TABLES` swap at run commit. |

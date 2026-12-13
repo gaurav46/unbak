@@ -243,11 +243,14 @@ worker:
 
   # Per-worker ByteBudget cap passed as --memory-limit-bytes and UNBAK_BYTE_BUDGET_BYTES
   # (Goal G3: flat memory bounded by --memory-limit-bytes + fixed runtime overhead).
-  # Default: 4 GiB (4294967296 bytes), paired with a 6 GiB container memory limit.
-  byteBudgetBytes: 4294967296
+  # Must be between 1 and 4294967295 (unbak_core::MAX_BUDGET_CAPACITY = u32::MAX;
+  # Helm rendering fails closed outside this range).
+  # Default: 4294967295 bytes (~4 GiB), paired with a 6 GiB container memory limit.
+  byteBudgetBytes: 4294967295
 
   concurrency:
-    # Passed to unbak-worker as --poll-interval-ms (leasePollIntervalSeconds * 1000).
+    # Passed to unbak-worker as --poll-interval-ms (round(leasePollIntervalSeconds * 1000)).
+    # Must be >= 0.001 so --poll-interval-ms renders >= 1ms (fails closed otherwise).
     leasePollIntervalSeconds: 2
     # Reserved for upcoming worker CLI/config milestones (not currently passed as CLI flags).
     heartbeatIntervalSeconds: 15

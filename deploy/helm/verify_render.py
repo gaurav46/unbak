@@ -25,6 +25,7 @@ BASE_VALID_SETS = [
     "worker.auth.existingSecretName=unbak-worker-auth",
     "networkPolicy.enabled=false",
 ]
+MAX_BUDGET_CAPACITY = (1 << 32) - 1  # unbak_core::MAX_BUDGET_CAPACITY (u32::MAX)
 
 
 def helm_bin() -> str:
@@ -75,36 +76,74 @@ def render_chart_expect_failure(extra_sets: list[str], expected_substring: str) 
         )
 
 
-def extract_clap_long_flags(main_rs: Path, struct_name: str) -> set[str]:
-    text = main_rs.read_text(encoding="utf-8")
+def parse_clap_long_flags_from_source(
+    source: str, struct_name: str, source_label: str = "<source>"
+) -> set[str]:
     match = re.search(
         rf"struct\s+{re.escape(struct_name)}\s*\{{(?P<body>.*?)\n\}}",
-        text,
+        source,
         re.DOTALL,
     )
     if not match:
-        raise AssertionError(f"could not locate struct {struct_name} in {main_rs}")
+        raise AssertionError(f"could not locate struct {struct_name} in {source_label}")
     body = match.group("body")
 
     flags: set[str] = set()
-    pending_arg: str | None = None
+    pending_args: list[str] = []
+    collecting_arg: list[str] | None = None
     for raw_line in body.splitlines():
         line = raw_line.strip()
-        if line.startswith("#[arg("):
-            pending_arg = line
+        if collecting_arg is not None:
+            collecting_arg.append(line)
+            if ")]" in line:
+                pending_args.append(" ".join(collecting_arg))
+                collecting_arg = None
             continue
-        if pending_arg is not None and not line.startswith("#[") and not line.startswith("//"):
+        if line.startswith("#[arg("):
+            if ")]" in line:
+                pending_args.append(line)
+            else:
+                collecting_arg = [line]
+            continue
+        if pending_args and not line.startswith("#[") and not line.startswith("//"):
             field_match = re.match(r"(?:pub\s+)?(?P<name>[a-zA-Z0-9_]+)\s*:", line)
             if field_match:
-                explicit = re.search(r'long\s*=\s*"([^"]+)"', pending_arg)
+                combined_arg = " ".join(pending_args)
+                explicit = re.search(r'long\s*=\s*"([^"]+)"', combined_arg)
                 if explicit:
                     flags.add(f"--{explicit.group(1)}")
-                elif re.search(r"\blong\b", pending_arg):
+                elif re.search(r"\blong\b", combined_arg):
                     flags.add(f"--{field_match.group('name').replace('_', '-')}")
-                pending_arg = None
+                pending_args.clear()
     if not flags:
-        raise AssertionError(f"no clap --long flags parsed from {struct_name} in {main_rs}")
+        raise AssertionError(f"no clap --long flags parsed from {struct_name} in {source_label}")
     return flags
+
+
+def extract_clap_long_flags(main_rs: Path, struct_name: str) -> set[str]:
+    return parse_clap_long_flags_from_source(
+        main_rs.read_text(encoding="utf-8"), struct_name, str(main_rs)
+    )
+
+
+def verify_clap_parser_multiline() -> None:
+    sample = """
+struct SampleArgs {
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8080",
+    )]
+    server_url: String,
+
+    #[arg(
+        long = "cors-origin",
+        value_name = "ORIGIN"
+    )]
+    cors_origins: Vec<String>,
+}
+"""
+    parsed = parse_clap_long_flags_from_source(sample, "SampleArgs", "<multiline-test>")
+    assert parsed == {"--server-url", "--cors-origin"}, f"multiline clap parse failed: {parsed}"
 
 
 def extract_flag_names(args: list[str]) -> set[str]:
@@ -144,6 +183,11 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
     unknown_server = extract_flag_names(server_args) - server_flags
     assert not unknown_server, f"unsupported server flags: {unknown_server}"
 
+    server_env = {e["name"]: e.get("value") for e in server_container.get("env", [])}
+    assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:8080", (
+        f"unexpected UNBAK_LISTEN_ADDR: {server_env['UNBAK_LISTEN_ADDR']}"
+    )
+
     server_sc = server_container["securityContext"]
     assert server_sc["readOnlyRootFilesystem"] is True
     assert server_sc["runAsUser"] == 65532
@@ -165,12 +209,20 @@ def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> Non
         "--worker-id=$(UNBAK_WORKER_ID)",
         "--token-file",
         "/run/secrets/unbak/worker/token",
-        "--memory-limit-bytes=4294967296",
+        f"--memory-limit-bytes={MAX_BUDGET_CAPACITY}",
         "--poll-interval-ms=2000",
     ]
     assert worker_args == expected_worker_args, (
         f"unexpected worker args:\n  got:      {worker_args}\n  expected: {expected_worker_args}"
     )
+    budget_arg = next(a for a in worker_args if a.startswith("--memory-limit-bytes="))
+    budget_val = int(budget_arg.split("=", 1)[1])
+    assert 1 <= budget_val <= MAX_BUDGET_CAPACITY, (
+        f"rendered --memory-limit-bytes={budget_val} outside [1, {MAX_BUDGET_CAPACITY}]"
+    )
+    poll_arg = next(a for a in worker_args if a.startswith("--poll-interval-ms="))
+    poll_val = int(poll_arg.split("=", 1)[1])
+    assert poll_val >= 1, f"rendered --poll-interval-ms={poll_val} must be >= 1"
     unknown_worker = extract_flag_names(worker_args) - worker_flags
     assert not unknown_worker, f"unsupported worker flags: {unknown_worker}"
     assert "ports" not in worker_container, "worker container must expose zero inbound ports"
@@ -203,23 +255,28 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
             "server.listenPort=9090",
             "server.corsOrigins[0]=https://ui.example.com",
             "server.corsOrigins[1]=https://admin.example.com",
-            "worker.concurrency.leasePollIntervalSeconds=0.5",
+            "worker.concurrency.leasePollIntervalSeconds=0.29",
             "kek.mountPath=/run/secrets/unbak/kek/kek.json",
             "worker.auth.mountPath=/run/secrets/unbak/kek-worker/token",
         ]
     )
     server = find_deployment(docs, "-server")
-    server_args = server["spec"]["template"]["spec"]["containers"][0]["args"]
+    server_container = server["spec"]["template"]["spec"]["containers"][0]
+    server_args = server_container["args"]
     assert server_args == [
         "--bind=0.0.0.0:9090",
         "--cors-origin=https://ui.example.com",
         "--cors-origin=https://admin.example.com",
     ], f"unexpected custom server args: {server_args}"
+    server_env = {e["name"]: e.get("value") for e in server_container.get("env", [])}
+    assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:9090"
     assert not (extract_flag_names(server_args) - server_flags)
 
     worker = find_deployment(docs, "-worker")
     worker_args = worker["spec"]["template"]["spec"]["containers"][0]["args"]
-    assert "--poll-interval-ms=500" in worker_args, f"missing 500ms poll interval: {worker_args}"
+    assert "--poll-interval-ms=290" in worker_args, (
+        f"expected rounded 290ms poll interval for 0.29s: {worker_args}"
+    )
     assert not (extract_flag_names(worker_args) - worker_flags)
 
 
@@ -256,6 +313,49 @@ def verify_fail_closed_guards() -> None:
         ],
         "Secret mount path collision",
     )
+    # Trailing-slash and relative secret mount paths
+    render_chart_expect_failure(
+        ["kek.mountPath=/run/secrets/unbak/kek/kek.json/"],
+        "Invalid kek.mountPath",
+    )
+    render_chart_expect_failure(
+        ["worker.auth.mountPath=/run/secrets/unbak/worker/token/"],
+        "Invalid worker.auth.mountPath",
+    )
+    render_chart_expect_failure(
+        ["kek.mountPath=run/secrets/unbak/kek/kek.json"],
+        "Invalid kek.mountPath",
+    )
+    render_chart_expect_failure(
+        ["worker.auth.mountPath=run/secrets/unbak/worker/token"],
+        "Invalid worker.auth.mountPath",
+    )
+    # worker.byteBudgetBytes bounds (1..=unbak_core::MAX_BUDGET_CAPACITY)
+    render_chart_expect_failure(
+        [f"worker.byteBudgetBytes={MAX_BUDGET_CAPACITY + 1}"],
+        "Invalid worker.byteBudgetBytes",
+    )
+    render_chart_expect_failure(
+        ["worker.byteBudgetBytes=0"],
+        "Invalid worker.byteBudgetBytes",
+    )
+    render_chart_expect_failure(
+        ["worker.byteBudgetBytes=-1"],
+        "Invalid worker.byteBudgetBytes",
+    )
+    # worker.concurrency.leasePollIntervalSeconds bounds (>= 0.001)
+    render_chart_expect_failure(
+        ["worker.concurrency.leasePollIntervalSeconds=0"],
+        "Invalid worker.concurrency.leasePollIntervalSeconds",
+    )
+    render_chart_expect_failure(
+        ["worker.concurrency.leasePollIntervalSeconds=-1"],
+        "Invalid worker.concurrency.leasePollIntervalSeconds",
+    )
+    render_chart_expect_failure(
+        ["worker.concurrency.leasePollIntervalSeconds=0.0004"],
+        "Invalid worker.concurrency.leasePollIntervalSeconds",
+    )
     # Risk R7 blast-radius separation preserved
     render_chart_expect_failure(
         ["postgres.existingSecretName=unbak-kek"],
@@ -279,6 +379,7 @@ def verify_helm_lint() -> None:
 
 
 def main() -> int:
+    verify_clap_parser_multiline()
     server_flags = extract_clap_long_flags(SERVER_MAIN_RS, "ServerArgs")
     worker_flags = extract_clap_long_flags(WORKER_MAIN_RS, "WorkerArgs")
     verify_default_render(server_flags, worker_flags)

@@ -1,3 +1,4 @@
+{{- include "unbak.validateSecretMountPaths" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,9 +52,9 @@ spec:
               protocol: TCP
           env:
             - name: UNBAK_LISTEN_ADDR
-              value: {{ printf "0.0.0.0:%v" .Values.server.listenPort | quote }}
+              value: {{ printf "0.0.0.0:%d" (int64 .Values.server.listenPort) | quote }}
             - name: UNBAK_KEK_FILE
-              value: {{ .Values.kek.mountPath | quote }}
+              value: {{ clean .Values.kek.mountPath | quote }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -113,7 +114,7 @@ spec:
             {{- toYaml .Values.server.resources | nindent 12 }}
           volumeMounts:
             - name: kek
-              mountPath: {{ dir .Values.kek.mountPath | quote }}
+              mountPath: {{ dir (clean .Values.kek.mountPath) | quote }}
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -125,7 +126,7 @@ spec:
             optional: false
             items:
               - key: {{ .Values.kek.keyName | quote }}
-                path: {{ base .Values.kek.mountPath | quote }}
+                path: {{ base (clean .Values.kek.mountPath) | quote }}
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.server.tmpSizeLimit }}
