@@ -73,7 +73,7 @@ rustc --version   # rustc 1.100.0
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001` core governance + `0002` granular RBAC & PQC keys/audit) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -230,7 +230,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | Service | Address | Default user / password (override in a `.env`) |
 |---|---|---|
-| Postgres | `127.0.0.1:5432`, db `unbak` (migrations applied on first start) | `unbak_dev` / `dev_only_change_me` |
+| Postgres | `127.0.0.1:5432`, db `unbak` (`deploy/docker-compose.yml` mounts only `0001_initial_schema.up.sql` on first start; apply `0002`–`0004` manually if needed) | `unbak_dev` / `dev_only_change_me` |
 | ClickHouse | HTTP `127.0.0.1:8123`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
 | Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
 
@@ -290,25 +290,15 @@ any world permission, so keep the mode at `0400` or `0600`.
 
 ### 6.1 The everyday loop
 
-The same commands CI runs (see [ci.md](ci.md)):
+For the full list of CI-enforced pre-PR commands, see
+[ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands).
+
+While iterating locally, use quick inner-loop commands such as auto-formatting (`cargo fmt --all`
+rewrites files locally; CI enforces `cargo fmt --all --check`) or running a single crate or test:
 
 ```bash
 cargo fmt --all
 ```
-
-```bash
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-```
-
-```bash
-cargo test --workspace --all-features --locked
-```
-
-```bash
-cargo deny check
-```
-
-For one crate or one test while you iterate:
 
 ```bash
 cargo test -p unbak-policy
@@ -318,7 +308,8 @@ cargo test -p unbak-policy
 cargo test -p source-mssql-bak --test v1_features -- some_test_name
 ```
 
-UI:
+For quick UI iteration before running the full CI UI suite (which also checks `format:check`,
+`build`, and `test:e2e`):
 
 ```bash
 cd ui && npm run lint && npm run typecheck && npm test
@@ -368,7 +359,9 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 cargo bench -p source-mssql-bak --bench decode_throughput
 ```
 
-### 6.6 UI end-to-end (optional)
+### 6.6 UI end-to-end
+
+CI runs the Playwright E2E suite on every PR when `ui/` is present:
 
 ```bash
 cd ui && npx playwright install chromium && npm run test:e2e
@@ -390,9 +383,10 @@ lychee --offline --no-progress './**/*.md'
 
 ## 7. Before you open a PR
 
-Run the full set from section 6.1 (plus the UI checks if `ui/` changed and the deck build if the deck
-changed), sign off every commit with `git commit -s`, and use a Conventional Commits PR title. The
-full process, review rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
+Run the canonical CI-enforced checks in
+[ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands), sign off every commit
+with `git commit -s`, and use a Conventional Commits PR title. The full process, review rules and
+the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## 8. Troubleshooting
 

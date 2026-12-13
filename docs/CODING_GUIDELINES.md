@@ -136,15 +136,8 @@ process, review and the DCO, see [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ### Checks to run before pushing
 
-These match the `rust` job in CI:
-
-```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
-cargo deny check
-```
+Run the canonical CI-enforced verification commands in
+[ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) before pushing.
 
 ## 3. TypeScript and React (`ui/`)
 
@@ -168,7 +161,8 @@ cargo deny check
 
 - Migrations live in `migrations/` as numbered, **reversible** pairs:
   `NNNN_description.up.sql` and `NNNN_description.down.sql`. The local Postgres in
-  `deploy/docker-compose.yml` applies them on first start.
+  `deploy/docker-compose.yml` mounts only `0001_initial_schema.up.sql` on first start and does not
+  auto-apply `0002`, `0003`, or `0004` (apply those manually if needed).
 - The server reaches storage through the `MetadataStore` trait. Today it runs on `InMemoryStore`; the
   Postgres store implements the same trait and must pass the same API tests.
 - When the Postgres store lands: use compile-time-checked `sqlx::query!` macros and commit the
