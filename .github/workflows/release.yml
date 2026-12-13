@@ -67,21 +67,25 @@ jobs:
             archive_ext: tar.gz
             bin_ext: ""
             include_server_worker: true
+            use_zigbuild: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive_ext: tar.gz
             bin_ext: ""
             include_server_worker: true
+            use_zigbuild: true
           - target: aarch64-apple-darwin
             os: macos-latest
             archive_ext: tar.gz
             bin_ext: ""
             include_server_worker: true
+            use_zigbuild: false
           - target: x86_64-pc-windows-gnu
             os: ubuntu-latest
             archive_ext: zip
             bin_ext: ".exe"
             include_server_worker: false
+            use_zigbuild: true
     steps:
       - uses: actions/checkout@v7
         with:
@@ -90,7 +94,9 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: mlugg/setup-zig@v2
+        if: matrix.use_zigbuild
       - uses: taiki-e/install-action@v2
+        if: matrix.use_zigbuild
         with:
           tool: cargo-zigbuild
       - uses: Swatinem/rust-cache@v2
@@ -103,6 +109,7 @@ jobs:
           ARCHIVE_EXT: ${{ matrix.archive_ext }}
           BIN_EXT: ${{ matrix.bin_ext }}
           INCLUDE_SERVER_WORKER: ${{ matrix.include_server_worker }}
+          USE_ZIGBUILD: ${{ matrix.use_zigbuild }}
         run: |
           set -euo pipefail
           bins=(unbak)
@@ -111,7 +118,11 @@ jobs:
           fi
 
           for bin in "${bins[@]}"; do
-            cargo zigbuild --release --locked --target "$TARGET" --bin "$bin"
+            if [ "$USE_ZIGBUILD" = "true" ]; then
+              cargo zigbuild --release --locked --target "$TARGET" --bin "$bin"
+            else
+              cargo build --release --locked --target "$TARGET" --bin "$bin"
+            fi
             stage="stage/${bin}"
             out="dist/${bin}"
             rm -rf "$stage"
@@ -228,6 +239,8 @@ jobs:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Prepare SBOM output directory
+        run: mkdir -p sbom-out
       - name: Build container (dry-run, no push)
         if: needs.prepare.outputs.is_release != 'true'
         uses: docker/build-push-action@v6
@@ -248,6 +261,7 @@ jobs:
           format: spdx-json
           output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-container.spdx.json
           upload-artifact: false
+          upload-release-assets: false
       - name: Build and push multi-arch container
         id: build
         if: needs.prepare.outputs.is_release == 'true'
@@ -270,6 +284,7 @@ jobs:
           format: spdx-json
           output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-container.spdx.json
           upload-artifact: false
+          upload-release-assets: false
       - name: Install cosign
         if: needs.prepare.outputs.is_release == 'true'
         uses: sigstore/cosign-installer@v3

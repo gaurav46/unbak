@@ -16,7 +16,7 @@
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
-| `release.yml` | `v*` tag, manual dry-run | Cross-compiles binaries (`cargo-zigbuild`), pushes multi-arch GHCR distroless images (`linux/amd64`, `linux/arm64`), generates `SHA256SUMS` + SBOMs (`cargo-cyclonedx`, `syft`), signs with keyless `cosign`, attaches SLSA provenance | Yes |
+| `release.yml` | `v*` tag, manual dry-run | Builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), pushes multi-arch GHCR distroless images (`linux/amd64`, `linux/arm64`), generates `SHA256SUMS` + SBOMs (`cargo-cyclonedx`, `syft`), signs with keyless `cosign`, attaches SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | New advisories, the full Docker integration and factory matrix, a 10-minute fuzz campaign per target (`--target x86_64-unknown-linux-gnu`) | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
@@ -55,7 +55,7 @@ Do these in **Settings** on GitHub; they can't be committed.
 
 `.github/workflows/release.yml` builds and publishes verifiable releases for all three binaries (`unbak`, `unbak-server`, `unbak-worker`) and both container images (`ghcr.io/gaurav46/unbak-server`, `ghcr.io/gaurav46/unbak-worker`):
 
-- **Tagged releases (`v*`)**: pushing a tag such as `v0.1.0` cross-compiles release archives with `cargo-zigbuild` (Linux `x86_64`, Linux `aarch64`, macOS `aarch64`, and Windows `x86_64` CLI), builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) distroless images tagged with the semver version stripped of the `v` prefix (matching `deploy/helm/unbak/Chart.yaml`), generates `SHA256SUMS`, Rust CycloneDX SBOMs (`cargo-cyclonedx`), and container SPDX SBOMs (`syft`), signs container digests and `SHA256SUMS` with keyless `cosign`, attaches SLSA build provenance (`actions/attest-build-provenance`), and creates the GitHub Release.
+- **Tagged releases (`v*`)**: pushing a tag such as `v0.1.0` builds release archives (cross-compiled with `cargo-zigbuild` for Linux `x86_64`, Linux `aarch64`, and Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) distroless images tagged with the semver version stripped of the `v` prefix (matching `deploy/helm/unbak/Chart.yaml`), generates `SHA256SUMS`, Rust CycloneDX SBOMs (`cargo-cyclonedx`), and container SPDX SBOMs (`syft`), signs container digests and `SHA256SUMS` with keyless `cosign`, attaches SLSA build provenance (`actions/attest-build-provenance`), and creates the GitHub Release.
 - **Dry-runs (`workflow_dispatch`)**: manually triggering the workflow builds all binary targets, generates `SHA256SUMS` and SBOMs, and validates container builds without pushing to GHCR or publishing a GitHub Release.
 
 Build and verify the distroless containers locally:
