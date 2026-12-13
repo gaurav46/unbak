@@ -2342,38 +2342,34 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
                     {rangeStart}–{rangeEnd} of {totalEntries} entries
                   </span>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <button
-                      type="button"
+                    <OutlinedButton
                       disabled={effectiveOffset === 0}
                       onClick={() => goToAuditOffset(0)}
-                      className="min-h-9 rounded-full border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="min-h-9 rounded-full px-3 py-1 font-semibold"
                     >
                       First
-                    </button>
-                    <button
-                      type="button"
+                    </OutlinedButton>
+                    <OutlinedButton
                       disabled={effectiveOffset === 0}
                       onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
-                      className="min-h-9 rounded-full border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="min-h-9 rounded-full px-3 py-1 font-semibold"
                     >
                       Previous
-                    </button>
-                    <button
-                      type="button"
+                    </OutlinedButton>
+                    <OutlinedButton
                       disabled={!hasMore}
                       onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
-                      className="min-h-9 rounded-full border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="min-h-9 rounded-full px-3 py-1 font-semibold"
                     >
                       Next
-                    </button>
-                    <button
-                      type="button"
+                    </OutlinedButton>
+                    <OutlinedButton
                       disabled={!hasMore}
                       onClick={() => goToAuditOffset(lastPageOffset)}
-                      className="min-h-9 rounded-full border border-slate-300 px-3 py-1 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                      className="min-h-9 rounded-full px-3 py-1 font-semibold"
                     >
                       Latest
-                    </button>
+                    </OutlinedButton>
                   </div>
                 </nav>
               )}
