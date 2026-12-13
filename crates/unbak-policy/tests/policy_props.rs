@@ -920,3 +920,117 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
     PolicyCompiler::compile(&p_valid_lower, &table, &classifications)
         .expect("valid lower-env redact(4) and phi.quasi generalize must compile");
 }
+
+#[test]
+fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
+    let table = TableMeta {
+        id: TableId::new("dbo", "clinical_notes"),
+        columns: vec![
+            col(0, "id", LogicalType::Int32, false),
+            col(1, "notes", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("notes".to_owned(), ClassificationLabel::FreeTextPossiblePhi),
+    ]);
+
+    let make_policy = |env: EnvironmentTag, rule: ColumnRule| PolicySpec {
+        id: "pol-free-text".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: env,
+        tables: vec![TablePolicy {
+            table: table.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new("notes", rule),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let forbidden_rules = [
+        ColumnRule::Keep,
+        ColumnRule::Cast(LogicalType::LargeUtf8),
+        ColumnRule::Generalize {
+            mode: GeneralizeMode::Zip3SafeHarbor,
+        },
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: unbak_policy::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST + 1,
+        },
+    ];
+
+    for rule in forbidden_rules {
+        let policy = make_policy(EnvironmentTag::LowerEnv, rule.clone());
+        assert!(
+            matches!(
+                PolicyCompiler::compile(&policy, &table, &classifications),
+                Err(PolicyError::LowerEnvKeepForbidden {
+                    column,
+                    label: ClassificationLabel::FreeTextPossiblePhi,
+                    ..
+                }) if column == "notes"
+            ),
+            "expected LowerEnvKeepForbidden for top-level rule {rule:?}"
+        );
+
+        let cond_policy = PolicySpec {
+            id: "pol-free-text-cond".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table.id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("id", ColumnRule::Keep),
+                    ColumnPolicy::new("notes", ColumnRule::Null),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("id > 0").expect("parse predicate"),
+                    column: "notes".to_owned(),
+                    rule: rule.clone(),
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        assert!(
+            matches!(
+                PolicyCompiler::compile(&cond_policy, &table, &classifications),
+                Err(PolicyError::LowerEnvKeepForbidden {
+                    column,
+                    label: ClassificationLabel::FreeTextPossiblePhi,
+                    ..
+                }) if column == "notes"
+            ),
+            "expected LowerEnvKeepForbidden for conditional rule {rule:?}"
+        );
+    }
+
+    // Safe lower-env rules on FreeTextPossiblePhi must compile.
+    for safe_rule in [
+        ColumnRule::Drop,
+        ColumnRule::Null,
+        ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: unbak_policy::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
+        },
+    ] {
+        let policy = make_policy(EnvironmentTag::LowerEnv, safe_rule.clone());
+        PolicyCompiler::compile(&policy, &table, &classifications)
+            .expect("safe lower-env rule on free_text_possible_phi must compile");
+    }
+
+    // ProdAnalytics allows Keep on FreeTextPossiblePhi.
+    let prod_keep = make_policy(EnvironmentTag::ProdAnalytics, ColumnRule::Keep);
+    PolicyCompiler::compile(&prod_keep, &table, &classifications)
+        .expect("prod-analytics allows keep on free_text_possible_phi");
+}
