@@ -14,15 +14,17 @@
 //!   active WebSocket subscribers immediately re-validate their bearer token and receive either
 //!   `session_revoked` (followed by close code `4401`) or `profile_updated`.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::uri::Authority;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use futures::{SinkExt as _, StreamExt as _};
 use jiff::Timestamp;
@@ -54,6 +56,9 @@ pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
 /// Standard RFC 6455 WebSocket close code emitted on transient server-side verification errors (`1011`).
 pub const WS_CLOSE_INTERNAL_ERROR: u16 = 1011;
 
+/// Standard RFC 6455 WebSocket close code emitted when connection limits are exceeded (`1013`).
+pub const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
+
 /// Maximum incoming WebSocket message size (`16 KiB`).
 ///
 /// An in-band `auth` JSON frame carrying an `ML-DSA-65` bearer token is ~5 KiB; capping incoming
@@ -63,8 +68,14 @@ pub const WS_MAX_MESSAGE_SIZE: usize = 16 * 1024;
 /// Maximum incoming WebSocket frame size (`16 KiB`).
 pub const WS_MAX_FRAME_SIZE: usize = 16 * 1024;
 
-/// Default maximum concurrent live WebSocket connections per control-plane instance.
+/// Default maximum concurrent live authenticated WebSocket connections per control-plane instance.
 pub const DEFAULT_MAX_WS_CONNECTIONS: usize = 1024;
+
+/// Default maximum concurrent unauthenticated WebSocket handshakes awaiting in-band auth.
+pub const DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS: usize = 64;
+
+/// Default maximum concurrent authenticated WebSocket connections per user.
+pub const DEFAULT_MAX_WS_CONNECTIONS_PER_USER: usize = 16;
 
 /// Default periodic server-side token expiry/revocation re-validation interval for idle sockets.
 pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
@@ -350,6 +361,65 @@ pub enum WsServerFrame {
     },
 }
 
+/// Reason why an authenticated WebSocket connection slot could not be acquired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionLimitError {
+    GlobalCap,
+    PerUserCap,
+}
+
+/// RAII guard holding both a global authenticated WebSocket permit and a per-user slot.
+pub(crate) struct AuthenticatedConnectionGuard {
+    _global_permit: OwnedSemaphorePermit,
+    user_id: Uuid,
+    user_connections: Arc<Mutex<HashMap<Uuid, usize>>>,
+    max_per_user: usize,
+}
+
+impl AuthenticatedConnectionGuard {
+    /// Transfer this connection's per-user slot to `new_user_id` if an authenticated socket
+    /// re-authenticates as a different user.
+    pub(crate) fn transfer_user(&mut self, new_user_id: Uuid) -> bool {
+        if self.user_id == new_user_id {
+            return true;
+        }
+        let mut counts = self
+            .user_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target_count = counts.get(&new_user_id).copied().unwrap_or(0);
+        if target_count >= self.max_per_user {
+            return false;
+        }
+        if let Some(prev) = counts.get_mut(&self.user_id) {
+            if *prev <= 1 {
+                counts.remove(&self.user_id);
+            } else {
+                *prev -= 1;
+            }
+        }
+        counts.insert(new_user_id, target_count + 1);
+        self.user_id = new_user_id;
+        true
+    }
+}
+
+impl Drop for AuthenticatedConnectionGuard {
+    fn drop(&mut self) {
+        let mut counts = self
+            .user_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(count) = counts.get_mut(&self.user_id) {
+            if *count <= 1 {
+                counts.remove(&self.user_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
 /// Broadcast hub fanning control-plane mutations out to all live WebSocket subscribers.
 #[derive(Clone)]
 pub struct EventHub {
@@ -357,6 +427,10 @@ pub struct EventHub {
     next_seq: Arc<AtomicU64>,
     connections: Arc<Semaphore>,
     max_connections: usize,
+    pre_auth_connections: Arc<Semaphore>,
+    max_pre_auth_connections: usize,
+    user_connections: Arc<Mutex<HashMap<Uuid, usize>>>,
+    max_connections_per_user: usize,
     shutdown: CancellationToken,
     auth_recheck_interval: Duration,
     ping_pqc_cooldown: Duration,
@@ -368,6 +442,12 @@ impl fmt::Debug for EventHub {
             .field("subscribers", &self.sender.receiver_count())
             .field("active_connections", &self.active_connections())
             .field("max_connections", &self.max_connections)
+            .field(
+                "active_pre_auth_connections",
+                &self.active_pre_auth_connections(),
+            )
+            .field("max_pre_auth_connections", &self.max_pre_auth_connections)
+            .field("max_connections_per_user", &self.max_connections_per_user)
             .field("next_seq", &self.next_seq.load(Ordering::Relaxed))
             .finish()
     }
@@ -380,8 +460,8 @@ impl Default for EventHub {
 }
 
 impl EventHub {
-    /// Construct a fresh [`EventHub`] with a bounded broadcast buffer, connection cap, and
-    /// graceful-shutdown [`CancellationToken`].
+    /// Construct a fresh [`EventHub`] with a bounded broadcast buffer, isolated pre-auth and
+    /// authenticated connection caps, per-user cap, and graceful-shutdown [`CancellationToken`].
     pub fn new() -> Self {
         let (sender, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Self {
@@ -389,18 +469,40 @@ impl EventHub {
             next_seq: Arc::new(AtomicU64::new(1)),
             connections: Arc::new(Semaphore::new(DEFAULT_MAX_WS_CONNECTIONS)),
             max_connections: DEFAULT_MAX_WS_CONNECTIONS,
+            pre_auth_connections: Arc::new(Semaphore::new(DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS)),
+            max_pre_auth_connections: DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS,
+            user_connections: Arc::new(Mutex::new(HashMap::new())),
+            max_connections_per_user: DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
             shutdown: CancellationToken::new(),
             auth_recheck_interval: DEFAULT_WS_AUTH_RECHECK_INTERVAL,
             ping_pqc_cooldown: DEFAULT_WS_PING_PQC_COOLDOWN,
         }
     }
 
-    /// Override the maximum number of simultaneous WebSocket connections accepted by this hub.
+    /// Override the maximum number of simultaneous authenticated WebSocket connections accepted by
+    /// this hub.
     #[must_use]
     pub fn with_max_connections(mut self, max_connections: usize) -> Self {
         let capped = max_connections.max(1);
         self.max_connections = capped;
         self.connections = Arc::new(Semaphore::new(capped));
+        self
+    }
+
+    /// Override the maximum number of simultaneous unauthenticated WebSocket handshakes awaiting
+    /// in-band authentication.
+    #[must_use]
+    pub fn with_max_pre_auth_connections(mut self, max_pre_auth_connections: usize) -> Self {
+        let capped = max_pre_auth_connections.max(1);
+        self.max_pre_auth_connections = capped;
+        self.pre_auth_connections = Arc::new(Semaphore::new(capped));
+        self
+    }
+
+    /// Override the maximum number of simultaneous authenticated WebSocket connections per user.
+    #[must_use]
+    pub fn with_max_connections_per_user(mut self, max_connections_per_user: usize) -> Self {
+        self.max_connections_per_user = max_connections_per_user.max(1);
         self
     }
 
@@ -484,15 +586,69 @@ impl EventHub {
         self.sender.receiver_count()
     }
 
-    /// Current number of active upgraded WebSocket connections held against this hub's cap.
+    /// Current number of active authenticated WebSocket connections held against this hub's cap.
     #[must_use]
     pub fn active_connections(&self) -> usize {
         self.max_connections
             .saturating_sub(self.connections.available_permits())
     }
 
+    /// Current number of unauthenticated WebSocket handshakes awaiting in-band authentication.
+    #[must_use]
+    pub fn active_pre_auth_connections(&self) -> usize {
+        self.max_pre_auth_connections
+            .saturating_sub(self.pre_auth_connections.available_permits())
+    }
+
+    /// Current number of active authenticated WebSocket connections held by `user_id`.
+    #[must_use]
+    pub fn active_connections_for_user(&self, user_id: Uuid) -> usize {
+        self.user_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&user_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn has_authenticated_capacity(&self) -> bool {
+        self.connections.available_permits() > 0
+    }
+
+    #[cfg(test)]
     pub(crate) fn try_acquire_connection(&self) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.connections).try_acquire_owned().ok()
+    }
+
+    pub(crate) fn try_acquire_pre_auth_connection(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.pre_auth_connections)
+            .try_acquire_owned()
+            .ok()
+    }
+
+    pub(crate) fn try_acquire_authenticated_connection(
+        &self,
+        user_id: Uuid,
+    ) -> std::result::Result<AuthenticatedConnectionGuard, ConnectionLimitError> {
+        let global_permit = Arc::clone(&self.connections)
+            .try_acquire_owned()
+            .map_err(|_| ConnectionLimitError::GlobalCap)?;
+        let mut counts = self
+            .user_connections
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = counts.get(&user_id).copied().unwrap_or(0);
+        if current >= self.max_connections_per_user {
+            drop(global_permit);
+            return Err(ConnectionLimitError::PerUserCap);
+        }
+        counts.insert(user_id, current + 1);
+        Ok(AuthenticatedConnectionGuard {
+            _global_permit: global_permit,
+            user_id,
+            user_connections: Arc::clone(&self.user_connections),
+            max_per_user: self.max_connections_per_user,
+        })
     }
 }
 
@@ -541,8 +697,155 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedOrigin {
+    is_https: bool,
+    host: String,
+    explicit_port: Option<u16>,
+}
+
+impl ParsedOrigin {
+    const fn default_port(&self) -> u16 {
+        if self.is_https { 443 } else { 80 }
+    }
+
+    fn effective_port(&self) -> u16 {
+        self.explicit_port.unwrap_or_else(|| self.default_port())
+    }
+
+    fn matches_origin(&self, other: &Self) -> bool {
+        self.is_https == other.is_https
+            && self.host.eq_ignore_ascii_case(&other.host)
+            && self.effective_port() == other.effective_port()
+    }
+}
+
+struct ParsedHost {
+    host: String,
+    port: Option<u16>,
+}
+
+fn parse_origin(raw: &str) -> Option<ParsedOrigin> {
+    if raw.is_empty() || raw.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = raw.split_once("://")?;
+    let is_https = if scheme.eq_ignore_ascii_case("https") {
+        true
+    } else if scheme.eq_ignore_ascii_case("http") {
+        false
+    } else {
+        return None;
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.ends_with(':')
+    {
+        return None;
+    }
+    let authority = Authority::try_from(rest).ok()?;
+    if authority.host().is_empty() {
+        return None;
+    }
+    if authority.port().is_some() && authority.port_u16().is_none() {
+        return None;
+    }
+    Some(ParsedOrigin {
+        is_https,
+        host: authority.host().to_owned(),
+        explicit_port: authority.port_u16(),
+    })
+}
+
+fn parse_host(raw: &str) -> Option<ParsedHost> {
+    if raw.is_empty()
+        || raw.contains('@')
+        || raw.ends_with(':')
+        || raw.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let authority = Authority::try_from(raw).ok()?;
+    if authority.host().is_empty() {
+        return None;
+    }
+    if authority.port().is_some() && authority.port_u16().is_none() {
+        return None;
+    }
+    Some(ParsedHost {
+        host: authority.host().to_owned(),
+        port: authority.port_u16(),
+    })
+}
+
+/// Validate the WebSocket upgrade `Origin` header against `allowed_origins` and the request `Host`.
+///
+/// - Requests omitting `Origin` (non-browser clients) are allowed.
+/// - Duplicate, malformed, non-HTTP(S), or `null` `Origin` headers are rejected.
+/// - Present `Origin` headers are accepted if they match an entry in `allowed_origins` or match
+///   the request `Host` header (allowing both `http` and `https` schemes for the matching host and
+///   port behind TLS-terminating reverse proxies).
+fn is_allowed_ws_origin(headers: &HeaderMap, allowed_origins: &[HeaderValue]) -> bool {
+    let mut origin_headers = headers.get_all(header::ORIGIN).iter();
+    let Some(origin_hv) = origin_headers.next() else {
+        return true;
+    };
+    if origin_headers.next().is_some() {
+        return false;
+    }
+    let Ok(origin_str) = origin_hv.to_str() else {
+        return false;
+    };
+    let Some(origin) = parse_origin(origin_str) else {
+        return false;
+    };
+
+    if allowed_origins.iter().any(|allowed| {
+        allowed == origin_hv
+            || allowed
+                .to_str()
+                .ok()
+                .and_then(parse_origin)
+                .is_some_and(|parsed| origin.matches_origin(&parsed))
+    }) {
+        return true;
+    }
+
+    let mut host_headers = headers.get_all(header::HOST).iter();
+    let Some(host_hv) = host_headers.next() else {
+        return false;
+    };
+    if host_headers.next().is_some() {
+        return false;
+    }
+    let Ok(host_str) = host_hv.to_str() else {
+        return false;
+    };
+    let Some(host) = parse_host(host_str) else {
+        return false;
+    };
+
+    if !origin.host.eq_ignore_ascii_case(&host.host) {
+        return false;
+    }
+
+    match host.port {
+        Some(host_port) => origin.effective_port() == host_port,
+        None => {
+            origin.explicit_port.is_none() || origin.explicit_port == Some(origin.default_port())
+        }
+    }
+}
+
 /// Axum upgrade handler for `GET /api/events/ws`.
-pub async fn ws_events_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+pub async fn ws_events_handler(
+    ws: WebSocketUpgrade,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Response {
     if state.events.shutdown_token().is_cancelled() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -556,16 +859,27 @@ pub async fn ws_events_handler(ws: WebSocketUpgrade, State(state): State<AppStat
             .into_response();
     }
 
-    let Some(conn_permit) = state.events.try_acquire_connection() else {
+    if !is_allowed_ws_origin(&headers, &state.allowed_origins) {
+        return ServerError::Forbidden("websocket origin not allowed".to_owned()).into_response();
+    }
+
+    if !state.events.has_authenticated_capacity() {
         return ServerError::TooManyRequests(
             "websocket connection limit exceeded; retry shortly".to_owned(),
+        )
+        .into_response();
+    }
+
+    let Some(pre_auth_permit) = state.events.try_acquire_pre_auth_connection() else {
+        return ServerError::TooManyRequests(
+            "websocket pre-authentication handshake limit exceeded; retry shortly".to_owned(),
         )
         .into_response();
     };
 
     ws.max_message_size(WS_MAX_MESSAGE_SIZE)
         .max_frame_size(WS_MAX_FRAME_SIZE)
-        .on_upgrade(move |socket| handle_ws_connection(socket, state, conn_permit))
+        .on_upgrade(move |socket| handle_ws_connection(socket, state, pre_auth_permit))
 }
 
 async fn send_frame<S>(sink: &mut S, frame: &WsServerFrame) -> bool
@@ -758,7 +1072,7 @@ fn auth_event_targets_user(event: &RealtimeEvent, user_id: Uuid) -> bool {
 async fn handle_ws_connection(
     socket: WebSocket,
     state: AppState,
-    _conn_permit: OwnedSemaphorePermit,
+    pre_auth_permit: OwnedSemaphorePermit,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let shutdown = state.events.shutdown_token();
@@ -796,6 +1110,52 @@ async fn handle_ws_connection(
                 return;
             }
         };
+
+    // Promote from a bounded pre-auth handshake slot to an authenticated connection slot
+    // (enforcing both the global authenticated cap and per-user cap) and release the pre-auth
+    // permit immediately.
+    let auth_guard_result = state
+        .events
+        .try_acquire_authenticated_connection(current_user.id());
+    drop(pre_auth_permit);
+    let mut auth_guard = match auth_guard_result {
+        Ok(guard) => guard,
+        Err(ConnectionLimitError::GlobalCap) => {
+            let _ = send_frame(
+                &mut ws_tx,
+                &WsServerFrame::Error {
+                    code: "too_many_requests".to_owned(),
+                    message: "websocket connection limit exceeded; retry shortly".to_owned(),
+                },
+            )
+            .await;
+            close_with_code(
+                &mut ws_tx,
+                WS_CLOSE_TRY_AGAIN_LATER,
+                "connection limit exceeded",
+            )
+            .await;
+            return;
+        }
+        Err(ConnectionLimitError::PerUserCap) => {
+            let _ = send_frame(
+                &mut ws_tx,
+                &WsServerFrame::Error {
+                    code: "too_many_requests".to_owned(),
+                    message: "per-user websocket connection limit exceeded; retry shortly"
+                        .to_owned(),
+                },
+            )
+            .await;
+            close_with_code(
+                &mut ws_tx,
+                WS_CLOSE_TRY_AGAIN_LATER,
+                "per-user connection limit exceeded",
+            )
+            .await;
+            return;
+        }
+    };
 
     let connection_id = Uuid::new_v4();
     let mut events_rx = state.events.subscribe();
@@ -914,6 +1274,24 @@ async fn handle_ws_connection(
                                 .await
                                 {
                                     Ok(fresh_user) => {
+                                        if !auth_guard.transfer_user(fresh_user.id()) {
+                                            let _ = send_frame(
+                                                &mut ws_tx,
+                                                &WsServerFrame::Error {
+                                                    code: "too_many_requests".to_owned(),
+                                                    message: "per-user websocket connection limit exceeded; retry shortly"
+                                                        .to_owned(),
+                                                },
+                                            )
+                                            .await;
+                                            close_with_code(
+                                                &mut ws_tx,
+                                                WS_CLOSE_TRY_AGAIN_LATER,
+                                                "per-user connection limit exceeded",
+                                            )
+                                            .await;
+                                            break;
+                                        }
                                         current_user = fresh_user;
                                         raw_token = token;
                                         last_full_revalidation = Instant::now();
@@ -1185,5 +1563,163 @@ mod tests {
         hub.shutdown();
         assert!(shutdown.is_cancelled());
         assert!(hub.shutdown_token().is_cancelled());
+    }
+
+    #[test]
+    fn ws_origin_validation_enforces_same_origin_and_allowlist() {
+        let allowlist = vec![
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+            HeaderValue::from_static("https://console.example.test"),
+        ];
+
+        // Non-browser client omitting Origin is allowed.
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        assert!(is_allowed_ws_origin(&headers, &[]));
+
+        // Same-origin HTTP and HTTPS (behind TLS-terminating reverse proxy) are allowed.
+        for origin in ["http://127.0.0.1:8080", "https://127.0.0.1:8080"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+            h.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(is_allowed_ws_origin(&h, &[]), "expected {origin} allowed");
+        }
+
+        // Default-port Host without explicit port accepts http/https default-port origins.
+        for origin in [
+            "https://unbak.example.test",
+            "http://unbak.example.test",
+            "https://UNBAK.EXAMPLE.TEST:443",
+            "http://unbak.example.test:80",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("unbak.example.test"));
+            h.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(is_allowed_ws_origin(&h, &[]), "expected {origin} allowed");
+        }
+
+        // IPv6 same-origin matches.
+        let mut ipv6 = HeaderMap::new();
+        ipv6.insert(header::HOST, HeaderValue::from_static("[::1]:8080"));
+        ipv6.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://[::1]:8080"),
+        );
+        assert!(is_allowed_ws_origin(&ipv6, &[]));
+
+        // Explicit allow-listed origins are accepted even when Host differs.
+        for origin in ["http://127.0.0.1:5173", "https://CONSOLE.EXAMPLE.TEST:443"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+            h.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(
+                is_allowed_ws_origin(&h, &allowlist),
+                "expected allow-listed {origin} allowed"
+            );
+        }
+
+        // Disallowed, mismatched-port, null, and malformed origins are rejected.
+        for bad_origin in [
+            "https://untrusted.example",
+            "http://127.0.0.1:9090",
+            "http://127.0.0.1",
+            "null",
+            "file:///tmp/index.html",
+            "https://127.0.0.1:8080/path",
+            "https://user@127.0.0.1:8080",
+            "ws://127.0.0.1:8080",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+            h.insert(header::ORIGIN, HeaderValue::from_static(bad_origin));
+            assert!(
+                !is_allowed_ws_origin(&h, &allowlist),
+                "expected {bad_origin} rejected"
+            );
+        }
+
+        // Non-default port against portless Host is rejected.
+        let mut non_default_port = HeaderMap::new();
+        non_default_port.insert(header::HOST, HeaderValue::from_static("unbak.example.test"));
+        non_default_port.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://unbak.example.test:8443"),
+        );
+        assert!(!is_allowed_ws_origin(&non_default_port, &[]));
+
+        // Duplicate Origin headers are rejected.
+        let mut dup = HeaderMap::new();
+        dup.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8080"));
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:8080"),
+        );
+        dup.append(
+            header::ORIGIN,
+            HeaderValue::from_static("https://untrusted.example"),
+        );
+        assert!(!is_allowed_ws_origin(&dup, &allowlist));
+    }
+
+    #[test]
+    fn event_hub_isolates_pre_auth_permits_and_enforces_per_user_cap() {
+        let hub = EventHub::new()
+            .with_max_connections(4)
+            .with_max_pre_auth_connections(2)
+            .with_max_connections_per_user(2);
+        let user_a = Uuid::new_v4();
+        let user_b = Uuid::new_v4();
+
+        // Saturating pre-auth handshakes does not touch authenticated capacity.
+        let pre1 = hub
+            .try_acquire_pre_auth_connection()
+            .expect("first pre-auth permit");
+        let pre2 = hub
+            .try_acquire_pre_auth_connection()
+            .expect("second pre-auth permit");
+        assert_eq!(hub.active_pre_auth_connections(), 2);
+        assert_eq!(hub.active_connections(), 0);
+        assert!(hub.has_authenticated_capacity());
+        assert!(hub.try_acquire_pre_auth_connection().is_none());
+
+        // Authenticated connections still acquire from the isolated authenticated pool.
+        let a1 = hub
+            .try_acquire_authenticated_connection(user_a)
+            .expect("user_a conn 1");
+        let a2 = hub
+            .try_acquire_authenticated_connection(user_a)
+            .expect("user_a conn 2");
+        assert_eq!(hub.active_connections(), 2);
+        assert_eq!(hub.active_connections_for_user(user_a), 2);
+        assert!(matches!(
+            hub.try_acquire_authenticated_connection(user_a),
+            Err(ConnectionLimitError::PerUserCap)
+        ));
+
+        // Another user can still acquire remaining authenticated slots.
+        let mut b1 = hub
+            .try_acquire_authenticated_connection(user_b)
+            .expect("user_b conn 1");
+        assert_eq!(hub.active_connections(), 3);
+        assert_eq!(hub.active_connections_for_user(user_b), 1);
+
+        // Transferring to a user already at their cap fails without mutating counts.
+        assert!(!b1.transfer_user(user_a));
+        assert_eq!(hub.active_connections_for_user(user_a), 2);
+        assert_eq!(hub.active_connections_for_user(user_b), 1);
+
+        drop(a1);
+        assert_eq!(hub.active_connections_for_user(user_a), 1);
+        assert!(b1.transfer_user(user_a));
+        assert_eq!(hub.active_connections_for_user(user_a), 2);
+        assert_eq!(hub.active_connections_for_user(user_b), 0);
+
+        drop(pre1);
+        drop(pre2);
+        drop(a2);
+        drop(b1);
+        assert_eq!(hub.active_pre_auth_connections(), 0);
+        assert_eq!(hub.active_connections(), 0);
+        assert_eq!(hub.active_connections_for_user(user_a), 0);
     }
 }
