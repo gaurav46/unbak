@@ -1,0 +1,126 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it } from 'vitest';
+import { API_BASE } from '../api/client';
+import { server } from '../mocks/server';
+import { renderAppAs } from '../test/renderApp';
+
+describe('KeysSecretsScreen', () => {
+  it('shows restricted notice without calling /keys for users lacking keys:read', async () => {
+    let keysFetched = false;
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        keysFetched = true;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('pat.viewer', 'keys');
+    expect(
+      await screen.findByRole('heading', { name: /key metadata access restricted/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/keys:read/i)).toBeInTheDocument();
+    expect(keysFetched).toBe(false);
+  });
+
+  it('allows approver (keys:read) to inspect metadata read-only with disabled mutations', async () => {
+    renderAppAs('morgan.approver', 'keys');
+
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+    expect(screen.getByText('s3-clinical-backups-cred')).toBeInTheDocument();
+    expect(screen.getByRole('note')).toHaveTextContent(/read-only key view/i);
+    expect(screen.getByRole('button', { name: /new key \/ secret/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /rotate key patient-token-key/i })).toBeDisabled();
+  });
+
+  it('lets admin generate tokenization keys, create envelope-encrypted secrets, and rotate with join-continuity warning', async () => {
+    const user = userEvent.setup();
+    const capturedCreates: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post(`${API_BASE}/keys`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedCreates.push(body);
+        return HttpResponse.json(
+          {
+            id: `sec-created-${capturedCreates.length}`,
+            name: String(body.name),
+            purpose: String(body.purpose),
+            kek_id: String(body.kek_id),
+            algorithm: String(body.algorithm),
+            version: 1,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+            rotated_at: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+    // 1. Create a server-generated tokenization key (empty ciphertext -> server generates).
+    await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+    const createDialog = await screen.findByRole('dialog');
+    await user.type(within(createDialog).getByLabelText(/secret name/i), 'encounter-token-key');
+    await user.click(within(createDialog).getByRole('button', { name: /generate key/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(capturedCreates[0]).toMatchObject({
+      name: 'encounter-token-key',
+      purpose: 'tokenization',
+    });
+    expect(capturedCreates[0]?.ciphertext_hex ?? null).toBeNull();
+
+    // 2. Create a connection credential sealed with Web Crypto envelope (plaintext never sent).
+    await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
+    const credDialog = await screen.findByRole('dialog');
+    await user.type(within(credDialog).getByLabelText(/secret name/i), 'ch-prod-password');
+    await user.selectOptions(
+      within(credDialog).getByLabelText(/^purpose$/i),
+      'connection_credential',
+    );
+    await user.type(within(credDialog).getByLabelText(/secret value/i), 'my-top-secret-password');
+    await user.click(within(credDialog).getByRole('button', { name: /save secret/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(capturedCreates[1]).toMatchObject({
+      name: 'ch-prod-password',
+      purpose: 'connection_credential',
+    });
+    expect(JSON.stringify(capturedCreates[1])).not.toContain('my-top-secret-password');
+    const ciphertextHex = capturedCreates[1]?.ciphertext_hex;
+    const wrappedDekHex = capturedCreates[1]?.wrapped_dek_hex;
+    expect(typeof ciphertextHex === 'string' && ciphertextHex.length > 0).toBe(true);
+    expect(typeof wrappedDekHex === 'string' && wrappedDekHex.length > 0).toBe(true);
+    expect(screen.queryByText(/my-top-secret-password/)).not.toBeInTheDocument();
+
+    // Reset handlers so default MSW rotate updates the in-memory store.
+    server.resetHandlers();
+
+    // 3. Rotate a tokenization key -> displays join-continuity warning and increments version.
+    await user.click(screen.getByRole('button', { name: /rotate key patient-token-key/i }));
+    const rotateDialog = await screen.findByRole('dialog');
+    expect(
+      within(rotateDialog).getByText(
+        /warning: rotating a tokenization key breaks join continuity/i,
+      ),
+    ).toBeInTheDocument();
+    const kekInput = within(rotateDialog).getByLabelText(/target kek id/i);
+    await user.clear(kekInput);
+    await user.type(kekInput, 'kek-2026-q4');
+    await user.type(within(rotateDialog).getByLabelText(/rotation reason/i), 'Quarterly rotation');
+    await user.click(within(rotateDialog).getByRole('button', { name: /confirm rotation/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /rotated "patient-token-key" to v2 under kek kek-2026-q4/i,
+    );
+  });
+});

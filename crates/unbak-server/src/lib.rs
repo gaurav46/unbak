@@ -13,6 +13,7 @@
 pub mod api;
 pub mod audit;
 pub mod auth;
+pub mod discover;
 pub mod error;
 pub mod events;
 pub mod models;
@@ -22,8 +23,8 @@ pub mod store;
 pub mod store_memory;
 
 pub use api::{
-    AppState, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_LOGIN_REQUEST_TIMEOUT, LOGIN_MAX_BODY_BYTES,
-    build_router,
+    AppState, DEFAULT_DISCOVERY_TIMEOUT, DEFAULT_HTTP_REQUEST_TIMEOUT,
+    DEFAULT_LOGIN_REQUEST_TIMEOUT, LOGIN_MAX_BODY_BYTES, build_router,
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
@@ -39,6 +40,7 @@ pub use auth::{
     verify_password, verify_password_async, verify_pqc_bearer_token,
     verify_pqc_bearer_token_decoded,
 };
+pub use discover::{DefaultSnapshotDiscoverer, DiscoveredSnapshotInput, SnapshotDiscoverer};
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
     DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,

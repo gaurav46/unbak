@@ -22,6 +22,7 @@ import type {
   CreatePolicyRequest,
   CreatePolicyVersionRequest,
   CreateRoleRequest,
+  CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
   EventSeverity,
@@ -35,8 +36,11 @@ import type {
   ReviewClassificationRequest,
   RoleRecord,
   RotatePqcKeysRequest,
+  RotateSecretRequest,
   Run,
   RunPartition,
+  SecretRef,
+  SourceSnapshot,
   StartRunRequest,
   UnmaskSampleRequest,
   UpdateRoleRequest,
@@ -83,6 +87,7 @@ interface MockStateSyncSnapshot {
   pqc: MockPqcKeyRuntime | null;
   auditEntries: MockState['auditEntries'];
   auditCount: number;
+  secrets: MockState['secrets'];
   connections: MockState['connections'];
   sinks: MockState['sinks'];
   snapshots: MockState['snapshots'];
@@ -116,6 +121,7 @@ function serializeStateSync(): MockStateSyncSnapshot {
       : null,
     auditEntries: state.auditEntries.map((e) => ({ ...e })),
     auditCount: state.auditCount,
+    secrets: state.secrets.map((s) => ({ ...s })),
     connections: state.connections.map((c) => ({ ...c })),
     sinks: state.sinks.map((s) => ({ ...s })),
     snapshots: state.snapshots.map((s) => ({ ...s })),
@@ -152,6 +158,7 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   state.auditEntries = snap.auditEntries;
   state.auditCount = snap.auditCount;
+  state.secrets = snap.secrets;
   state.connections = snap.connections;
   state.sinks = snap.sinks;
   state.snapshots = snap.snapshots;
@@ -198,8 +205,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_created: 'users',
   role_updated: 'users',
   role_deleted: 'users',
-  key_created: 'users',
-  key_rotated: 'users',
+  key_created: 'keys',
+  key_rotated: 'keys',
   pqc_keys_rotated: 'users',
 };
 
@@ -1348,6 +1355,181 @@ export const handlers: HttpHandler[] = [
     const id = params.id ?? '';
     if (!state.connections.some((c) => c.id === id)) throw notFound('connection', id);
     return state.snapshots.filter((s) => s.connection_id === id);
+  }),
+  route('post', '/connections/{id}/discover', async ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const conn = state.connections.find((c) => c.id === id);
+    if (!conn) throw notFound('connection', id);
+
+    const cfg =
+      conn.config !== null && typeof conn.config === 'object'
+        ? (conn.config as Record<string, unknown>)
+        : {};
+
+    let snapshotKey: string;
+    let databaseName: string | null = null;
+    if (conn.kind === 'mssql-bak') {
+      const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
+      if (!uri) {
+        throw validation(
+          `connection "${conn.name}" (mssql-bak) is missing a non-empty uri; update the connection configuration and retry discovery`,
+        );
+      }
+      const dbFilter =
+        typeof cfg.database_filter === 'string' && cfg.database_filter.trim()
+          ? cfg.database_filter.trim()
+          : null;
+      const trimmed = uri.replace(/\/+$/, '');
+      const segment = trimmed.split('/').pop() || 'backup';
+      snapshotKey = segment.endsWith('.bak') ? segment : `${dbFilter ?? segment}_full.bak`;
+      databaseName = dbFilter ?? snapshotKey.replace(/\.bak$/i, '');
+    } else if (conn.kind === 'postgres') {
+      const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
+      const database = typeof cfg.database === 'string' ? cfg.database.trim() : '';
+      if (!host || !database) {
+        throw validation(
+          `connection "${conn.name}" (postgres) is missing host or database; update the connection configuration and retry discovery`,
+        );
+      }
+      snapshotKey = `pg://${host}/${database}@latest`;
+      databaseName = database;
+    } else {
+      throw validation(`unsupported source kind "${conn.kind}" for snapshot discovery`);
+    }
+
+    const existing = state.snapshots.filter((s) => s.connection_id === conn.id);
+    if (!existing.some((s) => s.snapshot_key === snapshotKey)) {
+      const created: SourceSnapshot = {
+        id: nextMockId(MOCK_ID_KIND.snapshot),
+        connection_id: conn.id,
+        snapshot_key: snapshotKey,
+        database_name: databaseName,
+        backup_lsn: null,
+        content_hash: `sha256:discovered-${conn.id.slice(-6)}`,
+        discovered_at: new Date().toISOString(),
+      };
+      state.snapshots.push(created);
+      state.catalogs.set(created.id, { snapshotId: created.id, tables: [] });
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'snapshot.discover',
+        resource_kind: 'snapshot',
+        resource_id: created.id,
+        metadata: { connection_id: conn.id, snapshot_key: created.snapshot_key },
+      });
+      emitMockEvent(caller, {
+        kind: 'snapshot_discovered',
+        resourceKind: 'snapshot',
+        resourceId: created.id,
+        parentId: conn.id,
+        summary: `${caller.username} discovered snapshot "${created.snapshot_key}" on "${conn.name}"`,
+        severity: 'success',
+      });
+    }
+
+    return state.snapshots.filter((s) => s.connection_id === conn.id);
+  }),
+
+  // --- envelope-encrypted keys & secrets (ADR 0008) -------------------------------------------
+  route('get', '/keys', ({ caller }) => {
+    requirePermission(caller, 'keys:read');
+    return state.secrets;
+  }),
+  route(
+    'post',
+    '/keys',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'keys:manage');
+      const body = await jsonBody<CreateSecretRequest>(request);
+      if (!body.name?.trim() || !body.purpose?.trim() || !body.kek_id?.trim()) {
+        throw validation('secret name, purpose, and kek_id must be non-empty');
+      }
+      const hexRe = /^[0-9a-fA-F]*$/;
+      if (
+        body.ciphertext_hex != null &&
+        (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
+      ) {
+        throw validation('invalid hex ciphertext');
+      }
+      if (
+        body.wrapped_dek_hex != null &&
+        (body.wrapped_dek_hex.length % 2 !== 0 || !hexRe.test(body.wrapped_dek_hex))
+      ) {
+        throw validation('invalid hex wrapped_dek');
+      }
+      if (state.secrets.some((s) => s.name === body.name.trim())) {
+        throw conflict(`secret "${body.name.trim()}" already exists`);
+      }
+      const created: SecretRef = {
+        id: nextMockId(MOCK_ID_KIND.secret),
+        name: body.name.trim(),
+        purpose: body.purpose.trim(),
+        kek_id: body.kek_id.trim(),
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: caller.id,
+        created_at: new Date().toISOString(),
+        rotated_at: null,
+      };
+      state.secrets.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'key.create',
+        resource_kind: 'secret',
+        resource_id: created.id,
+        metadata: {
+          name: created.name,
+          purpose: created.purpose,
+          kek_id: created.kek_id,
+          version: created.version,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: 'key_created',
+        resourceKind: 'secret',
+        resourceId: created.id,
+        summary: `${caller.username} created envelope key "${created.name}"`,
+        severity: 'success',
+      });
+      return created;
+    },
+    { status: 201 },
+  ),
+  route('post', '/keys/{id}/rotate', async ({ request, params, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<RotateSecretRequest>(request);
+    if (!body.kek_id?.trim() || !body.reason?.trim()) {
+      throw validation('kek_id and reason must be non-empty');
+    }
+    const secret = state.secrets.find((s) => s.id === params.id);
+    if (!secret) throw notFound('secret', params.id ?? '');
+    secret.kek_id = body.kek_id.trim();
+    secret.version += 1;
+    secret.rotated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'key.rotate',
+      resource_kind: 'secret',
+      resource_id: secret.id,
+      metadata: {
+        name: secret.name,
+        kek_id: secret.kek_id,
+        version: secret.version,
+        reason: body.reason.trim(),
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'key_rotated',
+      resourceKind: 'secret',
+      resourceId: secret.id,
+      summary: `${caller.username} rotated envelope key "${secret.name}" to v${secret.version}`,
+      severity: 'warning',
+    });
+    return { ...secret };
   }),
   route('get', '/snapshots/{id}/catalog', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

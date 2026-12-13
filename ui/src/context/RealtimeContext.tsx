@@ -146,6 +146,7 @@ export function applyRealtimeEventToCache(queryClient: QueryClient, event: Realt
       break;
     case 'key_created':
     case 'key_rotated':
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'pqc_keys_rotated':

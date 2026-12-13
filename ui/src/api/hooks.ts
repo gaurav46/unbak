@@ -7,6 +7,7 @@ import type {
   CreatePipelineRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
+  CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
   Policy,
@@ -15,6 +16,7 @@ import type {
   ResetPasswordRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
+  RotateSecretRequest,
   Run,
   RunStatus,
   SourceSnapshot,
@@ -68,6 +70,22 @@ export function useSnapshots(connectionId: string | null) {
         path: { id: connectionId ?? '' },
         signal,
       }),
+  });
+}
+
+/** Trigger bounded server-side connector snapshot discovery for a connection (`connections:manage`). */
+export function useDiscoverSnapshots() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (connectionId: string) =>
+      apiCall('post', '/connections/{id}/discover', { path: { id: connectionId } }),
+    onSuccess: (snapshots, connectionId) => {
+      queryClient.setQueryData(['connections', connectionId, 'snapshots'], snapshots);
+      void queryClient.invalidateQueries({
+        queryKey: ['connections', connectionId, 'snapshots'],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }
 
@@ -400,6 +418,41 @@ export function useRotatePqcKeys() {
       apiCall('post', '/crypto/pqc-keys/rotate', { body }),
     onSuccess: (updated) => {
       queryClient.setQueryData(['crypto', 'pqc-keys'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Envelope-encrypted Keys & Secrets (ADR 0008)
+// ---------------------------------------------------------------------------------------------
+
+export function useKeys(enabled = true) {
+  return useQuery({
+    queryKey: ['keys'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/keys', { signal }),
+  });
+}
+
+export function useCreateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateSecretRequest) => apiCall('post', '/keys', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRotateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ secretId, body }: { secretId: string; body: RotateSecretRequest }) =>
+      apiCall('post', '/keys/{id}/rotate', { path: { id: secretId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });

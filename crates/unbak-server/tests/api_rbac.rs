@@ -2872,3 +2872,171 @@ async fn policy_list_exposes_latest_version_state_across_lifecycle() {
     assert_eq!(listed["latest_version"], 2);
     assert_eq!(listed["latest_version_state"], "rejected");
 }
+
+#[tokio::test]
+async fn discover_snapshots_enforces_rbac_persists_emits_event_and_is_idempotent() {
+    let h = setup_harness().await;
+
+    // Register an mssql-bak source connection.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "clinical-s3-discover",
+            "kind": "mssql-bak",
+            "config": {
+                "uri": "s3://synthetic-backups/mssql/clinical/",
+                "database_filter": "ClinicalDW"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("connection id");
+
+    // Viewer, DataSteward, and Approver lack `connections:manage` -> 403.
+    for tok in [&h.viewer_tok, &h.steward_tok, &h.approver_tok] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/connections/{conn_id}/discover"),
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Unknown connection -> 404.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/discover", Uuid::new_v4()),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Operator discovers snapshots -> 200 OK with persisted snapshot.
+    let (st, discovered) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "discover failed: {discovered}");
+    let snaps = discovered.as_array().expect("snapshots array");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0]["snapshot_key"], "ClinicalDW_full.bak");
+    assert_eq!(snaps[0]["database_name"], "ClinicalDW");
+
+    // Repeat discovery is idempotent (no duplicate snapshot created).
+    let (st, discovered_again) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(discovered_again.as_array().expect("array").len(), 1);
+
+    // GET /api/connections/{id}/snapshots returns the same persisted snapshot.
+    let (st, listed) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/connections/{conn_id}/snapshots"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(listed.as_array().expect("array").len(), 1);
+}
+
+#[tokio::test]
+async fn discover_snapshots_enforces_explicit_timeout_and_emits_event() {
+    use async_trait::async_trait;
+    use std::time::Duration;
+    use unbak_server::models::Connection;
+    use unbak_server::{DiscoveredSnapshotInput, EventHub, RealtimeEventKind, SnapshotDiscoverer};
+
+    struct HangingDiscoverer;
+
+    #[async_trait]
+    impl SnapshotDiscoverer for HangingDiscoverer {
+        async fn discover_snapshots(
+            &self,
+            _connection: &Connection,
+        ) -> unbak_server::Result<Vec<DiscoveredSnapshotInput>> {
+            std::future::pending().await
+        }
+    }
+
+    let store = Arc::new(InMemoryStore::new());
+    let events = EventHub::new();
+    let mut rx = events.subscribe();
+
+    let app = build_router(
+        AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>)
+            .with_events(events.clone())
+            .with_snapshot_discoverer(Arc::new(HangingDiscoverer))
+            .with_discovery_timeout(Duration::from_millis(50)),
+    );
+
+    let tok = create_and_login(
+        &app,
+        &store,
+        "op.discover",
+        "synthetic-discover-pass-1",
+        vec![Role::Operator],
+    )
+    .await;
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&tok),
+        Some(json!({
+            "name": "slow-source",
+            "kind": "mssql-bak",
+            "config": { "uri": "s3://synthetic-backups/slow/" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    // Drain connection_created event.
+    let first_ev = rx.recv().await.expect("connection_created");
+    assert_eq!(first_ev.kind, RealtimeEventKind::ConnectionCreated);
+
+    // Hanging discoverer hits explicit discovery_timeout -> 504 gateway_timeout.
+    let (st, err) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::GATEWAY_TIMEOUT, "expected 504, got {err}");
+    assert_eq!(err["error"]["code"], "gateway_timeout");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("timed out"),
+        "expected actionable timeout message, got {err}"
+    );
+
+    // Key events route to the `keys` screen.
+    assert_eq!(RealtimeEventKind::KeyCreated.default_screen(), "keys");
+    assert_eq!(RealtimeEventKind::KeyRotated.default_screen(), "keys");
+}

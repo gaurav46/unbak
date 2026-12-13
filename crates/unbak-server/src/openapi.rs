@@ -287,6 +287,36 @@ fn build_paths() -> Value {
         "/api/connections/{id}/snapshots",
         json!({ "get": op("listSnapshots", "catalog", "List snapshots discovered for a connection", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("SourceSnapshot") })) }),
     );
+    let mut discover_op = op(
+        "discoverSnapshots",
+        "catalog",
+        "Trigger bounded connector snapshot discovery for a connection (connections:manage)",
+        true,
+        json!([id_param.clone()]),
+        None,
+        "200",
+        json!({ "type": "array", "items": ref_schema("SourceSnapshot") }),
+    );
+    if let Some(responses) = discover_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "504".to_owned(),
+            json!({
+                "description": "Snapshot discovery timed out waiting for the source connector",
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
+    add(
+        "/api/connections/{id}/discover",
+        json!({ "post": discover_op }),
+    );
     add(
         "/api/snapshots/{id}/catalog",
         json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),

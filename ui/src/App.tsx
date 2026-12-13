@@ -25,6 +25,9 @@ const ConnectionsSnapshotsScreen = lazy(() =>
     default: m.ConnectionsSnapshotsScreen,
   })),
 );
+const KeysSecretsScreen = lazy(() =>
+  import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+);
 const PipelinesRunsScreen = lazy(() =>
   import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
 );
@@ -131,9 +134,12 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             onChangeSelection={setSnapshotSelection}
           />
         )}
-        {activeScreen === 'policies' && <PolicyEditorScreen />}
+        {activeScreen === 'policies' && (
+          <PolicyEditorScreen onOpenKeys={() => setActiveScreen('keys')} />
+        )}
         {activeScreen === 'approvals' && <ApprovalsScreen />}
         {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
+        {activeScreen === 'keys' && <KeysSecretsScreen />}
         {activeScreen === 'users' && <UserManagementScreen />}
       </Suspense>
     </AppShell>

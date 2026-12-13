@@ -25,6 +25,7 @@ import type {
   PqcPublicKeysResponse,
   RoleRecord,
   Run,
+  SecretRef,
   SinkRecord,
   SourceSnapshot,
   UserProfile,
@@ -66,6 +67,7 @@ const ID = {
   audit: 16,
   classification: 17,
   role: 18,
+  secret: 19,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -603,6 +605,60 @@ export const SINK_ICEBERG = mockId(ID.sink, 2);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
 export const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
 export const SNAP_CLAIMS = mockId(ID.snapshot, 3);
+export const SECRET_PATIENT_TOKEN = mockId(ID.secret, 1);
+export const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
+export const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
+export const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
+
+function initialSecrets(): SecretRef[] {
+  const adminId = mockUserByUsername('casey.admin').id;
+  return [
+    {
+      id: SECRET_PATIENT_TOKEN,
+      name: 'patient-token-key',
+      purpose: 'tokenization',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-01T09:15:00Z',
+      rotated_at: null,
+    },
+    {
+      id: SECRET_MEMBER_TOKEN,
+      name: 'member-token-key',
+      purpose: 'tokenization',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 2,
+      created_by: adminId,
+      created_at: '2026-11-01T09:20:00Z',
+      rotated_at: '2026-11-28T14:00:00Z',
+    },
+    {
+      id: SECRET_S3_CLINICAL,
+      name: 's3-clinical-backups-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-02T09:45:00Z',
+      rotated_at: null,
+    },
+    {
+      id: SECRET_PG_CLAIMS,
+      name: 'pg-claims-readonly-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-02T09:50:00Z',
+      rotated_at: null,
+    },
+  ];
+}
 
 function initialConnections(): Connection[] {
   return [
@@ -939,6 +995,7 @@ export interface MockState {
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
+  secrets: SecretRef[];
   connections: Connection[];
   sinks: SinkRecord[];
   snapshots: SourceSnapshot[];
@@ -1389,6 +1446,7 @@ export function createInitialMockState(): MockState {
     pqc: null,
     pqcInit: null,
     auditEntries: [],
+    secrets: initialSecrets(),
     connections: initialConnections(),
     sinks: initialSinks(),
     snapshots,

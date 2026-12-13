@@ -74,6 +74,10 @@ pub enum ServerError {
     #[error("cryptographic operation failed: {0}")]
     Crypto(String),
 
+    /// Upstream source or connector operation timed out before completing.
+    #[error("gateway timeout: {0}")]
+    Timeout(String),
+
     /// Unexpected internal error.
     #[error("internal server error: {0}")]
     Internal(String),
@@ -89,6 +93,7 @@ impl ServerError {
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Timeout(_) => StatusCode::GATEWAY_TIMEOUT,
             Self::AuditIntegrity { .. } | Self::Crypto(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -105,6 +110,7 @@ impl ServerError {
             Self::Conflict(_) => "conflict",
             Self::Validation(_) => "validation_error",
             Self::TooManyRequests(_) => "too_many_requests",
+            Self::Timeout(_) => "gateway_timeout",
             Self::AuditIntegrity { .. } => "audit_integrity_error",
             Self::Crypto(_) => "crypto_error",
             Self::Internal(_) => "internal_error",
@@ -179,6 +185,11 @@ mod tests {
                 ServerError::TooManyRequests("login capacity exceeded".to_owned()),
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_requests",
+            ),
+            (
+                ServerError::Timeout("discovery timed out".to_owned()),
+                StatusCode::GATEWAY_TIMEOUT,
+                "gateway_timeout",
             ),
             (
                 ServerError::AuditIntegrity {

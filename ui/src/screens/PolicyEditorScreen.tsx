@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Plus, Save, Send, ShieldCheck, Trash2, Users } from 'lucide-react';
+import { KeyRound, Plus, Save, Send, ShieldCheck, Trash2, Users } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   latestSnapshot,
@@ -7,6 +7,7 @@ import {
   useConnections,
   useCreatePolicy,
   useCreatePolicyVersion,
+  useKeys,
   usePolicies,
   usePolicyVersion,
   useSinks,
@@ -65,7 +66,7 @@ function asLabel(value: string | null | undefined): ClassificationLabel | null {
     : null;
 }
 
-export function PolicyEditorScreen() {
+export function PolicyEditorScreen({ onOpenKeys }: { onOpenKeys?: () => void } = {}) {
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
 
@@ -134,7 +135,7 @@ export function PolicyEditorScreen() {
 
       <div className="lg:col-span-9">
         {policy ? (
-          <PolicyVersionEditor key={policy.id} policy={policy} />
+          <PolicyVersionEditor key={policy.id} policy={policy} onOpenKeys={onOpenKeys} />
         ) : (
           !policiesQuery.isLoading && (
             <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
@@ -270,7 +271,7 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
   );
 }
 
-function PolicyVersionEditor({ policy }: { policy: Policy }) {
+function PolicyVersionEditor({ policy, onOpenKeys }: { policy: Policy; onOpenKeys?: () => void }) {
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
 
@@ -474,6 +475,7 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
               rule={activeRule}
               catalog={activeCatalog}
               editable={editable}
+              onOpenKeys={onOpenKeys}
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
               }
@@ -495,10 +497,18 @@ interface TableRuleEditorProps {
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
   editable: boolean;
+  onOpenKeys?: () => void;
   onChange: (next: PolicyTableRule) => void;
 }
 
-function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorProps) {
+function TableRuleEditor({ rule, catalog, editable, onOpenKeys, onChange }: TableRuleEditorProps) {
+  const { hasPermission } = useSession();
+  const canReadKeys = hasPermission('keys:read');
+  const keysQuery = useKeys(canReadKeys);
+  const tokenizationKeys = useMemo(
+    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
+    [keysQuery.data],
+  );
   const [filter, setFilter] = useState('');
   const [allowedOnly, setAllowedOnly] = useState(false);
   const [ruleKind, setRuleKind] = useState<'exclude_when' | 'when'>('exclude_when');
@@ -610,6 +620,16 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
               <Checkbox checked={allowedOnly} onChange={(e) => setAllowedOnly(e.target.checked)} />
               Allowed only
             </label>
+            {onOpenKeys && (
+              <button
+                type="button"
+                onClick={onOpenKeys}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                Manage keys
+              </button>
+            )}
           </div>
         </div>
         <div className="overflow-x-auto">
@@ -700,15 +720,37 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                     )}
                   </td>
                   <td className="px-3 py-1.5">
-                    {col && col.action === 'tokenize' && (
-                      <TextInput
-                        aria-label={`Key name for ${name}`}
-                        disabled={!editable}
-                        value={col.key_name ?? ''}
-                        onChange={(e) => patchColumn(name, { key_name: e.target.value || null })}
-                        className="w-40 rounded-md px-2 py-1 font-mono"
-                      />
-                    )}
+                    {col &&
+                      col.action === 'tokenize' &&
+                      (canReadKeys ? (
+                        <Select
+                          aria-label={`Key name for ${name}`}
+                          disabled={!editable}
+                          value={col.key_name ?? ''}
+                          onChange={(e) => patchColumn(name, { key_name: e.target.value || null })}
+                          className="w-40 rounded-md px-2 py-1 font-mono text-xs"
+                        >
+                          <option value="">Select key…</option>
+                          {col.key_name &&
+                            !tokenizationKeys.some((k) => k.name === col.key_name) && (
+                              <option value={col.key_name}>{col.key_name} (unregistered)</option>
+                            )}
+                          {tokenizationKeys.map((k) => (
+                            <option key={k.id} value={k.name}>
+                              {k.name} (v{k.version})
+                            </option>
+                          ))}
+                        </Select>
+                      ) : (
+                        <TextInput
+                          aria-label={`Key name for ${name}`}
+                          disabled={!editable}
+                          value={col.key_name ?? ''}
+                          onChange={(e) => patchColumn(name, { key_name: e.target.value || null })}
+                          placeholder="patient-token-key"
+                          className="w-40 rounded-md px-2 py-1 font-mono"
+                        />
+                      ))}
                   </td>
                 </tr>
               ))}
