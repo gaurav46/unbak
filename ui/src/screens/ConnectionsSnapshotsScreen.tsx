@@ -26,6 +26,7 @@ import {
 import type { Connection, DiscoveryJob } from '../api/types';
 import { OutlinedButton, Select, TextArea, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
@@ -296,8 +297,13 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
               <div className="px-5 py-6 text-sm text-slate-500">Loading connections…</div>
             )}
             {connectionsQuery.error && (
-              <div role="alert" className="px-5 py-4 text-sm text-rose-700">
-                {errorMessage(connectionsQuery.error)}
+              <div className="p-5">
+                <QueryErrorBanner
+                  error={connectionsQuery.error}
+                  title="Unable to load source connections."
+                  onRetry={() => void connectionsQuery.refetch()}
+                  isRetrying={connectionsQuery.isFetching}
+                />
               </div>
             )}
             {(connectionsQuery.data ?? []).map((conn) => (
@@ -477,8 +483,13 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
               <div className="px-5 py-6 text-sm text-slate-500">Loading sinks…</div>
             )}
             {sinksQuery.error && (
-              <div role="alert" className="px-5 py-4 text-sm text-rose-700">
-                {errorMessage(sinksQuery.error)}
+              <div className="p-5">
+                <QueryErrorBanner
+                  error={sinksQuery.error}
+                  title="Unable to load target sinks."
+                  onRetry={() => void sinksQuery.refetch()}
+                  isRetrying={sinksQuery.isFetching}
+                />
               </div>
             )}
             {(sinksQuery.data ?? []).map((sink) => (
@@ -775,9 +786,13 @@ function ConnectionSnapshots({
       )}
       {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
       {snapshotsQuery.error && (
-        <div role="alert" className="text-xs text-rose-700">
-          {errorMessage(snapshotsQuery.error)}
-        </div>
+        <QueryErrorBanner
+          error={snapshotsQuery.error}
+          title="Unable to load snapshots."
+          onRetry={() => void snapshotsQuery.refetch()}
+          isRetrying={snapshotsQuery.isFetching}
+          className="mb-2"
+        />
       )}
       {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 && (
         <div className="rounded-lg border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-xs text-slate-500">

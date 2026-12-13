@@ -197,19 +197,6 @@ fn build_encounters_batch(patients: &RecordBatch, meta: &TableMeta) -> RecordBat
     .expect("encounters batch")
 }
 
-fn map_suggestion_to_policy_label(label: SensitivityLabel) -> ClassificationLabel {
-    match label {
-        SensitivityLabel::PhiDirect => ClassificationLabel::PhiDirect,
-        SensitivityLabel::PhiQuasi => ClassificationLabel::PhiQuasi,
-        SensitivityLabel::FreeTextPossiblePhi | SensitivityLabel::Confidential => {
-            ClassificationLabel::Confidential
-        }
-        SensitivityLabel::Pii => ClassificationLabel::Pii,
-        SensitivityLabel::Secret => ClassificationLabel::Secret,
-        SensitivityLabel::Public => ClassificationLabel::Public,
-    }
-}
-
 #[tokio::test]
 async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
     // 1. Generate 50 synthetic patients including all 25 planted P0 canaries (5 rows x 5 columns).
@@ -361,9 +348,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
         .map(|col| {
             let label = by_col
                 .get(col.name.as_str())
-                .map_or(ClassificationLabel::Public, |s| {
-                    map_suggestion_to_policy_label(s.suggested_label)
-                });
+                .map_or(ClassificationLabel::Public, |s| s.suggested_label);
             (col.name.clone(), label)
         })
         .collect();

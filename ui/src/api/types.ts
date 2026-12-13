@@ -77,6 +77,7 @@ export type ResetPasswordRequest = Schemas['ResetPasswordRequest'];
 export type RevokeSessionsResponse = Schemas['RevokeSessionsResponse'];
 export type DeleteUserResponse = Schemas['DeleteUserResponse'];
 
+export type PqcChallengeResponse = Schemas['PqcChallengeResponse'];
 export type PqcEncryptedEnvelope = Schemas['PqcEncryptedEnvelope'];
 export type PqcKeyPurpose = Schemas['PqcKeyPurpose'];
 export type PqcKeySummary = Schemas['PqcKeySummary'];

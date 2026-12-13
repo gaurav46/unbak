@@ -21,6 +21,7 @@ import { OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { SESSION_RUNS_KEY } from '../context/RealtimeContext';
 import { useSession } from '../context/SessionContext';
@@ -42,7 +43,15 @@ function useSessionRunIds() {
   return { runIds: query.data, add };
 }
 
-export function PipelinesRunsScreen() {
+export interface PipelinesRunsScreenProps {
+  selectedRunId?: string | null;
+  onSelectRun?: (runId: string | null) => void;
+}
+
+export function PipelinesRunsScreen({
+  selectedRunId: routeRunId = null,
+  onSelectRun,
+}: PipelinesRunsScreenProps = {}) {
   const { hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
   const canCreate = hasPermission('pipelines:manage');
@@ -60,11 +69,19 @@ export function PipelinesRunsScreen() {
   const [showCreate, setShowCreate] = useState(false);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(runIds[0] ?? null);
+  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(runIds[0] ?? null);
   const [lookupId, setLookupId] = useState('');
 
-  // Auto-select the first run discovered in this session (including live remote run_started events).
-  const activeRunId = selectedRunId ?? runIds[0] ?? null;
+  const selectRun = (runId: string | null) => {
+    if (onSelectRun) {
+      onSelectRun(runId);
+    } else {
+      setLocalSelectedRunId(runId);
+    }
+  };
+
+  // Prefer the URL-selected run (when controlled), otherwise local selection, then latest session run.
+  const activeRunId = (onSelectRun ? routeRunId : localSelectedRunId) ?? runIds[0] ?? null;
 
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
@@ -84,7 +101,7 @@ export function PipelinesRunsScreen() {
       {
         onSuccess: (run) => {
           add(run.id);
-          setSelectedRunId(run.id);
+          selectRun(run.id);
         },
         onError: (err) => setActionError(errorMessage(err)),
       },
@@ -131,9 +148,12 @@ export function PipelinesRunsScreen() {
           </div>
         )}
         {pipelinesQuery.error && (
-          <div role="alert" className="text-sm text-rose-700">
-            {errorMessage(pipelinesQuery.error)}
-          </div>
+          <QueryErrorBanner
+            error={pipelinesQuery.error}
+            title="Unable to load pipelines."
+            onRetry={() => void pipelinesQuery.refetch()}
+            isRetrying={pipelinesQuery.isFetching}
+          />
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -225,7 +245,7 @@ export function PipelinesRunsScreen() {
             className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
             onSubmit={(e: FormEvent<HTMLFormElement>) => {
               e.preventDefault();
-              if (lookupId.trim()) setSelectedRunId(lookupId.trim());
+              if (lookupId.trim()) selectRun(lookupId.trim());
             }}
           >
             <label htmlFor="run-lookup" className="text-xs text-slate-700 whitespace-nowrap">
@@ -253,7 +273,7 @@ export function PipelinesRunsScreen() {
                 key={id}
                 type="button"
                 aria-pressed={activeRunId === id}
-                onClick={() => setSelectedRunId(id)}
+                onClick={() => selectRun(id)}
                 className={`rounded-md px-2.5 py-1 font-mono text-xs ${
                   activeRunId === id
                     ? 'bg-indigo-100 text-indigo-900'
@@ -411,9 +431,13 @@ function RunDetail({ runId }: { runId: string }) {
   }
   if (runQuery.error || !run) {
     return (
-      <div role="alert" className="text-sm text-rose-700">
-        {errorMessage(runQuery.error, 'Run not found.')}
-      </div>
+      <QueryErrorBanner
+        error={runQuery.error}
+        title="Unable to load run details."
+        fallback="Run not found."
+        onRetry={() => void runQuery.refetch()}
+        isRetrying={runQuery.isFetching}
+      />
     );
   }
 

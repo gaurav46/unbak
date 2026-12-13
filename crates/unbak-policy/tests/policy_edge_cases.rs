@@ -76,7 +76,7 @@ fn rich_classifications() -> BTreeMap<String, ClassificationLabel> {
 
 #[test]
 fn model_labels_environments_entities_states_and_error_arrow() {
-    // ClassificationLabel methods & FromStr
+    // ClassificationLabel methods, FromStr, and JSON/YAML serde
     let label_cases = [
         ("phi.direct", ClassificationLabel::PhiDirect, true),
         ("phi.quasi", ClassificationLabel::PhiQuasi, false),
@@ -84,6 +84,11 @@ fn model_labels_environments_entities_states_and_error_arrow() {
         ("secret", ClassificationLabel::Secret, true),
         ("confidential", ClassificationLabel::Confidential, false),
         ("public", ClassificationLabel::Public, false),
+        (
+            "free_text_possible_phi",
+            ClassificationLabel::FreeTextPossiblePhi,
+            true,
+        ),
     ];
     for (s, expected, forbidden) in label_cases {
         assert_eq!(expected.as_str(), s);
@@ -93,13 +98,24 @@ fn model_labels_environments_entities_states_and_error_arrow() {
             ClassificationLabel::from_str(s).expect("parse label"),
             expected
         );
+        let json_encoded = serde_json::to_string(&expected).expect("serialize label json");
+        assert_eq!(json_encoded, format!("\"{s}\""));
+        assert_eq!(
+            serde_json::from_str::<ClassificationLabel>(&json_encoded)
+                .expect("deserialize label json"),
+            expected
+        );
+        let yaml_decoded: ClassificationLabel =
+            yaml_serde::from_str(&format!("\"{s}\"")).expect("deserialize label yaml");
+        assert_eq!(yaml_decoded, expected);
     }
+    let parse_err = ClassificationLabel::from_str("unknown.label").unwrap_err();
     assert!(matches!(
-        ClassificationLabel::from_str("unknown.label"),
-        Err(PolicyError::Serialization {
+        PolicyError::from(parse_err),
+        PolicyError::Serialization {
             format: "label",
             ..
-        })
+        }
     ));
 
     // EnvironmentTag Display

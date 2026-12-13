@@ -135,7 +135,7 @@ mod tests {
         );
 
         let token_path = tmp_dir.join("worker.tok");
-        std::fs::write(&token_path, "unbak_tok_synthetic_main\n").expect("write token");
+        std::fs::write(&token_path, "synthetic_worker_main_token\n").expect("write token");
 
         let row_id = Uuid::new_v4();
         let part = RunPartition {

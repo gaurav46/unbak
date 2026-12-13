@@ -123,16 +123,47 @@ interface ErrorEnvelopeShape {
   error?: { code?: unknown; message?: unknown };
 }
 
-async function toClientError(response: Response): Promise<ApiClientError> {
+const MAX_PLAIN_TEXT_ERROR_CHARS = 500;
+
+function isHtmlBody(text: string, contentType: string | null): boolean {
+  if (contentType && contentType.toLowerCase().includes('text/html')) {
+    return true;
+  }
+  return /^<(?:!doctype|html|head|body)\b/i.test(text);
+}
+
+export async function toClientError(response: Response): Promise<ApiClientError> {
   let code = 'HTTP_ERROR';
   let message = `Request failed with status ${response.status}`;
+  let rawText = '';
   try {
-    const body = (await response.json()) as ErrorEnvelopeShape;
-    if (typeof body.error?.code === 'string') code = body.error.code;
-    if (typeof body.error?.message === 'string') message = body.error.message;
+    rawText = (await response.text()).trim();
   } catch {
-    // Non-JSON error body (e.g. a proxy error page): keep the generic message.
+    return new ApiClientError(response.status, code, message);
   }
+
+  if (rawText.length === 0) {
+    return new ApiClientError(response.status, code, message);
+  }
+
+  try {
+    const body = JSON.parse(rawText) as ErrorEnvelopeShape | null;
+    if (body && typeof body === 'object') {
+      if (typeof body.error?.code === 'string' && body.error.code.trim()) {
+        code = body.error.code;
+      }
+      if (typeof body.error?.message === 'string' && body.error.message.trim()) {
+        message = body.error.message;
+      }
+    }
+  } catch {
+    // Non-JSON response: preserve trimmed plain-text error messages (e.g. proxy or gateway errors),
+    // but avoid dumping raw HTML documents into inline UI alerts.
+    if (!isHtmlBody(rawText, response.headers.get('Content-Type'))) {
+      message = rawText.slice(0, MAX_PLAIN_TEXT_ERROR_CHARS);
+    }
+  }
+
   return new ApiClientError(response.status, code, message);
 }
 

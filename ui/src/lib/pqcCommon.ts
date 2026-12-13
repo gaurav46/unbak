@@ -20,6 +20,11 @@ export interface PqcEnvelope {
   kem_ciphertext_b64: string;
   nonce_b64: string;
   ciphertext_b64: string;
+  challenge?: string;
+}
+
+export interface PqcChallengedEnvelope extends PqcEnvelope {
+  challenge: string;
 }
 
 export interface PqcKemPublicKey {

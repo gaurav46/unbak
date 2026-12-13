@@ -406,6 +406,8 @@ export interface MockPqcKeyRuntime {
   tokenSecretKey: Uint8Array;
   tokenSummary: PqcKeySummary;
   retiredSigningKeys: PqcKeySummary[];
+  pendingChallenges: Map<string, { keyId: string; expiresAtMs: number }>;
+  seenEnvelopes: Map<string, number>;
 }
 
 interface InitialPqcKeysCache {
@@ -480,6 +482,8 @@ export function ensureMockPqc(state: MockState): Promise<MockPqcKeyRuntime> {
         rotated_at: null,
       },
       retiredSigningKeys: [],
+      pendingChallenges: new Map(),
+      seenEnvelopes: new Map(),
     };
 
     if (state.auditEntries.length === 0) {

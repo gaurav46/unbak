@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unbak_core::TableId;
@@ -12,73 +11,10 @@ use crate::error::{PolicyError, Result};
 use crate::predicate::RowPredicate;
 
 /// Approved sensitivity classification assigned to a column (plan §3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum ClassificationLabel {
-    /// One of the 18 HIPAA Safe Harbor direct identifiers (`phi.direct`).
-    #[serde(rename = "phi.direct")]
-    PhiDirect,
-    /// Quasi-identifier such as ZIP code, dates, or age (`phi.quasi`).
-    #[serde(rename = "phi.quasi")]
-    PhiQuasi,
-    /// Personally identifiable information (`pii`).
-    #[serde(rename = "pii")]
-    Pii,
-    /// Credential, token, password, or secret key (`secret`).
-    #[serde(rename = "secret")]
-    Secret,
-    /// Internal confidential business data (`confidential`).
-    #[serde(rename = "confidential")]
-    Confidential,
-    /// Non-sensitive public/reference data (`public`).
-    #[serde(rename = "public")]
-    Public,
-}
-
-impl ClassificationLabel {
-    /// Canonical string label used in policies, reports, and UI badges.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PhiDirect => "phi.direct",
-            Self::PhiQuasi => "phi.quasi",
-            Self::Pii => "pii",
-            Self::Secret => "secret",
-            Self::Confidential => "confidential",
-            Self::Public => "public",
-        }
-    }
-
-    /// Returns `true` if `ColumnRule::Keep` is forbidden on this label in [`EnvironmentTag::LowerEnv`].
-    #[must_use]
-    pub const fn is_forbidden_to_keep_in_lower_env(self) -> bool {
-        matches!(self, Self::PhiDirect | Self::Secret)
-    }
-}
-
-impl fmt::Display for ClassificationLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for ClassificationLabel {
-    type Err = PolicyError;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s {
-            "phi.direct" => Ok(Self::PhiDirect),
-            "phi.quasi" => Ok(Self::PhiQuasi),
-            "pii" => Ok(Self::Pii),
-            "secret" => Ok(Self::Secret),
-            "confidential" => Ok(Self::Confidential),
-            "public" => Ok(Self::Public),
-            _ => Err(PolicyError::Serialization {
-                format: "label",
-                reason: format!("unknown classification label `{s}`"),
-            }),
-        }
-    }
-}
+///
+/// Re-exported from [`unbak_core::ClassificationLabel`] so `unbak-classify`, `unbak-policy`, and
+/// `unbak-server` share a single 7-variant taxonomy.
+pub use unbak_core::ClassificationLabel;
 
 /// Target environment tag controlling lower-environment de-identification enforcement (ADR 0006).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,7 +22,8 @@ pub enum EnvironmentTag {
     /// Production analytics target (`prod-analytics`).
     #[serde(rename = "prod-analytics")]
     ProdAnalytics,
-    /// Non-production / lower environment (`lower-env`): forbids `keep` on `phi.direct` and `secret`.
+    /// Non-production / lower environment (`lower-env`): forbids `keep` on `phi.direct`, `secret`,
+    /// and `free_text_possible_phi`.
     #[serde(rename = "lower-env")]
     LowerEnv,
 }
@@ -245,7 +182,8 @@ pub enum GeneralizeMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnRule {
-    /// Pass column values through unchanged (forbidden on `phi.direct` and `secret` in `lower-env`).
+    /// Pass column values through unchanged (forbidden on `phi.direct`, `secret`, and
+    /// `free_text_possible_phi` in `lower-env`).
     Keep,
     /// Exclude the column from output (never emitted).
     Drop,
