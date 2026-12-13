@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useClassifications, useReviewClassifications, useUnmaskSample } from '../api/hooks';
@@ -110,6 +110,18 @@ export function ClassificationQueueScreen({
   }, [suggestionsQuery.data, statusFilter]);
 
   const focusHandoff = useFocusHandoff([suggestions]);
+  const viewGenRef = useRef(0);
+  const currentViewRef = useRef({ snapshotId: selection.snapshotId, statusFilter });
+
+  useEffect(() => {
+    if (
+      currentViewRef.current.snapshotId !== selection.snapshotId ||
+      currentViewRef.current.statusFilter !== statusFilter
+    ) {
+      viewGenRef.current += 1;
+      currentViewRef.current = { snapshotId: selection.snapshotId, statusFilter };
+    }
+  }, [selection.snapshotId, statusFilter]);
 
   const toggleSelect = (id: string) => {
     setQueueState((prev) => {
@@ -158,6 +170,9 @@ export function ClassificationQueueScreen({
     const remainingIds = [...remainingAfter, ...remainingBefore];
     const leavesFilteredList =
       statusFilter !== 'all' && statusFilter !== decisionToStatus(decision);
+    const startGen = viewGenRef.current;
+    const startSnapshotId = selection.snapshotId;
+    const startStatusFilter = statusFilter;
 
     setQueueState((prev) => ({
       snapshotId: selection.snapshotId,
@@ -172,29 +187,45 @@ export function ClassificationQueueScreen({
       })),
       {
         onSuccess: ({ reviewed, failures }) => {
+          const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
+          const isStaleView =
+            viewGenRef.current !== startGen ||
+            isStaleSnapshot ||
+            currentViewRef.current.statusFilter !== startStatusFilter;
+
           if (failures.length > 0) {
-            setQueueState({
-              snapshotId: selection.snapshotId,
-              selectedIds: EMPTY_SELECTED_IDS,
-              reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
-              reviewTone: 'error',
-            });
-            const failedIds = failures.map((f) => f.suggestionId);
-            focusHandoff.requestFocus([
-              ...failedIds,
-              ...remainingIds,
-              'empty-state',
-              'filter-group',
-            ]);
+            if (!isStaleSnapshot) {
+              setQueueState({
+                snapshotId: startSnapshotId,
+                selectedIds: EMPTY_SELECTED_IDS,
+                reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
+                reviewTone: 'error',
+              });
+            }
+            if (!isStaleView) {
+              const failedIds = failures.map((f) => f.suggestionId);
+              focusHandoff.requestFocus([
+                ...failedIds,
+                ...remainingIds,
+                'empty-state',
+                'filter-group',
+              ]);
+            }
             return;
           }
 
-          setQueueState({
-            snapshotId: selection.snapshotId,
-            selectedIds: EMPTY_SELECTED_IDS,
-            reviewMessage: formatReviewConfirmation(reviewedItems, reviewed, decision, label),
-            reviewTone: 'success',
-          });
+          if (!isStaleSnapshot) {
+            setQueueState({
+              snapshotId: startSnapshotId,
+              selectedIds: EMPTY_SELECTED_IDS,
+              reviewMessage: formatReviewConfirmation(reviewedItems, reviewed, decision, label),
+              reviewTone: 'success',
+            });
+          }
+
+          if (isStaleView) {
+            return;
+          }
 
           if (!leavesFilteredList) {
             focusHandoff.requestFocus([...ids, 'filter-group']);
@@ -232,6 +263,10 @@ export function ClassificationQueueScreen({
             idPrefix="classifications"
             value={selection}
             onChange={(next) => {
+              if (next.snapshotId !== selection.snapshotId) {
+                viewGenRef.current += 1;
+                currentViewRef.current = { snapshotId: next.snapshotId, statusFilter };
+              }
               focusHandoff.cancelFocus();
               onChangeSelection(next);
             }}
@@ -250,6 +285,13 @@ export function ClassificationQueueScreen({
                   type="button"
                   aria-pressed={statusFilter === tab}
                   onClick={() => {
+                    if (tab !== statusFilter) {
+                      viewGenRef.current += 1;
+                      currentViewRef.current = {
+                        snapshotId: selection.snapshotId,
+                        statusFilter: tab,
+                      };
+                    }
                     focusHandoff.cancelFocus();
                     setStatusFilter(tab);
                   }}

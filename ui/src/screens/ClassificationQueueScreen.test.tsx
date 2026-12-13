@@ -285,4 +285,119 @@ describe('ClassificationQueueScreen', () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it('does not steal focus when an in-flight review resolves after switching status filter', async () => {
+    const user = userEvent.setup();
+    const reviewGate: { resolve?: () => void } = {};
+    const reviewStarted = new Promise<void>((resolve) => {
+      server.use(
+        http.post(`${API_BASE}/classifications/:id/review`, async () => {
+          resolve();
+          await new Promise<void>((done) => {
+            reviewGate.resolve = done;
+          });
+          return HttpResponse.json({
+            id: '00000000-0000-4000-8011-000000000099',
+            column_id: '00000000-0000-4000-8006-000000000001',
+            suggestion_id: '00000000-0000-4000-8007-000000000001',
+            label: 'phi.direct',
+            rationale: null,
+            reviewed_by: '00000000-0000-4000-8001-000000000002',
+            version: 1,
+            created_at: '2026-12-06T00:00:00Z',
+          });
+        }),
+      );
+    });
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const filterGroup = screen.getByRole('group', { name: /filter by status/i });
+    await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
+
+    // Trigger Accept while keeping the mutation in-flight.
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await reviewStarted;
+
+    // Switch filter mid-flight to "overridden" (which renders empty-state).
+    const overriddenBtn = within(filterGroup).getByRole('button', { name: /^overridden$/i });
+    await user.click(overriddenBtn);
+    expect(document.activeElement).toBe(overriddenBtn);
+    expect(
+      screen.getByRole('heading', {
+        level: 2,
+        name: /no suggestions for this snapshot and filter\./i,
+      }),
+    ).toBeInTheDocument();
+
+    // Resolve the stale in-flight mutation; focus must stay on the active filter button.
+    expect(reviewGate.resolve).toBeDefined();
+    reviewGate.resolve?.();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('classification-status-region')).toHaveTextContent(
+        /accepted dbo\.Patients\.ssn\./i,
+      );
+    });
+    expect(document.activeElement).toBe(overriddenBtn);
+  });
+
+  it('does not steal focus or show stale status when an in-flight review resolves after switching snapshot', async () => {
+    const user = userEvent.setup();
+    const reviewGate: { resolve?: () => void } = {};
+    const reviewStarted = new Promise<void>((resolve) => {
+      server.use(
+        http.post(`${API_BASE}/classifications/:id/review`, async () => {
+          resolve();
+          await new Promise<void>((done) => {
+            reviewGate.resolve = done;
+          });
+          return HttpResponse.json({
+            id: '00000000-0000-4000-8011-000000000099',
+            column_id: '00000000-0000-4000-8006-000000000001',
+            suggestion_id: '00000000-0000-4000-8007-000000000001',
+            label: 'phi.direct',
+            rationale: null,
+            reviewed_by: '00000000-0000-4000-8001-000000000002',
+            version: 1,
+            created_at: '2026-12-06T00:00:00Z',
+          });
+        }),
+      );
+    });
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const snapshotSelect = screen.getByLabelText<HTMLSelectElement>(/^snapshot$/i);
+    const otherSnapshotOption = Array.from(snapshotSelect.options).find(
+      (opt) => opt.value && opt.value !== snapshotSelect.value,
+    );
+    if (!otherSnapshotOption) {
+      throw new Error('Expected at least two snapshots in SnapshotPicker');
+    }
+
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+    await reviewStarted;
+
+    // Switch snapshot mid-flight.
+    await user.selectOptions(snapshotSelect, otherSnapshotOption.value);
+    expect(document.activeElement).toBe(snapshotSelect);
+
+    // Resolve the stale mutation from the previous snapshot.
+    expect(reviewGate.resolve).toBeDefined();
+    reviewGate.resolve?.();
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(document.activeElement).toBe(snapshotSelect);
+    expect(screen.getByTestId('classification-status-region')).toBeEmptyDOMElement();
+  });
 });

@@ -89,4 +89,18 @@ describe('useFocusHandoff', () => {
 
     expect(document.activeElement).toBe(commitBtn);
   });
+
+  it('returns a referentially stable handle across re-renders', () => {
+    const handles: ReturnType<typeof useFocusHandoff>[] = [];
+    function StabilityProbe({ value }: { value: number }) {
+      const handle = useFocusHandoff([value]);
+      handles.push(handle);
+      return <div>{value}</div>;
+    }
+
+    const { rerender } = render(<StabilityProbe value={1} />);
+    rerender(<StabilityProbe value={2} />);
+    expect(handles.length).toBeGreaterThanOrEqual(2);
+    expect(handles[0]).toBe(handles[1]);
+  });
 });

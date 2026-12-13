@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   GitCompare,
@@ -51,17 +51,23 @@ export function ApprovalsScreen() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
 
-  const visible = showAll
-    ? entries
-    : entries.filter(
-        (e) => e.current.version.state === 'in_review' || decidedIds.has(e.current.version.id),
-      );
+  const visible = useMemo(
+    () =>
+      showAll
+        ? entries
+        : entries.filter(
+            (e) => e.current.version.state === 'in_review' || decidedIds.has(e.current.version.id),
+          ),
+    [showAll, entries, decidedIds],
+  );
   const focusHandoff = useFocusHandoff([visible]);
 
   return (
     <div className="space-y-5">
       <div>
         <div
+          ref={focusHandoff.register('approvals-notice')}
+          tabIndex={-1}
           role="note"
           className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex flex-wrap items-center justify-between gap-3"
         >
@@ -89,9 +95,13 @@ export function ApprovalsScreen() {
           className="mt-4"
           onDismiss={() => {
             setStatusMessage(null);
-            if (lastDecidedId) {
-              focusHandoff.requestFocus([lastDecidedId]);
-            }
+            const firstVisibleId = visible[0]?.current.version.id;
+            const candidates = [
+              ...(lastDecidedId ? [lastDecidedId] : []),
+              ...(firstVisibleId && firstVisibleId !== lastDecidedId ? [firstVisibleId] : []),
+              'approvals-notice',
+            ];
+            focusHandoff.requestFocus(candidates);
           }}
         />
       </div>

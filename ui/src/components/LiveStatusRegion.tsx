@@ -77,30 +77,32 @@ export function LiveStatusRegion({
   return (
     <>
       <div
-        role="status"
-        aria-live="polite"
-        aria-atomic="true"
-        data-testid={testId}
-        className={politeMessage ? className : undefined}
+        className={
+          politeMessage
+            ? `w-full rounded-xl border px-4 py-2.5 flex items-center justify-between gap-4 text-sm font-medium ${styles.container} ${className ?? ''}`
+            : undefined
+        }
       >
-        {politeMessage && (
+        <div className={politeMessage ? 'flex items-center gap-2.5 min-w-0' : undefined}>
+          {politeMessage && <ToneIcon tone={tone} />}
           <div
-            className={`w-full rounded-xl border px-4 py-2.5 flex items-center justify-between gap-4 text-sm font-medium ${styles.container}`}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid={testId}
+            className={politeMessage ? 'break-words' : undefined}
           >
-            <div className="flex items-center gap-2.5 min-w-0">
-              <ToneIcon tone={tone} />
-              <span className="break-words">{politeMessage}</span>
-            </div>
-            {onDismiss && (
-              <button
-                type="button"
-                onClick={onDismiss}
-                className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
-              >
-                {dismissLabel}
-              </button>
-            )}
+            {politeMessage}
           </div>
+        </div>
+        {politeMessage && onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
+          >
+            {dismissLabel}
+          </button>
         )}
       </div>
 

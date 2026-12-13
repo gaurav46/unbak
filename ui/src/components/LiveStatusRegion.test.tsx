@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
@@ -24,7 +24,7 @@ describe('LiveStatusRegion', () => {
     expect(status).toHaveTextContent('Approved Lower-Env Clinical De-ID v3. Audit record saved.');
   });
 
-  it('renders a dismissible inline confirmation banner for success messages', async () => {
+  it('renders a dismissible inline confirmation banner with Dismiss outside role="status"', async () => {
     const user = userEvent.setup();
     const onDismiss = vi.fn();
     render(
@@ -38,6 +38,7 @@ describe('LiveStatusRegion', () => {
 
     const status = screen.getByTestId('status-region');
     expect(status).toHaveTextContent('Accepted dbo.Patients.ssn.');
+    expect(within(status).queryByRole('button', { name: /^dismiss$/i })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
     expect(onDismiss).toHaveBeenCalledTimes(1);

@@ -108,11 +108,44 @@ describe('ApprovalsScreen', () => {
     expect(document.activeElement).toBe(cardHeading);
 
     // Dismissing the banner via keyboard keeps focus on the card heading instead of BODY.
-    const dismissBtn = within(statusRegion).getByRole('button', { name: /^dismiss$/i });
+    const dismissBtn = screen.getByRole('button', { name: /^dismiss$/i });
     dismissBtn.focus();
     await user.keyboard('{Enter}');
     expect(statusRegion).toBeEmptyDOMElement();
     expect(document.activeElement).toBe(cardHeading);
+  });
+
+  it('falls back to the approvals notice container on banner dismiss if the decided card unmounts', async () => {
+    const user = userEvent.setup();
+    let returnEmpty = false;
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        if (returnEmpty) {
+          return HttpResponse.json([]);
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    // After approval, the next policies refetch returns empty so the decided card unmounts.
+    returnEmpty = true;
+    await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+
+    expect(
+      await screen.findByText(/no policy versions are waiting for review/i),
+    ).toBeInTheDocument();
+
+    const dismissBtn = screen.getByRole('button', { name: /^dismiss$/i });
+    dismissBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(document.activeElement).toBe(screen.getByRole('note'));
+    expect(document.activeElement?.tagName).not.toBe('BODY');
   });
 
   it('announces rejection in role="status" and moves focus to the card heading on Enter', async () => {

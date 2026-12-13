@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export interface FocusHandoffOptions {
   /**
@@ -108,5 +108,8 @@ export function useFocusHandoff(deps: readonly unknown[] = []): FocusHandoff {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [requestSeq, ...deps]);
 
-  return { register, requestFocus, cancelFocus };
+  return useMemo(
+    () => ({ register, requestFocus, cancelFocus }),
+    [register, requestFocus, cancelFocus],
+  );
 }

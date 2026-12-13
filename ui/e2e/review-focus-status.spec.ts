@@ -41,7 +41,7 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     expect(active.text).toContain('Lower-Env Clinical De-ID v3');
 
     // Dismissing with Enter returns focus to the card heading rather than BODY.
-    const dismissBtn = statusRegion.getByRole('button', { name: /^dismiss$/i });
+    const dismissBtn = page.getByRole('button', { name: /^dismiss$/i });
     await dismissBtn.focus();
     await page.keyboard.press('Enter');
     await expect(statusRegion).toBeEmpty();
