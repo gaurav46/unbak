@@ -156,8 +156,8 @@ cargo deny check
   Mock data is synthetic, like all test data.
 - ESLint (typescript-eslint, react-hooks, jsx-a11y) and the TypeScript check run in CI
   (`npm run lint`, `npm run typecheck`). Format with Prettier and check it with `npm run format:check`.
-- **Never render unmasked sample values** unless the session holds the approver role and the user
-  explicitly unmasked them. Masked values come from the server, and the UI never unmasks locally.
+- **Never render unmasked sample values** unless the session holds the `samples:unmask` permission
+  and the user explicitly unmasked them. Masked values come from the server, and the UI never unmasks locally.
 - Business rules (four-eyes approval, lower-env validation) are enforced by the server. The UI reflects them and does not re-implement them.
 - Accessibility: every interactive element is reachable by keyboard and has an accessible name. Colour is never the only signal.
 - Wide schema grids use virtualization (TanStack Table + virtual). Assume tables can have thousands of columns.
