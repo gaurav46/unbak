@@ -1,9 +1,11 @@
-import { screen, within } from '@testing-library/react';
+import { act, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
-import { CONN_CLAIMS, SINK_ICEBERG } from '../mocks/data';
+import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
+import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -209,5 +211,128 @@ describe('PolicyEditorScreen', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/version export failed/i);
     expect(screen.getByText(/no snapshot discovered for this source/i)).toBeInTheDocument();
     expect(screen.getByText(/select a table\./i)).toBeInTheDocument();
+  });
+
+  it('shows Unsaved changes badge and Discard draft button, recovers drafts across remounts, and guards navigation', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /discard draft/i })).not.toBeInTheDocument();
+
+    // Make a local edit.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'DRAFT01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    expect(screen.getByTestId('unsaved-changes-badge')).toHaveTextContent(/unsaved changes/i);
+    expect(screen.getByRole('button', { name: /discard draft/i })).toBeInTheDocument();
+
+    // Simulate reload: unmount and remount as the same user.
+    unmount();
+    renderAppAs('alex.steward', 'policies');
+
+    expect(await screen.findByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Attempting to switch screens opens the Unsaved policy changes dialog; Stay keeps edits.
+    await user.click(screen.getByRole('link', { name: /approvals/i }));
+    const dialog = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(dialog).getByRole('button', { name: /^stay$/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+
+    // Attempting to switch policies opens the dialog; Discard changes clears draft and switches.
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /claims sandbox subset/i }));
+    const switchDialog = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(switchDialog).getByRole('button', { name: /discard changes/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: /claims sandbox subset/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
+  });
+
+  it('preserves local draft and renders inline amber conflict banner when a newer version is saved live', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    expect(await screen.findByLabelText(/live sync status: connected/i)).toBeInTheDocument();
+
+    // Steward edits local draft based on v3.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'LOCAL01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
+
+    // Another user (casey.admin) saves v4 via API, emitting policy_version_created.
+    const adminSession = issueMockSession('casey.admin');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${adminSession.accessToken}` },
+    });
+    const exported = (await exportRes.json()) as {
+      version: { definition: { tables: unknown[] } };
+    };
+    const createRes = await fetch(`${API_BASE}/policies/${policyId}/versions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${adminSession.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ definition: exported.version.definition }),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { id: string; version: number };
+
+    const adminUser = MOCK_USERS.find((u) => u.username === 'casey.admin')!;
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000888',
+          seq: 100,
+          occurred_at: '2026-12-13T10:00:00Z',
+          kind: 'policy_version_created',
+          screen: 'policies',
+          actor_id: adminUser.id,
+          actor_username: adminUser.username,
+          actor_role: 'admin',
+          resource_kind: 'policy_version',
+          resource_id: created.id,
+          parent_id: policyId,
+          summary: 'casey.admin saved draft Lower-Env Clinical De-ID v4',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    // Conflict banner appears, local edits stay intact, and Compare / Save / Reload work.
+    const banner = await screen.findByTestId('policy-conflict-banner');
+    expect(banner).toHaveTextContent(/newer version v4 is available/i);
+    expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
+
+    await user.click(within(banner).getByRole('button', { name: /compare changes/i }));
+    const diff = screen.getByTestId('policy-conflict-diff');
+    expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
+
+    // Save my edits as v5 resolves conflict and clears unsaved badge.
+    await user.click(within(banner).getByRole('button', { name: /save my edits as v5/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v5/i,
+    );
+    expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
   });
 });

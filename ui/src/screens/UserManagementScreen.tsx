@@ -100,7 +100,15 @@ function computeLocalEffectivePermissions(
   return result;
 }
 
-export function UserManagementScreen() {
+export interface UserManagementScreenProps {
+  selectedTab?: AccessTab | null;
+  onSelectTab?: (tab: AccessTab) => void;
+}
+
+export function UserManagementScreen({
+  selectedTab: routeTab = null,
+  onSelectTab,
+}: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
 
@@ -122,11 +130,20 @@ export function UserManagementScreen() {
     return tabs;
   }, [canManageUsers, canManageRoles, canReadAudit, canManageKeys]);
 
-  const [selectedTab, setSelectedTab] = useState<AccessTab | null>(null);
+  const [localTab, setLocalTab] = useState<AccessTab | null>(null);
+  const selectedTab = onSelectTab ? routeTab : localTab;
   const activeTab: AccessTab | null =
     selectedTab && availableTabs.some((t) => t.id === selectedTab)
       ? selectedTab
       : (availableTabs[0]?.id ?? null);
+
+  const handleTabChange = (tab: AccessTab) => {
+    if (onSelectTab) {
+      onSelectTab(tab);
+    } else {
+      setLocalTab(tab);
+    }
+  };
 
   const pqcKeys = pqcKeysQuery.data;
   const permissions = permissionsQuery.data ?? [];
@@ -210,7 +227,7 @@ export function UserManagementScreen() {
           <Tabs
             tabs={availableTabs}
             activeTab={activeTab}
-            onTabChange={setSelectedTab}
+            onTabChange={handleTabChange}
             ariaLabel="Users and access sections"
             renderPanel={(tabId) => {
               if (tabId === 'users' && canManageUsers) {

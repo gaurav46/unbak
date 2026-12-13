@@ -15,7 +15,7 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     page,
   }) => {
     await signIn(page, 'morgan.approver');
-    await page.getByRole('button', { name: /approvals/i }).click();
+    await page.getByRole('link', { name: /approvals/i }).click();
 
     const statusRegion = page.getByTestId('approval-status-region');
     await expect(statusRegion).toHaveAttribute('role', 'status');
@@ -54,7 +54,7 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     page,
   }) => {
     await signIn(page, 'morgan.approver');
-    await page.getByRole('button', { name: /approvals/i }).click();
+    await page.getByRole('link', { name: /approvals/i }).click();
 
     const peer = page.getByRole('article', {
       name: /approval review for Lower-Env Clinical De-ID version 3/i,
@@ -80,7 +80,7 @@ test.describe('review workflows: keyboard focus handoff & live status announceme
     page,
   }) => {
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /classification queue/i }).click();
+    await page.getByRole('link', { name: /classification queue/i }).click();
 
     const statusRegion = page.getByTestId('classification-status-region');
     await expect(statusRegion).toHaveAttribute('role', 'status');

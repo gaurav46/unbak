@@ -47,7 +47,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     ).toBe('ML-KEM-768+AES-256-GCM');
 
     // Open Users & Access screen.
-    await page.getByRole('button', { name: /users & access/i }).click();
+    await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
     await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
 
@@ -117,7 +117,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     await expect(page.getByRole('list', { name: 'Roles' })).toContainText('Compliance Auditor');
 
     // Verify `taylor.auditor` sees Post-Quantum Security & Audit (audit:read), NOT Users/Roles admin tabs.
-    await page.getByRole('button', { name: /users & access/i }).click();
+    await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByRole('tab', { name: /post-quantum security & audit/i })).toBeVisible();
     await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
     await expect(page.getByRole('tab', { name: /roles & permissions/i })).toHaveCount(0);
@@ -125,7 +125,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
 
   test('Non-admin Viewer cannot access Users & Access admin mutations', async ({ page }) => {
     await signIn(page, 'pat.viewer');
-    await page.getByRole('button', { name: /users & access/i }).click();
+    await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
     await expect(page.getByRole('list', { name: /your effective permissions/i })).toContainText(
       'catalog:read',
@@ -172,7 +172,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
         };
       }, entryCount);
 
-      await page.getByRole('button', { name: /users & access/i }).click();
+      await page.getByRole('link', { name: /users & access/i }).click();
       await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
       await expect(page.getByText(`${entryCount} entries`)).toBeVisible();
 

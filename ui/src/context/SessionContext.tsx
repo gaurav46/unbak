@@ -10,6 +10,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
 import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
+import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
 import { encapsulatePassword } from '../lib/pqcKem';
 
 export const ROLE_LABELS: Record<Role, string> = {
@@ -75,6 +76,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       setBearerToken(null);
       setUser(null);
       setSessionEndedReason(reason);
+      clearAllPolicyDrafts();
       // Drop every cached response so nothing from this session is shown to the next one.
       queryClient.clear();
     },
@@ -103,6 +105,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         },
       });
       queryClient.clear();
+      clearOtherUserPolicyDrafts(response.user.id);
       setBearerToken(response.access_token);
       setSessionEndedReason(null);
       setUser(response.user);
