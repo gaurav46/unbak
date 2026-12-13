@@ -1,0 +1,23 @@
+# Build context exclusions for multi-stage Rust distroless builds.
+# Keep Cargo.toml, Cargo.lock, rust-toolchain.toml, crates/, and migrations/
+# (unbak-server embeds migrations/*.sql via include_str!).
+.git
+.github
+.claude
+.agents
+.dev-secrets
+.data
+.vscode
+.idea
+target
+**/target
+ui
+docs
+deploy
+fuzz
+testdata
+tmp
+*.log
+*.local.*
+.env
+.env.*

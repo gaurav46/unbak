@@ -1,0 +1,363 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # This repository uses SHA-256 object IDs. actions/checkout runs `git init` with Git's default
+  # (SHA-1), which cannot parse 64-character commit IDs; make every `git init` use SHA-256.
+  GIT_DEFAULT_HASH: sha256
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  REGISTRY: ghcr.io
+
+jobs:
+  prepare:
+    name: Prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      is_release: ${{ steps.meta.outputs.is_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      owner: ${{ steps.meta.outputs.owner }}
+    steps:
+      - id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          owner=$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')
+          if [ "$EVENT_NAME" = "push" ] && [[ "$REF" == refs/tags/v* ]]; then
+            is_release="true"
+            tag="$REF_NAME"
+            version="${REF_NAME#v}"
+          else
+            is_release="false"
+            short_sha="${SHA:0:12}"
+            tag="v0.0.0-dryrun.${short_sha}"
+            version="0.0.0-dryrun.${short_sha}"
+          fi
+          {
+            echo "is_release=${is_release}"
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "owner=${owner}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-binaries:
+    name: Build binaries (${{ matrix.target }})
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            include_server_worker: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            include_server_worker: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive_ext: tar.gz
+            bin_ext: ""
+            include_server_worker: true
+          - target: x86_64-pc-windows-gnu
+            os: ubuntu-latest
+            archive_ext: zip
+            bin_ext: ".exe"
+            include_server_worker: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: mlugg/setup-zig@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-zigbuild
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build and package release archives
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ARCHIVE_EXT: ${{ matrix.archive_ext }}
+          BIN_EXT: ${{ matrix.bin_ext }}
+          INCLUDE_SERVER_WORKER: ${{ matrix.include_server_worker }}
+        run: |
+          set -euo pipefail
+          bins=(unbak)
+          if [ "$INCLUDE_SERVER_WORKER" = "true" ]; then
+            bins+=(unbak-server unbak-worker)
+          fi
+
+          for bin in "${bins[@]}"; do
+            cargo zigbuild --release --locked --target "$TARGET" --bin "$bin"
+            stage="stage/${bin}"
+            out="dist/${bin}"
+            rm -rf "$stage"
+            mkdir -p "$stage" "$out"
+            cp "target/${TARGET}/release/${bin}${BIN_EXT}" "${stage}/${bin}${BIN_EXT}"
+            cp LICENSE "${stage}/LICENSE"
+            archive_base="${bin}-${VERSION}-${TARGET}"
+            if [ "$ARCHIVE_EXT" = "tar.gz" ]; then
+              tar -C "$stage" -czf "${out}/${archive_base}.tar.gz" "${bin}${BIN_EXT}" LICENSE
+            else
+              (cd "$stage" && zip -q "../../${out}/${archive_base}.zip" "${bin}${BIN_EXT}" LICENSE)
+            fi
+          done
+      - name: Upload unbak CLI archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}-unbak
+          path: dist/unbak/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload unbak-server archive
+        if: matrix.include_server_worker
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}-unbak-server
+          path: dist/unbak-server/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Upload unbak-worker archive
+        if: matrix.include_server_worker
+        uses: actions/upload-artifact@v7
+        with:
+          name: binary-${{ matrix.target }}-unbak-worker
+          path: dist/unbak-worker/*
+          if-no-files-found: error
+          retention-days: 7
+
+  sbom:
+    name: Generate Rust CycloneDX SBOMs
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate CycloneDX SBOMs for deployable crates
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --format json --spec-version 1.5 --all
+          mkdir -p sbom-out
+          for crate in unbak-cli unbak-server unbak-worker; do
+            cp "crates/${crate}/${crate}.cdx.json" "sbom-out/${crate}-${VERSION}.cdx.json"
+          done
+      - name: Upload Cargo CycloneDX SBOMs
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-cargo-cyclonedx
+          path: sbom-out/*.cdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  containers:
+    name: Build container (${{ matrix.image }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - unbak-server
+          - unbak-worker
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Compute image metadata
+        id: meta
+        env:
+          REGISTRY: ${{ env.REGISTRY }}
+          OWNER: ${{ needs.prepare.outputs.owner }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          image_ref="${REGISTRY}/${OWNER}/${IMAGE}"
+          short_sha="${SHA:0:12}"
+          {
+            echo "image_ref=${image_ref}"
+            echo "local_tag=${IMAGE}:${VERSION}"
+            echo "tags<<EOF"
+            echo "${image_ref}:${VERSION}"
+            echo "${image_ref}:sha-${short_sha}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - name: Log in to GHCR
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build container (dry-run, no push)
+        if: needs.prepare.outputs.is_release != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.image }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ${{ steps.meta.outputs.local_tag }}
+          cache-from: type=gha,scope=release-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}
+      - name: Generate container SBOM (dry-run)
+        if: needs.prepare.outputs.is_release != 'true'
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.local_tag }}
+          format: spdx-json
+          output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-container.spdx.json
+          upload-artifact: false
+      - name: Build and push multi-arch container
+        id: build
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.image }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha,scope=release-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}
+      - name: Generate container SBOM (release)
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ steps.meta.outputs.image_ref }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: sbom-out/${{ matrix.image }}-${{ needs.prepare.outputs.version }}-container.spdx.json
+          upload-artifact: false
+      - name: Install cosign
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: sigstore/cosign-installer@v3
+      - name: Sign container image digest with keyless cosign
+        if: needs.prepare.outputs.is_release == 'true'
+        env:
+          IMAGE_REF: ${{ steps.meta.outputs.image_ref }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          cosign sign --yes "${IMAGE_REF}@${IMAGE_DIGEST}"
+      - name: Attest container build provenance (SLSA)
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ steps.meta.outputs.image_ref }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Upload container SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom-container-${{ matrix.image }}
+          path: sbom-out/*.spdx.json
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Checksums, provenance, and GitHub Release
+    needs: [prepare, build-binaries, sbom, containers]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download binary archives
+        uses: actions/download-artifact@v7
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Download SBOMs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: sbom-*
+          path: dist/sboms
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          LC_ALL=C sha256sum *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload dry-run release bundle
+        if: needs.prepare.outputs.is_release != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dry-run-bundle
+          path: |
+            dist/SHA256SUMS
+            dist/sboms/*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install cosign
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: sigstore/cosign-installer@v3
+      - name: Sign SHA256SUMS with keyless cosign
+        if: needs.prepare.outputs.is_release == 'true'
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle dist/SHA256SUMS.sigstore.json dist/SHA256SUMS
+      - name: Attest binary archives and SHA256SUMS (SLSA)
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.is_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sigstore.json
+            dist/sboms/*
