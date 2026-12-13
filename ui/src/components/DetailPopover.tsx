@@ -44,7 +44,15 @@ export function DetailPopover({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
+  const [prevResetKey, setPrevResetKey] = useState(resetKey);
   const [openState, setOpenState] = useState<{ key: string; pinned: boolean } | null>(null);
+
+  if (prevResetKey !== resetKey) {
+    setPrevResetKey(resetKey);
+    if (openState !== null) {
+      setOpenState(null);
+    }
+  }
 
   const isOpen = openState !== null && openState.key === resetKey;
   const isPinned = isOpen && openState.pinned;

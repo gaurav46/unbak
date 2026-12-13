@@ -115,4 +115,49 @@ describe('DetailPopover', () => {
     expect(screen.getAllByRole('dialog')).toHaveLength(1);
     expect(screen.getByRole('dialog', { name: 'Second dialog' })).toBeInTheDocument();
   });
+
+  it('clears openState on resetKey change so A -> B -> A does not resurrect a closed popover', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <DetailPopover
+        heading="Documentation"
+        content="Primary clinical identifier"
+        ariaLabel="Documentation for mrn"
+        resetKey="A"
+      >
+        Primary clinical identifier
+      </DetailPopover>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Primary clinical identifier' });
+    await user.hover(trigger);
+    expect(screen.getByRole('dialog', { name: 'Documentation for mrn' })).toBeInTheDocument();
+
+    // Changing resetKey from A -> B closes the popover (e.g. typing in column filter input).
+    rerender(
+      <DetailPopover
+        heading="Documentation"
+        content="Primary clinical identifier"
+        ariaLabel="Documentation for mrn"
+        resetKey="B"
+      >
+        Primary clinical identifier
+      </DetailPopover>,
+    );
+    expect(screen.queryByRole('dialog', { name: 'Documentation for mrn' })).not.toBeInTheDocument();
+
+    // Changing resetKey back from B -> A must not resurrect the closed popover.
+    rerender(
+      <DetailPopover
+        heading="Documentation"
+        content="Primary clinical identifier"
+        ariaLabel="Documentation for mrn"
+        resetKey="A"
+      >
+        Primary clinical identifier
+      </DetailPopover>,
+    );
+    expect(screen.queryByRole('dialog', { name: 'Documentation for mrn' })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+  });
 });
