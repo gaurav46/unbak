@@ -1227,7 +1227,6 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
 async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_outcomes() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jiff::{SignedDuration, Timestamp};
-    use unbak_server::TOKEN_PREFIX;
 
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
@@ -1247,7 +1246,7 @@ async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_out
     let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json.to_string().as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
     let forged_pqt = format!("{PQC_TOKEN_PREFIX}{claims_b64}.{sig_b64}");
-    let unknown_tok = format!("{TOKEN_PREFIX}{}", "0".repeat(64));
+    let unknown_tok = format!("nonpqc_test_{}", "0".repeat(64));
 
     let (st_pqt, body_pqt) =
         send_json(&app, Method::GET, "/api/auth/me", Some(&forged_pqt), None).await;
