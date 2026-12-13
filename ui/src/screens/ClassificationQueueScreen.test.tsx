@@ -581,4 +581,59 @@ describe('ClassificationQueueScreen', () => {
     expect(screen.getByLabelText(/bulk override label/i)).toBeDisabled();
     expect(screen.getByRole('button', { name: /override selected/i })).toBeDisabled();
   });
+
+  it('resets and clamps tableFilter when switching to a snapshot with different tables', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const tableSelect = screen.getByLabelText<HTMLSelectElement>(/filter by table/i);
+    await user.selectOptions(tableSelect, 'dbo.Patients');
+    expect(tableSelect).toHaveValue('dbo.Patients');
+
+    const snapshotSelect = screen.getByLabelText<HTMLSelectElement>(/^snapshot$/i);
+    const otherSnapshotOption = Array.from(snapshotSelect.options).find(
+      (opt) => opt.value && opt.value !== snapshotSelect.value,
+    );
+    if (!otherSnapshotOption) {
+      throw new Error('Expected at least two snapshots in SnapshotPicker');
+    }
+
+    // Serve a snapshot whose only suggestion belongs to public.claims (not dbo.Patients).
+    server.use(
+      http.get(`${API_BASE}/snapshots/${otherSnapshotOption.value}/classifications`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8007-000000000099',
+            snapshot_id: otherSnapshotOption.value,
+            column_id: '00000000-0000-4000-8006-000000000099',
+            table_ref: 'public.claims',
+            column_name: 'claim_number',
+            suggested_label: 'pii',
+            score: 0.94,
+            detector: 'regex.claim_id',
+            match_rate: 0.98,
+            status: 'pending',
+            masked_samples: ['CLM-****-12'],
+            approved_classification: null,
+          },
+        ]),
+      ),
+    );
+
+    await user.selectOptions(snapshotSelect, otherSnapshotOption.value);
+
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for public\.claims\.claim_number/i,
+      }),
+    ).toBeInTheDocument();
+    expect(tableSelect).toHaveValue('');
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 1 of 1 suggestion/i,
+    );
+  });
 });

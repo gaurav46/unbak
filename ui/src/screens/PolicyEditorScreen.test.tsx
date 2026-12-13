@@ -288,4 +288,78 @@ describe('PolicyEditorScreen', () => {
     expect(within(bulkBar).getByLabelText(/bulk action/i)).toBeDisabled();
     expect(within(bulkBar).getByRole('button', { name: /^apply$/i })).toBeDisabled();
   });
+
+  it('prunes hidden selections when bulk or single-row edits remove rows from the active filter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    await screen.findByRole('checkbox', { name: /select column mrn/i });
+
+    const allowStateFilter = screen.getByLabelText(/filter by allow state/i);
+    const actionFilter = screen.getByLabelText(/filter by action/i);
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+
+    // 1. Bulk Deny under Allow state = Allowed must not resurrect mrn after clearing filters.
+    await user.selectOptions(allowStateFilter, 'allowed');
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^deny$/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
+
+    // 2. Bulk Allow under Allow state = Denied must not resurrect mrn when switching to Allowed.
+    await user.selectOptions(allowStateFilter, 'denied');
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+
+    await user.selectOptions(allowStateFilter, 'allowed');
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
+
+    // 3. Bulk Apply under Action = drop must not resurrect mrn after clearing filters.
+    await user.selectOptions(allowStateFilter, 'all');
+    await user.selectOptions(actionFilter, 'drop');
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
+
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
+
+    // 4. Single-row patchColumn under Action = redact must not resurrect mrn.
+    await user.selectOptions(actionFilter, 'redact');
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
+
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
+
+    // 5. Single-row setColumn under Allow state = Allowed must not resurrect mrn.
+    await user.selectOptions(allowStateFilter, 'allowed');
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('checkbox', { name: /allow column mrn/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
+    expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
+  });
 });

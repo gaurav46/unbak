@@ -508,6 +508,65 @@ interface TableRuleEditorProps {
   onChange: (next: PolicyTableRule) => void;
 }
 
+interface ColumnRowView {
+  name: string;
+  catalogLabel: string | null;
+  rule: PolicyColumnRule | undefined;
+}
+
+function buildColumnRows(
+  catalogColumns: CatalogTable['columns'] | undefined,
+  ruleColumns: readonly PolicyColumnRule[],
+): ColumnRowView[] {
+  const ruleByName = new Map<string, PolicyColumnRule>();
+  for (const c of ruleColumns) ruleByName.set(c.column, c);
+
+  const names = new Map<string, string | null>();
+  for (const c of catalogColumns ?? []) names.set(c.name, c.classification_label ?? null);
+  for (const c of ruleColumns) if (!names.has(c.column)) names.set(c.column, null);
+
+  return [...names.entries()].map(([name, catalogLabel]) => ({
+    name,
+    catalogLabel,
+    rule: ruleByName.get(name),
+  }));
+}
+
+function filterColumnRows(
+  candidateRows: readonly ColumnRowView[],
+  nameQuery: string,
+  clsFilter: ClassificationFilterValue,
+  allowFilter: AllowStateFilter,
+  actFilter: ActionFilterValue,
+): ColumnRowView[] {
+  const term = nameQuery.trim().toLowerCase();
+  return candidateRows.filter((r) => {
+    if (term && !r.name.toLowerCase().includes(term)) return false;
+
+    if (allowFilter === 'allowed' && !r.rule) return false;
+    if (allowFilter === 'denied' && r.rule) return false;
+
+    if (clsFilter) {
+      const effectiveLabel = r.rule ? (r.rule.classification ?? null) : asLabel(r.catalogLabel);
+      if (clsFilter === UNCLASSIFIED_FILTER) {
+        if (effectiveLabel !== null) return false;
+      } else if (effectiveLabel !== clsFilter) {
+        return false;
+      }
+    }
+
+    if (actFilter) {
+      if (actFilter === DENIED_ACTION_FILTER) {
+        if (r.rule) return false;
+      } else if (r.rule?.action !== actFilter) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
 function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorProps) {
   const announce = useLiveAnnounce();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -527,58 +586,13 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
 
-  const rows = useMemo(() => {
-    const ruleByName = new Map<string, PolicyColumnRule>();
-    for (const c of rule.columns) ruleByName.set(c.column, c);
-
-    const names = new Map<string, string | null>();
-    for (const c of catalog?.columns ?? []) names.set(c.name, c.classification_label ?? null);
-    for (const c of rule.columns) if (!names.has(c.column)) names.set(c.column, null);
-
-    return [...names.entries()].map(([name, catalogLabel]) => ({
-      name,
-      catalogLabel,
-      rule: ruleByName.get(name),
-    }));
-  }, [catalog, rule.columns]);
-
-  const filterRows = (
-    nameQuery: string,
-    clsFilter: ClassificationFilterValue,
-    allowFilter: AllowStateFilter,
-    actFilter: ActionFilterValue,
-  ) => {
-    const term = nameQuery.trim().toLowerCase();
-    return rows.filter((r) => {
-      if (term && !r.name.toLowerCase().includes(term)) return false;
-
-      if (allowFilter === 'allowed' && !r.rule) return false;
-      if (allowFilter === 'denied' && r.rule) return false;
-
-      if (clsFilter) {
-        const effectiveLabel = r.rule ? (r.rule.classification ?? null) : asLabel(r.catalogLabel);
-        if (clsFilter === UNCLASSIFIED_FILTER) {
-          if (effectiveLabel !== null) return false;
-        } else if (effectiveLabel !== clsFilter) {
-          return false;
-        }
-      }
-
-      if (actFilter) {
-        if (actFilter === DENIED_ACTION_FILTER) {
-          if (r.rule) return false;
-        } else if (r.rule?.action !== actFilter) {
-          return false;
-        }
-      }
-
-      return true;
-    });
-  };
+  const rows = useMemo(
+    () => buildColumnRows(catalog?.columns, rule.columns),
+    [catalog, rule.columns],
+  );
 
   const visible = useMemo(
-    () => filterRows(filter, classificationFilter, allowStateFilter, actionFilter),
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- filterRows is a pure projection over rows and filter state
+    () => filterColumnRows(rows, filter, classificationFilter, allowStateFilter, actionFilter),
     [rows, filter, classificationFilter, allowStateFilter, actionFilter],
   );
 
@@ -596,15 +610,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     allowStateFilter !== 'all' ||
     actionFilter !== '';
 
-  const pruneSelectionForFilters = (
-    nextFilter: string,
-    nextCls: ClassificationFilterValue,
-    nextAllow: AllowStateFilter,
-    nextAct: ActionFilterValue,
-  ) => {
-    const nextVisible = new Set(
-      filterRows(nextFilter, nextCls, nextAllow, nextAct).map((r) => r.name),
-    );
+  const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedColumns((prev) => {
       if (prev.size === 0) return prev;
       let changed = false;
@@ -615,6 +621,28 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
       }
       return changed ? pruned : prev;
     });
+  };
+
+  const pruneSelectionForFilters = (
+    nextFilter: string,
+    nextCls: ClassificationFilterValue,
+    nextAllow: AllowStateFilter,
+    nextAct: ActionFilterValue,
+  ) => {
+    const nextVisible = new Set(
+      filterColumnRows(rows, nextFilter, nextCls, nextAllow, nextAct).map((r) => r.name),
+    );
+    pruneSelectionToVisible(nextVisible);
+  };
+
+  const pruneSelectionForColumns = (nextColumns: readonly PolicyColumnRule[]) => {
+    const nextRows = buildColumnRows(catalog?.columns, nextColumns);
+    const nextVisible = new Set(
+      filterColumnRows(nextRows, filter, classificationFilter, allowStateFilter, actionFilter).map(
+        (r) => r.name,
+      ),
+    );
+    pruneSelectionToVisible(nextVisible);
   };
 
   const clearFilters = () => {
@@ -673,16 +701,17 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
     const others = rule.columns.filter((c) => c.column !== name);
-    onChange({ ...rule, columns: next ? [...others, next] : others });
+    const nextColumns = next ? [...others, next] : others;
+    pruneSelectionForColumns(nextColumns);
+    onChange({ ...rule, columns: nextColumns });
   };
 
   const patchColumn = (name: string, patch: Partial<PolicyColumnRule>) => {
     const current = rule.columns.find((c) => c.column === name);
     if (!current) return;
-    onChange({
-      ...rule,
-      columns: rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c)),
-    });
+    const nextColumns = rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c));
+    pruneSelectionForColumns(nextColumns);
+    onChange({ ...rule, columns: nextColumns });
   };
 
   const applyBulkAllow = () => {
@@ -699,7 +728,9 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
       }
     }
     if (additions.length > 0) {
-      onChange({ ...rule, columns: [...rule.columns, ...additions] });
+      const nextColumns = [...rule.columns, ...additions];
+      pruneSelectionForColumns(nextColumns);
+      onChange({ ...rule, columns: nextColumns });
     }
     announce(
       `Allowed ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
@@ -711,6 +742,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     const targetSet = new Set(visibleSelectedNames);
     const nextColumns = rule.columns.filter((c) => !targetSet.has(c.column));
     if (nextColumns.length !== rule.columns.length) {
+      pruneSelectionForColumns(nextColumns);
       onChange({ ...rule, columns: nextColumns });
     }
     announce(
@@ -765,7 +797,9 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
       additions.push(added);
     }
 
-    onChange({ ...rule, columns: [...updatedExisting, ...additions] });
+    const nextColumns = [...updatedExisting, ...additions];
+    pruneSelectionForColumns(nextColumns);
+    onChange({ ...rule, columns: nextColumns });
     announce(
       `Updated ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
     );
@@ -1012,7 +1046,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
             aria-labelledby="column-rules-heading"
             aria-rowcount={visible.length > 0 ? visible.length + 1 : 2}
             aria-colcount={6}
-            className="min-w-[610px] text-left text-xs"
+            className="min-w-[630px] text-left text-xs"
           >
             <div role="rowgroup" className="sticky top-0 z-10">
               <div

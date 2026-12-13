@@ -153,16 +153,18 @@ export function ClassificationQueueScreen({
     [allSuggestions],
   );
 
+  const effectiveTableFilter = tableOptions.includes(tableFilter) ? tableFilter : '';
+
   const suggestions = useMemo(
     () =>
       filterSuggestions(allSuggestions, {
         statusFilter,
         searchText,
-        tableFilter,
+        tableFilter: effectiveTableFilter,
         labelFilter,
         minScore,
       }),
-    [allSuggestions, statusFilter, searchText, tableFilter, labelFilter, minScore],
+    [allSuggestions, statusFilter, searchText, effectiveTableFilter, labelFilter, minScore],
   );
 
   const visibleIdSet = useMemo(() => new Set(suggestions.map((s) => s.id)), [suggestions]);
@@ -180,7 +182,10 @@ export function ClassificationQueueScreen({
   const reviewTone: LiveStatusTone = isCurrentSnapshot ? queueState.reviewTone : 'success';
 
   const hasActiveFilters =
-    searchText.trim().length > 0 || tableFilter !== '' || labelFilter !== '' || minScore > 0;
+    searchText.trim().length > 0 ||
+    effectiveTableFilter !== '' ||
+    labelFilter !== '' ||
+    minScore > 0;
 
   const focusHandoff = useFocusHandoff([suggestions]);
   const viewGenRef = useRef(0);
@@ -189,7 +194,7 @@ export function ClassificationQueueScreen({
     snapshotId: selection.snapshotId,
     statusFilter,
     searchText,
-    tableFilter,
+    tableFilter: effectiveTableFilter,
     labelFilter,
     minScore,
   });
@@ -203,7 +208,7 @@ export function ClassificationQueueScreen({
       currentViewRef.current.snapshotId !== selection.snapshotId ||
       currentViewRef.current.statusFilter !== statusFilter ||
       currentViewRef.current.searchText !== searchText ||
-      currentViewRef.current.tableFilter !== tableFilter ||
+      currentViewRef.current.tableFilter !== effectiveTableFilter ||
       currentViewRef.current.labelFilter !== labelFilter ||
       currentViewRef.current.minScore !== minScore
     ) {
@@ -212,18 +217,18 @@ export function ClassificationQueueScreen({
         snapshotId: selection.snapshotId,
         statusFilter,
         searchText,
-        tableFilter,
+        tableFilter: effectiveTableFilter,
         labelFilter,
         minScore,
       };
     }
-  }, [selection.snapshotId, statusFilter, searchText, tableFilter, labelFilter, minScore]);
+  }, [selection.snapshotId, statusFilter, searchText, effectiveTableFilter, labelFilter, minScore]);
 
   const applyFilterChange = (nextPatch: Partial<QueueFilters>) => {
     const nextFilters: QueueFilters = {
       statusFilter,
       searchText,
-      tableFilter,
+      tableFilter: effectiveTableFilter,
       labelFilter,
       minScore,
       ...nextPatch,
@@ -399,12 +404,13 @@ export function ClassificationQueueScreen({
             value={selection}
             onChange={(next) => {
               if (next.snapshotId !== selection.snapshotId) {
+                setTableFilter('');
                 viewGenRef.current += 1;
                 currentViewRef.current = {
                   snapshotId: next.snapshotId,
                   statusFilter,
                   searchText,
-                  tableFilter,
+                  tableFilter: '',
                   labelFilter,
                   minScore,
                 };
@@ -515,7 +521,7 @@ export function ClassificationQueueScreen({
               />
               <Select
                 aria-label="Filter by table"
-                value={tableFilter}
+                value={effectiveTableFilter}
                 onChange={(e) => applyFilterChange({ tableFilter: e.target.value })}
                 className="rounded-md px-2 py-1 text-xs"
               >
