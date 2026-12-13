@@ -56,6 +56,7 @@ async function verifyReverseTabFocusNotObscured(page: Page, context: string) {
       { message: `${context}: expected at least one focusable element in #main-content` },
     )
     .toBeGreaterThan(0);
+
   await page.evaluate(() => {
     window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' });
   });
