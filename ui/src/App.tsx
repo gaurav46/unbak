@@ -470,7 +470,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             });
         }}
       />
->>>>>>> origin/main
     </AppShell>
   );
 }
