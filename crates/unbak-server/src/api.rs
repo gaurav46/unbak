@@ -2,10 +2,10 @@
 //! for `unbak-server`.
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
-use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
@@ -14,6 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::Semaphore;
 use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
@@ -47,6 +49,18 @@ use crate::store::{MetadataStore, validate_password_strength};
 const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 
+/// Maximum request body size accepted by `POST /api/auth/login` (16 KiB).
+///
+/// Provides headroom for both plaintext and NIST ML-KEM-768 PQC-encrypted login payloads while
+/// bounding unauthenticated request memory.
+pub const LOGIN_MAX_BODY_BYTES: usize = 16 * 1024;
+
+/// Default end-to-end request timeout applied to `POST /api/auth/login`.
+pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default end-to-end request timeout applied to non-WebSocket HTTP routes.
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -58,6 +72,11 @@ pub struct AppState {
     pub events: EventHub,
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
     pub login_concurrency_limit: usize,
+    login_semaphore: Arc<Semaphore>,
+    /// End-to-end request timeout enforced on `POST /api/auth/login`.
+    pub login_request_timeout: Duration,
+    /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
+    pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
 }
@@ -66,11 +85,15 @@ impl AppState {
     /// Construct a new [`AppState`] wrapping `store` with strict same-origin CORS (no cross-origin
     /// origins allowed by default) and a fresh [`EventHub`].
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
+        let login_concurrency_limit = default_login_concurrency_limit().max(1);
         Self {
             store,
             allowed_origins: Vec::new(),
             events: EventHub::new(),
-            login_concurrency_limit: default_login_concurrency_limit(),
+            login_concurrency_limit,
+            login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
+            login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
+            request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
         }
     }
@@ -79,7 +102,23 @@ impl AppState {
     /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
     #[must_use]
     pub fn with_login_concurrency_limit(mut self, limit: usize) -> Self {
-        self.login_concurrency_limit = limit.max(1);
+        let cap = limit.max(1);
+        self.login_concurrency_limit = cap;
+        self.login_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Override the end-to-end request timeout enforced on `POST /api/auth/login`.
+    #[must_use]
+    pub fn with_login_request_timeout(mut self, timeout: Duration) -> Self {
+        self.login_request_timeout = timeout;
+        self
+    }
+
+    /// Override the end-to-end request timeout enforced on non-WebSocket HTTP routes.
+    #[must_use]
+    pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
         self
     }
 
@@ -164,39 +203,32 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
     }
 }
 
-async fn login_load_shed(
-    State(semaphore): State<Arc<Semaphore>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let Ok(permit) = semaphore.try_acquire_owned() else {
-        return ServerError::TooManyRequests(
-            "login concurrency limit exceeded; retry shortly".to_owned(),
-        )
-        .into_response();
-    };
-    let response = next.run(request).await;
-    drop(permit);
-    response
-}
-
 /// Build the complete Axum [`Router`] with all control-plane endpoints, granular permission RBAC
 /// enforcement, NIST PQC endpoints, real-time WebSocket stream, explicit-origin CORS middleware,
-/// and structured tracing.
-pub fn build_router(state: AppState) -> Router {
+/// bounded request timeouts, and structured tracing.
+pub fn build_router(mut state: AppState) -> Router {
     let cors = build_cors_layer(&state.allowed_origins);
-    let login_semaphore = Arc::new(Semaphore::new(state.login_concurrency_limit.max(1)));
+    let login_cap = state.login_concurrency_limit.max(1);
+    state.login_concurrency_limit = login_cap;
+    state.login_semaphore = Arc::new(Semaphore::new(login_cap));
+
     let login_route = Router::new()
         .route("/api/auth/login", post(login))
-        .route_layer(from_fn_with_state(login_semaphore, login_load_shed));
-    Router::new()
+        .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.login_request_timeout,
+        ));
+
+    let ws_routes = Router::new().route("/api/events/ws", get(ws_events_handler));
+
+    let http_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
-        .route("/api/events/ws", get(ws_events_handler))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
-        .merge(login_route)
         .route("/api/auth/me", get(get_me))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
@@ -266,6 +298,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
         .route("/api/audit/verify", get(verify_audit))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
+    Router::new()
+        .merge(login_route)
+        .merge(http_routes)
+        .merge(ws_routes)
         .layer(cors)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
@@ -350,6 +391,11 @@ async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>> {
+    let Ok(_permit) = Arc::clone(&state.login_semaphore).try_acquire_owned() else {
+        return Err(ServerError::TooManyRequests(
+            "login concurrency limit exceeded; retry shortly".to_owned(),
+        ));
+    };
     let aad = format!("auth.login:{}", req.username);
     let (password, pqc_transport) = resolve_credential_password(
         &state,

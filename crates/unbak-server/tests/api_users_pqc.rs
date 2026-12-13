@@ -639,11 +639,31 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
     assert!(verify.error.is_none());
 
     // Four-eyes invariant remains enforced even if a custom role grants BOTH policies:author AND policies:approve!
+    // Provision a bootstrapped account holding both Admin and Approver so delegation satisfies the
+    // privilege-subset check without allowing a standard Admin to mint `policies:approve`.
+    let dual_admin_hash = hash_password_async(secret_string("synthetic-dual-admin-pass-1"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "dual.admin".to_owned(),
+            display_name: "Dual Admin".to_owned(),
+            password_hash: dual_admin_hash,
+            roles: vec![Role::Admin, Role::Approver],
+        })
+        .await
+        .expect("create dual admin");
+    let (_, dual_admin_login_val) =
+        pqc_login(&app, &keys_v2, "dual.admin", "synthetic-dual-admin-pass-1").await;
+    let dual_admin_tok = serde_json::from_value::<LoginResponse>(dual_admin_login_val)
+        .expect("dual admin login")
+        .access_token;
+
     let (st, dual_role_val) = send_json(
         &app,
         Method::POST,
         "/api/roles",
-        Some(&admin_tok),
+        Some(&dual_admin_tok),
         Some(json!({
             "name": "dual_governance",
             "display_name": "Dual Governance",
@@ -665,7 +685,7 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
         &app,
         Method::POST,
         "/api/users",
-        Some(&admin_tok),
+        Some(&dual_admin_tok),
         Some(json!({
             "username": "dual.user",
             "display_name": "Dual User",
@@ -748,6 +768,576 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(err_body["error"]["code"], "four_eyes_violation");
+}
+
+#[tokio::test]
+async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_violations() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin = bootstrap_admin(&store, "bootadmin", "synthetic-admin-pass-1").await;
+    let approver_hash = hash_password_async(secret_string("synthetic-approver-pass-1"))
+        .await
+        .expect("hash");
+    let approver = store
+        .create_user(NewUser {
+            username: "bootapprover".to_owned(),
+            display_name: "Bootstrap Approver".to_owned(),
+            password_hash: approver_hash,
+            roles: vec![Role::Approver],
+        })
+        .await
+        .expect("create approver");
+
+    let keys = fetch_pqc_keys(&app).await;
+    let (_, admin_login_val) = pqc_login(&app, &keys, "bootadmin", "synthetic-admin-pass-1").await;
+    let admin_tok = serde_json::from_value::<LoginResponse>(admin_login_val)
+        .expect("admin login")
+        .access_token;
+
+    // Create delegated `role_only_mgr` (holds only `roles:manage`) and `user_only_mgr` (holds only `users:manage`).
+    let (st, role_mgr_role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "role_mgr",
+            "display_name": "Role Manager",
+            "description": "Delegated role manager",
+            "permissions": ["roles:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create role_mgr: {role_mgr_role_val}"
+    );
+    let role_mgr_role: RoleRecord =
+        serde_json::from_value(role_mgr_role_val).expect("parse role_mgr");
+
+    let (st, user_mgr_role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "user_mgr",
+            "display_name": "User Manager",
+            "description": "Delegated user manager",
+            "permissions": ["users:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create user_mgr: {user_mgr_role_val}"
+    );
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "role_only_mgr",
+            "display_name": "Role Only Manager",
+            "password": "Synthetic-RoleMgr-Pass-1!",
+            "roles": ["role_mgr"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "user_only_mgr",
+            "display_name": "User Only Manager",
+            "password": "Synthetic-UserMgr-Pass-1!",
+            "roles": ["user_mgr"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (_, role_login_val) =
+        pqc_login(&app, &keys, "role_only_mgr", "Synthetic-RoleMgr-Pass-1!").await;
+    let role_only_tok = serde_json::from_value::<LoginResponse>(role_login_val)
+        .expect("role_only_mgr login")
+        .access_token;
+
+    let (_, user_login_val) =
+        pqc_login(&app, &keys, "user_only_mgr", "Synthetic-UserMgr-Pass-1!").await;
+    let user_only_tok = serde_json::from_value::<LoginResponse>(user_login_val)
+        .expect("user_only_mgr login")
+        .access_token;
+
+    // Vector 1: role_only_mgr (only roles:manage) attempts to self-escalate by editing its own role.
+    let (st_v1, body_v1) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{}", role_mgr_role.id),
+        Some(&role_only_tok),
+        Some(json!({
+            "permissions": ["roles:manage", "samples:unmask", "keys:manage", "users:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st_v1, StatusCode::FORBIDDEN, "vector 1 body: {body_v1}");
+
+    // Role manager also cannot create a new role with permissions it does not hold.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&role_only_tok),
+        Some(json!({
+            "name": "escalated_role",
+            "display_name": "Escalated Role",
+            "description": "Unauthorized permissions",
+            "permissions": ["roles:manage", "keys:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "create_role subset check: {body}"
+    );
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("keys:manage"),
+        "error should name unauthorized permission: {body}"
+    );
+
+    // Vector 2: bootadmin (lacks samples:unmask & policies:approve) attempts self-escalation via overrides.
+    let (st_v2, body_v2) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&admin_tok),
+        Some(json!({
+            "permission_overrides": [
+                { "permission": "samples:unmask", "effect": "grant" },
+                { "permission": "policies:approve", "effect": "grant" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st_v2, StatusCode::FORBIDDEN, "vector 2 body: {body_v2}");
+
+    // Vector 2b: bootadmin attempts self-escalation via assigning the built-in approver role.
+    let (st_v2b, body_v2b) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&admin_tok),
+        Some(json!({
+            "roles": ["admin", "approver"]
+        })),
+    )
+    .await;
+    assert_eq!(st_v2b, StatusCode::FORBIDDEN, "vector 2b body: {body_v2b}");
+
+    // Vector 3a: user_only_mgr (only users:manage) attempts to create higher-privileged approver.
+    let (st_v3a, body_v3a) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&user_only_tok),
+        Some(json!({
+            "username": "escalated_approver",
+            "display_name": "Escalated Approver",
+            "password": "Escalated-Pass-4455!",
+            "roles": ["approver"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(st_v3a, StatusCode::FORBIDDEN, "vector 3a body: {body_v3a}");
+
+    // Vector 3b: user_only_mgr attempts to reset bootadmin password (target-dominance violation).
+    let (st_v3b, body_v3b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", admin.id),
+        Some(&user_only_tok),
+        Some(json!({
+            "password": "Takeover-Pass-5566!"
+        })),
+    )
+    .await;
+    assert_eq!(st_v3b, StatusCode::FORBIDDEN, "vector 3b body: {body_v3b}");
+
+    // Cross-user target-dominance in update_user & delete_user:
+    // user_only_mgr cannot modify or delete bootadmin, and bootadmin cannot modify, reset, or delete bootapprover.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&user_only_tok),
+        Some(json!({ "display_name": "Hijacked Admin" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", admin.id),
+        Some(&user_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", approver.id),
+        Some(&admin_tok),
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", approver.id),
+        Some(&admin_tok),
+        Some(json!({ "password": "Takeover-Approver-99!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", approver.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Role target-dominance in update_role (prevents stripping permissions from `approver` to
+    // bypass user target-dominance, and blocks metadata-only edits on higher-privileged roles).
+    let approver_role_id = Role::Approver.built_in_id();
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{approver_role_id}"),
+        Some(&admin_tok),
+        Some(json!({ "permissions": ["catalog:read"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "bootadmin must not strip permissions from approver role: {body}"
+    );
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{approver_role_id}"),
+        Some(&admin_tok),
+        Some(json!({ "display_name": "Tampered Approver" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "bootadmin must not edit metadata on approver role: {body}"
+    );
+
+    // Delegated role_only_mgr (lacks `catalog:read`) cannot edit metadata or delete a custom role
+    // holding `catalog:read`.
+    let (st, higher_custom_role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "catalog_reader_custom",
+            "display_name": "Catalog Reader Custom",
+            "description": "Custom role with catalog:read",
+            "permissions": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let higher_custom_role: RoleRecord =
+        serde_json::from_value(higher_custom_role_val).expect("parse higher_custom_role");
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{}", higher_custom_role.id),
+        Some(&role_only_tok),
+        Some(json!({ "description": "Edited by lower-privileged role manager" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "role_only_mgr must not edit higher-privileged role metadata: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/roles/{}", higher_custom_role.id),
+        Some(&role_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "role_only_mgr must not delete higher-privileged role: {body}"
+    );
+
+    // Target-dominance in revoke_user_sessions: lower-privileged callers cannot kick sessions of
+    // higher-privileged accounts.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", admin.id),
+        Some(&user_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "user_only_mgr must not revoke bootadmin sessions: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", approver.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "bootadmin must not revoke bootapprover sessions: {body}"
+    );
+
+    // Legitimate least-privilege administration still succeeds:
+    // 1. role_only_mgr creates, edits, and deletes a role with a subset of its own permissions (`roles:manage`).
+    let (st, sub_role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&role_only_tok),
+        Some(json!({
+            "name": "delegated_role_mgr",
+            "display_name": "Delegated Role Manager",
+            "description": "Equal-privilege delegated role",
+            "permissions": ["roles:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "legitimate create_role: {sub_role_val}"
+    );
+    let sub_role: RoleRecord = serde_json::from_value(sub_role_val).expect("parse sub_role");
+
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/roles/{}", sub_role.id),
+        Some(&role_only_tok),
+        Some(json!({ "description": "Updated equal-privilege role" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/roles/{}", sub_role.id),
+        Some(&role_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. user_only_mgr creates, updates, resets password of, revokes sessions of, and deletes an equal-privilege user.
+    let (st, sub_user_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&user_only_tok),
+        Some(json!({
+            "username": "peer_user_mgr",
+            "display_name": "Peer User Manager",
+            "password": "Synthetic-PeerMgr-Pass-1!",
+            "roles": ["user_mgr"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "legitimate create_user: {sub_user_val}"
+    );
+    let sub_user: UserProfile = serde_json::from_value(sub_user_val).expect("parse sub_user");
+
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", sub_user.id),
+        Some(&user_only_tok),
+        Some(json!({ "display_name": "Updated Peer User Manager" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", sub_user.id),
+        Some(&user_only_tok),
+        Some(json!({ "password": "Synthetic-PeerMgr-Pass-2!" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", sub_user.id),
+        Some(&user_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", sub_user.id),
+        Some(&user_only_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_outcomes() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use jiff::{SignedDuration, Timestamp};
+    use unbak_server::TOKEN_PREFIX;
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin = bootstrap_admin(&store, "probe.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // Craft a structurally valid forged unbak_pqt_ token targeting the server's active key_id.
+    let exp = (Timestamp::now() + SignedDuration::from_hours(1)).as_second();
+    let claims_json = json!({
+        "v": 1,
+        "uid": "00000000-0000-0000-0000-000000000000",
+        "exp": exp,
+        "kid": keys.token_signing.key_id,
+        "alg": PQC_SIG_ALGORITHM,
+        "nonce": "0".repeat(64)
+    });
+    let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json.to_string().as_bytes());
+    let sig_b64 = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
+    let forged_pqt = format!("{PQC_TOKEN_PREFIX}{claims_b64}.{sig_b64}");
+    let unknown_tok = format!("{TOKEN_PREFIX}{}", "0".repeat(64));
+
+    let (st_pqt, body_pqt) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&forged_pqt), None).await;
+    let (st_tok, body_tok) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&unknown_tok), None).await;
+    assert_eq!(st_pqt, StatusCode::UNAUTHORIZED);
+    assert_eq!(st_tok, StatusCode::UNAUTHORIZED);
+    assert_eq!(body_pqt, body_tok);
+
+    // Valid PQC token succeeds, tampered fails, expired fails, and revoked fails with identical 401.
+    let (st, login_val) = pqc_login(&app, &keys, "probe.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(st, StatusCode::OK);
+    let login: LoginResponse = serde_json::from_value(login_val).expect("login");
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let mut tampered = login.access_token.clone();
+    let tail = tampered.pop().expect("non-empty");
+    tampered.push(if tail == 'A' { 'B' } else { 'A' });
+    let (st, tampered_body) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&tampered), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(tampered_body, body_tok);
+
+    let expired_tok = store
+        .mint_pqc_session_token(
+            admin.id,
+            "expired-session",
+            Timestamp::now() - SignedDuration::from_secs(5),
+        )
+        .await
+        .expect("mint expired");
+    let (st, expired_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(expired_tok.expose_secret().as_str()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(expired_body, body_tok);
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", admin.id),
+        Some(&login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, revoked_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(revoked_body, body_tok);
 }
 
 #[tokio::test]

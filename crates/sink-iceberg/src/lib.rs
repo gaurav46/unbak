@@ -7,9 +7,9 @@
 //!   [`InMemorySqlCatalog`] with exact compare-and-swap (CAS) commit semantics.
 //! - [`TableMetadataV2`] and [`SnapshotManifest`] builders serialized atomically to
 //!   `<location>/metadata/v<seq>-<hash>.metadata.json`.
-//! - ZSTD-compressed Parquet writer ([`write_parquet_batch`]) streaming deterministic
-//!   run-scoped partition-keyed files (`data/<run_segment>-<partition_id>-<batch_seq:06>.parquet`)
-//!   under [`unbak_core::ByteBudget`].
+//! - Rolling ZSTD-compressed Parquet writer ([`PartitionParquetWriter`], [`write_parquet_batch`])
+//!   streaming deterministic run-scoped partition-keyed files
+//!   (`data/<run_segment>-<partition_id>-<file_seq:06>.parquet`) under [`unbak_core::ByteBudget`].
 //! - [`IcebergSink`] implementing [`unbak_core::Sink`] (`prepare` -> `write` -> `commit`/`abort`).
 //! - Safe `DuckDB` view generator ([`render_duckdb_views_sql`], [`render_duckdb_views_from_catalog`]).
 
@@ -38,13 +38,17 @@ pub use metadata::{
     SnapshotManifest, SnapshotV2, SortFieldV2, SortOrderV2, TableMetadataV2, current_timestamp_ms,
     deterministic_snapshot_id, deterministic_table_uuid,
 };
-pub use sink::{DEFAULT_BATCH_BUDGET_BYTES, IcebergConfig, IcebergSink};
+pub use sink::{
+    DEFAULT_BATCH_BUDGET_BYTES, DEFAULT_MAX_ROW_GROUP_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES,
+    IcebergConfig, IcebergSink, MAX_TARGET_FILE_SIZE_BYTES,
+};
 pub use type_mapper::{
     IcebergField, IcebergPrimitiveType, IcebergSchema, IcebergTypeMapper, MAX_IDENT_LEN,
     sanitize_run_id_segment, validate_ident,
 };
 pub use writer::{
     DEFAULT_ZSTD_LEVEL, MAX_ZSTD_LEVEL, MIN_ZSTD_LEVEL, PARQUET_WRITER_OVERHEAD_BYTES,
-    ParquetWriteOptions, deterministic_data_file_path, deterministic_data_file_rel_path,
-    inspect_parquet_file, read_parquet_batches, write_parquet_batch,
+    ParquetWriteOptions, PartitionParquetWriter, PartitionParquetWriterOptions,
+    deterministic_data_file_path, deterministic_data_file_rel_path, inspect_parquet_file,
+    read_parquet_batches, write_parquet_batch,
 };
