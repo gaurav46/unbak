@@ -1,7 +1,7 @@
 //! Local Argon2id password authentication, SHA-256 hashed & NIST FIPS 204 `ML-DSA-65` signed
 //! bearer tokens, granular deny-by-default RBAC permissions, and four-eyes approval enforcement.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 use unbak_core::{Sensitive, Zeroizing};
-use unbak_keys::{MlDsa65Keypair, PQC_SIG_ALGORITHM, PQC_TOKEN_SIG_CONTEXT, verify_ml_dsa_65_b64};
+use unbak_keys::{MlDsa65Keypair, MlDsa65VerifyingKey, PQC_SIG_ALGORITHM, PQC_TOKEN_SIG_CONTEXT};
 use uuid::Uuid;
 
 use crate::api::AppState;
@@ -591,27 +591,17 @@ pub fn mint_pqc_bearer_token(
         .map_err(|e| ServerError::Internal(format!("serialize PQC token claims: {e}")))?;
     let payload_b64 = URL_SAFE_NO_PAD.encode(&payload_json);
 
-    let sig_std_b64 = signing_key
-        .sign_with_context(PQC_TOKEN_SIG_CONTEXT, payload_b64.as_bytes())
+    let sig_bytes = signing_key
+        .sign_raw_with_context(PQC_TOKEN_SIG_CONTEXT, payload_b64.as_bytes())
         .map_err(|e| ServerError::Crypto(format!("ML-DSA-65 token sign failed: {e}")))?;
-    let sig_bytes = STANDARD
-        .decode(&sig_std_b64)
-        .map_err(|e| ServerError::Crypto(format!("decode signature bytes: {e}")))?;
     let sig_b64url = URL_SAFE_NO_PAD.encode(&sig_bytes);
+    let sig_std_b64 = STANDARD.encode(&sig_bytes);
 
     let encoded = format!("{PQC_TOKEN_PREFIX}{payload_b64}.{sig_b64url}");
     Ok((secret_string(encoded), sig_std_b64))
 }
 
-/// Verify the `ML-DSA-65` signature and expiration of a `unbak_pqt_...` bearer token against the
-/// set of active and retired token-signing verifying keys.
-///
-/// # Errors
-/// Returns [`ServerError::Unauthorized`] if the token format, signature, key ID, or expiry is invalid.
-pub fn verify_pqc_bearer_token(
-    token: &ZeroizingSecret,
-    verifying_keys: &[PqcKeySummary],
-) -> Result<Uuid> {
+fn parse_pqc_bearer_token(token: &ZeroizingSecret) -> Result<(&str, &str, PqcTokenClaims)> {
     let raw = token.expose_secret().as_str();
     let body = raw
         .strip_prefix(PQC_TOKEN_PREFIX)
@@ -637,23 +627,61 @@ pub fn verify_pqc_bearer_token(
         ));
     }
 
+    Ok((payload_b64, sig_b64url, claims))
+}
+
+/// Verify the `ML-DSA-65` signature and expiration of a `unbak_pqt_...` bearer token against the
+/// map of active and retired pre-decoded token-signing verifying keys.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token format, signature, key ID, or expiry is invalid.
+pub fn verify_pqc_bearer_token_decoded<K: AsRef<MlDsa65VerifyingKey>>(
+    token: &ZeroizingSecret,
+    verifying_keys: &BTreeMap<String, K>,
+) -> Result<Uuid> {
+    let (payload_b64, sig_b64url, claims) = parse_pqc_bearer_token(token)?;
+
     let key = verifying_keys
-        .iter()
-        .find(|k| k.key_id == claims.kid)
+        .get(&claims.kid)
         .ok_or_else(|| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
 
     let sig_bytes = URL_SAFE_NO_PAD
         .decode(sig_b64url)
         .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
-    let sig_std_b64 = STANDARD.encode(&sig_bytes);
 
-    verify_ml_dsa_65_b64(
-        &key.public_key_b64,
-        PQC_TOKEN_SIG_CONTEXT,
-        payload_b64.as_bytes(),
-        &sig_std_b64,
-    )
-    .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+    key.as_ref()
+        .verify_raw(PQC_TOKEN_SIG_CONTEXT, payload_b64.as_bytes(), &sig_bytes)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    Ok(claims.uid)
+}
+
+/// Verify the `ML-DSA-65` signature and expiration of a `unbak_pqt_...` bearer token against the
+/// set of active and retired token-signing verifying keys.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token format, signature, key ID, or expiry is invalid.
+pub fn verify_pqc_bearer_token(
+    token: &ZeroizingSecret,
+    verifying_keys: &[PqcKeySummary],
+) -> Result<Uuid> {
+    let (payload_b64, sig_b64url, claims) = parse_pqc_bearer_token(token)?;
+
+    let key = verifying_keys
+        .iter()
+        .find(|k| k.key_id == claims.kid)
+        .ok_or_else(|| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    let decoded_key = MlDsa65VerifyingKey::from_b64(&key.public_key_b64)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    let sig_bytes = URL_SAFE_NO_PAD
+        .decode(sig_b64url)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
+
+    decoded_key
+        .verify_raw(PQC_TOKEN_SIG_CONTEXT, payload_b64.as_bytes(), &sig_bytes)
+        .map_err(|_| ServerError::Unauthorized("invalid or expired bearer token".to_owned()))?;
 
     Ok(claims.uid)
 }
@@ -724,14 +752,25 @@ mod tests {
             created_at: Timestamp::now(),
             rotated_at: None,
         };
+        let mut keys = BTreeMap::new();
+        keys.insert(kp.key_id().to_owned(), kp.verifying_key());
         let uid = Uuid::new_v4();
         let exp = Timestamp::now() + SignedDuration::from_hours(1);
-        let (pqc_tok, sig) = mint_pqc_bearer_token(&kp, uid, exp).expect("mint pqc token");
+        let (pqc_tok, sig_std_b64) = mint_pqc_bearer_token(&kp, uid, exp).expect("mint pqc token");
         assert!(pqc_tok.expose_secret().starts_with(PQC_TOKEN_PREFIX));
-        assert!(!sig.is_empty());
+        assert!(!sig_std_b64.is_empty());
+        // Second tuple element must remain standard base64 for backward compatibility.
+        let decoded_sig = STANDARD
+            .decode(&sig_std_b64)
+            .expect("second tuple return must be standard base64");
+        assert!(!decoded_sig.is_empty());
+
+        let verified_uid_legacy = verify_pqc_bearer_token(&pqc_tok, std::slice::from_ref(&summary))
+            .expect("legacy verify");
+        assert_eq!(verified_uid_legacy, uid);
 
         let verified_uid =
-            verify_pqc_bearer_token(&pqc_tok, std::slice::from_ref(&summary)).expect("verify");
+            verify_pqc_bearer_token_decoded(&pqc_tok, &keys).expect("pre-decoded verify");
         assert_eq!(verified_uid, uid);
 
         // Tampering with the token payload or signature fails verification.
@@ -739,14 +778,19 @@ mod tests {
         let last = tampered.pop().expect("non-empty");
         tampered.push(if last == 'A' { 'B' } else { 'A' });
         assert!(
-            verify_pqc_bearer_token(&secret_string(tampered), std::slice::from_ref(&summary))
-                .is_err()
+            verify_pqc_bearer_token(
+                &secret_string(tampered.clone()),
+                std::slice::from_ref(&summary)
+            )
+            .is_err()
         );
+        assert!(verify_pqc_bearer_token_decoded(&secret_string(tampered), &keys).is_err());
 
         // Expired token is rejected.
         let expired_at = Timestamp::now() - SignedDuration::from_secs(10);
         let (exp_tok, _) = mint_pqc_bearer_token(&kp, uid, expired_at).expect("mint expired");
         assert!(verify_pqc_bearer_token(&exp_tok, &[summary]).is_err());
+        assert!(verify_pqc_bearer_token_decoded(&exp_tok, &keys).is_err());
     }
 
     #[test]
