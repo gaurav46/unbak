@@ -39,8 +39,11 @@ PR titles use Conventional Commits (CI checks this).
 ```
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --manifest-path fuzz/Cargo.toml --all --check
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 cargo test --workspace --all-features --locked
 cargo deny check
+cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
 docker build --target unbak-server -t unbak-server:local .
 docker build --target unbak-worker -t unbak-worker:local .
 (cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed

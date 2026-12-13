@@ -41,6 +41,13 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories
+      - name: Check fuzz workspace advisories
+        if: needs.detect.outputs.fuzz == 'true'
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: fuzz/Cargo.toml
+          command: check advisories
+          arguments: --config deny.toml
 
   integration-full:
     name: Full integration and factory matrix (Docker)

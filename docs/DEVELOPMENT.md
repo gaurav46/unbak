@@ -294,10 +294,12 @@ The same commands CI runs (see [ci.md](ci.md)):
 
 ```bash
 cargo fmt --all
+cargo fmt --manifest-path fuzz/Cargo.toml --all
 ```
 
 ```bash
 cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
 ```
 
 ```bash
@@ -306,6 +308,7 @@ cargo test --workspace --all-features --locked
 
 ```bash
 cargo deny check
+cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
 ```
 
 For one crate or one test while you iterate:

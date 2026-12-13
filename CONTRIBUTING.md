@@ -47,8 +47,11 @@ running the CLI, server, worker and UI, and running every kind of test. In short
    ```bash
    cargo fmt --all --check
    cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+   cargo fmt --manifest-path fuzz/Cargo.toml --all --check
+   cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
    cargo test --workspace --all-features --locked
    cargo deny check
+   cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
    (cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
    python3 docs/deck/build.py                                   # if docs/deck/source/ changed
    ```
