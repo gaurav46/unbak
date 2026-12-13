@@ -406,6 +406,50 @@ fn build_paths() -> Value {
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
     add(
+        "/api/runs",
+        json!({
+            "get": op(
+                "listRuns",
+                "runs",
+                "List historical and active pipeline runs sorted newest first with optional filters",
+                true,
+                json!([
+                    {
+                        "name": "pipeline_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Filter runs to a specific pipeline UUID",
+                        "schema": { "type": "string", "format": "uuid" }
+                    },
+                    {
+                        "name": "status",
+                        "in": "query",
+                        "required": false,
+                        "description": "Filter runs by execution status",
+                        "schema": ref_schema("RunStatus")
+                    },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of runs to return (default 50, max 500)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based starting offset into the newest-first run history (default 0)",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("Run") })
+            )
+        }),
+    );
+    add(
         "/api/runs/{id}",
         json!({ "get": op("getRun", "runs", "Get run status and partition progress", true, json!([id_param.clone()]), None, "200", ref_schema("Run")) }),
     );

@@ -25,7 +25,7 @@ use crate::models::{
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
     SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
@@ -65,6 +65,25 @@ pub struct AuditListParams {
     /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT`).
     pub limit: Option<usize>,
     /// Zero-based starting offset into the ordered audit log.
+    pub offset: Option<usize>,
+}
+
+/// Default number of runs returned by `GET /api/runs` when `limit` is omitted.
+pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
+
+/// Maximum number of runs returned by a single `GET /api/runs` page request.
+pub const MAX_RUNS_PAGE_LIMIT: usize = 500;
+
+/// Filter and pagination parameters for [`MetadataStore::list_runs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunListParams {
+    /// Optional pipeline UUID filter.
+    pub pipeline_id: Option<Uuid>,
+    /// Optional run status filter.
+    pub status: Option<RunStatus>,
+    /// Maximum number of runs to return (clamped to `1..=MAX_RUNS_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based starting offset into the `started_at DESC` run history.
     pub offset: Option<usize>,
 }
 
@@ -322,6 +341,9 @@ pub trait MetadataStore: Send + Sync {
         pipeline_id: Uuid,
         req: StartRunRequest,
     ) -> Result<Run>;
+
+    /// List pipeline runs sorted by `started_at` descending with optional filters and pagination.
+    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>>;
 
     /// Fetch a run with its current partition states.
     async fn get_run(&self, run_id: Uuid) -> Result<Run>;

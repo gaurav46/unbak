@@ -75,7 +75,9 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();
     await expect(page.getByRole('alert')).toContainText(/v2 is retired/i);
     await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
-    await expect(page.getByText('Committed', { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page.locator('article[aria-label^="Run "]').getByText('Committed', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/canary leak scan/i)).toContainText('passed');
 
     // Every request used the server's unversioned API.

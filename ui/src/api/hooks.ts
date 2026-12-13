@@ -1,4 +1,10 @@
-import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall } from './client';
 import type {
@@ -390,12 +396,22 @@ export function useDryRunPipeline() {
   });
 }
 
+export interface RunListFilters {
+  pipeline_id?: string;
+  status?: RunStatus;
+  limit?: number;
+  offset?: number;
+}
+
 export function useStartRun() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ pipelineId, body }: { pipelineId: string; body: StartRunRequest }) =>
       apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
-    onSuccess: (run) => queryClient.setQueryData(['runs', run.id], run),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    },
   });
 }
 
@@ -417,6 +433,28 @@ export function getRunPollIntervalMs(): number {
   return runPollIntervalMs;
 }
 
+export function useRuns(filters: RunListFilters = {}) {
+  const connectionState = useRealtimeConnectionState();
+  return useQuery({
+    queryKey: ['runs', 'list', filters],
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs', {
+        query: {
+          pipeline_id: filters.pipeline_id,
+          status: filters.status,
+          limit: filters.limit,
+          offset: filters.offset,
+        },
+        signal,
+      }),
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) => (query.state.data?.some(isRunActive) ? runPollIntervalMs : false),
+  });
+}
+
 export function useRun(runId: string | null) {
   const connectionState = useRealtimeConnectionState();
   return useQuery({
@@ -436,7 +474,10 @@ export function useAbortRun() {
   return useMutation({
     mutationFn: ({ runId, body }: { runId: string; body: AbortRunRequest }) =>
       apiCall('post', '/runs/{id}/abort', { path: { id: runId }, body }),
-    onSuccess: (run) => queryClient.setQueryData(['runs', run.id], run),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    },
   });
 }
 

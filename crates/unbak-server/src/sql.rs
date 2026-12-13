@@ -43,6 +43,26 @@ pub const MIGRATION_0005_UP: &str = include_str!("../../../migrations/0005_disco
 pub const MIGRATION_0005_DOWN: &str =
     include_str!("../../../migrations/0005_discovery_jobs.down.sql");
 
+/// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
+/// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
+///
+/// Parameters:
+/// - `$1`: optional `pipeline_id` (`UUID`, nullable)
+/// - `$2`: optional `status` (`TEXT`, nullable)
+/// - `$3`: `limit` (`BIGINT`)
+/// - `$4`: `offset` (`BIGINT`)
+pub const LIST_RUNS_SQL: &str = r#"
+SELECT id, pipeline_id, snapshot_id, policy_version_id, status, read_mode,
+       stage_id, commit_id, key_versions, rows_in, rows_out, bytes_written,
+       triggered_by, started_at, finished_at
+FROM runs
+WHERE ($1::uuid IS NULL OR pipeline_id = $1)
+  AND ($2::text IS NULL OR status = $2)
+ORDER BY started_at DESC, id DESC
+LIMIT $3
+OFFSET $4;
+"#;
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -425,6 +445,10 @@ mod tests {
             "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
         ));
         assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+        assert!(LIST_RUNS_SQL.contains("FROM runs"));
+        assert!(LIST_RUNS_SQL.contains("ORDER BY started_at DESC, id DESC"));
+        assert!(LIST_RUNS_SQL.contains("LIMIT $3"));
+        assert!(LIST_RUNS_SQL.contains("OFFSET $4"));
 
         // Migration 0005: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
         assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));
