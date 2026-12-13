@@ -526,11 +526,22 @@ export function useDeleteRole() {
   });
 }
 
-export function useAuditLog(enabled = true) {
+export interface AuditLogPageParams {
+  limit?: number;
+  offset?: number;
+}
+
+export function useAuditLog(enabled = true, params?: AuditLogPageParams) {
+  const limit = params?.limit;
+  const offset = params?.offset;
   return useQuery({
-    queryKey: ['audit'],
+    queryKey: ['audit', { limit, offset }],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/audit', { signal }),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/audit', {
+        query: limit !== undefined || offset !== undefined ? { limit, offset } : undefined,
+        signal,
+      }),
   });
 }
 

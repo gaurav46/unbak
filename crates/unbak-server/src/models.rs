@@ -1853,8 +1853,20 @@ pub struct AuditListResponse {
     /// Whether every `ML-DSA-65` signature across the log verified cleanly.
     #[serde(default)]
     pub pqc_verified: bool,
-    /// Ordered audit entries (`seq` ascending).
+    /// Ordered audit entries (`seq` ascending) for the requested page.
     pub entries: Vec<AuditEntry>,
+    /// Total number of audit entries in the log.
+    #[serde(default)]
+    pub total: u64,
+    /// Effective page size limit applied to this response.
+    #[serde(default)]
+    pub limit: u64,
+    /// Zero-based starting offset applied to this response.
+    #[serde(default)]
+    pub offset: u64,
+    /// Whether additional entries exist beyond `offset + entries.len()`.
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 /// Entity type record (`patient`, `member`, or custom).

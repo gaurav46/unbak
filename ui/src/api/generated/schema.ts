@@ -824,7 +824,11 @@ export interface components {
         AuditListResponse: {
             chain_valid: boolean;
             entries: components["schemas"]["AuditEntry"][];
+            has_more?: boolean;
+            limit?: number;
+            offset?: number;
             pqc_verified: boolean;
+            total?: number;
         };
         AuditVerifyResponse: {
             algorithm: string;
@@ -1491,7 +1495,12 @@ export type $defs = Record<string, never>;
 export interface operations {
     listAudit: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Maximum number of entries to return (default 100, max 500) */
+                limit?: number;
+                /** @description Zero-based starting offset into the ordered audit log (default 0) */
+                offset?: number;
+            };
             header?: never;
             path?: never;
             cookie?: never;
