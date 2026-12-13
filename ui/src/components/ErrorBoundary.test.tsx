@@ -42,13 +42,17 @@ describe('ErrorBoundary', () => {
     expect(alert).toHaveTextContent('Unable to display Pipelines.');
     expect(alert).toHaveTextContent('Your session is still active.');
     expect(alert).not.toHaveTextContent('Simulated render exception');
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'Unable to display Pipelines.' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reload console' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(onReset).toHaveBeenCalledTimes(1);
     expect(screen.getByText('Recovered content')).toBeInTheDocument();
   });
 
-  it('shows chunk-load recovery messaging when a dynamic import fails', () => {
+  it('shows chunk-load recovery messaging and Reload console button when a dynamic import fails', () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
 
     render(
@@ -66,6 +70,25 @@ describe('ErrorBoundary', () => {
     expect(alert).toHaveTextContent('Unable to display Policy.');
     expect(alert).toHaveTextContent('A console view could not be loaded.');
     expect(alert).toHaveTextContent('Your session is still active.');
+    expect(screen.getByRole('button', { name: 'Reload console' })).toBeInTheDocument();
+  });
+
+  it('renders an h1 heading and Reload console action in fullScreen mode', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    render(
+      <ErrorBoundary fullScreen showReload title="The unbak console ran into an unexpected error.">
+        <ThrowingChild shouldThrow />
+      </ErrorBoundary>,
+    );
+
+    expect(
+      screen.getByRole('heading', {
+        level: 1,
+        name: 'The unbak console ran into an unexpected error.',
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Reload console' })).toBeInTheDocument();
   });
 
   it('resets automatically when its key changes (e.g. switching screens in AppShell)', () => {

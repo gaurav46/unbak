@@ -4,8 +4,8 @@
 //! must never embed passwords, bearer tokens, raw row values, or secret plaintext.
 
 use axum::Json;
-use axum::extract::rejection::{JsonRejection, PathRejection};
-use axum::extract::{FromRequest, FromRequestParts, Path, Request};
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -227,6 +227,40 @@ fn path_rejection_to_error(rejection: PathRejection) -> ServerError {
             ServerError::Validation("missing required path parameter".to_owned())
         }
         _ => ServerError::Validation("invalid path parameters".to_owned()),
+    }
+}
+
+/// Query string extractor that converts Axum [`QueryRejection`] failures into structured,
+/// value-free [`ErrorEnvelope`] JSON responses instead of Axum's default `text/plain` rejections.
+///
+/// Never echoes raw query parameter values or internal deserialization traces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(query_rejection_to_error(rejection)),
+        }
+    }
+}
+
+fn query_rejection_to_error(rejection: QueryRejection) -> ServerError {
+    match rejection {
+        QueryRejection::FailedToDeserializeQueryString(_) => {
+            ServerError::Validation("invalid query parameter format".to_owned())
+        }
+        _ => ServerError::Validation("invalid query parameters".to_owned()),
     }
 }
 

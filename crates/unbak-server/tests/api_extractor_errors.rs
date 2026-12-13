@@ -1,19 +1,20 @@
-//! Integration tests verifying that `ApiJson<T>` and `ApiPath<T>` convert Axum JSON and path
-//! extractor rejections into value-free structured JSON `ErrorEnvelope` responses.
+//! Integration tests verifying that `ApiJson<T>`, `ApiPath<T>`, and `ApiQuery<T>` convert Axum
+//! JSON, path, and query extractor rejections into value-free structured JSON `ErrorEnvelope`
+//! responses.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::models::{LoginResponse, Role};
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
-    secret_string,
+    AppState, InMemoryStore, LOGIN_MAX_BODY_BYTES, MetadataStore, NewUser, build_router,
+    hash_password_async, secret_string,
 };
 
 async fn setup_admin() -> (Router, String) {
@@ -223,4 +224,82 @@ async fn invalid_uuid_path_parameter_returns_value_free_json_envelope() {
             "path rejection message must be value-free for {uri}, got: {msg}"
         );
     }
+}
+
+#[tokio::test]
+async fn malformed_query_parameters_return_value_free_json_envelope() {
+    let (app, token) = setup_admin().await;
+    let secret_marker = "BAD_QUERY_SENSITIVE_VALUE";
+    let policy_id = "00000000-0000-4000-8000-000000000001";
+
+    for uri in [
+        format!("/api/audit?limit={secret_marker}"),
+        format!("/api/audit?offset={secret_marker}"),
+        format!("/api/policies/{policy_id}/export?version={secret_marker}"),
+    ] {
+        let (status, content_type, body) =
+            send_raw(&app, Method::GET, &uri, Some(&token), None, "").await;
+
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {uri}, got {status}: {body}"
+        );
+        assert!(
+            content_type
+                .as_deref()
+                .is_some_and(|ct| ct.starts_with("application/json")),
+            "expected application/json for {uri}, got {content_type:?}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+        let msg = body["error"]["message"].as_str().expect("message string");
+        assert!(!msg.is_empty());
+        assert!(
+            !msg.contains(secret_marker),
+            "query rejection message must be value-free for {uri}, got: {msg}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn oversized_json_body_returns_413_payload_too_large_json_envelope() {
+    let (app, _token) = setup_admin().await;
+    let secret_marker = "OVERSIZED_SECRET_PASSWORD_MARKER";
+    let padding = "x".repeat(LOGIN_MAX_BODY_BYTES + 1024);
+    let payload =
+        format!(r#"{{"username":"extractor-admin","password":"{secret_marker}{padding}"}}"#);
+    // Stream the body without Content-Length so RequestBodyLimitLayer lets the body reach
+    // ApiJson<LoginRequest>, exercising the JsonRejection::BytesRejection (413) branch.
+    let stream = futures::stream::iter([Ok::<Bytes, std::io::Error>(Bytes::from(payload))]);
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(stream))
+        .expect("build oversized login request");
+
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    assert!(
+        content_type
+            .as_deref()
+            .is_some_and(|ct| ct.starts_with("application/json")),
+        "expected application/json Content-Type, got {content_type:?}"
+    );
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read response body");
+    let body: Value = serde_json::from_slice(&bytes).expect("response body must be valid JSON");
+    assert_eq!(body["error"]["code"], "payload_too_large");
+    let msg = body["error"]["message"].as_str().expect("message string");
+    assert!(!msg.is_empty());
+    assert!(
+        !msg.contains(secret_marker),
+        "413 error message must be value-free, got: {msg}"
+    );
 }

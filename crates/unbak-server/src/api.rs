@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -24,7 +24,7 @@ use crate::audit::AuditEvent;
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
 };
-use crate::error::{ApiJson, ApiPath, Result, ServerError};
+use crate::error::{ApiJson, ApiPath, ApiQuery, Result, ServerError};
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
@@ -1009,7 +1009,7 @@ async fn export_policy(
     user: AuthUser,
     State(state): State<AppState>,
     ApiPath(policy_id): ApiPath<Uuid>,
-    Query(query): Query<ExportPolicyQuery>,
+    ApiQuery(query): ApiQuery<ExportPolicyQuery>,
 ) -> Result<Json<PolicyExport>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
@@ -1347,7 +1347,7 @@ struct AuditListQuery {
 async fn list_audit(
     user: AuthUser,
     State(state): State<AppState>,
-    Query(query): Query<AuditListQuery>,
+    ApiQuery(query): ApiQuery<AuditListQuery>,
 ) -> Result<Json<AuditListResponse>> {
     user.require_permission(Permission::AuditRead)?;
     Ok(Json(

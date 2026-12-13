@@ -76,6 +76,8 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       ? 'A console view could not be loaded. This can happen after a brief network interruption or an updated deployment. Your session is still active.'
       : description;
 
+    const Heading = fullScreen ? 'h1' : 'h2';
+
     const card = (
       <div
         role="alert"
@@ -84,7 +86,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div className="flex items-start gap-3">
           <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" aria-hidden="true" />
           <div className="min-w-0 flex-1 space-y-2">
-            <h2 className="text-base font-semibold text-rose-900">{title}</h2>
+            <Heading className="text-base font-semibold text-rose-900">{title}</Heading>
             <p className="text-sm text-rose-700 leading-relaxed">{effectiveDescription}</p>
             <div className="flex flex-wrap items-center gap-2.5 pt-2">
               <OutlinedButton
@@ -95,7 +97,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{resetLabel}</span>
               </OutlinedButton>
-              {showReload && (
+              {(showReload || this.state.isChunkLoad) && (
                 <OutlinedButton
                   tone="neutral"
                   onClick={() => window.location.reload()}

@@ -121,7 +121,7 @@ export function ApprovalsScreen() {
           isRetrying={isFetching}
         />
       )}
-      {!isLoading && visible.length === 0 && (
+      {!isLoading && !error && visible.length === 0 && (
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
           No policy versions are waiting for review.
         </div>

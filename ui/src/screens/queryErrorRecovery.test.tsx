@@ -112,6 +112,9 @@ describe('Inline query error recovery and automatic retries', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Unable to load approval queue.');
     expect(alert).toHaveTextContent('Approvals backend unavailable');
+    expect(
+      screen.queryByText('No policy versions are waiting for review.'),
+    ).not.toBeInTheDocument();
 
     fail = false;
     server.resetHandlers();
