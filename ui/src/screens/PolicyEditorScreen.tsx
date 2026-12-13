@@ -27,6 +27,7 @@ import type {
 } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
 
@@ -105,8 +106,13 @@ export function PolicyEditorScreen() {
           <LoadingStatus className="p-4 text-xs text-slate-500">Loading…</LoadingStatus>
         )}
         {policiesQuery.error && (
-          <div role="alert" className="p-4 text-xs text-rose-700">
-            {errorMessage(policiesQuery.error)}
+          <div className="p-3">
+            <QueryErrorBanner
+              error={policiesQuery.error}
+              title="Unable to load policies."
+              onRetry={() => void policiesQuery.refetch()}
+              isRetrying={policiesQuery.isFetching}
+            />
           </div>
         )}
         <ul className="p-2 space-y-1">
@@ -418,9 +424,12 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
           </div>
         )}
         {versionQuery.error && (
-          <div role="alert" className="text-sm text-rose-700">
-            {errorMessage(versionQuery.error)}
-          </div>
+          <QueryErrorBanner
+            error={versionQuery.error}
+            title="Unable to load policy version."
+            onRetry={() => void versionQuery.refetch()}
+            isRetrying={versionQuery.isFetching}
+          />
         )}
       </div>
 

@@ -1,11 +1,13 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { AppShell, NAV_ITEMS, type ScreenId } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import type { SnapshotSelection } from './components/SnapshotPicker';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
 import { RealtimeProvider } from './context/RealtimeContext';
+import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
 
@@ -59,7 +61,8 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
       new QueryClient({
         defaultOptions: {
           queries: {
-            retry: false,
+            retry: shouldRetryQuery,
+            retryDelay: queryRetryDelay,
             refetchOnWindowFocus: false,
           },
         },
@@ -115,27 +118,33 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   return (
     // Keyed by user so no screen state (e.g. unmasked samples) survives a change of user.
     <AppShell key={user.id} activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
-      <Suspense fallback={<ScreenLoadingFallback />}>
-        {activeScreen === 'connections' && (
-          <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
-        )}
-        {activeScreen === 'catalog' && (
-          <CatalogExplorerScreen
-            selection={snapshotSelection}
-            onChangeSelection={setSnapshotSelection}
-          />
-        )}
-        {activeScreen === 'classifications' && (
-          <ClassificationQueueScreen
-            selection={snapshotSelection}
-            onChangeSelection={setSnapshotSelection}
-          />
-        )}
-        {activeScreen === 'policies' && <PolicyEditorScreen />}
-        {activeScreen === 'approvals' && <ApprovalsScreen />}
-        {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
-        {activeScreen === 'users' && <UserManagementScreen />}
-      </Suspense>
+      <ErrorBoundary
+        key={activeScreen}
+        title={`Unable to display ${activeNav.label}.`}
+        description="Your session is still active. Click Try again or choose another screen from the navigation rail."
+      >
+        <Suspense fallback={<ScreenLoadingFallback />}>
+          {activeScreen === 'connections' && (
+            <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
+          )}
+          {activeScreen === 'catalog' && (
+            <CatalogExplorerScreen
+              selection={snapshotSelection}
+              onChangeSelection={setSnapshotSelection}
+            />
+          )}
+          {activeScreen === 'classifications' && (
+            <ClassificationQueueScreen
+              selection={snapshotSelection}
+              onChangeSelection={setSnapshotSelection}
+            />
+          )}
+          {activeScreen === 'policies' && <PolicyEditorScreen />}
+          {activeScreen === 'approvals' && <ApprovalsScreen />}
+          {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
+          {activeScreen === 'users' && <UserManagementScreen />}
+        </Suspense>
+      </ErrorBoundary>
     </AppShell>
   );
 }

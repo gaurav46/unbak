@@ -13,6 +13,7 @@ import { errorMessage } from '../api/client';
 import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
 import { Checkbox, TextArea } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
@@ -49,7 +50,7 @@ export function ApprovalsScreen() {
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
   const [decidedPolicyIds, setDecidedPolicyIds] = useState<ReadonlySet<string>>(new Set());
-  const { entries, isLoading, error } = useApprovalQueue({
+  const { entries, isLoading, isFetching, error, refetch } = useApprovalQueue({
     showAll,
     includePolicyIds: decidedPolicyIds,
   });
@@ -113,9 +114,12 @@ export function ApprovalsScreen() {
         </LoadingStatus>
       )}
       {error && (
-        <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-800">
-          {errorMessage(error)}
-        </div>
+        <QueryErrorBanner
+          error={error}
+          title="Unable to load approval queue."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+        />
       )}
       {!isLoading && visible.length === 0 && (
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">

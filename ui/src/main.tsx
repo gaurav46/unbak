@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { applyStoredTheme } from './context/ThemeContext';
 import './index.css';
 
@@ -23,7 +24,14 @@ void enableMocking().then(() => {
   }
   createRoot(container).render(
     <StrictMode>
-      <App />
+      <ErrorBoundary
+        fullScreen
+        showReload
+        title="The unbak console ran into an unexpected error."
+        description="Try recovering the console below. If the problem persists, reload the page to start a fresh session."
+      >
+        <App />
+      </ErrorBoundary>
     </StrictMode>,
   );
 });

@@ -77,16 +77,52 @@ describe('API client', () => {
     });
   });
 
-  it('falls back to HTTP_ERROR when the error body is not JSON', async () => {
+  it('falls back to HTTP_ERROR when the error body is HTML', async () => {
     server.use(
       http.get(
         CONNECTIONS_URL,
-        () => new HttpResponse('<html>bad gateway</html>', { status: 502 }),
+        () =>
+          new HttpResponse('<html>bad gateway</html>', {
+            status: 502,
+            headers: { 'Content-Type': 'text/html' },
+          }),
       ),
     );
     await expect(apiCall('get', '/connections')).rejects.toMatchObject({
       status: 502,
       code: 'HTTP_ERROR',
+      message: 'Request failed with status 502',
+    });
+  });
+
+  it('preserves trimmed plain-text error bodies for non-JSON text responses', async () => {
+    server.use(
+      http.get(
+        CONNECTIONS_URL,
+        () =>
+          new HttpResponse('  Upstream gateway temporarily unavailable  \n', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+          }),
+      ),
+    );
+    await expect(apiCall('get', '/connections')).rejects.toMatchObject({
+      status: 503,
+      code: 'HTTP_ERROR',
+      message: 'Upstream gateway temporarily unavailable',
+    });
+  });
+
+  it('returns a JSON validation_error envelope from MSW for invalid UUID path parameters', async () => {
+    const session = issueMockSession('casey.admin');
+    setBearerToken(session.accessToken);
+
+    await expect(
+      apiCall('get', '/connections/{id}/snapshots', { path: { id: 'not-a-uuid' } }),
+    ).rejects.toMatchObject({
+      status: 422,
+      code: 'validation_error',
+      message: 'validation error: invalid path parameter format',
     });
   });
 

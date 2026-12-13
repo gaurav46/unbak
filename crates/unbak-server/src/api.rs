@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
@@ -24,7 +24,7 @@ use crate::audit::AuditEvent;
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
 };
-use crate::error::{Result, ServerError};
+use crate::error::{ApiJson, ApiPath, Result, ServerError};
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
@@ -347,7 +347,7 @@ async fn get_pqc_keys(State(state): State<AppState>) -> Result<Json<PqcPublicKey
 async fn rotate_pqc_keys(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<RotatePqcKeysRequest>,
+    ApiJson(req): ApiJson<RotatePqcKeysRequest>,
 ) -> Result<Json<PqcPublicKeysResponse>> {
     user.require_permission(Permission::KeysManage)?;
     let updated = state.store.rotate_pqc_keys(&user, req).await?;
@@ -370,7 +370,7 @@ async fn rotate_pqc_keys(
 
 async fn login(
     State(state): State<AppState>,
-    Json(req): Json<LoginRequest>,
+    ApiJson(req): ApiJson<LoginRequest>,
 ) -> Result<Json<LoginResponse>> {
     let Ok(_permit) = Arc::clone(&state.login_semaphore).try_acquire_owned() else {
         return Err(ServerError::TooManyRequests(
@@ -446,7 +446,7 @@ async fn list_users(
 async fn create_user(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreateUserRequest>,
+    ApiJson(req): ApiJson<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserProfile>)> {
     user.require_permission(Permission::UsersManage)?;
     let aad = format!("users.create:{}", req.username.trim());
@@ -491,8 +491,8 @@ async fn create_user(
 async fn update_user(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
-    Json(req): Json<UpdateUserRequest>,
+    ApiPath(user_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateUserRequest>,
 ) -> Result<Json<UserProfile>> {
     user.require_permission(Permission::UsersManage)?;
     let updated = state.store.update_user(&user, user_id, req).await?;
@@ -522,7 +522,7 @@ async fn update_user(
 async fn delete_user(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    ApiPath(user_id): ApiPath<Uuid>,
 ) -> Result<Json<DeleteUserResponse>> {
     user.require_permission(Permission::UsersManage)?;
     let deleted = state.store.delete_user(&user, user_id).await?;
@@ -543,8 +543,8 @@ async fn delete_user(
 async fn reset_user_password(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
-    Json(req): Json<ResetPasswordRequest>,
+    ApiPath(user_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ResetPasswordRequest>,
 ) -> Result<Json<RevokeSessionsResponse>> {
     user.require_permission(Permission::UsersManage)?;
     let aad = format!("users.reset-password:{user_id}");
@@ -581,7 +581,7 @@ async fn reset_user_password(
 async fn revoke_user_sessions(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    ApiPath(user_id): ApiPath<Uuid>,
 ) -> Result<Json<RevokeSessionsResponse>> {
     user.require_permission(Permission::UsersManage)?;
     let res = state.store.revoke_user_sessions(&user, user_id).await?;
@@ -613,7 +613,7 @@ async fn list_roles(
 async fn create_role(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreateRoleRequest>,
+    ApiJson(req): ApiJson<CreateRoleRequest>,
 ) -> Result<(StatusCode, Json<RoleRecord>)> {
     user.require_permission(Permission::RolesManage)?;
     let created = state.store.create_role(&user, req).await?;
@@ -637,8 +637,8 @@ async fn create_role(
 async fn update_role(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(role_id): Path<Uuid>,
-    Json(req): Json<UpdateRoleRequest>,
+    ApiPath(role_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateRoleRequest>,
 ) -> Result<Json<RoleRecord>> {
     user.require_permission(Permission::RolesManage)?;
     let updated = state.store.update_role(&user, role_id, req).await?;
@@ -662,7 +662,7 @@ async fn update_role(
 async fn delete_role(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(role_id): Path<Uuid>,
+    ApiPath(role_id): ApiPath<Uuid>,
 ) -> Result<Json<DeleteRoleResponse>> {
     user.require_permission(Permission::RolesManage)?;
     let deleted = state.store.delete_role(&user, role_id).await?;
@@ -691,7 +691,7 @@ async fn list_connections(
 async fn create_connection(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreateConnectionRequest>,
+    ApiJson(req): ApiJson<CreateConnectionRequest>,
 ) -> Result<(StatusCode, Json<Connection>)> {
     user.require_permission(Permission::ConnectionsManage)?;
     let created = state.store.create_connection(&user, req).await?;
@@ -723,7 +723,7 @@ async fn list_sinks(
 async fn create_sink(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreateSinkRequest>,
+    ApiJson(req): ApiJson<CreateSinkRequest>,
 ) -> Result<(StatusCode, Json<SinkRecord>)> {
     user.require_permission(Permission::ConnectionsManage)?;
     let created = state.store.create_sink(&user, req).await?;
@@ -747,7 +747,7 @@ async fn create_sink(
 async fn list_snapshots(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(connection_id): Path<Uuid>,
+    ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<SourceSnapshot>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_snapshots(connection_id).await?))
@@ -756,7 +756,7 @@ async fn list_snapshots(
 async fn get_catalog(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(snapshot_id): Path<Uuid>,
+    ApiPath(snapshot_id): ApiPath<Uuid>,
 ) -> Result<Json<CatalogResponse>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_catalog(snapshot_id).await?))
@@ -765,7 +765,7 @@ async fn get_catalog(
 async fn upsert_doc(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<UpsertDocRequest>,
+    ApiJson(req): ApiJson<UpsertDocRequest>,
 ) -> Result<Json<DocEntry>> {
     user.require_permission(Permission::DocsWrite)?;
     let saved = state.store.upsert_doc(&user, req).await?;
@@ -789,7 +789,7 @@ async fn upsert_doc(
 async fn list_classifications(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(snapshot_id): Path<Uuid>,
+    ApiPath(snapshot_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<ClassificationSuggestion>>> {
     user.require_permission(Permission::CatalogRead)?;
     // Viewers cannot see sample values (docs/plan/01-goals.md).
@@ -805,8 +805,8 @@ async fn list_classifications(
 async fn review_classification(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(suggestion_id): Path<Uuid>,
-    Json(req): Json<ReviewClassificationRequest>,
+    ApiPath(suggestion_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ReviewClassificationRequest>,
 ) -> Result<Json<ClassificationRecord>> {
     user.require_permission(Permission::ClassificationsReview)?;
     let decision = format!("{:?}", req.decision).to_lowercase();
@@ -836,8 +836,8 @@ async fn review_classification(
 async fn unmask_sample(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(sample_id): Path<Uuid>,
-    Json(req): Json<UnmaskSampleRequest>,
+    ApiPath(sample_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UnmaskSampleRequest>,
 ) -> Result<Json<UnmaskSampleResponse>> {
     // Strictly requires `samples:unmask` (Approver by default, never Viewer/Steward/Operator/Admin).
     user.require_permission(Permission::SamplesUnmask)?;
@@ -868,7 +868,7 @@ async fn list_policies(user: AuthUser, State(state): State<AppState>) -> Result<
 async fn create_policy(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreatePolicyRequest>,
+    ApiJson(req): ApiJson<CreatePolicyRequest>,
 ) -> Result<(StatusCode, Json<Policy>)> {
     user.require_permission(Permission::PoliciesAuthor)?;
     let created = state.store.create_policy(&user, req).await?;
@@ -892,8 +892,8 @@ async fn create_policy(
 async fn create_policy_version(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(policy_id): Path<Uuid>,
-    Json(req): Json<CreatePolicyVersionRequest>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CreatePolicyVersionRequest>,
 ) -> Result<(StatusCode, Json<PolicyVersion>)> {
     user.require_permission(Permission::PoliciesAuthor)?;
     let created = state
@@ -920,7 +920,7 @@ async fn create_policy_version(
 async fn submit_policy_version(
     user: AuthUser,
     State(state): State<AppState>,
-    Path((policy_id, version)): Path<(Uuid, u32)>,
+    ApiPath((policy_id, version)): ApiPath<(Uuid, u32)>,
 ) -> Result<Json<PolicyVersion>> {
     user.require_permission(Permission::PoliciesAuthor)?;
     let submitted = state
@@ -947,8 +947,8 @@ async fn submit_policy_version(
 async fn approve_policy_version(
     user: AuthUser,
     State(state): State<AppState>,
-    Path((policy_id, version)): Path<(Uuid, u32)>,
-    Json(req): Json<ApprovalDecisionRequest>,
+    ApiPath((policy_id, version)): ApiPath<(Uuid, u32)>,
+    ApiJson(req): ApiJson<ApprovalDecisionRequest>,
 ) -> Result<Json<PolicyDecisionResponse>> {
     user.require_permission(Permission::PoliciesApprove)?;
     let decision = state
@@ -975,8 +975,8 @@ async fn approve_policy_version(
 async fn reject_policy_version(
     user: AuthUser,
     State(state): State<AppState>,
-    Path((policy_id, version)): Path<(Uuid, u32)>,
-    Json(req): Json<ApprovalDecisionRequest>,
+    ApiPath((policy_id, version)): ApiPath<(Uuid, u32)>,
+    ApiJson(req): ApiJson<ApprovalDecisionRequest>,
 ) -> Result<Json<PolicyDecisionResponse>> {
     user.require_permission(Permission::PoliciesApprove)?;
     let decision = state
@@ -1008,7 +1008,7 @@ struct ExportPolicyQuery {
 async fn export_policy(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(policy_id): Path<Uuid>,
+    ApiPath(policy_id): ApiPath<Uuid>,
     Query(query): Query<ExportPolicyQuery>,
 ) -> Result<Json<PolicyExport>> {
     user.require_permission(Permission::CatalogRead)?;
@@ -1028,7 +1028,7 @@ async fn list_pipelines(
 async fn create_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreatePipelineRequest>,
+    ApiJson(req): ApiJson<CreatePipelineRequest>,
 ) -> Result<(StatusCode, Json<Pipeline>)> {
     user.require_permission(Permission::PipelinesManage)?;
     let created = state.store.create_pipeline(&user, req).await?;
@@ -1052,7 +1052,7 @@ async fn create_pipeline(
 async fn dry_run_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(pipeline_id): Path<Uuid>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<DryRunResponse>> {
     user.require_permission(Permission::PipelinesDryRun)?;
     Ok(Json(state.store.dry_run_pipeline(pipeline_id).await?))
@@ -1061,8 +1061,8 @@ async fn dry_run_pipeline(
 async fn start_run(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(pipeline_id): Path<Uuid>,
-    Json(req): Json<StartRunRequest>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<StartRunRequest>,
 ) -> Result<(StatusCode, Json<Run>)> {
     user.require_permission(Permission::RunsExecute)?;
     let run = state.store.start_run(&user, pipeline_id, req).await?;
@@ -1088,7 +1088,7 @@ async fn start_run(
 async fn get_run(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_run(run_id).await?))
@@ -1097,8 +1097,8 @@ async fn get_run(
 async fn commit_run(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(run_id): Path<Uuid>,
-    Json(req): Json<CommitRunRequest>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CommitRunRequest>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::RunsExecute)?;
     let run = state.store.commit_run(&user, run_id, req).await?;
@@ -1124,8 +1124,8 @@ async fn commit_run(
 async fn abort_run(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(run_id): Path<Uuid>,
-    Json(req): Json<AbortRunRequest>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<AbortRunRequest>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::RunsExecute)?;
     let run = state.store.abort_run(&user, run_id, req).await?;
@@ -1150,7 +1150,7 @@ async fn abort_run(
 async fn get_compliance_report(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<ComplianceReport>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_compliance_report(run_id).await?))
@@ -1159,7 +1159,7 @@ async fn get_compliance_report(
 async fn get_run_lineage(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(run_id): Path<Uuid>,
+    ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<LineageEdge>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_lineage(run_id).await?))
@@ -1168,7 +1168,7 @@ async fn get_run_lineage(
 async fn lease_partition(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<LeasePartitionRequest>,
+    ApiJson(req): ApiJson<LeasePartitionRequest>,
 ) -> Result<Json<LeasePartitionResponse>> {
     user.require_permission(Permission::RunsExecute)?;
     let partition = state
@@ -1198,8 +1198,8 @@ async fn lease_partition(
 async fn heartbeat_partition(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(partition_row_id): Path<Uuid>,
-    Json(req): Json<HeartbeatRequest>,
+    ApiPath(partition_row_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<HeartbeatRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
     Ok(Json(
@@ -1213,8 +1213,8 @@ async fn heartbeat_partition(
 async fn complete_partition(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(partition_row_id): Path<Uuid>,
-    Json(req): Json<CompletePartitionRequest>,
+    ApiPath(partition_row_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CompletePartitionRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
     let partition = state
@@ -1242,8 +1242,8 @@ async fn complete_partition(
 async fn fail_partition(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(partition_row_id): Path<Uuid>,
-    Json(req): Json<FailPartitionRequest>,
+    ApiPath(partition_row_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<FailPartitionRequest>,
 ) -> Result<Json<RunPartition>> {
     user.require_permission(Permission::RunsExecute)?;
     let partition = state.store.fail_partition(partition_row_id, req).await?;
@@ -1273,7 +1273,7 @@ async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json
 async fn create_key(
     user: AuthUser,
     State(state): State<AppState>,
-    Json(req): Json<CreateSecretRequest>,
+    ApiJson(req): ApiJson<CreateSecretRequest>,
 ) -> Result<(StatusCode, Json<SecretRef>)> {
     user.require_permission(Permission::KeysManage)?;
     let created = state.store.create_secret(&user, req).await?;
@@ -1297,8 +1297,8 @@ async fn create_key(
 async fn rotate_key(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(secret_id): Path<Uuid>,
-    Json(req): Json<RotateSecretRequest>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<RotateSecretRequest>,
 ) -> Result<Json<SecretRef>> {
     // Strictly requires `keys:manage` to preserve separation of duties between Approvers and Key Admins.
     user.require_permission(Permission::KeysManage)?;
@@ -1323,7 +1323,7 @@ async fn rotate_key(
 async fn get_lake_duckdb_views(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(sink_ref): Path<String>,
+    ApiPath(sink_ref): ApiPath<String>,
 ) -> Result<Response> {
     user.require_permission(Permission::CatalogRead)?;
     let sql = state.store.render_duckdb_views(&sink_ref).await?;

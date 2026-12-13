@@ -8,11 +8,11 @@ import {
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
-import { errorMessage } from '../api/client';
 import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { DetailPopover } from '../components/DetailPopover';
 import { Checkbox, TextInput } from '../components/FormControls';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -243,9 +243,12 @@ export function CatalogExplorerScreen({
               <div className="text-xs text-slate-500 px-2 py-4">Loading catalog tree…</div>
             )}
             {catalogQuery.error && (
-              <div role="alert" className="text-xs text-rose-700 px-2 py-4">
-                {errorMessage(catalogQuery.error)}
-              </div>
+              <QueryErrorBanner
+                error={catalogQuery.error}
+                title="Unable to load catalog."
+                onRetry={() => void catalogQuery.refetch()}
+                isRetrying={catalogQuery.isFetching}
+              />
             )}
             {!selection.snapshotId && !catalogQuery.isLoading && (
               <div className="text-xs text-slate-500 px-2 py-4">Select a snapshot.</div>
