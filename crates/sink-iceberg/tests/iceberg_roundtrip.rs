@@ -1834,3 +1834,182 @@ async fn shared_budget_mpsc_channel_backpressure_completes_without_deadlock_or_b
         );
     }
 }
+
+#[tokio::test]
+async fn concurrent_partitions_sharing_tight_budget_complete_without_abba_deadlock() {
+    use std::time::Duration;
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "concurrent_tight_budget");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    let num_partitions: usize = 4;
+    let batches_per_partition: usize = 12;
+    let rows_per_batch: usize = 48;
+
+    let partition_batches: Vec<(Partition, Vec<RecordBatch>)> = (0..num_partitions)
+        .map(|p_idx| {
+            let part = make_synthetic_partition(&table, u64::try_from(p_idx).expect("u64"));
+            let batches: Vec<RecordBatch> = (0..batches_per_partition)
+                .map(|b_idx| {
+                    let start_id =
+                        i64::try_from((p_idx * batches_per_partition + b_idx) * rows_per_batch)
+                            .expect("i64");
+                    synthetic_rolling_batch(&schema, start_id, rows_per_batch, 64)
+                })
+                .collect();
+            (part, batches)
+        })
+        .collect();
+
+    let max_batch_array_bytes = partition_batches
+        .iter()
+        .flat_map(|(_, bs)| bs.iter())
+        .map(RecordBatch::get_array_memory_size)
+        .max()
+        .expect("non-empty batches");
+    let max_row_group_bytes: usize = 32 * 1024;
+    let writer_reservation =
+        max_row_group_bytes + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES + max_batch_array_bytes;
+
+    // Budget is strictly less than `2 * writer_reservation` so at most one partition can hold an
+    // active Parquet file reservation at a time. Under hold-and-wait incremental acquisition, two
+    // concurrent partitions could each hold partial permits and ABBA-deadlock permanently; atomic
+    // zero-held upfront reservation guarantees deadlock-free completion for all 4 partitions.
+    let tight_capacity = writer_reservation + (writer_reservation / 2);
+    assert!(
+        tight_capacity > writer_reservation && tight_capacity < 2 * writer_reservation,
+        "tight_capacity ({tight_capacity}) must lie strictly between 1x and 2x writer_reservation ({writer_reservation})"
+    );
+
+    for (mode_label, target_file_size_bytes) in [
+        ("rolling", 8_u64 * 1024),
+        ("consolidated", 128_u64 * 1024 * 1024),
+    ] {
+        let run_once = |budget_bytes: usize, dir_label: String| {
+            let partition_batches_ref = &partition_batches;
+            let target_ref = &target;
+            async move {
+                let warehouse = TempWarehouse::new(&dir_label);
+                let catalog = Arc::new(InMemorySqlCatalog::new("conc_lake").expect("catalog"));
+                let sink = Arc::new(
+                    IcebergSink::new(
+                        IcebergConfig::new(warehouse.path(), "dbo")
+                            .with_target_file_size_bytes(target_file_size_bytes)
+                            .with_max_row_group_bytes(max_row_group_bytes),
+                        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+                    )
+                    .expect("sink"),
+                );
+
+                let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+                let ctx = Arc::new(Ctx::new(
+                    RunId::new(format!("conc-tight-{mode_label}")),
+                    Arc::clone(&budget),
+                    CancellationToken::new(),
+                ));
+                let stage = sink
+                    .prepare(&ctx, target_ref, WriteMode::Raw)
+                    .await
+                    .expect("prepare");
+
+                let mut handles = Vec::with_capacity(num_partitions);
+                for (part, batches) in partition_batches_ref {
+                    let sink_clone = Arc::clone(&sink);
+                    let ctx_clone = Arc::clone(&ctx);
+                    let stage_clone = stage.clone();
+                    let part_clone = part.clone();
+                    let batches_clone = batches.clone();
+                    handles.push(tokio::spawn(async move {
+                        sink_clone
+                            .write(
+                                &ctx_clone,
+                                &stage_clone,
+                                &part_clone,
+                                batches_stream(batches_clone),
+                            )
+                            .await
+                    }));
+                }
+
+                let joined = tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let write = h.await.expect("task join").expect("partition write");
+                        out.push(write);
+                    }
+                    out
+                })
+                .await
+                .expect("4 concurrent partitions on tight shared ByteBudget must not deadlock");
+
+                let stats = budget.stats();
+                assert_eq!(
+                    stats.in_use, 0,
+                    "ByteBudget must return to 0 after all concurrent partitions complete"
+                );
+                assert_eq!(
+                    stats.rejections, 0,
+                    "atomic upfront reservation must not inflate ByteBudget rejections"
+                );
+                assert!(
+                    stats.peak_in_use >= writer_reservation,
+                    "peak_in_use ({}) must reflect full upfront writer reservation ({writer_reservation})",
+                    stats.peak_in_use
+                );
+                assert!(
+                    stats.peak_in_use <= budget_bytes,
+                    "peak_in_use ({}) must never exceed budget capacity ({budget_bytes})",
+                    stats.peak_in_use
+                );
+
+                let mut files: Vec<(String, Vec<u8>)> = joined
+                    .iter()
+                    .flat_map(|w| w.artifact_ids.iter())
+                    .map(|p| {
+                        let name = Path::new(p)
+                            .file_name()
+                            .expect("file name")
+                            .to_string_lossy()
+                            .into_owned();
+                        let bytes = std::fs::read(p).expect("read parquet");
+                        (name, bytes)
+                    })
+                    .collect();
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let expected_rows =
+                    u64::try_from(num_partitions * batches_per_partition * rows_per_batch)
+                        .expect("u64");
+                let commit = sink.commit(&ctx, stage, joined).await.expect("commit");
+                assert_eq!(commit.total_rows, expected_rows);
+                files
+            }
+        };
+
+        let tight_files = run_once(tight_capacity, format!("conc-tight-{mode_label}")).await;
+        let large_files = run_once(32 * 1024 * 1024, format!("conc-large-{mode_label}")).await;
+
+        if mode_label == "rolling" {
+            assert!(
+                tight_files.len() > num_partitions,
+                "rolling mode must emit multiple files per partition, got {}",
+                tight_files.len()
+            );
+        } else {
+            assert_eq!(
+                tight_files.len(),
+                num_partitions,
+                "consolidated mode must emit 1 file per partition"
+            );
+        }
+        assert_eq!(
+            tight_files, large_files,
+            "{mode_label}: concurrent tight shared ByteBudget must produce byte-identical Parquet output to ample budget (ADR 0010)"
+        );
+    }
+}
