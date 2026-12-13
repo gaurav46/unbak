@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
+  AlertCircle,
   AlertTriangle,
   GitCompare,
   Plus,
@@ -65,6 +66,8 @@ const COLUMN_ACTIONS: readonly ColumnAction[] = [
   'cast',
 ];
 
+const ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = COLUMN_ACTIONS.filter((a) => a !== 'drop');
+
 const LABELS: readonly ClassificationLabel[] = [
   'phi.direct',
   'phi.quasi',
@@ -93,6 +96,17 @@ function asLabel(value: string | null | undefined): ClassificationLabel | null {
   return value && (LABELS as readonly string[]).includes(value)
     ? (value as ClassificationLabel)
     : null;
+}
+
+function defaultColumnAction(
+  label: ClassificationLabel | null,
+  environment: PolicyEnvironment,
+): ColumnAction {
+  if (environment === 'lower-env') {
+    if (label === 'phi.direct' || label === 'free_text_possible_phi') return 'redact';
+    if (label === 'secret') return 'null';
+  }
+  return 'keep';
 }
 
 export interface PolicyDirtyGuard {
@@ -788,6 +802,7 @@ function PolicyVersionEditor({
               key={activeKey}
               rule={activeRule}
               catalog={activeCatalog}
+              environment={policy.environment}
               editable={editable}
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
@@ -809,6 +824,7 @@ function PolicyVersionEditor({
 interface TableRuleEditorProps {
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
+  environment: PolicyEnvironment;
   editable: boolean;
   onChange: (next: PolicyTableRule) => void;
 }
@@ -872,7 +888,7 @@ function filterColumnRows(
   });
 }
 
-function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorProps) {
+function TableRuleEditor({ rule, catalog, environment, editable, onChange }: TableRuleEditorProps) {
   const announce = useLiveAnnounce();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
@@ -890,6 +906,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
   const [ruleExpr, setRuleExpr] = useState('');
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
+  const [ruleError, setRuleError] = useState<string | null>(null);
 
   const rows = useMemo(
     () => buildColumnRows(catalog?.columns, rule.columns),
@@ -1004,10 +1021,21 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     return map;
   }, [rows]);
 
+  const pruneRuleColumn = (nextColumns: readonly PolicyColumnRule[]) => {
+    if (!ruleColumn) return;
+    const stillOverridable = nextColumns.some(
+      (c) => c.column === ruleColumn && c.action !== 'drop',
+    );
+    if (!stillOverridable) {
+      setRuleColumn('');
+    }
+  };
+
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
     const others = rule.columns.filter((c) => c.column !== name);
     const nextColumns = next ? [...others, next] : others;
     pruneSelectionForColumns(nextColumns);
+    pruneRuleColumn(nextColumns);
     onChange({ ...rule, columns: nextColumns });
   };
 
@@ -1016,6 +1044,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     if (!current) return;
     const nextColumns = rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c));
     pruneSelectionForColumns(nextColumns);
+    pruneRuleColumn(nextColumns);
     onChange({ ...rule, columns: nextColumns });
   };
 
@@ -1025,10 +1054,11 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     const additions: PolicyColumnRule[] = [];
     for (const name of visibleSelectedNames) {
       if (!existingByName.has(name)) {
+        const label = asLabel(catalogLabelByName.get(name));
         additions.push({
           column: name,
-          action: 'drop',
-          classification: asLabel(catalogLabelByName.get(name)),
+          action: defaultColumnAction(label, environment),
+          classification: label,
         });
       }
     }
@@ -1048,6 +1078,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     const nextColumns = rule.columns.filter((c) => !targetSet.has(c.column));
     if (nextColumns.length !== rule.columns.length) {
       pruneSelectionForColumns(nextColumns);
+      pruneRuleColumn(nextColumns);
       onChange({ ...rule, columns: nextColumns });
     }
     announce(
@@ -1085,12 +1116,14 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
     const additions: PolicyColumnRule[] = [];
     for (const name of visibleSelectedNames) {
       if (existingByName.has(name)) continue;
-      // Preserve deny-by-default semantics: default action to `drop` unless another action was chosen.
-      const nextAction: ColumnAction = bulkAction !== UNCHANGED ? bulkAction : 'drop';
       const nextClassification =
         bulkClassification !== UNCHANGED
           ? asLabel(bulkClassification)
           : asLabel(catalogLabelByName.get(name));
+      const nextAction: ColumnAction =
+        bulkAction !== UNCHANGED
+          ? bulkAction
+          : defaultColumnAction(nextClassification, environment);
       const added: PolicyColumnRule = {
         column: name,
         action: nextAction,
@@ -1104,26 +1137,37 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
 
     const nextColumns = [...updatedExisting, ...additions];
     pruneSelectionForColumns(nextColumns);
+    pruneRuleColumn(nextColumns);
     onChange({ ...rule, columns: nextColumns });
     announce(
       `Updated ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
     );
   };
 
+  const allowedNames = rule.columns.filter((c) => c.action !== 'drop').map((c) => c.column);
+  const effectiveRuleColumn = allowedNames.includes(ruleColumn) ? ruleColumn : '';
+
   const addRowRule = () => {
-    if (!ruleExpr.trim()) return;
+    const expr = ruleExpr.trim();
+    if (!expr) {
+      setRuleError('Enter a row rule expression.');
+      return;
+    }
+    if (ruleKind === 'when' && !effectiveRuleColumn) {
+      setRuleError('Select an allowed column to override.');
+      return;
+    }
+    setRuleError(null);
     const next: PolicyRowRule =
       ruleKind === 'exclude_when'
-        ? { exclude_when: ruleExpr.trim(), column_overrides: {} }
+        ? { exclude_when: expr, column_overrides: {} }
         : {
-            when: ruleExpr.trim(),
-            column_overrides: ruleColumn ? { [ruleColumn]: ruleAction } : {},
+            when: expr,
+            column_overrides: { [effectiveRuleColumn]: ruleAction },
           };
     onChange({ ...rule, rows: [...(rule.rows ?? []), next] });
     setRuleExpr('');
   };
-
-  const allowedNames = rule.columns.map((c) => c.column);
 
   // Keep visibleNameSet referenced for clarity when checking active selection membership.
   const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
@@ -1438,18 +1482,19 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                           aria-label={`Allow column ${name}`}
                           checked={Boolean(col)}
                           disabled={!editable}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const label = asLabel(catalogLabel);
                             setColumn(
                               name,
                               e.target.checked
                                 ? {
                                     column: name,
-                                    action: 'drop',
-                                    classification: asLabel(catalogLabel),
+                                    action: defaultColumnAction(label, environment),
+                                    classification: label,
                                   }
                                 : null,
-                            )
-                          }
+                            );
+                          }}
                         />
                       </div>
                       <div
@@ -1540,11 +1585,12 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
             <li className="text-xs text-slate-500">No row rules: every row is read.</li>
           )}
           {(rule.rows ?? []).map((rr, idx) => {
+            const overrides = Object.entries(rr.column_overrides ?? {})
+              .map(([c, a]) => `${c} → ${a}`)
+              .join(', ');
             const text = rr.exclude_when
               ? `exclude when ${rr.exclude_when}`
-              : `when ${rr.when ?? '?'}: ${Object.entries(rr.column_overrides ?? {})
-                  .map(([c, a]) => `${c} → ${a}`)
-                  .join(', ')}`;
+              : `when ${rr.when ?? '?'}: ${overrides || '(no column overrides)'}`;
             return (
               <li
                 key={`${idx}-${text}`}
@@ -1567,59 +1613,79 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
           })}
         </ul>
         {editable && (
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <Select
-              aria-label="Row rule kind"
-              value={ruleKind}
-              onChange={(e) => setRuleKind(e.target.value as 'exclude_when' | 'when')}
-              className="rounded-md px-2 py-1 text-xs"
-            >
-              <option value="exclude_when">exclude rows when</option>
-              <option value="when">override a column when</option>
-            </Select>
-            <TextInput
-              aria-label="Row rule expression"
-              value={ruleExpr}
-              onChange={(e) => setRuleExpr(e.target.value)}
-              placeholder="facility_code = 'BH01'"
-              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] rounded-md px-2 py-1 font-mono"
-            />
-            {ruleKind === 'when' && (
-              <>
-                <Select
-                  aria-label="Override column"
-                  value={ruleColumn}
-                  onChange={(e) => setRuleColumn(e.target.value)}
-                  className="rounded-md px-2 py-1 text-xs"
-                >
-                  <option value="">(column)</option>
-                  {allowedNames.map((n) => (
-                    <option key={n} value={n}>
-                      {n}
-                    </option>
-                  ))}
-                </Select>
-                <Select
-                  aria-label="Override action"
-                  value={ruleAction}
-                  onChange={(e) => setRuleAction(e.target.value as ColumnAction)}
-                  className="rounded-md px-2 py-1 text-xs"
-                >
-                  {COLUMN_ACTIONS.map((a) => (
-                    <option key={a} value={a}>
-                      {a}
-                    </option>
-                  ))}
-                </Select>
-              </>
+          <div className="space-y-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <Select
+                aria-label="Row rule kind"
+                value={ruleKind}
+                onChange={(e) => {
+                  setRuleKind(e.target.value as 'exclude_when' | 'when');
+                  setRuleError(null);
+                }}
+                className="rounded-md px-2 py-1 text-xs"
+              >
+                <option value="exclude_when">exclude rows when</option>
+                <option value="when">override a column when</option>
+              </Select>
+              <TextInput
+                aria-label="Row rule expression"
+                value={ruleExpr}
+                onChange={(e) => {
+                  setRuleExpr(e.target.value);
+                  setRuleError(null);
+                }}
+                placeholder="facility_code = 'BH01'"
+                className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] rounded-md px-2 py-1 font-mono"
+              />
+              {ruleKind === 'when' && (
+                <>
+                  <Select
+                    aria-label="Override column"
+                    value={effectiveRuleColumn}
+                    onChange={(e) => {
+                      setRuleColumn(e.target.value);
+                      setRuleError(null);
+                    }}
+                    className="rounded-md px-2 py-1 text-xs"
+                  >
+                    <option value="">(column)</option>
+                    {allowedNames.map((n) => (
+                      <option key={n} value={n}>
+                        {n}
+                      </option>
+                    ))}
+                  </Select>
+                  <Select
+                    aria-label="Override action"
+                    value={ruleAction}
+                    onChange={(e) => setRuleAction(e.target.value as ColumnAction)}
+                    className="rounded-md px-2 py-1 text-xs"
+                  >
+                    {ROW_OVERRIDE_ACTIONS.map((a) => (
+                      <option key={a} value={a}>
+                        {a}
+                      </option>
+                    ))}
+                  </Select>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={addRowRule}
+                className="rounded-full bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
+              >
+                Add Rule
+              </button>
+            </div>
+            {ruleError && (
+              <div
+                role="alert"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-600 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-900"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+                <span>{ruleError}</span>
+              </div>
             )}
-            <button
-              type="button"
-              onClick={addRowRule}
-              className="rounded-full bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
-            >
-              Add Rule
-            </button>
           </div>
         )}
       </section>

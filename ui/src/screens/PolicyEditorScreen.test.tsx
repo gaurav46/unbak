@@ -233,7 +233,7 @@ describe('PolicyEditorScreen', () => {
       /showing 99 matching columns/i,
     );
 
-    // Select all 99 visible columns and bulk allow (deny-by-default action must default to `drop`).
+    // Select all 99 visible columns and bulk allow (unclassified columns default to `keep`).
     const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
     await user.click(screen.getByRole('checkbox', { name: /select all visible columns/i }));
     expect(within(bulkBar).getByText(/99 selected/i)).toBeInTheDocument();
@@ -242,7 +242,7 @@ describe('PolicyEditorScreen', () => {
     expect(
       screen.getByRole('heading', { name: /column allow-list \(99 of 1,040 allowed\)/i }),
     ).toBeInTheDocument();
-    expect(screen.getByLabelText('Action for measure_0001')).toHaveValue('drop');
+    expect(screen.getByLabelText('Action for measure_0001')).toHaveValue('keep');
 
     // Bulk update classification, action (tokenize), and shared key name in one Apply step.
     await user.selectOptions(within(bulkBar).getByLabelText(/bulk classification/i), 'phi.direct');
@@ -326,13 +326,13 @@ describe('PolicyEditorScreen', () => {
     expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
 
-    // 3. Bulk Apply under Action = drop must not resurrect mrn after clearing filters.
+    // 3. Bulk Apply under Action = redact (default for phi.direct in lower-env) must not resurrect mrn after clearing filters.
     await user.selectOptions(allowStateFilter, 'all');
-    await user.selectOptions(actionFilter, 'drop');
+    await user.selectOptions(actionFilter, 'redact');
     await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
     expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
 
-    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'null');
     await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
     expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
 
@@ -340,8 +340,8 @@ describe('PolicyEditorScreen', () => {
     expect(within(bulkBar).getByText(/0 selected/i)).toBeInTheDocument();
     expect(screen.getByRole('checkbox', { name: /select column mrn/i })).not.toBeChecked();
 
-    // 4. Single-row patchColumn under Action = redact must not resurrect mrn.
-    await user.selectOptions(actionFilter, 'redact');
+    // 4. Single-row patchColumn under Action = null must not resurrect mrn.
+    await user.selectOptions(actionFilter, 'null');
     await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
     expect(within(bulkBar).getByText(/1 selected/i)).toBeInTheDocument();
 
@@ -548,5 +548,148 @@ describe('PolicyEditorScreen', () => {
     });
     expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newPolicyBtn).toHaveFocus();
+  });
+
+  it('defaults newly allowed columns to valid non-drop actions and preserves existing rules on bulk allow', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // In lower-env, last_name is catalog-labeled phi.direct -> allowing it defaults to redact.
+    const lastNameCheckbox = await screen.findByRole('checkbox', {
+      name: /allow column last_name/i,
+    });
+    await user.click(lastNameCheckbox);
+    expect(screen.getByLabelText('Action for last_name')).toHaveValue('redact');
+
+    // Bulk allow across all visible columns preserves existing rules (mrn stays tokenize) and defaults new ones.
+    await user.click(screen.getByRole('checkbox', { name: /select all visible columns/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+
+    expect(screen.getByLabelText('Action for mrn')).toHaveValue('tokenize');
+    expect(screen.getByLabelText('Key name for mrn')).toHaveValue('patient-token-key');
+    expect(screen.getByLabelText('Action for first_name')).toHaveValue('keep');
+
+    // Verify free_text_possible_phi -> redact and secret -> null in lower-env via bulk classification + Apply.
+    await user.click(screen.getByRole('checkbox', { name: /allow column intake_notes/i }));
+    await user.click(screen.getByRole('checkbox', { name: /allow column org_node/i }));
+    await user.click(screen.getByRole('checkbox', { name: /select all visible columns/i }));
+    await user.click(screen.getByRole('checkbox', { name: /select column intake_notes/i }));
+    await user.selectOptions(
+      within(bulkBar).getByLabelText(/bulk classification/i),
+      'free_text_possible_phi',
+    );
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(screen.getByLabelText('Action for intake_notes')).toHaveValue('redact');
+
+    await user.click(screen.getByRole('checkbox', { name: /select column intake_notes/i }));
+    await user.click(screen.getByRole('checkbox', { name: /select column org_node/i }));
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk classification/i), 'secret');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(screen.getByLabelText('Action for org_node')).toHaveValue('null');
+  });
+
+  it('defaults newly allowed phi.direct columns to keep in prod-analytics', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    const patientsCheckbox = await within(tableList).findByRole('checkbox', {
+      name: /include table dbo\.Patients/i,
+    });
+    if (!(patientsCheckbox as HTMLInputElement).checked) {
+      await user.click(patientsCheckbox);
+    }
+
+    const lastNameCheckbox = await screen.findByRole('checkbox', {
+      name: /allow column last_name/i,
+    });
+    await user.click(lastNameCheckbox);
+    expect(screen.getByLabelText('Action for last_name')).toHaveValue('keep');
+  });
+
+  it('validates row rules inline, excludes drop overrides and dropped columns, and renders empty overrides', async () => {
+    const user = userEvent.setup();
+    const stewardSession = issueMockSession('alex.steward');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${stewardSession.accessToken}` },
+    });
+    const exportBody = (await exportRes.json()) as {
+      version: {
+        definition: {
+          tables: Array<{
+            schema_name: string;
+            table_name: string;
+            rows: Array<{ when?: string; column_overrides: Record<string, string> }>;
+          }>;
+        };
+      };
+    };
+    const patients = exportBody.version.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    if (patients) {
+      patients.rows = [{ when: "flag = 'legacy'", column_overrides: {} }];
+    }
+    server.use(http.get(`${API_BASE}/policies/:id/export`, () => HttpResponse.json(exportBody)));
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    // Saved `when` rule with empty column_overrides renders `(no column overrides)`.
+    expect(
+      within(rowRulesSection).getByText(/when flag = 'legacy': \(no column overrides\)/i),
+    ).toBeInTheDocument();
+
+    // Blank expression shows inline alert, cleared when typing.
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(within(rowRulesSection).getByRole('alert')).toHaveTextContent(
+      /enter a row rule expression/i,
+    );
+
+    const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    await user.type(exprInput, "region = 'restricted'");
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Switching to `when` without selecting an override column shows inline alert.
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(within(rowRulesSection).getByRole('alert')).toHaveTextContent(
+      /select an allowed column to override/i,
+    );
+
+    // Override action select must exclude `drop`.
+    const overrideAction = within(rowRulesSection).getByLabelText(/override action/i);
+    expect(within(overrideAction).queryByRole('option', { name: 'drop' })).not.toBeInTheDocument();
+
+    // Selecting an override column clears the alert.
+    const overrideColumn = within(rowRulesSection).getByLabelText(/override column/i);
+    await user.selectOptions(overrideColumn, 'zip_code');
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(overrideColumn).toHaveValue('zip_code');
+
+    // Dropping the selected override column excludes it from override options and resets ruleColumn.
+    await user.selectOptions(screen.getByLabelText('Action for zip_code'), 'drop');
+    expect(overrideColumn).toHaveValue('');
+    expect(
+      within(overrideColumn).queryByRole('option', { name: 'zip_code' }),
+    ).not.toBeInTheDocument();
+
+    // Unchecking a selected override column also resets ruleColumn.
+    await user.selectOptions(overrideColumn, 'mrn');
+    expect(overrideColumn).toHaveValue('mrn');
+    await user.click(screen.getByRole('checkbox', { name: /allow column mrn/i }));
+    expect(overrideColumn).toHaveValue('');
+    expect(within(overrideColumn).queryByRole('option', { name: 'mrn' })).not.toBeInTheDocument();
   });
 });
