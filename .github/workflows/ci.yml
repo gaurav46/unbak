@@ -188,6 +188,30 @@ jobs:
           fi
           python3 deploy/helm/verify_render.py
 
+  containers:
+    name: Containers · build (${{ matrix.target }})
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - unbak-server
+          - unbak-worker
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: false
+          cache-from: type=gha,scope=ci-${{ matrix.target }}
+          cache-to: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && format('type=gha,mode=max,scope=ci-{0}', matrix.target) || '' }}
+
   pr-title:
     name: PR title · Conventional Commits
     if: github.event_name == 'pull_request'
