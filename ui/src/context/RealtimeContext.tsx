@@ -10,7 +10,7 @@ import {
 } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { getBearerToken } from '../api/client';
-import type { RealtimeEvent } from '../api/types';
+import type { PolicyExport, RealtimeEvent } from '../api/types';
 import { RealtimeClient, type RealtimeClientOptions } from '../lib/realtime/client';
 import type {
   RealtimeConnectionState,
@@ -97,11 +97,21 @@ export function applyRealtimeEventToCache(queryClient: QueryClient, event: Realt
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'policy_created':
+      void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      break;
     case 'policy_version_created':
     case 'policy_version_submitted':
     case 'policy_version_approved':
     case 'policy_version_rejected':
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
+      if (event.parent_id) {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', event.parent_id, 'versions'],
+          predicate: (query) =>
+            (query.state.data as PolicyExport | undefined)?.version?.id === event.resource_id,
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'pipeline_created':

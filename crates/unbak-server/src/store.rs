@@ -53,6 +53,21 @@ const FORBIDDEN_CONFIG_CREDENTIAL_TOKENS: &[&str] = &[
     "connection_string",
 ];
 
+/// Default number of audit entries returned by `GET /api/audit` when `limit` is omitted.
+pub const DEFAULT_AUDIT_PAGE_LIMIT: usize = 100;
+
+/// Maximum number of audit entries returned by a single `GET /api/audit` page request.
+pub const MAX_AUDIT_PAGE_LIMIT: usize = 500;
+
+/// Pagination parameters for [`MetadataStore::list_audit`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AuditListParams {
+    /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based starting offset into the ordered audit log.
+    pub offset: Option<usize>,
+}
+
 /// Parameters for creating a local user account in [`MetadataStore`].
 #[derive(Debug, Clone)]
 pub struct NewUser {
@@ -361,8 +376,9 @@ pub trait MetadataStore: Send + Sync {
     /// Append a custom audit event directly into the hash-chained & ML-DSA-65 signed audit log.
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;
 
-    /// Return all audit entries in sequence order along with SHA-256 & ML-DSA-65 verification status.
-    async fn list_audit(&self) -> Result<AuditListResponse>;
+    /// Return a paginated slice of audit entries in sequence order along with SHA-256 & ML-DSA-65
+    /// verification status.
+    async fn list_audit(&self, params: AuditListParams) -> Result<AuditListResponse>;
 
     /// Perform full SHA-256 hash-chain + NIST FIPS 204 `ML-DSA-65` signature verification across
     /// the audit log.

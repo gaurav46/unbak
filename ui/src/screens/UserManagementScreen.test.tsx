@@ -1,9 +1,12 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import { App } from '../App';
 import { formatTimestamp } from '../lib/format';
 import * as pqcVerifyClient from '../lib/pqcVerifyClient';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum Security)', () => {
@@ -235,6 +238,310 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     // Format timestamp fallback edge case coverage.
     expect(formatTimestamp('not-a-date')).toBe('not-a-date');
     expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+
+  it('maintains keyboard focus, disclosure ARIA state, role aria-pressed, and role fieldsets across Users & Roles tabs', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByText('Alex Chen');
+
+    // New user disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
+    const newUserBtn = screen.getByRole('button', { name: /new user/i });
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
+    const newUserPanelId = newUserBtn.getAttribute('aria-controls');
+    expect(newUserPanelId).toBeTruthy();
+
+    await user.click(newUserBtn);
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'true');
+    const createUserForm = screen.getByRole('form', { name: /create user/i });
+    expect(document.getElementById(newUserPanelId!)).toContainElement(createUserForm);
+    expect(within(createUserForm).getByLabelText(/^username$/i)).toHaveFocus();
+
+    const assignRolesFieldset = within(createUserForm).getByRole('group', {
+      name: /assign roles/i,
+    });
+    expect(assignRolesFieldset.tagName).toBe('FIELDSET');
+
+    await user.click(within(createUserForm).getByRole('button', { name: /^cancel$/i }));
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newUserBtn).toHaveFocus();
+
+    await user.click(newUserBtn);
+    await user.keyboard('{Escape}');
+    expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newUserBtn).toHaveFocus();
+
+    // Edit access disclosure on Alex Chen's card.
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    const editBtn = within(alexCard).getByRole('button', { name: /edit access/i });
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(editBtn);
+    expect(editBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const editForm = within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i });
+    expect(within(editForm).getByLabelText(/display name/i)).toHaveFocus();
+    const assignedRolesFieldset = within(editForm).getByRole('group', {
+      name: /assigned roles/i,
+    });
+    expect(assignedRolesFieldset.tagName).toBe('FIELDSET');
+
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editBtn).toHaveFocus();
+
+    // Reset password disclosure on Alex Chen's card.
+    const resetBtn = within(alexCard).getByRole('button', { name: /reset password/i });
+    expect(resetBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(resetBtn);
+    expect(resetBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(alexCard).getByLabelText(/new password for alex\.steward/i)).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(resetBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(resetBtn).toHaveFocus();
+
+    // Inline delete confirmation on Alex Chen's card: focus moves to Cancel, returns to Delete on Cancel/Escape,
+    // and moves to visible status banner on Confirm delete.
+    const deleteBtn = within(alexCard).getByRole('button', { name: /^delete$/i });
+    await user.click(deleteBtn);
+    expect(within(alexCard).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    await user.click(within(alexCard).getByRole('button', { name: /^cancel$/i }));
+    expect(within(alexCard).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+
+    await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
+    await user.keyboard('{Escape}');
+    expect(within(alexCard).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+
+    await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
+    const userDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
+    expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
+    expect(userDeletedStatus).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Switch to Roles & Permissions tab: verify aria-pressed on role list buttons,
+    // New custom role disclosure, and Delete role confirmation focus flow.
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    await screen.findByText(/role definitions & permission matrix/i);
+
+    const roleButtons = within(screen.getByLabelText(/role list/i)).getAllByRole('button');
+    expect(roleButtons.length).toBeGreaterThanOrEqual(2);
+    const [firstRoleBtn, secondRoleBtn, ...otherRoleBtns] = roleButtons;
+    expect(firstRoleBtn).toBeDefined();
+    expect(secondRoleBtn).toBeDefined();
+    expect(firstRoleBtn!).toHaveAttribute('aria-pressed', 'true');
+    for (const btn of [secondRoleBtn!, ...otherRoleBtns]) {
+      expect(btn).toHaveAttribute('aria-pressed', 'false');
+    }
+
+    await user.click(secondRoleBtn!);
+    expect(secondRoleBtn!).toHaveAttribute('aria-pressed', 'true');
+    expect(firstRoleBtn!).toHaveAttribute('aria-pressed', 'false');
+
+    const newRoleBtn = screen.getByRole('button', { name: /new custom role/i });
+    expect(newRoleBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(newRoleBtn);
+    expect(newRoleBtn).toHaveAttribute('aria-expanded', 'true');
+    const newRoleForm = screen.getByRole('form', { name: /create custom role/i });
+    expect(within(newRoleForm).getByLabelText(/role slug/i)).toHaveFocus();
+
+    await user.click(within(newRoleForm).getByRole('button', { name: /^cancel$/i }));
+    expect(newRoleBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newRoleBtn).toHaveFocus();
+
+    // Create an unassigned custom role so we can test Delete role confirmation focus.
+    await user.click(newRoleBtn);
+    const roleForm = screen.getByRole('form', { name: /create custom role/i });
+    await user.type(within(roleForm).getByLabelText(/role slug/i), 'keyboard_auditor');
+    await user.type(within(roleForm).getByLabelText(/display name/i), 'Keyboard Auditor');
+    await user.click(within(roleForm).getByRole('button', { name: /^create role$/i }));
+
+    const roleEditor = await screen.findByRole('form', { name: /edit role keyboard_auditor/i });
+    await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
+    expect(within(roleEditor).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    await user.click(within(roleEditor).getByRole('button', { name: /^cancel$/i }));
+    expect(within(roleEditor).getByRole('button', { name: /delete role/i })).toHaveFocus();
+
+    await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
+    await user.click(within(roleEditor).getByRole('button', { name: /confirm delete/i }));
+    const roleDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
+    expect(roleDeletedStatus).toHaveTextContent(/deleted custom role "keyboard auditor"/i);
+    expect(roleDeletedStatus).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('paginates the audit log and warns when client-side verification checks only a partial page', async () => {
+    const user = userEvent.setup();
+    const seenQueries: { limit: string | null; offset: string | null }[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        seenQueries.push({
+          limit: url.searchParams.get('limit'),
+          offset: url.searchParams.get('offset'),
+        });
+        const total = 150;
+        const pageEntries =
+          offset === 0
+            ? [
+                {
+                  id: 'audit-page-1-entry',
+                  seq: 1,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.page1.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.page1_doc',
+                  metadata: {},
+                  prev_hash: '0'.repeat(64),
+                  entry_hash: 'a'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T09:00:00Z',
+                },
+              ]
+            : [
+                {
+                  id: 'audit-page-2-entry',
+                  seq: 101,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.page2.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.page2_doc',
+                  metadata: {},
+                  prev_hash: 'a'.repeat(64),
+                  entry_hash: 'b'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T10:00:00Z',
+                },
+              ];
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: pageEntries,
+          total,
+          limit,
+          offset,
+          has_more: offset + limit < total,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'users');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    expect(
+      screen.getByText(/client-side verification checks only the currently loaded page/i),
+    ).toBeInTheDocument();
+
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(paginationNav).getByRole('button', { name: /^previous$/i })).toBeDisabled();
+    expect(within(paginationNav).getByRole('button', { name: /^next$/i })).toBeEnabled();
+
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    expect(
+      await screen.findByText(
+        /audit signatures on this page verified locally in browser \(150 total entries/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+    expect(await screen.findByText('audit.page2.event')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/audit signatures on this page verified locally in browser/i),
+    ).not.toBeInTheDocument();
+    const page2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(page2Nav).getByRole('button', { name: /^previous$/i })).toBeEnabled();
+    expect(within(page2Nav).getByRole('button', { name: /^next$/i })).toBeDisabled();
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '0' });
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '100' });
+  });
+
+  it('hides partial-page range and banner while page 2 is loading or fails with 429', async () => {
+    const user = userEvent.setup();
+    let resolvePage2: (() => void) | null = null;
+    const page2Pending = new Promise<void>((resolve) => {
+      resolvePage2 = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (offset === 0) {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-page-1-entry',
+                seq: 1,
+                actor_id: null,
+                actor_role: 'admin',
+                action: 'audit.page1.event',
+                resource_kind: 'doc',
+                resource_id: 'dbo.page1_doc',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'a'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T09:00:00Z',
+              },
+            ],
+            total: 150,
+            limit,
+            offset: 0,
+            has_more: true,
+          });
+        }
+
+        await page2Pending;
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'too_many_requests',
+              message: 'Audit verification busy; please retry shortly.',
+            },
+          },
+          { status: 429 },
+        );
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'users');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+
+    // While page 2 is loading, partial-page header range and note must not render bogus 0–100 of 0 values.
+    expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
+
+    // When page 2 fails with 429, show error alert and still suppress the partial-page banner/range.
+    resolvePage2!();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/audit verification busy/i);
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
   });
 
   it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {

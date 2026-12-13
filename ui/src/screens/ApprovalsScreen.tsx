@@ -45,10 +45,14 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
 
 export function ApprovalsScreen() {
   const user = useCurrentUser();
-  const { entries, isLoading, error } = useApprovalQueue();
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
+  const [decidedPolicyIds, setDecidedPolicyIds] = useState<ReadonlySet<string>>(new Set());
+  const { entries, isLoading, error } = useApprovalQueue({
+    showAll,
+    includePolicyIds: decidedPolicyIds,
+  });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
 
@@ -129,6 +133,7 @@ export function ApprovalsScreen() {
             onDecisionStart={() => setStatusMessage(null)}
             onDecided={(id, policyName, versionNumber, kind) => {
               setDecidedIds((prev) => new Set(prev).add(id));
+              setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
               setLastDecidedId(id);
               const verb = kind === 'approve' ? 'Approved' : 'Rejected';
               setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);

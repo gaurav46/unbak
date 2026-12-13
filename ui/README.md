@@ -13,7 +13,7 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 7. **Users & Access**: three-tab administration & security console:
    - **Users** (`users:manage`): search/filter users, provision accounts with **ML-KEM-768** encrypted credentials, assign built-in or custom roles, configure per-user `grant` / `deny` permission overrides with live effective-permissions preview, reset passwords via ML-KEM-768, revoke sessions, deactivate/reactivate, and delete accounts (with self-lockout, last-admin, and high-risk confirmation guardrails).
    - **Roles & Permissions** (`roles:manage`): create, customize, and delete custom roles across the grouped 16-permission matrix with high-risk and session-revocation warnings.
-   - **Post-Quantum Security & Audit** (`audit:read` / `keys:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`) alongside server-side chain verification (`POST /api/audit/verify`).
+   - **Post-Quantum Security & Audit** (`audit:read` / `keys:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`, offloaded by `src/lib/pqcVerifyClient.ts` to the `src/lib/pqcVerify.worker.ts` Web Worker with a chunked fallback when Web Workers are unavailable) alongside server-side chain verification (`GET /api/audit/verify`).
 
 ## Real-Time Updates (`SharedWorker` WebSocket & Live Notifications)
 
@@ -51,7 +51,7 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
 
 ## Sign-in & Post-Quantum Transport
 
-Before transmitting any password (`POST /api/auth/login`, `POST /api/users`, or `POST /api/users/{id}/reset-password`), `src/lib/pqc.ts` fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys` and encapsulates the credential using `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` bound to operation and principal AAD. Zero plaintext passwords leave the browser.
+Before transmitting any password (`POST /api/auth/login`, `POST /api/users`, or `POST /api/users/{id}/reset-password`), `src/lib/pqcKem.ts` (using shared helpers in `src/lib/pqcCommon.ts`) fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys` and encapsulates the credential using `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` bound to operation and principal AAD. Zero plaintext passwords leave the browser.
 
 The server responds with an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`) plus the user's effective `permissions` list. The token is kept in memory only, so a reload signs the user out, and a 401 or `session_revoked` WebSocket event returns immediately to the login screen.
 
@@ -68,7 +68,7 @@ npm run lint         # ESLint (typescript-eslint, react-hooks, jsx-a11y)
 npm run typecheck    # TypeScript strict + noUncheckedIndexedAccess check
 npm test             # Vitest + Testing Library + MSW single run
 npm run build        # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
-npm run test:e2e     # Playwright E2E suites (smoke, governance-flows, user-management-pqc, realtime-sync multi-tab, 7-device responsive matrix)
+npm run test:e2e     # Playwright E2E suites (smoke, governance-flows, user-management-pqc, realtime-sync multi-tab, 7-device responsive matrix, a11y-navigation, catalog-a11y, contrast, focus-scroll-padding, review-focus-status)
 ```
 
 Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):

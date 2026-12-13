@@ -163,6 +163,49 @@ KEK and Postgres Secrets).
 {{- end }}
 
 {{/*
+Validate that kek.mountPath and worker.auth.mountPath are absolute file paths
+(no trailing slash) and live in non-overlapping sibling directories. Both
+Secrets are mounted read-only from their parent directory without subPath
+(preserving atomic kubelet secret rotation), so identical or nested parent
+directories cause kubelet mount failures at startup.
+*/}}
+{{- define "unbak.validateSecretMountPaths" -}}
+{{- $kekPath := required "kek.mountPath must not be empty" .Values.kek.mountPath -}}
+{{- $authPath := required "worker.auth.mountPath must not be empty" .Values.worker.auth.mountPath -}}
+{{- if or (not (hasPrefix "/" $kekPath)) (hasSuffix "/" $kekPath) (eq (clean $kekPath) "/") -}}
+{{- fail (printf "Invalid kek.mountPath (%s): must be an absolute file path without a trailing slash" $kekPath) -}}
+{{- end -}}
+{{- if or (not (hasPrefix "/" $authPath)) (hasSuffix "/" $authPath) (eq (clean $authPath) "/") -}}
+{{- fail (printf "Invalid worker.auth.mountPath (%s): must be an absolute file path without a trailing slash" $authPath) -}}
+{{- end -}}
+{{- $kekDir := dir (clean $kekPath) -}}
+{{- $authDir := dir (clean $authPath) -}}
+{{- $kekPrefix := printf "%s/" (trimSuffix "/" $kekDir) -}}
+{{- $authPrefix := printf "%s/" (trimSuffix "/" $authDir) -}}
+{{- if or (eq $kekDir $authDir) (hasPrefix $kekPrefix $authDir) (hasPrefix $authPrefix $kekDir) -}}
+{{- fail (printf "Secret mount path collision: kek.mountPath parent directory (%s) and worker.auth.mountPath parent directory (%s) must not be identical or nested inside each other because both Secrets are mounted read-only without subPath. Configure sibling directories such as kek.mountPath=/run/secrets/unbak/kek/kek.json and worker.auth.mountPath=/run/secrets/unbak/worker/token." $kekDir $authDir) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate worker numeric CLI arguments at render time:
+- worker.byteBudgetBytes must be within [1, 4294967295] (unbak_core::MAX_BUDGET_CAPACITY = u32::MAX)
+  so ByteBudget::new does not fail on startup.
+- worker.concurrency.leasePollIntervalSeconds must be >= 0.001 so --poll-interval-ms >= 1.
+*/}}
+{{- define "unbak.validateWorkerConfig" -}}
+{{- $budget := int64 .Values.worker.byteBudgetBytes -}}
+{{- if or (lt $budget (int64 1)) (gt $budget (int64 4294967295)) -}}
+{{- fail (printf "Invalid worker.byteBudgetBytes (%d): must be between 1 and 4294967295 (unbak_core::MAX_BUDGET_CAPACITY)" $budget) -}}
+{{- end -}}
+{{- $pollSecs := float64 .Values.worker.concurrency.leasePollIntervalSeconds -}}
+{{- $pollMs := int64 (round (mulf $pollSecs 1000) 0) -}}
+{{- if or (lt $pollSecs (float64 0.001)) (lt $pollMs (int64 1)) -}}
+{{- fail (printf "Invalid worker.concurrency.leasePollIntervalSeconds (%v): must be >= 0.001 so --poll-interval-ms renders >= 1" .Values.worker.concurrency.leasePollIntervalSeconds) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Compute cloud workload identity annotations for the worker ServiceAccount.
 */}}
 {{- define "unbak.worker.workloadIdentityAnnotations" -}}

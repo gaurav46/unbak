@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
@@ -209,5 +209,34 @@ describe('PolicyEditorScreen', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/version export failed/i);
     expect(screen.getByText(/no snapshot discovered for this source/i)).toBeInTheDocument();
     expect(screen.getByText(/select a table\./i)).toBeInTheDocument();
+  });
+
+  it('exposes aria-expanded/aria-controls and restores focus to New Policy on Escape and form submit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    const newPolicyBtn = await screen.findByRole('button', { name: /new policy/i });
+    expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPolicyBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(newPolicyBtn);
+    expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'true');
+    const form = screen.getByRole('form', { name: /create policy/i });
+    expect(within(form).getByLabelText(/^name$/i)).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPolicyBtn).toHaveFocus();
+
+    await user.click(newPolicyBtn);
+    const submitForm = screen.getByRole('form', { name: /create policy/i });
+    await user.type(within(submitForm).getByLabelText(/^name$/i), 'keyboard-focus-policy');
+    await user.click(within(submitForm).getByRole('button', { name: /create policy/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('form', { name: /create policy/i })).not.toBeInTheDocument();
+    });
+    expect(newPolicyBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPolicyBtn).toHaveFocus();
   });
 });

@@ -46,7 +46,7 @@ use crate::models::{
     UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::store::{MetadataStore, validate_password_strength};
+use crate::store::{AuditListParams, MetadataStore, validate_password_strength};
 
 const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
@@ -1452,12 +1452,27 @@ async fn get_lake_duckdb_views(
         .into_response())
 }
 
+#[derive(Debug, Deserialize)]
+struct AuditListQuery {
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
 async fn list_audit(
     user: AuthUser,
     State(state): State<AppState>,
+    Query(query): Query<AuditListQuery>,
 ) -> Result<Json<AuditListResponse>> {
     user.require_permission(Permission::AuditRead)?;
-    Ok(Json(state.store.list_audit().await?))
+    Ok(Json(
+        state
+            .store
+            .list_audit(AuditListParams {
+                limit: query.limit,
+                offset: query.offset,
+            })
+            .await?,
+    ))
 }
 
 async fn verify_audit(
