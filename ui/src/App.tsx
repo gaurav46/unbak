@@ -85,6 +85,30 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
 function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   const { user } = useSession();
   const announce = useLiveAnnounce();
+  const userId = user?.id ?? null;
+  const prevUserIdRef = useRef<string | null>(userId);
+  const initialNav = NAV_ITEMS.find((item) => item.id === initialScreen) ?? NAV_ITEMS[0]!;
+
+  useEffect(() => {
+    if (prevUserIdRef.current !== userId) {
+      announce(userId ? `Navigated to ${initialNav.label}` : 'Signed out. Sign in to unbak');
+      prevUserIdRef.current = userId;
+    }
+  }, [announce, userId, initialNav.label]);
+
+  if (!user) {
+    return <LoginScreen />;
+  }
+
+  return (
+    // Keyed by user so navigation, snapshot selection, and screen state (e.g. unmasked samples)
+    // reset on sign-out or user switch.
+    <AuthenticatedWorkspace key={user.id} initialScreen={initialScreen} />
+  );
+}
+
+function AuthenticatedWorkspace({ initialScreen }: { initialScreen: ScreenId }) {
+  const announce = useLiveAnnounce();
   const [activeScreen, setActiveScreen] = useState<ScreenId>(initialScreen);
   const [snapshotSelection, setSnapshotSelection] = useState<SnapshotSelection>({
     connectionId: null,
@@ -92,20 +116,15 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   });
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
-  useDocumentTitle(user ? activeNav.label : null);
+  useDocumentTitle(activeNav.label);
 
-  const currentView = user ? activeNav.label : 'Sign in';
-  const prevViewRef = useRef<string | null>(null);
+  const prevScreenRef = useRef<ScreenId>(activeScreen);
   useEffect(() => {
-    if (prevViewRef.current !== null && prevViewRef.current !== currentView) {
-      announce(user ? `Navigated to ${activeNav.label}` : 'Signed out. Sign in to unbak');
+    if (prevScreenRef.current !== activeScreen) {
+      announce(`Navigated to ${activeNav.label}`);
+      prevScreenRef.current = activeScreen;
     }
-    prevViewRef.current = currentView;
-  }, [announce, currentView, user, activeNav.label]);
-
-  if (!user) {
-    return <LoginScreen />;
-  }
+  }, [announce, activeScreen, activeNav.label]);
 
   const handleInspectSnapshot = (selection: SnapshotSelection) => {
     setSnapshotSelection(selection);
@@ -113,8 +132,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   };
 
   return (
-    // Keyed by user so no screen state (e.g. unmasked samples) survives a change of user.
-    <AppShell key={user.id} activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
+    <AppShell activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
       <Suspense fallback={<ScreenLoadingFallback />}>
         {activeScreen === 'connections' && (
           <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />

@@ -638,6 +638,20 @@ pub struct PqcPublicKeysResponse {
     pub retired_signing_keys: Vec<PqcKeySummary>,
 }
 
+/// Single-use challenge token returned by `POST /api/crypto/pqc-challenge`.
+///
+/// Clients bind `challenge` into the `ML-KEM-768 + AES-256-GCM` AAD and attach it to
+/// `PqcEncryptedEnvelope.challenge` so every credential envelope is single-use and short-lived.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqcChallengeResponse {
+    /// Single-use random 32-byte base64url-encoded challenge token.
+    pub challenge: String,
+    /// Active `ML-KEM-768` credential key ID this challenge is scoped to.
+    pub key_id: String,
+    /// UTC expiration timestamp after which this challenge is rejected.
+    pub expires_at: Timestamp,
+}
+
 /// Request body for `POST /api/crypto/pqc-keys/rotate` (`keys:manage`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RotatePqcKeysRequest {

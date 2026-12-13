@@ -13,6 +13,7 @@ import {
   type Operation,
   type SuccessBody,
 } from '../api/client';
+import { getRunPollIntervalMs } from '../api/hooks';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
@@ -44,9 +45,12 @@ import type {
   UserProfile,
 } from '../api/types';
 import {
+  base64ToBytes,
+  bytesToBase64,
   PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
   PQC_KEM_ALGORITHM,
   PQC_SIG_ALGORITHM,
+  sha256Hex,
 } from '../lib/pqcCommon';
 import { verifyAuditEntrySignature } from '../lib/pqcDsa';
 import {
@@ -112,6 +116,8 @@ function serializeStateSync(): MockStateSyncSnapshot {
           auditSummary: { ...state.pqc.auditSummary },
           tokenSummary: { ...state.pqc.tokenSummary },
           retiredSigningKeys: state.pqc.retiredSigningKeys.map((k) => ({ ...k })),
+          pendingChallenges: new Map(state.pqc.pendingChallenges),
+          seenEnvelopes: new Map(state.pqc.seenEnvelopes),
         }
       : null,
     auditEntries: state.auditEntries.map((e) => ({ ...e })),
@@ -242,7 +248,59 @@ function emitMockEvent(
   });
 }
 
+const mockRunTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearMockRunTimer(runId: string): void {
+  const timer = mockRunTimers.get(runId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    mockRunTimers.delete(runId);
+  }
+}
+
+function clearAllMockRunTimers(): void {
+  for (const timer of mockRunTimers.values()) {
+    clearTimeout(timer);
+  }
+  mockRunTimers.clear();
+}
+
+function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
+  clearMockRunTimer(runId);
+  const delayMs = Math.max(1, getRunPollIntervalMs());
+  const timer = setTimeout(() => {
+    mockRunTimers.delete(runId);
+    const run = state.runs.find((r) => r.id === runId);
+    if (!run || run.status === 'committed' || run.status === 'aborted') {
+      return;
+    }
+    const transition = advanceRun(run);
+    if (transition === 'committed') {
+      emitMockEvent(caller, {
+        kind: 'run_committed',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: run.pipeline_id,
+        summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
+        severity: 'success',
+      });
+    } else if (transition === 'progressed') {
+      emitMockEvent(caller, {
+        kind: 'run_updated',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: run.pipeline_id,
+        summary: `Run ${run.id.slice(-8)} progressed (${run.rows_out.toLocaleString()} rows)`,
+        severity: 'info',
+      });
+      scheduleMockRunProgress(runId, caller);
+    }
+  }, delayMs);
+  mockRunTimers.set(runId, timer);
+}
+
 export function resetMockState(): void {
+  clearAllMockRunTimers();
   state = createInitialMockState();
   mockEventSeq = 0;
 }
@@ -339,15 +397,75 @@ function countActiveFullAdmins(opts?: {
     }).length;
 }
 
+const PQC_CHALLENGE_TTL_MS = 60_000;
+const PQC_REPLAY_CACHE_TTL_MS = 600_000;
+const textEncoder = new TextEncoder();
+
+function toBase64Url(bytes: Uint8Array): string {
+  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+async function computeEnvelopeReplayDigest(envelope: PqcEncryptedEnvelope): Promise<string> {
+  const keyIdBytes = textEncoder.encode(envelope.key_id);
+  const kemCt = base64ToBytes(envelope.kem_ciphertext_b64);
+  const nonce = base64ToBytes(envelope.nonce_b64);
+  const combined = new Uint8Array(keyIdBytes.length + 1 + kemCt.length + 1 + nonce.length);
+  combined.set(keyIdBytes, 0);
+  combined[keyIdBytes.length] = 0;
+  combined.set(kemCt, keyIdBytes.length + 1);
+  combined[keyIdBytes.length + 1 + kemCt.length] = 0;
+  combined.set(nonce, keyIdBytes.length + 2 + kemCt.length);
+  return sha256Hex(combined);
+}
+
 async function resolvePasswordInput(
-  aad: string,
+  aadPrefix: string,
   pqcEnvelope: PqcEncryptedEnvelope | null | undefined,
   plaintext: string | null | undefined,
 ): Promise<{ password: string; transport: string }> {
   if (pqcEnvelope) {
+    const challenge = pqcEnvelope.challenge?.trim();
+    if (!challenge) {
+      throw validation(
+        'pqc_encrypted_password requires a single-use challenge from POST /api/crypto/pqc-challenge',
+      );
+    }
     const pqc = await ensureMockPqc(state);
+    const nowMs = Date.now();
+    for (const [token, entry] of pqc.pendingChallenges) {
+      if (entry.expiresAtMs <= nowMs) pqc.pendingChallenges.delete(token);
+    }
+    for (const [digest, expiresAtMs] of pqc.seenEnvelopes) {
+      if (expiresAtMs <= nowMs) pqc.seenEnvelopes.delete(digest);
+    }
+
+    let digest: string;
     try {
-      const password = await decapsulatePassword(pqc.kemSecretKey, pqc.kemKeyId, aad, pqcEnvelope);
+      digest = await computeEnvelopeReplayDigest(pqcEnvelope);
+    } catch {
+      throw validation('malformed base64 in PQC credential envelope');
+    }
+    if (pqc.seenEnvelopes.has(digest)) {
+      throw validation('replayed ML-KEM-768 credential envelope rejected');
+    }
+
+    const pending = pqc.pendingChallenges.get(challenge);
+    pqc.pendingChallenges.delete(challenge);
+    if (!pending || pending.expiresAtMs <= nowMs) {
+      throw validation('invalid, expired, or already-used PQC challenge token');
+    }
+    if (pending.keyId !== pqcEnvelope.key_id || pending.keyId !== pqc.kemKeyId) {
+      throw validation('PQC challenge key_id does not match active ML-KEM-768 key');
+    }
+
+    try {
+      const password = await decapsulatePassword(
+        pqc.kemSecretKey,
+        pqc.kemKeyId,
+        `${aadPrefix}:${challenge}`,
+        pqcEnvelope,
+      );
+      pqc.seenEnvelopes.set(digest, nowMs + PQC_REPLAY_CACHE_TTL_MS);
       return { password, transport: PQC_CREDENTIAL_ENVELOPE_ALGORITHM };
     } catch (err) {
       throw validation(
@@ -692,6 +810,27 @@ export const handlers: HttpHandler[] = [
     },
     { public: true },
   ),
+  route(
+    'post',
+    '/crypto/pqc-challenge',
+    async () => {
+      const pqc = await ensureMockPqc(state);
+      const nowMs = Date.now();
+      for (const [token, entry] of pqc.pendingChallenges) {
+        if (entry.expiresAtMs <= nowMs) pqc.pendingChallenges.delete(token);
+      }
+      const raw = crypto.getRandomValues(new Uint8Array(32));
+      const challenge = toBase64Url(raw);
+      const expiresAtMs = nowMs + PQC_CHALLENGE_TTL_MS;
+      pqc.pendingChallenges.set(challenge, { keyId: pqc.kemKeyId, expiresAtMs });
+      return {
+        challenge,
+        key_id: pqc.kemKeyId,
+        expires_at: new Date(expiresAtMs).toISOString(),
+      };
+    },
+    { public: true },
+  ),
   route('post', '/crypto/pqc-keys/rotate', async ({ request, caller }) => {
     requirePermission(caller, 'keys:manage');
     const body = await jsonBody<RotatePqcKeysRequest>(request);
@@ -721,6 +860,7 @@ export const handlers: HttpHandler[] = [
         created_at: now,
         rotated_at: null,
       };
+      pqc.pendingChallenges.clear();
     }
 
     if (rotateSigning) {
@@ -1680,25 +1820,14 @@ export const handlers: HttpHandler[] = [
         summary: `${caller.username} started run ${run.id.slice(-8)} on ${pipeline.name}`,
         severity: 'info',
       });
+      scheduleMockRunProgress(run.id, caller);
       return run;
     },
     { status: 201 },
   ),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
-    const run = findRun(params.id ?? '');
-    const transition = advanceRun(run);
-    if (transition === 'committed') {
-      emitMockEvent(caller, {
-        kind: 'run_committed',
-        resourceKind: 'run',
-        resourceId: run.id,
-        parentId: run.pipeline_id,
-        summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
-        severity: 'success',
-      });
-    }
-    return run;
+    return findRun(params.id ?? '');
   }),
   route('post', '/runs/{id}/abort', async ({ request, params, caller }) => {
     requirePermission(caller, 'runs:execute');
@@ -1708,6 +1837,7 @@ export const handlers: HttpHandler[] = [
     if (run.status === 'committed' || run.status === 'aborted') {
       throw conflict(`run cannot be aborted from status ${run.status}`);
     }
+    clearMockRunTimer(run.id);
     run.status = 'aborted';
     run.finished_at = new Date().toISOString();
     emitMockEvent(caller, {
