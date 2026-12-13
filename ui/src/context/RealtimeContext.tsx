@@ -281,6 +281,10 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
 
   const pushToast = useCallback(
     (ownerId: string, event: RealtimeEvent) => {
+      if (toastTimersRef.current.has(event.id)) {
+        return;
+      }
+
       setSessionFeed((prev) => {
         const baseToasts = prev.ownerId === ownerId ? prev.toasts : [];
         const baseFeed = prev.ownerId === ownerId ? prev.feed : [];
@@ -293,10 +297,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           toasts: [event, ...baseToasts].slice(0, MAX_VISIBLE_TOASTS),
         };
       });
-      const existing = toastTimersRef.current.get(event.id);
-      if (existing && existing.timerId !== null) {
-        clearTimeout(existing.timerId);
-      }
+
       const entry: ToastTimerEntry = {
         timerId: null,
         startedAt: null,
@@ -305,6 +306,16 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       };
       toastTimersRef.current.set(event.id, entry);
       scheduleToastExpiry(event.id, entry);
+
+      while (toastTimersRef.current.size > MAX_VISIBLE_TOASTS) {
+        const oldestKey = toastTimersRef.current.keys().next().value;
+        if (oldestKey === undefined) break;
+        const evicted = toastTimersRef.current.get(oldestKey);
+        if (evicted && evicted.timerId !== null) {
+          clearTimeout(evicted.timerId);
+        }
+        toastTimersRef.current.delete(oldestKey);
+      }
     },
     [scheduleToastExpiry],
   );

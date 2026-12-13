@@ -239,8 +239,8 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
                 onClick={() => setPersistToasts(!persistToasts)}
                 className={`rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
                   persistToasts
-                    ? 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
-                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                    ? 'border-primary bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                    : 'border-outline bg-white text-slate-600 hover:bg-slate-50'
                 }`}
               >
                 Keep toasts open
@@ -337,9 +337,18 @@ interface RealtimeToastStackProps {
 export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
   const { toasts, dismissToast, pauseToast, resumeToast } = useRealtime();
   const toastRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const hoveredToastIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const hoveredIds = hoveredToastIdsRef.current;
+    return () => {
+      hoveredIds.clear();
+    };
+  }, []);
 
   const handleDismiss = (eventId: string, index: number) => {
     const nextToast = toasts[index + 1] ?? toasts[index - 1];
+    hoveredToastIdsRef.current.delete(eventId);
     dismissToast(eventId);
     if (nextToast) {
       const nextEl = toastRefs.current.get(nextToast.id);
@@ -368,19 +377,27 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
                 toastRefs.current.set(event.id, el);
               } else {
                 toastRefs.current.delete(event.id);
+                hoveredToastIdsRef.current.delete(event.id);
               }
             }}
             role="region"
             aria-label={`Live update: ${event.summary}`}
-            onMouseEnter={() => pauseToast(event.id)}
+            onMouseEnter={() => {
+              hoveredToastIdsRef.current.add(event.id);
+              pauseToast(event.id);
+            }}
             onMouseLeave={(ev) => {
+              hoveredToastIdsRef.current.delete(event.id);
               if (!ev.currentTarget.contains(document.activeElement)) {
                 resumeToast(event.id);
               }
             }}
             onFocus={() => pauseToast(event.id)}
             onBlur={(ev) => {
-              if (!ev.currentTarget.contains(ev.relatedTarget)) {
+              if (
+                !ev.currentTarget.contains(ev.relatedTarget) &&
+                !hoveredToastIdsRef.current.has(event.id)
+              ) {
                 resumeToast(event.id);
               }
             }}
@@ -393,6 +410,7 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
                 <button
                   type="button"
                   onClick={() => {
+                    hoveredToastIdsRef.current.delete(event.id);
                     onNavigate(screenId);
                     dismissToast(event.id);
                     focusMainContent();

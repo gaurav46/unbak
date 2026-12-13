@@ -506,9 +506,11 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     const toggle = within(dialog).getByRole('button', { name: /keep toasts open/i });
     expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(toggle).toHaveClass('border-outline');
 
     await user.click(toggle);
     expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(toggle).toHaveClass('border-primary');
     expect(window.localStorage.getItem('unbak.realtime.persistToasts')).toBe('true');
 
     // Remount and confirm persisted preference keeps new toasts open past TOAST_TTL_MS.
@@ -551,5 +553,133 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(fallbackToggle).toHaveAttribute('aria-pressed', 'false');
     await user.click(fallbackToggle);
     expect(fallbackToggle).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('keeps toast paused on blur while pointer is still hovering and resumes only after mouse leave', async () => {
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+
+    vi.useFakeTimers();
+
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          kind: 'policy_version_submitted',
+          screen: 'approvals',
+          summary: 'morgan.approver submitted Hover Focus Policy v6',
+          severity: 'info',
+        }),
+      });
+    });
+
+    const toast = screen.getByRole('region', {
+      name: /live update: morgan\.approver submitted hover focus policy v6/i,
+    });
+    const viewBtn = within(toast).getByRole('button', { name: /view in approvals/i });
+
+    // Advance 3s, then hover and focus inside the toast (~3.5s remaining).
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    fireEvent.mouseEnter(toast);
+    fireEvent.focus(viewBtn);
+
+    // Moving focus out while the pointer is still hovering must NOT resume auto-dismiss.
+    fireEvent.blur(viewBtn, { relatedTarget: document.body });
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(
+      screen.getByRole('region', {
+        name: /live update: morgan\.approver submitted hover focus policy v6/i,
+      }),
+    ).toBeInTheDocument();
+
+    // Once the pointer also leaves, the remaining ~3.5s timer resumes and dismisses the toast.
+    fireEvent.mouseLeave(toast);
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(
+      screen.getByRole('region', {
+        name: /live update: morgan\.approver submitted hover focus policy v6/i,
+      }),
+    ).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1_000);
+    });
+    expect(
+      screen.queryByRole('region', {
+        name: /live update: morgan\.approver submitted hover focus policy v6/i,
+      }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('prunes evicted toast timers beyond MAX_VISIBLE_TOASTS and does not unpause duplicate toast IDs', async () => {
+    const user = userEvent.setup();
+    window.localStorage.setItem('unbak.realtime.persistToasts', 'true');
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('group', { name: /live sync status: connected/i });
+
+    // Open popover so the toggle is mounted before switching to fake timers.
+    await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
+    const toggle = screen.getByRole('button', { name: /keep toasts open/i });
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+
+    vi.useFakeTimers();
+
+    // Push 6 distinct toasts while persistToasts is enabled; only 4 remain visible.
+    for (let i = 1; i <= 6; i += 1) {
+      act(() => {
+        emitSimulatedRemotePacket({
+          event: remoteEvent({
+            id: `00000000-0000-4000-8fff-00000000000${i}`,
+            summary: `riley.operator pushed burst toast ${i}`,
+          }),
+        });
+      });
+    }
+
+    const latestToast = screen.getByRole('region', {
+      name: /live update: riley\.operator pushed burst toast 6/i,
+    });
+    const latestDismissBtn = within(latestToast).getByRole('button', {
+      name: /dismiss notification/i,
+    });
+
+    // Pause toast 6 via focus, then re-emit the exact same event ID.
+    fireEvent.focus(latestDismissBtn);
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: remoteEvent({
+          id: '00000000-0000-4000-8fff-000000000006',
+          summary: 'riley.operator pushed burst toast 6',
+        }),
+      });
+    });
+
+    // Toggle persistToasts off: only the 3 unpaused visible toasts should schedule timers
+    // (toasts 1 and 2 were pruned on eviction, and toast 6 remained paused despite the duplicate ID).
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    const toastTimerCalls = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 6_500);
+    expect(toastTimerCalls).toHaveLength(3);
+    setTimeoutSpy.mockRestore();
+
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(
+      screen.getByRole('region', {
+        name: /live update: riley\.operator pushed burst toast 6/i,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', {
+        name: /live update: riley\.operator pushed burst toast 5/i,
+      }),
+    ).not.toBeInTheDocument();
   });
 });
