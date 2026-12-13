@@ -1,4 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall } from './client';
 import type {
   AbortRunRequest,
@@ -366,13 +367,22 @@ export function setRunPollIntervalMs(ms: number): void {
   runPollIntervalMs = ms;
 }
 
+/** Current active-run poll interval (also read by mock worker progression). */
+export function getRunPollIntervalMs(): number {
+  return runPollIntervalMs;
+}
+
 export function useRun(runId: string | null) {
+  const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['runs', runId],
     enabled: Boolean(runId),
     queryFn: ({ signal }) => apiCall('get', '/runs/{id}', { path: { id: runId ?? '' }, signal }),
-    refetchInterval: (query) =>
-      query.state.data && isRunActive(query.state.data) ? runPollIntervalMs : false,
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) =>
+            query.state.data && isRunActive(query.state.data) ? runPollIntervalMs : false,
   });
 }
 

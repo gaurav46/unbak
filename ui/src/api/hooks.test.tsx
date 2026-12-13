@@ -1,11 +1,153 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { renderHook, waitFor } from '@testing-library/react';
+import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import type { ReactNode } from 'react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RealtimeContext, type RealtimeContextValue } from '../context/RealtimeContext';
+import type { RealtimeConnectionState } from '../lib/realtime/types';
+import { PIPELINE_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { API_BASE } from './client';
-import { REVIEW_CONCURRENCY_LIMIT, useReviewClassifications } from './hooks';
+import {
+  REVIEW_CONCURRENCY_LIMIT,
+  setRunPollIntervalMs,
+  useReviewClassifications,
+  useRun,
+} from './hooks';
+
+function makeRealtimeContext(connectionState: RealtimeConnectionState): RealtimeContextValue {
+  return {
+    connectionState,
+    transportKind: 'direct-ws',
+    feed: [],
+    toasts: [],
+    unreadCount: 0,
+    persistToasts: false,
+    markAllRead: vi.fn(),
+    dismissToast: vi.fn(),
+    pauseToast: vi.fn(),
+    resumeToast: vi.fn(),
+    setPersistToasts: vi.fn(),
+    clearFeed: vi.fn(),
+  };
+}
+
+function ActiveRunProbe({ runId }: { runId: string }) {
+  const { data } = useRun(runId);
+  return <div data-testid="run-status">{data?.status ?? 'loading'}</div>;
+}
+
+describe('useRun polling behavior with WebSocket connection state', () => {
+  beforeEach(() => {
+    setRunPollIntervalMs(200);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    setRunPollIntervalMs(2000);
+  });
+
+  it('pauses active-run polling while connected and resumes polling on reconnecting/disconnected', async () => {
+    vi.useFakeTimers();
+    const runId = '00000000-0000-4000-800c-000000000555';
+    let getRunCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs/${runId}`, () => {
+        getRunCount += 1;
+        return HttpResponse.json({
+          id: runId,
+          pipeline_id: PIPELINE_CLINICAL,
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'running',
+          read_mode: 'selective',
+          partitions: [],
+          rows_in: 1000,
+          rows_out: 950,
+          bytes_written: 65_536,
+          key_versions: {},
+          triggered_by: '00000000-0000-4000-8001-000000000005',
+          started_at: '2026-12-13T00:00:00Z',
+          finished_at: null,
+          commit_id: null,
+          stage_id: 'stage-555',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender, unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('connected')}>
+          <ActiveRunProbe runId={runId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    // Flush the initial GET /runs/{id} fetch.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(screen.getByTestId('run-status')).toHaveTextContent('running');
+    expect(getRunCount).toBe(1);
+
+    // While connected, advancing several poll intervals must trigger ZERO polling requests.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(getRunCount).toBe(1);
+
+    // Transition to 'reconnecting' -> polling resumes within one runPollIntervalMs (200 ms).
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('reconnecting')}>
+          <ActiveRunProbe runId={runId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(220);
+    });
+    expect(getRunCount).toBeGreaterThanOrEqual(2);
+
+    // Transition to 'disconnected' -> polling continues.
+    const countBeforeDisconnect = getRunCount;
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('disconnected')}>
+          <ActiveRunProbe runId={runId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(220);
+    });
+    expect(getRunCount).toBeGreaterThan(countBeforeDisconnect);
+
+    // Reconnect -> polling pauses again immediately.
+    const countAtReconnect = getRunCount;
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <RealtimeContext.Provider value={makeRealtimeContext('connected')}>
+          <ActiveRunProbe runId={runId} />
+        </RealtimeContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(getRunCount).toBe(countAtReconnect);
+
+    unmount();
+  });
+});
 
 describe('useReviewClassifications', () => {
   it('bounds concurrent review requests and reports per-item failures in input order', async () => {
