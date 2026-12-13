@@ -219,10 +219,12 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(page.getByText("exclude when facility_code = 'BH99'")).toBeVisible();
 
     await page.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(page.getByRole('status')).toContainText(/saved as draft v4/i);
+    await expect(page.getByRole('main').getByRole('status')).toContainText(/saved as draft v4/i);
 
     await page.getByRole('button', { name: /submit v4 for approval/i }).click();
-    await expect(page.getByRole('status')).toContainText(/v4 submitted for approval/i);
+    await expect(page.getByRole('main').getByRole('status')).toContainText(
+      /v4 submitted for approval/i,
+    );
   });
 
   test('Approver toggles draft/decided versions and rejects a peer policy with comment', async ({

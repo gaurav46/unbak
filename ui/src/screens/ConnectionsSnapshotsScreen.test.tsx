@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
@@ -137,9 +137,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Blank secret_id submits null.
     await user.type(within(reopenedForm).getByLabelText(/sink name/i), 'unauth-sink');
     await user.click(within(reopenedForm).getByRole('button', { name: /save sink/i }));
-    expect(
-      await within(sinksSection).findByRole('button', { name: /add sink/i }),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('form', { name: /register target sink/i }),
+      ).not.toBeInTheDocument();
+    });
 
     // Whitespace-padded secret_id submits trimmed string.
     await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
@@ -147,6 +149,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.type(within(thirdForm).getByLabelText(/sink name/i), 'trimmed-secret-sink');
     await user.type(within(thirdForm).getByLabelText(/secret id/i), '  sec-sink-42  ');
     await user.click(within(thirdForm).getByRole('button', { name: /save sink/i }));
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('form', { name: /register target sink/i }),
+      ).not.toBeInTheDocument();
+    });
 
     expect(submittedPayloads).toEqual([
       { name: 'unauth-sink', secret_id: null },

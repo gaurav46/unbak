@@ -37,9 +37,13 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'RT01'");
     await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
     await stewardPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(stewardPage.getByRole('status')).toContainText(/saved as draft v4/i);
+    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+      /saved as draft v4/i,
+    );
     await stewardPage.getByRole('button', { name: /submit v4 for approval/i }).click();
-    await expect(stewardPage.getByRole('status')).toContainText(/v4 submitted for approval/i);
+    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+      /v4 submitted for approval/i,
+    );
 
     // Tab 2 (Approver) AUTOMATICALLY displays v4 in Approvals without reloading + shows live toast & badge!
     const v4Card = approverPage.getByRole('article', {
@@ -150,6 +154,40 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     // Admin revokes `pat.viewer`'s sessions -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
     await patCard.getByRole('button', { name: /revoke sessions/i }).click();
     await expect(viewerPage.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
-    await expect(viewerPage.getByRole('status')).toContainText(/session expired or was revoked/i);
+    await expect(viewerPage.getByRole('main').getByRole('status')).toContainText(
+      /session expired or was revoked/i,
+    );
+  });
+
+  test('Live Activity dialog manages focus, exposes role="group" sync pill, and persists Keep toasts open', async ({
+    page,
+  }) => {
+    await signIn(page, 'alex.steward');
+
+    await expect(page.getByRole('group', { name: /live sync status: connected/i })).toBeVisible();
+
+    const bell = page.getByRole('button', { name: /^live notifications$/i });
+    await bell.click();
+
+    const dialog = page.getByRole('dialog', { name: /live activity notifications/i });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toBeFocused();
+
+    const keepOpenToggle = dialog.getByRole('button', { name: /keep toasts open/i });
+    await expect(keepOpenToggle).toHaveAttribute('aria-pressed', 'false');
+    await keepOpenToggle.click();
+    await expect(keepOpenToggle).toHaveAttribute('aria-pressed', 'true');
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(bell).toBeFocused();
+
+    // Reload and sign in again to verify the Keep toasts open preference persisted in localStorage.
+    await signIn(page, 'alex.steward');
+    await page.getByRole('button', { name: /^live notifications$/i }).click();
+    await expect(page.getByRole('button', { name: /keep toasts open/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
   });
 });
