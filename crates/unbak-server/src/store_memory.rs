@@ -2,6 +2,7 @@
 //! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
+use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -43,11 +44,11 @@ use crate::models::{
     FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest,
-    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
+    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
@@ -239,6 +240,45 @@ impl PqcKeyState {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LineageEdgeKey {
+    source_table: String,
+    source_column: String,
+    rule: String,
+    dest_table: String,
+    dest_column: String,
+}
+
+fn insert_lineage_edge_if_absent(
+    entries: &mut BTreeMap<LineageEdgeKey, LineageEdge>,
+    run_id: Uuid,
+    policy_version_id: Uuid,
+    edge: ReportedLineageEdge,
+) {
+    let key = LineageEdgeKey {
+        source_table: edge.source_table,
+        source_column: edge.source_column,
+        rule: edge.rule,
+        dest_table: edge.dest_table,
+        dest_column: edge.dest_column,
+    };
+    if let BTreeEntry::Vacant(slot) = entries.entry(key) {
+        let key_ref = slot.key();
+        let lineage_edge = LineageEdge {
+            id: Uuid::new_v4(),
+            run_id,
+            policy_version_id,
+            source_table: key_ref.source_table.clone(),
+            source_column: key_ref.source_column.clone(),
+            rule: key_ref.rule.clone(),
+            dest_table: key_ref.dest_table.clone(),
+            dest_column: key_ref.dest_column.clone(),
+            created_at: Timestamp::now(),
+        };
+        slot.insert(lineage_edge);
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -262,7 +302,7 @@ struct StoreInner {
     pipelines: BTreeMap<Uuid, Pipeline>,
     runs: BTreeMap<Uuid, Run>,
     partitions: BTreeMap<Uuid, RunPartition>,
-    lineage: BTreeMap<Uuid, Vec<LineageEdge>>,
+    lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
 }
 
@@ -2537,17 +2577,18 @@ impl MetadataStore for InMemoryStore {
                             if col.action == ColumnAction::Drop {
                                 continue;
                             }
-                            lineage_entries.push(LineageEdge {
-                                id: Uuid::new_v4(),
+                            insert_lineage_edge_if_absent(
+                                lineage_entries,
                                 run_id,
                                 policy_version_id,
-                                source_table: table_ref.clone(),
-                                source_column: col.column.clone(),
-                                rule: format!("{:?}", col.action).to_lowercase(),
-                                dest_table: table_ref.clone(),
-                                dest_column: col.column.clone(),
-                                created_at: Timestamp::now(),
-                            });
+                                ReportedLineageEdge {
+                                    source_table: table_ref.clone(),
+                                    source_column: col.column.clone(),
+                                    rule: format!("{:?}", col.action).to_lowercase(),
+                                    dest_table: table_ref.clone(),
+                                    dest_column: col.column.clone(),
+                                },
+                            );
                         }
                     }
                 }
@@ -2695,7 +2736,11 @@ impl MetadataStore for InMemoryStore {
                 id: run_id.to_string(),
             });
         }
-        Ok(guard.lineage.get(&run_id).cloned().unwrap_or_default())
+        Ok(guard
+            .lineage
+            .get(&run_id)
+            .map(|edges| edges.values().cloned().collect())
+            .unwrap_or_default())
     }
 
     async fn lease_next_partition(
@@ -2850,17 +2895,7 @@ impl MetadataStore for InMemoryStore {
             {
                 let entries = guard.lineage.entry(run_id).or_default();
                 for edge in req.lineage_edges {
-                    entries.push(LineageEdge {
-                        id: Uuid::new_v4(),
-                        run_id,
-                        policy_version_id: pvid,
-                        source_table: edge.source_table,
-                        source_column: edge.source_column,
-                        rule: edge.rule,
-                        dest_table: edge.dest_table,
-                        dest_column: edge.dest_column,
-                        created_at: Timestamp::now(),
-                    });
+                    insert_lineage_edge_if_absent(entries, run_id, pvid, edge);
                 }
             }
         }
@@ -5909,6 +5944,404 @@ mod tests {
         assert!(
             role_elapsed.as_secs() < 2,
             "update_role latency too high: {role_elapsed:?}"
+        );
+    }
+
+    async fn setup_lineage_test_pipeline(
+        store: &InMemoryStore,
+        tables: Vec<PolicyTableRule>,
+    ) -> (AuthUser, Pipeline) {
+        let steward = mk_user(store, "lin-steward", vec![Role::DataSteward]).await;
+        let approver = mk_user(store, "lin-approver", vec![Role::Approver]).await;
+        let op = mk_user(store, "lin-op", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "lin-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "lin-dst".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    object_store_url: Some("s3://bucket/lineage-test".to_owned()),
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "lin-policy".to_owned(),
+                    description: "lineage deduplication test".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition { tables },
+                },
+            )
+            .await
+            .expect("pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "lin-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("pipeline");
+        (op, pipeline)
+    }
+
+    #[tokio::test]
+    async fn complete_partition_deduplicates_lineage_across_1024_partitions() {
+        let store = InMemoryStore::new();
+        let columns: Vec<PolicyColumnRule> = (0..10)
+            .map(|i| PolicyColumnRule {
+                column: format!("col_{i:02}"),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+            })
+            .collect();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns,
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        let forward_edges: Vec<ReportedLineageEdge> = (0..10)
+            .map(|i| ReportedLineageEdge {
+                source_table: "dbo.patients".to_owned(),
+                source_column: format!("col_{i:02}"),
+                rule: "keep".to_owned(),
+                dest_table: "dbo.patients".to_owned(),
+                dest_column: format!("col_{i:02}"),
+            })
+            .collect();
+        let mut reverse_edges = forward_edges.clone();
+        reverse_edges.reverse();
+
+        // Run 1: single partition baseline.
+        let single_run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("single run");
+        let t0 = Timestamp::now();
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    run_id: Some(single_run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        store
+            .complete_partition(
+                p0.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p0.partition_id,
+                        rows_in: 10,
+                        rows_out: 10,
+                        bytes_written: 128,
+                        artifact_ids: vec![],
+                    },
+                    lineage_edges: reverse_edges.clone(),
+                },
+            )
+            .await
+            .expect("complete single");
+        let single_lineage = store.get_lineage(single_run.id).await.expect("lineage");
+        assert_eq!(single_lineage.len(), 10);
+        let single_bytes = serde_json::to_vec(&single_lineage)
+            .expect("serialize single")
+            .len();
+
+        // Run 2: 1,024 partitions reporting the same 10 projected columns on every partition.
+        let large_run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1024),
+                },
+            )
+            .await
+            .expect("large run");
+        assert_eq!(large_run.partitions.len(), 1024);
+
+        let mut first_edge_ids: Vec<Uuid> = Vec::new();
+        for idx in 0..1024usize {
+            let leased = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-1".to_owned(),
+                        run_id: Some(large_run.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease")
+                .expect("partition");
+            let edges_for_partition = if idx % 2 == 0 {
+                reverse_edges.clone()
+            } else {
+                forward_edges.clone()
+            };
+            store
+                .complete_partition(
+                    leased.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-1".to_owned(),
+                        write_manifest: crate::models::PartitionWriteManifest {
+                            partition_id: leased.partition_id,
+                            rows_in: 10,
+                            rows_out: 10,
+                            bytes_written: 128,
+                            artifact_ids: vec![],
+                        },
+                        lineage_edges: edges_for_partition,
+                    },
+                )
+                .await
+                .expect("complete");
+            if idx == 0 {
+                first_edge_ids = store
+                    .get_lineage(large_run.id)
+                    .await
+                    .expect("lineage after first partition")
+                    .into_iter()
+                    .map(|e| e.id)
+                    .collect();
+            }
+        }
+
+        let large_lineage = store.get_lineage(large_run.id).await.expect("lineage");
+        assert_eq!(
+            large_lineage.len(),
+            10,
+            "1,024 partitions with 10 projected columns must store exactly 10 unique edges"
+        );
+
+        // Deterministic lexicographical ordering independent of worker report order.
+        let expected_cols: Vec<String> = (0..10).map(|i| format!("col_{i:02}")).collect();
+        let actual_cols: Vec<String> = large_lineage
+            .iter()
+            .map(|e| e.source_column.clone())
+            .collect();
+        assert_eq!(actual_cols, expected_cols);
+
+        // First-seen edge IDs are preserved across subsequent duplicate reports.
+        let final_edge_ids: Vec<Uuid> = large_lineage.iter().map(|e| e.id).collect();
+        assert_eq!(final_edge_ids, first_edge_ids);
+
+        // Serialized payload size stays constant as partition count scales from 1 to 1,024.
+        let large_bytes = serde_json::to_vec(&large_lineage)
+            .expect("serialize large")
+            .len();
+        assert!(
+            large_bytes.abs_diff(single_bytes) <= 100,
+            "serialized payload should stay constant across partition counts: single={single_bytes}, large={large_bytes}"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_run_fallback_lineage_deduplicates_and_skips_dropped_columns() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "visits".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![
+                        PolicyColumnRule {
+                            column: "visit_date".to_owned(),
+                            classification: Some(ClassificationLabel::Public),
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                        },
+                        PolicyColumnRule {
+                            column: "raw_notes".to_owned(),
+                            classification: Some(ClassificationLabel::PhiDirect),
+                            action: ColumnAction::Drop,
+                            entity_type: None,
+                            key_name: None,
+                        },
+                        PolicyColumnRule {
+                            column: "id".to_owned(),
+                            classification: Some(ClassificationLabel::Public),
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                        },
+                    ],
+                    rows: vec![],
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "accounts".to_owned(),
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "account_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                    }],
+                    rows: vec![],
+                },
+            ],
+        )
+        .await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("run");
+
+        let t0 = Timestamp::now();
+        for _ in 0..run.partitions.len() {
+            let leased = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-1".to_owned(),
+                        run_id: Some(run.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease")
+                .expect("partition");
+            store
+                .complete_partition(
+                    leased.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-1".to_owned(),
+                        write_manifest: crate::models::PartitionWriteManifest {
+                            partition_id: leased.partition_id,
+                            rows_in: 5,
+                            rows_out: 5,
+                            bytes_written: 64,
+                            artifact_ids: vec![],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete");
+        }
+
+        store
+            .commit_run(
+                &op,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-fallback".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit");
+
+        let lineage = store.get_lineage(run.id).await.expect("lineage");
+        let tuples: Vec<(&str, &str, &str)> = lineage
+            .iter()
+            .map(|e| {
+                (
+                    e.source_table.as_str(),
+                    e.source_column.as_str(),
+                    e.rule.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tuples,
+            vec![
+                ("dbo.accounts", "account_id", "keep"),
+                ("dbo.visits", "id", "keep"),
+                ("dbo.visits", "visit_date", "keep"),
+            ]
         );
     }
 }
