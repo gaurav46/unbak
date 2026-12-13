@@ -115,6 +115,9 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
       'taylor.auditor',
     );
     await expect(page.getByRole('list', { name: 'Roles' })).toContainText('Compliance Auditor');
+    await expect(
+      page.getByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+    ).toBeVisible();
 
     // Verify `taylor.auditor` sees Post-Quantum Security & Audit (audit:read), NOT Users/Roles admin tabs.
     await page.getByRole('button', { name: /users & access/i }).click();
