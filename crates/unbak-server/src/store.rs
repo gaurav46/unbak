@@ -595,7 +595,10 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
         ),
-        _ => false,
+        ClassificationLabel::PhiQuasi
+        | ClassificationLabel::Pii
+        | ClassificationLabel::Confidential
+        | ClassificationLabel::Public => false,
     }
 }
 

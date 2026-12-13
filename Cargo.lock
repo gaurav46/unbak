@@ -2739,6 +2739,8 @@ dependencies = [
  "async-trait",
  "futures",
  "proptest",
+ "serde",
+ "serde_json",
  "sha2",
  "thiserror",
  "tokio",

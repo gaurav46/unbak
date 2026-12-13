@@ -5,6 +5,8 @@
 
 use serde_json::{Value, json};
 
+use crate::models::ClassificationLabel;
+
 /// Build the complete OpenAPI 3.1.0 specification document as a [`serde_json::Value`].
 pub fn build_openapi_spec() -> Value {
     json!({
@@ -1010,9 +1012,13 @@ fn build_schemas() -> Value {
             }
         }),
     );
+    let classification_labels: Vec<&'static str> = ClassificationLabel::ALL
+        .iter()
+        .map(|label| label.as_str())
+        .collect();
     add(
         "ClassificationLabel",
-        json!({ "type": "string", "enum": ["phi.direct", "phi.quasi", "pii", "secret", "confidential", "public", "free_text_possible_phi"] }),
+        json!({ "type": "string", "enum": classification_labels }),
     );
     add(
         "SuggestionStatus",

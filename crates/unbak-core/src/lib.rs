@@ -8,11 +8,13 @@
 //! - Deny-by-default planning and deterministic partitioning: [`Projection`], [`Selection`],
 //!   [`ReadPlan`], [`Partition`], [`PartitionSpec`], and [`PartitionId`].
 //! - In-process connector discovery: [`ConnectorRegistry`].
+//! - Canonical governance classification labels: [`ClassificationLabel`].
 
 #![forbid(unsafe_code)]
 
 pub mod budget;
 pub mod catalog;
+pub mod classification;
 pub mod ctx;
 pub mod error;
 pub mod plan;
@@ -23,6 +25,7 @@ pub mod traits;
 
 pub use budget::{BudgetPermit, BudgetStats, ByteBudget, MAX_BUDGET_CAPACITY};
 pub use catalog::{Catalog, ColumnMeta, ForeignKeyMeta, SourceCaps, TableId, TableMeta};
+pub use classification::{ClassificationLabel, ParseClassificationLabelError};
 pub use ctx::{Ctx, KeyProvider, RunId};
 pub use error::{Error, ErrorKind, Result};
 pub use plan::{

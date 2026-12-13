@@ -9,99 +9,51 @@ const EVIDENCE_HASH_DOMAIN: &[u8] = b"unbak-classify:v1:evidence";
 
 /// Canonical data-sensitivity classification label assigned to a column.
 ///
-/// Mirrors the taxonomy in `docs/plan/03-governance-deid.md` (§3.2):
-/// - `phi.direct`: HIPAA Safe Harbor direct identifiers (18 identifiers).
-/// - `phi.quasi`: Quasi-identifiers such as dates of birth, ZIP codes, and ages.
-/// - `pii`: Non-HIPAA personally identifiable information (for example payment card numbers).
-/// - `secret`: Credentials, keys, tokens, connection strings, and certificates.
-/// - `confidential`: Internal or business-sensitive non-PHI attributes.
-/// - `public`: Non-sensitive reference data.
-/// - `free_text_possible_phi`: Long free-text column containing possible embedded PHI tokens
-///   (v1 default policy action: `drop`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum SensitivityLabel {
-    /// HIPAA Safe Harbor direct identifier (`phi.direct`).
-    #[serde(rename = "phi.direct")]
-    PhiDirect,
-    /// HIPAA quasi-identifier such as DOB or ZIP (`phi.quasi`).
-    #[serde(rename = "phi.quasi")]
-    PhiQuasi,
-    /// Personally identifiable information outside HIPAA direct PHI (`pii`).
-    #[serde(rename = "pii")]
-    Pii,
-    /// Password, API key, token, private key, certificate, or connection string (`secret`).
-    #[serde(rename = "secret")]
-    Secret,
-    /// Business-confidential attribute (`confidential`).
-    #[serde(rename = "confidential")]
-    Confidential,
-    /// Public / non-sensitive attribute (`public`).
-    #[serde(rename = "public")]
-    Public,
-    /// Long free-text column with embedded PHI-like tokens (`free_text_possible_phi`).
-    #[serde(rename = "free_text_possible_phi")]
-    FreeTextPossiblePhi,
+/// Re-exported from [`unbak_core::ClassificationLabel`] so `unbak-classify`, `unbak-policy`, and
+/// `unbak-server` share a single 7-variant taxonomy.
+pub use unbak_core::ClassificationLabel as SensitivityLabel;
+
+/// Recommended v1 policy action for lower-environment governance reviews.
+///
+/// Per `docs/plan/03-governance-deid.md` (§3.2), [`SensitivityLabel::FreeTextPossiblePhi`]
+/// defaults to `"drop"` because in-text redaction is out of scope for v1.
+#[must_use]
+pub const fn recommended_v1_action(label: SensitivityLabel) -> &'static str {
+    match label {
+        SensitivityLabel::Secret | SensitivityLabel::FreeTextPossiblePhi => "drop",
+        SensitivityLabel::PhiDirect | SensitivityLabel::Pii => "tokenize_or_fake",
+        SensitivityLabel::PhiQuasi => "generalize_or_date_shift",
+        SensitivityLabel::Confidential => "review",
+        SensitivityLabel::Public => "keep",
+    }
 }
 
-impl SensitivityLabel {
-    /// Canonical dot/snake string representation matching serde serialization.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PhiDirect => "phi.direct",
-            Self::PhiQuasi => "phi.quasi",
-            Self::Pii => "pii",
-            Self::Secret => "secret",
-            Self::Confidential => "confidential",
-            Self::Public => "public",
-            Self::FreeTextPossiblePhi => "free_text_possible_phi",
-        }
-    }
-
-    /// Returns `true` if this label represents direct, quasi, or possible free-text PHI.
-    #[must_use]
-    pub const fn is_phi(self) -> bool {
-        matches!(
-            self,
-            Self::PhiDirect | Self::PhiQuasi | Self::FreeTextPossiblePhi
-        )
-    }
-
+/// Classifier-specific extension helpers for [`SensitivityLabel`].
+pub trait SensitivityLabelExt {
     /// Recommended v1 policy action for lower-environment governance reviews.
-    ///
-    /// Per `docs/plan/03-governance-deid.md` (§3.2), `FreeTextPossiblePhi` defaults to `drop`
-    /// because in-text redaction is out of scope for v1.
     #[must_use]
-    pub const fn recommended_v1_action(self) -> &'static str {
-        match self {
-            Self::Secret | Self::FreeTextPossiblePhi => "drop",
-            Self::PhiDirect | Self::Pii => "tokenize_or_fake",
-            Self::PhiQuasi => "generalize_or_date_shift",
-            Self::Confidential => "review",
-            Self::Public => "keep",
-        }
-    }
+    fn recommended_v1_action(self) -> &'static str;
+}
 
-    /// Deterministic severity precedence used only for tie-breaking equal scores.
-    ///
-    /// Higher values take precedence so safety-critical findings win ties.
-    #[must_use]
-    pub(crate) const fn severity_rank(self) -> u8 {
-        match self {
-            Self::Secret => 7,
-            Self::PhiDirect => 6,
-            Self::FreeTextPossiblePhi => 5,
-            Self::Pii => 4,
-            Self::PhiQuasi => 3,
-            Self::Confidential => 2,
-            Self::Public => 1,
-        }
+impl SensitivityLabelExt for SensitivityLabel {
+    fn recommended_v1_action(self) -> &'static str {
+        recommended_v1_action(self)
     }
 }
 
-impl fmt::Display for SensitivityLabel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// Deterministic severity precedence used only for tie-breaking equal scores.
+///
+/// Higher values take precedence so safety-critical findings win ties.
+#[must_use]
+pub(crate) const fn severity_rank(label: SensitivityLabel) -> u8 {
+    match label {
+        SensitivityLabel::Secret => 7,
+        SensitivityLabel::PhiDirect => 6,
+        SensitivityLabel::FreeTextPossiblePhi => 5,
+        SensitivityLabel::Pii => 4,
+        SensitivityLabel::PhiQuasi => 3,
+        SensitivityLabel::Confidential => 2,
+        SensitivityLabel::Public => 1,
     }
 }
 
