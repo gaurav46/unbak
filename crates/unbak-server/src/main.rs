@@ -315,6 +315,64 @@ mod tests {
             "expected 200 OK from /healthz"
         );
 
+        // WebSocket upgrade must work end-to-end through Hyper's `.with_upgrades()` accept loop.
+        let ws_url = format!("ws://{addr}/api/events/ws");
+        let (mut ws, ws_resp) = timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(&ws_url),
+        )
+        .await
+        .expect("ws connect deadline")
+        .expect("ws upgrade should succeed through serve_listener_with_timeouts");
+        assert_eq!(ws_resp.status(), http::StatusCode::SWITCHING_PROTOCOLS);
+
+        // Verify bidirectional WebSocket framing over the upgraded connection: sending an invalid
+        // auth frame must be processed by the WS handler and closed with 4401.
+        use futures::{SinkExt as _, StreamExt as _};
+        use tokio_tungstenite::tungstenite::Message;
+        let auth_frame = serde_json::to_string(&unbak_server::WsClientFrame::Auth {
+            token: secret_string("synthetic-invalid-ws-token"),
+        })
+        .expect("serialize auth frame");
+        ws.send(Message::Text(auth_frame.into()))
+            .await
+            .expect("send ws auth frame");
+        let ws_err = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("ws error frame deadline")
+            .expect("ws stream item")
+            .expect("ws error frame");
+        match ws_err {
+            Message::Text(text) => {
+                let parsed: unbak_server::WsServerFrame =
+                    serde_json::from_str(&text).expect("parse ws error frame");
+                assert!(
+                    matches!(
+                        parsed,
+                        unbak_server::WsServerFrame::Error { ref code, .. } if code == "unauthorized"
+                    ),
+                    "expected unauthorized WsServerFrame::Error, got {parsed:?}"
+                );
+            }
+            other => panic!("expected unauthorized WebSocket text frame, got {other:?}"),
+        }
+        let ws_close = timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("ws close deadline")
+            .expect("ws stream item")
+            .expect("ws close frame");
+        match ws_close {
+            Message::Close(Some(frame)) => {
+                assert_eq!(
+                    u16::from(frame.code),
+                    unbak_server::WS_CLOSE_UNAUTHORIZED,
+                    "expected 4401 close code on unauthorized WS auth"
+                );
+            }
+            other => panic!("expected WebSocket close frame with 4401, got {other:?}"),
+        }
+        drop(ws);
+
         // The stalled header connection must be closed by Hyper after header_read_timeout.
         let mut buf = [0u8; 256];
         let read_res = timeout(Duration::from_secs(2), stalled.read(&mut buf))

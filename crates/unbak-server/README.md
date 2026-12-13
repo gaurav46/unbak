@@ -52,14 +52,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
     the signature and SHA-256 revocation state in `api_tokens`.
-- **Bounded Argon2id concurrency & login load shedding:**
+- **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
     inside `spawn_blocking` so cancelled requests cannot leak capacity before Argon2id frees its
     19 MiB buffer.
-  - Unauthenticated `POST /api/auth/login` requests enforce route-level load shedding (defaulting to
-    1 permit below the Argon2id cap when cap > 1) and fail-fast verification, returning HTTP `429 Too Many Requests`
-    with `code: "too_many_requests"` and `Retry-After: 1` without exposing user existence.
+  - Unauthenticated `POST /api/auth/login` requests cap request bodies at `16 KiB`
+    (`LOGIN_MAX_BODY_BYTES`, returning HTTP `413 Payload Too Large` without consuming a permit),
+    enforce a `10 s` request timeout (`DEFAULT_LOGIN_REQUEST_TIMEOUT`, returning HTTP `408 Request Timeout`),
+    and acquire the fail-fast login concurrency permit (defaulting to 1 permit below the Argon2id
+    cap when cap > 1) only *after* `Json<LoginRequest>` body extraction completes — preventing slow
+    or partial request bodies from starving legitimate logins while still shedding concurrent active
+    Argon2id bursts with HTTP `429 Too Many Requests` (`code: "too_many_requests"` and
+    `Retry-After: 1`) without exposing user existence.
+  - All other REST routes enforce a `30 s` request timeout (`DEFAULT_HTTP_REQUEST_TIMEOUT`), while
+    `GET /api/events/ws` is explicitly excluded from the HTTP request timeout layer so long-lived
+    WebSocket streams are not terminated.
+  - The `unbak-server` binary configures Hyper HTTP/1 connections with a `10 s` header read timeout
+    (`DEFAULT_HTTP1_HEADER_READ_TIMEOUT`) and `.with_upgrades()` so stalled unauthenticated TCP
+    connections are closed cleanly without breaking WebSocket upgrades.
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
