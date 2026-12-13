@@ -4,7 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
-import { PIPELINE_CLINICAL, POLICY_CLINICAL } from '../mocks/data';
+import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -16,7 +16,7 @@ describe('PipelinesRunsScreen', () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
 
-    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
     const form = screen.getByRole('form', { name: /create pipeline/i });
@@ -36,7 +36,9 @@ describe('PipelinesRunsScreen', () => {
     await user.type(within(form).getByLabelText(/schedule/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
 
-    expect(await screen.findByText('nightly-clinical-lake')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'nightly-clinical-lake' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
   });
 
@@ -136,15 +138,27 @@ describe('PipelinesRunsScreen', () => {
     // Now allow the real mock abort handler to run.
     server.resetHandlers();
     await user.click(abortButton);
-    await waitFor(() => expect(screen.getByText('Aborted')).toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('article', { name: /^Run / })).getByText('Aborted'),
+      ).toBeInTheDocument(),
+    );
 
-    // Start a second run so we have two session run buttons and can switch between them.
+    // Start a second run so we have two rows in the run history table and can switch between them.
     await user.click(screen.getByRole('button', { name: /start run claims-to-iceberg-lake/i }));
-    const sessionRuns = await screen.findByRole('group', { name: /runs started this session/i });
-    const runButtons = within(sessionRuns).getAllByRole('button');
-    expect(runButtons).toHaveLength(2);
-    await user.click(runButtons[1]!);
-    expect(runButtons[1]).toHaveAttribute('aria-pressed', 'true');
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    await waitFor(() =>
+      expect(
+        within(runsTable)
+          .getAllByRole('button')
+          .filter((btn) => btn.hasAttribute('aria-pressed')),
+      ).toHaveLength(2),
+    );
+    const selectButtons = within(runsTable)
+      .getAllByRole('button')
+      .filter((btn) => btn.hasAttribute('aria-pressed'));
+    await user.click(selectButtons[1]!);
+    expect(selectButtons[1]).toHaveAttribute('aria-pressed', 'true');
 
     // Look up a nonexistent run by ID to cover run-not-found alert.
     await user.type(
@@ -222,21 +236,357 @@ describe('PipelinesRunsScreen', () => {
     );
 
     renderAppAs('riley.operator', 'pipelines');
-    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.type(screen.getByLabelText(/open run by id/i), syntheticRunId);
     await user.click(screen.getByRole('button', { name: /^open$/i }));
 
     expect(await screen.findByText('failed (corrupt_page)')).toBeInTheDocument();
+    expect(screen.getByText('checksum mismatch')).toBeInTheDocument();
     expect(screen.getByText('worker-01')).toBeInTheDocument();
     expect(await screen.findByText(/canary leak scan/i)).toHaveTextContent(/FAILED/);
     expect(screen.getByText(/key versions:/i)).toHaveTextContent('—');
+  });
+
+  it('loads persisted run history sorted newest first, filters without losing matching selection, and re-runs failed pipelines', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    const failedRunId = '9f4a21c8-0000-4000-800c-000000000101';
+    const committedRunId = '8c1e04b2-0000-4000-800c-000000000102';
+    const abortedRunId = '7a0d93e1-0000-4000-800c-000000000103';
+
+    const seededRuns = [
+      {
+        id: failedRunId,
+        pipeline_id: PIPELINE_CLINICAL,
+        policy_version_id: '00000000-0000-4000-8009-000000000002',
+        snapshot_id: null,
+        status: 'failed',
+        read_mode: 'selective',
+        partitions: [
+          {
+            id: '00000000-0000-4000-800d-000000000101',
+            run_id: failedRunId,
+            partition_id: 'part-01',
+            table_schema: 'dbo',
+            table_name: 'Patients',
+            spec: {},
+            status: 'completed',
+            attempts: 1,
+            max_attempts: 3,
+            lease_owner: null,
+            lease_expires_at: null,
+            checkpoint: null,
+            error_kind: null,
+            error_detail: null,
+            write_manifest: {
+              partition_id: 'part-01',
+              rows_in: 412_000,
+              rows_out: 412_000,
+              bytes_written: 140_000_000,
+              artifact_ids: ['part-01'],
+            },
+          },
+          {
+            id: '00000000-0000-4000-800d-000000000102',
+            run_id: failedRunId,
+            partition_id: 'part-04',
+            table_schema: 'dbo',
+            table_name: 'Patients',
+            spec: {},
+            status: 'failed',
+            attempts: 3,
+            max_attempts: 3,
+            lease_owner: null,
+            lease_expires_at: null,
+            checkpoint: null,
+            error_kind: 'transient',
+            error_detail: 'sink write timeout after 30s on stage_9f4a21c8',
+            write_manifest: null,
+          },
+        ],
+        rows_in: 1_240_000,
+        rows_out: 1_240_000,
+        bytes_written: 438_304_768,
+        key_versions: {},
+        triggered_by: '00000000-0000-4000-8001-000000000005',
+        started_at: '2026-12-13T14:02:00Z',
+        finished_at: '2026-12-13T14:05:12Z',
+        commit_id: null,
+        stage_id: 'stage_9f4a21c8',
+      },
+      {
+        id: committedRunId,
+        pipeline_id: PIPELINE_CLAIMS,
+        policy_version_id: '00000000-0000-4000-8009-000000000004',
+        snapshot_id: null,
+        status: 'committed',
+        read_mode: 'selective',
+        partitions: [
+          {
+            id: '00000000-0000-4000-800d-000000000103',
+            run_id: committedRunId,
+            partition_id: 'part-01',
+            table_schema: 'claims',
+            table_name: 'Claims',
+            spec: {},
+            status: 'completed',
+            attempts: 1,
+            max_attempts: 3,
+            lease_owner: null,
+            lease_expires_at: null,
+            checkpoint: null,
+            error_kind: null,
+            error_detail: null,
+            write_manifest: {
+              partition_id: 'part-01',
+              rows_in: 2_800_000,
+              rows_out: 2_800_000,
+              bytes_written: 956_301_312,
+              artifact_ids: ['part-01'],
+            },
+          },
+        ],
+        rows_in: 2_800_000,
+        rows_out: 2_800_000,
+        bytes_written: 956_301_312,
+        key_versions: {},
+        triggered_by: '00000000-0000-4000-8001-000000000005',
+        started_at: '2026-12-13T02:00:00Z',
+        finished_at: '2026-12-13T02:06:44Z',
+        commit_id: 'commit-8c1e04b2',
+        stage_id: 'stage_8c1e04b2',
+      },
+      {
+        id: abortedRunId,
+        pipeline_id: PIPELINE_CLINICAL,
+        policy_version_id: '00000000-0000-4000-8009-000000000002',
+        snapshot_id: null,
+        status: 'aborted',
+        read_mode: 'selective',
+        partitions: [],
+        rows_in: 310_000,
+        rows_out: 310_000,
+        bytes_written: 109_051_904,
+        key_versions: {},
+        triggered_by: '00000000-0000-4000-8001-000000000005',
+        started_at: '2026-12-12T10:00:00Z',
+        finished_at: '2026-12-12T10:01:08Z',
+        commit_id: null,
+        stage_id: 'stage_7a0d93e1',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const pipelineId = url.searchParams.get('pipeline_id');
+        const status = url.searchParams.get('status');
+        return HttpResponse.json(
+          seededRuns
+            .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
+            .filter((r) => !status || r.status === status),
+        );
+      }),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = seededRuns.find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.get(`${API_BASE}/runs/${committedRunId}/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/${committedRunId}/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Persisted runs appear sorted newest first without pasting any run IDs.
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    const rows = within(runsTable).getAllByRole('row').slice(1);
+    expect(rows).toHaveLength(3);
+    expect(rows[0]).toHaveTextContent('run-9f4a21c8');
+    expect(rows[1]).toHaveTextContent('run-8c1e04b2');
+    expect(rows[2]).toHaveTextContent('run-7a0d93e1');
+
+    // Failed run is auto-selected with inline error_kind and value-free error_detail.
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    expect(within(detail).getByText('failed (transient)')).toBeInTheDocument();
+    expect(
+      within(detail).getByText('sink write timeout after 30s on stage_9f4a21c8'),
+    ).toBeInTheDocument();
+
+    // Copy Run ID button provides immediate feedback.
+    await user.click(within(detail).getByRole('button', { name: /copy run id/i }));
+    expect(within(detail).getByRole('button', { name: /copied/i })).toBeInTheDocument();
+
+    // Filtering by pipeline keeps the active run selected when it still matches.
+    await screen.findByRole('option', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.selectOptions(screen.getByLabelText(/filter by pipeline/i), PIPELINE_CLINICAL);
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('table', { name: /run history/i }))
+          .getAllByRole('row')
+          .slice(1),
+      ).toHaveLength(2),
+    );
+    expect(screen.getByRole('article', { name: `Run ${failedRunId}` })).toBeInTheDocument();
+
+    // Filtering by status=aborted updates the table and falls back to the matching run.
+    await user.selectOptions(screen.getByLabelText(/filter by status/i), 'aborted');
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('table', { name: /run history/i }))
+          .getAllByRole('row')
+          .slice(1),
+      ).toHaveLength(1),
+    );
+    expect(await screen.findByRole('article', { name: `Run ${abortedRunId}` })).toBeInTheDocument();
+
+    // Clicking Re-run Pipeline creates a new run and selects it immediately.
+    await user.click(screen.getByRole('button', { name: /re-run pipeline/i }));
+    await waitFor(() => {
+      const currentArticle = screen.getByRole('article', { name: /^Run / });
+      expect(currentArticle).not.toHaveAttribute('aria-label', `Run ${abortedRunId}`);
+    });
+  });
+
+  it('allows viewers to inspect run history and error details but disables Re-run Pipeline', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-000000000201';
+    const failedRun = {
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000201',
+          run_id: failedRunId,
+          partition_id: 'part-04',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'data',
+          error_detail: 'unsupported column type on dbo.Patients',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: '2026-12-13T14:03:00Z',
+      commit_id: null,
+      stage_id: 'stage_viewer',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([failedRun])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(failedRun)),
+    );
+
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    expect(within(detail).getByText('failed (data)')).toBeInTheDocument();
+    expect(within(detail).getByText('unsupported column type on dbo.Patients')).toBeInTheDocument();
+    expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toBeDisabled();
+  });
+
+  it('resets local RunDetail form and alert state when switching selected runs', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    const failedRunId = '9f4a21c8-0000-4000-800c-000000000301';
+    const runningRunId = '8c1e04b2-0000-4000-800c-000000000302';
+    const otherRunningRunId = '7a0d93e1-0000-4000-800c-000000000303';
+
+    const makeRun = (id: string, status: 'failed' | 'running', startedAt: string) => ({
+      id,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status,
+      read_mode: 'selective',
+      partitions: [],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: startedAt,
+      finished_at: status === 'failed' ? startedAt : null,
+      commit_id: null,
+      stage_id: `stage_${id.slice(0, 8)}`,
+    });
+
+    const runs = [
+      makeRun(failedRunId, 'failed', '2026-12-13T14:03:00Z'),
+      makeRun(runningRunId, 'running', '2026-12-13T14:02:00Z'),
+      makeRun(otherRunningRunId, 'running', '2026-12-13T14:01:00Z'),
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runs)),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = runs.find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'rerun blocked by quota' } },
+          { status: 409 },
+        ),
+      ),
+      http.post(`${API_BASE}/runs/:id/abort`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'abort denied for test' } },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Trigger rerunError on the initially selected failed run.
+    const failedDetail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    await user.click(within(failedDetail).getByRole('button', { name: /re-run pipeline/i }));
+    expect(await within(failedDetail).findByRole('alert')).toHaveTextContent(
+      /rerun blocked by quota/i,
+    );
+
+    // Switch to the first running run: rerunError must be cleared.
+    const runsTable = screen.getByRole('table', { name: /run history/i });
+    await user.click(within(runsTable).getByRole('button', { name: 'run-8c1e04b2' }));
+    const runningDetail = await screen.findByRole('article', { name: `Run ${runningRunId}` });
+    expect(within(runningDetail).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Type an abort reason and trigger abortError on the first running run.
+    await user.type(within(runningDetail).getByLabelText(/abort reason/i), 'Planned cutover');
+    await user.click(within(runningDetail).getByRole('button', { name: /^abort run$/i }));
+    expect(await within(runningDetail).findByRole('alert')).toHaveTextContent(
+      /abort denied for test/i,
+    );
+
+    // Switch to the second running run: abortReason and abortError must both reset cleanly.
+    await user.click(within(runsTable).getByRole('button', { name: 'run-7a0d93e1' }));
+    const otherDetail = await screen.findByRole('article', { name: `Run ${otherRunningRunId}` });
+    expect(within(otherDetail).getByLabelText(/abort reason/i)).toHaveValue('');
+    expect(within(otherDetail).queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('exposes aria-expanded/aria-controls and restores focus to New Pipeline on Escape and form submit', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
 
-    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newPipelineBtn.getAttribute('aria-controls')).toBeTruthy();

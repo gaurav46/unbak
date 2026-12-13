@@ -10,8 +10,11 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
-    CompletePartitionRequest, FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest,
-    LeasePartitionResponse, PartitionWriteManifest, ReportedLineageEdge, RunPartition,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LeasedDiscoveryJob, PartitionWriteManifest, ReportedLineageEdge,
+    RunPartition,
 };
 use uuid::Uuid;
 
@@ -121,6 +124,40 @@ pub trait PartitionLeaseClient: Send + Sync {
         error_detail: &str,
         retryable: bool,
     ) -> Result<RunPartition>;
+}
+
+/// Control-plane asynchronous snapshot discovery lease API client contract.
+#[async_trait]
+pub trait DiscoveryLeaseClient: Send + Sync {
+    /// Lease the next pending or expired discovery job for `worker_id`.
+    async fn lease_next_discovery(
+        &self,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Renew an active discovery job lease owned by `worker_id`.
+    async fn heartbeat_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<DiscoveryJob>;
+
+    /// Report successful discovery completion with catalog metadata and masked suggestions.
+    async fn complete_discovery(
+        &self,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse>;
+
+    /// Report a sanitized discovery failure for `job_id`.
+    async fn fail_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        error_detail: &str,
+    ) -> Result<DiscoveryJob>;
 }
 
 /// HTTP client implementing [`PartitionLeaseClient`] against `unbak-server` over `rustls`.
@@ -639,6 +676,73 @@ impl PartitionLeaseClient for HttpLeaseClient {
         self.post_json(
             "fail",
             &format!("/api/worker/partitions/{partition_row_id}/fail"),
+            &req,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl DiscoveryLeaseClient for HttpLeaseClient {
+    async fn lease_next_discovery(
+        &self,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedDiscoveryJob>> {
+        let req = LeaseDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        let resp: LeaseDiscoveryJobResponse = self
+            .post_json("lease_next_discovery", "/api/worker/discovery/lease", &req)
+            .await?;
+        Ok(resp.lease)
+    }
+
+    async fn heartbeat_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<DiscoveryJob> {
+        let req = HeartbeatDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        self.post_json(
+            "heartbeat_discovery",
+            &format!("/api/worker/discovery/{job_id}/heartbeat"),
+            &req,
+        )
+        .await
+    }
+
+    async fn complete_discovery(
+        &self,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse> {
+        self.post_json(
+            "complete_discovery",
+            &format!("/api/worker/discovery/{job_id}/complete"),
+            &req,
+        )
+        .await
+    }
+
+    async fn fail_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        error_detail: &str,
+    ) -> Result<DiscoveryJob> {
+        let req = FailDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            error_detail: error_detail.to_owned(),
+        };
+        self.post_json(
+            "fail_discovery",
+            &format!("/api/worker/discovery/{job_id}/fail"),
             &req,
         )
         .await

@@ -2889,6 +2889,7 @@ dependencies = [
  "serde_json",
  "sink-clickhouse",
  "source-mssql-bak",
+ "source-postgres",
  "thiserror",
  "tokio",
  "tokio-util",
