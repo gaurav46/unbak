@@ -1,15 +1,27 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { errorMessage } from './api/client';
 import { AppShell, NAV_ITEMS, type ScreenId } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { SnapshotSelection } from './components/SnapshotPicker';
+import { UnsavedChangesDialog } from './components/UnsavedChangesDialog';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
 import { RealtimeProvider } from './context/RealtimeContext';
+import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
 import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
+import {
+  parseRoute,
+  resolveInitialRoute,
+  routesEqual,
+  serializeRoute,
+  type AccessTab,
+  type AppRoute,
+} from './lib/router';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
+import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
 
 const ApprovalsScreen = lazy(() =>
   import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
@@ -85,14 +97,158 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
   );
 }
 
+interface PendingNavigation {
+  execute: () => void;
+  policyName: string;
+  nextVersion: number;
+}
+
 function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   const { user } = useSession();
   const announce = useLiveAnnounce();
-  const [activeScreen, setActiveScreen] = useState<ScreenId>(initialScreen);
-  const [snapshotSelection, setSnapshotSelection] = useState<SnapshotSelection>({
-    connectionId: null,
-    snapshotId: null,
-  });
+  const [route, setRoute] = useState<AppRoute>(() => resolveInitialRoute(initialScreen));
+  const [savedSnapshot, setSavedSnapshot] = useState<SnapshotSelection>(() => ({
+    connectionId: route.params.connectionId ?? null,
+    snapshotId: route.params.snapshotId ?? null,
+  }));
+  const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
+  const [guardSaving, setGuardSaving] = useState(false);
+  const [guardError, setGuardError] = useState<string | null>(null);
+
+  const nextUserId = user?.id ?? null;
+  const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
+  if (trackedUserId !== nextUserId) {
+    setTrackedUserId(nextUserId);
+    // Reset cross-session navigation, snapshot selection, and guard modal state when leaving a
+    // signed-in session (preserving initial reload deep-links when trackedUserId === null).
+    if (trackedUserId !== null) {
+      setRoute({ screen: initialScreen, params: {} });
+      setSavedSnapshot({ connectionId: null, snapshotId: null });
+      setPendingNav(null);
+      setGuardSaving(false);
+      setGuardError(null);
+    }
+  }
+
+  const dirtyGuardRef = useRef<PolicyDirtyGuard | null>(null);
+  const routeRef = useRef(route);
+  useEffect(() => {
+    routeRef.current = route;
+  }, [route]);
+
+  const activeScreen = route.screen;
+  const snapshotSelection: SnapshotSelection = useMemo(
+    () =>
+      activeScreen === 'catalog' || activeScreen === 'classifications'
+        ? {
+            connectionId: route.params.connectionId ?? savedSnapshot.connectionId,
+            snapshotId: route.params.snapshotId ?? savedSnapshot.snapshotId,
+          }
+        : savedSnapshot,
+    [activeScreen, route.params.connectionId, route.params.snapshotId, savedSnapshot],
+  );
+
+  const commitRoute = useCallback((nextRoute: AppRoute, options?: { replace?: boolean }) => {
+    setRoute(nextRoute);
+    if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
+      setSavedSnapshot((prev) => ({
+        connectionId: nextRoute.params.connectionId ?? prev.connectionId,
+        snapshotId: nextRoute.params.snapshotId ?? prev.snapshotId,
+      }));
+    }
+    const nextUrl = serializeRoute(nextRoute);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (nextUrl !== currentUrl) {
+      if (options?.replace) {
+        window.history.replaceState(null, '', nextUrl);
+      } else {
+        window.history.pushState(null, '', nextUrl);
+      }
+    }
+  }, []);
+
+  const requestNavigation = useCallback((execute: () => void): boolean => {
+    const guard = dirtyGuardRef.current;
+    if (!guard) {
+      execute();
+      return true;
+    }
+    setGuardError(null);
+    setPendingNav({
+      execute,
+      policyName: guard.policyName,
+      nextVersion: guard.nextVersion,
+    });
+    return false;
+  }, []);
+
+  const navigate = useCallback(
+    (nextRoute: AppRoute, options?: { replace?: boolean; onComplete?: () => void }): boolean => {
+      if (routesEqual(nextRoute, routeRef.current)) {
+        options?.onComplete?.();
+        return true;
+      }
+      return requestNavigation(() => {
+        commitRoute(nextRoute, options);
+        options?.onComplete?.();
+      });
+    },
+    [commitRoute, requestNavigation],
+  );
+
+  // Sync browser Back/Forward (popstate) into React state, guarding unsaved drafts.
+  useEffect(() => {
+    const handlePopState = () => {
+      const nextRoute = parseRoute(window.location.pathname, window.location.search, initialScreen);
+      if (routesEqual(nextRoute, routeRef.current)) return;
+
+      const guard = dirtyGuardRef.current;
+      if (guard) {
+        // Keep the current URL visible while the user decides whether to leave.
+        window.history.pushState(null, '', serializeRoute(routeRef.current));
+        setGuardError(null);
+        setPendingNav({
+          execute: () => commitRoute(nextRoute, { replace: true }),
+          policyName: guard.policyName,
+          nextVersion: guard.nextVersion,
+        });
+        return;
+      }
+
+      setRoute(nextRoute);
+      if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
+        setSavedSnapshot((prev) => ({
+          connectionId: nextRoute.params.connectionId ?? prev.connectionId,
+          snapshotId: nextRoute.params.snapshotId ?? prev.snapshotId,
+        }));
+      }
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [commitRoute, initialScreen]);
+
+  // Clear in-memory guard state, URL, and previous user's sessionStorage drafts on sign-out or user switch.
+  const prevUserIdRef = useRef<string | null>(nextUserId);
+  useEffect(() => {
+    const prevUserId = prevUserIdRef.current;
+    if (prevUserId !== null && prevUserId !== nextUserId) {
+      clearAllPolicyDrafts(prevUserId);
+      dirtyGuardRef.current = null;
+      const defaultRoute: AppRoute = { screen: initialScreen, params: {} };
+      routeRef.current = defaultRoute;
+      const nextUrl = serializeRoute(defaultRoute);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (nextUrl !== currentUrl) {
+        window.history.replaceState(null, '', nextUrl);
+      }
+    }
+    prevUserIdRef.current = nextUserId;
+  }, [nextUserId, initialScreen]);
+
+  const registerDirtyGuard = useCallback((guard: PolicyDirtyGuard | null) => {
+    dirtyGuardRef.current = guard;
+  }, []);
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
   useDocumentTitle(user ? activeNav.label : null);
@@ -106,18 +262,121 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     prevViewRef.current = currentView;
   }, [announce, currentView, user, activeNav.label]);
 
+  const routeForScreen = useCallback(
+    (screen: ScreenId): AppRoute => {
+      if (
+        (screen === 'catalog' || screen === 'classifications') &&
+        (savedSnapshot.connectionId || savedSnapshot.snapshotId)
+      ) {
+        return {
+          screen,
+          params: {
+            ...(savedSnapshot.connectionId ? { connectionId: savedSnapshot.connectionId } : {}),
+            ...(savedSnapshot.snapshotId ? { snapshotId: savedSnapshot.snapshotId } : {}),
+          },
+        };
+      }
+      return { screen, params: {} };
+    },
+    [savedSnapshot.connectionId, savedSnapshot.snapshotId],
+  );
+
+  const hrefForScreen = useCallback(
+    (screen: ScreenId) => serializeRoute(routeForScreen(screen)),
+    [routeForScreen],
+  );
+
+  const handleSelectScreen = useCallback(
+    (screen: ScreenId) => {
+      navigate(routeForScreen(screen));
+    },
+    [navigate, routeForScreen],
+  );
+
+  const handleChangeSnapshot = useCallback(
+    (next: SnapshotSelection) => {
+      const current = routeRef.current;
+      const hadFullSelection = Boolean(current.params.connectionId && current.params.snapshotId);
+      setSavedSnapshot(next);
+      if (current.screen === 'catalog' || current.screen === 'classifications') {
+        commitRoute(
+          {
+            screen: current.screen,
+            params: {
+              ...(next.connectionId ? { connectionId: next.connectionId } : {}),
+              ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+            },
+          },
+          { replace: !hadFullSelection },
+        );
+      }
+    },
+    [commitRoute],
+  );
+
+  const handleInspectSnapshot = useCallback(
+    (selection: SnapshotSelection) => {
+      navigate({
+        screen: 'catalog',
+        params: {
+          ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
+          ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleSelectPolicy = useCallback(
+    (policyId: string) => {
+      commitRoute({ screen: 'policies', params: { policyId } });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectPolicyTable = useCallback(
+    (policyId: string, tableKey: string | null) => {
+      commitRoute(
+        {
+          screen: 'policies',
+          params: { policyId, ...(tableKey ? { table: tableKey } : {}) },
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute],
+  );
+
+  const handleSelectRun = useCallback(
+    (runId: string | null) => {
+      commitRoute({
+        screen: 'pipelines',
+        params: { ...(runId ? { runId } : {}) },
+      });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectAccessTab = useCallback(
+    (tab: AccessTab) => {
+      commitRoute({ screen: 'users', params: { tab } }, { replace: true });
+    },
+    [commitRoute],
+  );
+
   if (!user) {
     return <LoginScreen />;
   }
 
-  const handleInspectSnapshot = (selection: SnapshotSelection) => {
-    setSnapshotSelection(selection);
-    setActiveScreen('catalog');
-  };
-
   return (
     // Keyed by user so no screen state (e.g. unmasked samples) survives a change of user.
-    <AppShell key={user.id} activeScreen={activeScreen} onSelectScreen={setActiveScreen}>
+    <AppShell
+      key={user.id}
+      activeScreen={activeScreen}
+      onSelectScreen={handleSelectScreen}
+      onNavigate={navigate}
+      hrefForScreen={hrefForScreen}
+    >
       <ErrorBoundary
         key={activeScreen}
         title={`Unable to display ${activeNav.label}.`}
@@ -130,21 +389,88 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           {activeScreen === 'catalog' && (
             <CatalogExplorerScreen
               selection={snapshotSelection}
-              onChangeSelection={setSnapshotSelection}
+              onChangeSelection={handleChangeSnapshot}
             />
           )}
           {activeScreen === 'classifications' && (
             <ClassificationQueueScreen
               selection={snapshotSelection}
-              onChangeSelection={setSnapshotSelection}
+              onChangeSelection={handleChangeSnapshot}
             />
           )}
-          {activeScreen === 'policies' && <PolicyEditorScreen />}
-          {activeScreen === 'approvals' && <ApprovalsScreen />}
-          {activeScreen === 'pipelines' && <PipelinesRunsScreen />}
-          {activeScreen === 'users' && <UserManagementScreen />}
+          {activeScreen === 'policies' && (
+            <PolicyEditorScreen
+              selectedPolicyId={route.params.policyId ?? null}
+              selectedTable={route.params.table ?? null}
+              onSelectPolicy={handleSelectPolicy}
+              onSelectTable={handleSelectPolicyTable}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
+            />
+          )}
+          {activeScreen === 'approvals' && (
+            <ApprovalsScreen
+              selectedPolicyId={route.params.policyId ?? null}
+              selectedVersionId={route.params.versionId ?? null}
+            />
+          )}
+          {activeScreen === 'pipelines' && (
+            <PipelinesRunsScreen
+              selectedRunId={route.params.runId ?? null}
+              onSelectRun={handleSelectRun}
+            />
+          )}
+          {activeScreen === 'users' && (
+            <UserManagementScreen
+              selectedTab={route.params.tab ?? null}
+              onSelectTab={handleSelectAccessTab}
+            />
+          )}
         </Suspense>
       </ErrorBoundary>
+
+      <UnsavedChangesDialog
+        open={pendingNav !== null}
+        policyName={pendingNav?.policyName ?? 'this policy'}
+        nextVersion={pendingNav?.nextVersion ?? 1}
+        saving={guardSaving}
+        saveError={guardError}
+        onStay={() => {
+          setPendingNav(null);
+          setGuardError(null);
+        }}
+        onDiscard={() => {
+          const pending = pendingNav;
+          dirtyGuardRef.current?.discard();
+          dirtyGuardRef.current = null;
+          setPendingNav(null);
+          setGuardError(null);
+          pending?.execute();
+        }}
+        onSaveAndContinue={() => {
+          const guard = dirtyGuardRef.current;
+          const pending = pendingNav;
+          if (!guard || !pending) return;
+          const sessionUserId = user.id;
+          setGuardSaving(true);
+          setGuardError(null);
+          void guard
+            .save()
+            .then(() => {
+              if (prevUserIdRef.current !== sessionUserId) return;
+              dirtyGuardRef.current = null;
+              setGuardSaving(false);
+              setPendingNav(null);
+              pending.execute();
+            })
+            .catch((err: unknown) => {
+              if (prevUserIdRef.current !== sessionUserId) return;
+              setGuardSaving(false);
+              setGuardError(errorMessage(err));
+            });
+        }}
+      />
+>>>>>>> origin/main
     </AppShell>
   );
 }

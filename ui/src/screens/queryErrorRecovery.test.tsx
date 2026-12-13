@@ -173,6 +173,7 @@ describe('Inline query error recovery and automatic retries', () => {
       expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
       unmount();
       server.resetHandlers();
+      window.history.replaceState(null, '', '/');
     }
   });
 });

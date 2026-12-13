@@ -37,4 +37,6 @@ pub use rules::{
     ColumnRule, ColumnTypeClass, CompiledRulePack, MAX_RULE_DFA_SIZE_BYTES,
     MAX_RULE_REGEX_SIZE_BYTES, RuleMatch, RulePack, normalize_column_name,
 };
-pub use types::{ClassificationSuggestion, SensitivityLabel};
+pub use types::{
+    ClassificationSuggestion, SensitivityLabel, SensitivityLabelExt, recommended_v1_action,
+};

@@ -10,7 +10,8 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
 import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
-import { encapsulatePassword } from '../lib/pqcKem';
+import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
+import { encapsulateChallengedPassword } from '../lib/pqcKem';
 
 export const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',
@@ -75,6 +76,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       setBearerToken(null);
       setUser(null);
       setSessionEndedReason(reason);
+      clearAllPolicyDrafts();
       // Drop every cached response so nothing from this session is shown to the next one.
       queryClient.clear();
     },
@@ -90,10 +92,18 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const login = useCallback(
     async (username: string, password: string) => {
-      const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
-      const pqcEncryptedPassword = await encapsulatePassword(
+      let pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
+        pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+        if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
+          challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+        }
+      }
+      const pqcEncryptedPassword = await encapsulateChallengedPassword(
         pqcKeys.credential_kem,
         `auth.login:${username}`,
+        challengeRes.challenge,
         password,
       );
       const response: LoginResponse = await apiCall('post', '/auth/login', {
@@ -103,6 +113,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         },
       });
       queryClient.clear();
+      clearOtherUserPolicyDrafts(response.user.id);
       setBearerToken(response.access_token);
       setSessionEndedReason(null);
       setUser(response.user);

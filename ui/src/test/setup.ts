@@ -18,6 +18,8 @@ afterEach(() => {
   server.resetHandlers();
   resetMockRealtimeBus();
   resetMockState();
+  window.sessionStorage.clear();
+  window.history.replaceState(null, '', '/');
 });
 
 afterAll(() => {

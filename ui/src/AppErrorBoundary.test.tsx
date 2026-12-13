@@ -53,7 +53,7 @@ describe('App screen-level ErrorBoundary', () => {
     expect(await screen.findByText('Source Connections')).toBeInTheDocument();
 
     crashMode = 'chunk';
-    await user.click(screen.getByRole('button', { name: /Pipelines/i }));
+    await user.click(screen.getByRole('link', { name: /Pipelines/i }));
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent('Unable to display Pipelines & Runs.');
@@ -61,7 +61,7 @@ describe('App screen-level ErrorBoundary', () => {
     expect(screen.getByText('casey.admin')).toBeInTheDocument();
 
     // Switching to another screen automatically resets the keyed ErrorBoundary.
-    await user.click(screen.getByRole('button', { name: /Connections/i }));
+    await user.click(screen.getByRole('link', { name: /Connections/i }));
     expect(await screen.findByText('Source Connections')).toBeInTheDocument();
     expect(screen.queryByText('Unable to display Pipelines & Runs.')).not.toBeInTheDocument();
   });

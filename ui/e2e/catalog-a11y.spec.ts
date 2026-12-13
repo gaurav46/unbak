@@ -13,7 +13,7 @@ async function signInAsSteward(page: Page) {
 }
 
 async function openCatalogExplorer(page: Page) {
-  await page.getByRole('button', { name: /catalog explorer/i }).click();
+  await page.getByRole('link', { name: /catalog explorer/i }).click();
   await expect(page.getByRole('heading', { name: 'dbo.Patients' })).toBeVisible();
 }
 

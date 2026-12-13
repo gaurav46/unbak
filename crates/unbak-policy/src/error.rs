@@ -69,7 +69,8 @@ pub enum PolicyError {
 
     /// Lower-environment policy attempted an unredacted or unsafe rule (`keep`, `cast`,
     /// `generalize`, `redact` on `secret`, or `redact` with excessive `keep_last` on
-    /// `phi.direct`) on a `phi.direct` or `secret` column (ADR 0006).
+    /// `phi.direct` or `free_text_possible_phi`) on a `phi.direct`, `secret`, or
+    /// `free_text_possible_phi` column (ADR 0006).
     #[error(
         "lower-env policy forbids raw/partial exposure rule on `{label}` column `{column}` in table `{table}`"
     )]
@@ -179,6 +180,15 @@ impl PolicyError {
                 context,
                 kind: "other",
             },
+        }
+    }
+}
+
+impl From<unbak_core::ParseClassificationLabelError> for PolicyError {
+    fn from(err: unbak_core::ParseClassificationLabelError) -> Self {
+        Self::Serialization {
+            format: "label",
+            reason: err.to_string(),
         }
     }
 }

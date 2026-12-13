@@ -185,8 +185,8 @@ describe('ConnectionsSnapshotsScreen', () => {
           expect.stringContaining('sinks query failed'),
         ]),
       );
+      expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(2);
     });
-    expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(2);
     unmount();
     server.resetHandlers();
 
@@ -199,11 +199,13 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     renderAppAs('riley.operator', 'connections');
-    const snapshotAlerts = await screen.findAllByRole('alert');
-    expect(snapshotAlerts.map((a) => a.textContent)).toEqual(
-      expect.arrayContaining([expect.stringContaining('snapshot discovery failed')]),
-    );
-    expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(1);
+    await waitFor(() => {
+      const snapshotAlerts = screen.getAllByRole('alert');
+      expect(snapshotAlerts.map((a) => a.textContent)).toEqual(
+        expect.arrayContaining([expect.stringContaining('snapshot discovery failed')]),
+      );
+      expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(1);
+    });
   });
 
   it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Add Source and Add Sink', async () => {
