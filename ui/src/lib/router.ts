@@ -1,0 +1,254 @@
+import type { RealtimeEvent } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
+
+export type AccessTab = 'users' | 'roles' | 'pqc';
+
+export interface RouteParams {
+  connectionId?: string;
+  snapshotId?: string;
+  policyId?: string;
+  versionId?: string;
+  table?: string;
+  runId?: string;
+  pipelineId?: string;
+  userId?: string;
+  roleId?: string;
+  tab?: AccessTab;
+}
+
+export interface AppRoute {
+  screen: ScreenId;
+  params: RouteParams;
+}
+
+export const SCREEN_PATHS: Record<ScreenId, string> = {
+  connections: '/connections',
+  catalog: '/catalog',
+  classifications: '/classifications',
+  policies: '/policies',
+  approvals: '/approvals',
+  pipelines: '/pipelines',
+  users: '/users',
+};
+
+const PATH_TO_SCREEN: Record<string, ScreenId> = {
+  '/': 'connections',
+  '/connections': 'connections',
+  '/catalog': 'catalog',
+  '/classifications': 'classifications',
+  '/policies': 'policies',
+  '/approvals': 'approvals',
+  '/pipelines': 'pipelines',
+  '/users': 'users',
+};
+
+const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
+  connections: ['connectionId'],
+  catalog: ['connectionId', 'snapshotId', 'table'],
+  classifications: ['connectionId', 'snapshotId'],
+  policies: ['policyId', 'table'],
+  approvals: ['policyId', 'versionId'],
+  pipelines: ['runId', 'pipelineId'],
+  users: ['tab', 'userId', 'roleId'],
+};
+
+const VALID_SCREENS = new Set<ScreenId>([
+  'connections',
+  'catalog',
+  'classifications',
+  'policies',
+  'approvals',
+  'pipelines',
+  'users',
+]);
+
+const VALID_TABS = new Set<AccessTab>(['users', 'roles', 'pqc']);
+
+export function isScreenId(value: string): value is ScreenId {
+  return VALID_SCREENS.has(value as ScreenId);
+}
+
+function normalizePathname(pathname: string): string {
+  const trimmed = pathname.trim();
+  if (!trimmed || trimmed === '/') return '/';
+  const withoutTrailing = trimmed.replace(/\/+$/, '');
+  return withoutTrailing.startsWith('/') ? withoutTrailing : `/${withoutTrailing}`;
+}
+
+function cleanParam(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/**
+ * Parse a browser pathname and query string into a typed {@link AppRoute}.
+ * Unknown paths safely fall back to `fallbackScreen` (default `'connections'`).
+ */
+export function parseRoute(
+  pathname: string,
+  search = '',
+  fallbackScreen: ScreenId = 'connections',
+): AppRoute {
+  const normalized = normalizePathname(pathname);
+  const screen = PATH_TO_SCREEN[normalized] ?? fallbackScreen;
+  const searchParams = new URLSearchParams(search);
+  const params: RouteParams = {};
+
+  for (const key of ALLOWED_PARAMS_BY_SCREEN[screen]) {
+    const raw = cleanParam(searchParams.get(key));
+    if (!raw) continue;
+    if (key === 'tab') {
+      if (VALID_TABS.has(raw as AccessTab)) {
+        params.tab = raw as AccessTab;
+      }
+    } else {
+      params[key] = raw;
+    }
+  }
+
+  return { screen, params };
+}
+
+/**
+ * Resolve the initial route on mount. Preserves `AppProps.initialScreen` for unit tests when no
+ * explicit browser path or query string is set (i.e. `window.location` is `/`).
+ */
+export function resolveInitialRoute(initialScreen: ScreenId): AppRoute {
+  if (typeof window === 'undefined') {
+    return { screen: initialScreen, params: {} };
+  }
+  const normalized = normalizePathname(window.location.pathname);
+  const search = window.location.search ?? '';
+  if (normalized === '/' && !search) {
+    return { screen: initialScreen, params: {} };
+  }
+  return parseRoute(normalized, search, initialScreen);
+}
+
+/**
+ * Serialize a typed {@link AppRoute} to a clean path + query string (only opaque IDs, never
+ * sensitive values).
+ */
+export function serializeRoute(route: AppRoute): string {
+  const path = SCREEN_PATHS[route.screen];
+  const searchParams = new URLSearchParams();
+
+  for (const key of ALLOWED_PARAMS_BY_SCREEN[route.screen]) {
+    const value = cleanParam(route.params[key]);
+    if (value) {
+      searchParams.set(key, value);
+    }
+  }
+
+  const query = searchParams.toString();
+  return query ? `${path}?${query}` : path;
+}
+
+export function routesEqual(a: AppRoute, b: AppRoute): boolean {
+  if (a.screen !== b.screen) return false;
+  return serializeRoute(a) === serializeRoute(b);
+}
+
+/**
+ * Build a deep-link {@link AppRoute} from a server-pushed {@link RealtimeEvent}, preserving
+ * `event.screen`, `event.resource_id`, and `event.parent_id`.
+ */
+export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
+  if (!isScreenId(event.screen)) return null;
+  const screen = event.screen;
+  const resourceId = cleanParam(event.resource_id);
+  const parentId = cleanParam(event.parent_id);
+
+  switch (screen) {
+    case 'connections':
+      if (event.kind === 'snapshot_discovered' && parentId) {
+        return { screen: 'connections', params: { connectionId: parentId } };
+      }
+      if (event.kind === 'connection_created' && resourceId) {
+        return { screen: 'connections', params: { connectionId: resourceId } };
+      }
+      return { screen: 'connections', params: {} };
+
+    case 'catalog':
+      return {
+        screen: 'catalog',
+        params: {
+          ...(parentId ? { connectionId: parentId } : {}),
+          ...(resourceId ? { snapshotId: resourceId } : {}),
+        },
+      };
+
+    case 'classifications':
+      return {
+        screen: 'classifications',
+        params: {
+          ...(parentId ? { snapshotId: parentId } : {}),
+        },
+      };
+
+    case 'policies': {
+      const policyId =
+        event.kind === 'policy_created' || event.resource_kind === 'policy'
+          ? resourceId
+          : (parentId ?? resourceId);
+      return {
+        screen: 'policies',
+        params: {
+          ...(policyId ? { policyId } : {}),
+        },
+      };
+    }
+
+    case 'approvals':
+      return {
+        screen: 'approvals',
+        params: {
+          ...(parentId ? { policyId: parentId } : {}),
+          ...(resourceId ? { versionId: resourceId } : {}),
+        },
+      };
+
+    case 'pipelines':
+      if (event.kind === 'pipeline_created' || event.resource_kind === 'pipeline') {
+        return {
+          screen: 'pipelines',
+          params: {
+            ...(resourceId ? { pipelineId: resourceId } : {}),
+          },
+        };
+      }
+      return {
+        screen: 'pipelines',
+        params: {
+          ...(resourceId ? { runId: resourceId } : {}),
+          ...(parentId ? { pipelineId: parentId } : {}),
+        },
+      };
+
+    case 'users':
+      if (
+        event.kind === 'role_created' ||
+        event.kind === 'role_updated' ||
+        event.kind === 'role_deleted' ||
+        event.resource_kind === 'role'
+      ) {
+        return {
+          screen: 'users',
+          params: { tab: 'roles', ...(resourceId ? { roleId: resourceId } : {}) },
+        };
+      }
+      if (
+        event.kind === 'pqc_keys_rotated' ||
+        event.kind === 'key_created' ||
+        event.kind === 'key_rotated' ||
+        event.resource_kind === 'pqc_key'
+      ) {
+        return { screen: 'users', params: { tab: 'pqc' } };
+      }
+      return {
+        screen: 'users',
+        params: { tab: 'users', ...(resourceId ? { userId: resourceId } : {}) },
+      };
+  }
+}

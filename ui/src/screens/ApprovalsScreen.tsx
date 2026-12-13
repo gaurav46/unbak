@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   GitCompare,
@@ -43,15 +43,29 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
   );
 }
 
-export function ApprovalsScreen() {
+export interface ApprovalsScreenProps {
+  selectedPolicyId?: string | null;
+  selectedVersionId?: string | null;
+}
+
+export function ApprovalsScreen({
+  selectedPolicyId = null,
+  selectedVersionId = null,
+}: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
   const [decidedPolicyIds, setDecidedPolicyIds] = useState<ReadonlySet<string>>(new Set());
+  const includedPolicyIds = useMemo(() => {
+    if (!selectedPolicyId) return decidedPolicyIds;
+    const next = new Set(decidedPolicyIds);
+    next.add(selectedPolicyId);
+    return next;
+  }, [decidedPolicyIds, selectedPolicyId]);
   const { entries, isLoading, error } = useApprovalQueue({
-    showAll,
-    includePolicyIds: decidedPolicyIds,
+    showAll: showAll || Boolean(selectedVersionId && !selectedPolicyId),
+    includePolicyIds: includedPolicyIds,
   });
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
@@ -61,11 +75,37 @@ export function ApprovalsScreen() {
       showAll
         ? entries
         : entries.filter(
-            (e) => e.current.version.state === 'in_review' || decidedIds.has(e.current.version.id),
+            (e) =>
+              e.current.version.state === 'in_review' ||
+              decidedIds.has(e.current.version.id) ||
+              (selectedVersionId !== null && e.current.version.id === selectedVersionId) ||
+              (selectedPolicyId !== null && e.policy.id === selectedPolicyId),
           ),
-    [showAll, entries, decidedIds],
+    [showAll, entries, decidedIds, selectedVersionId, selectedPolicyId],
   );
   const focusHandoff = useFocusHandoff([visible]);
+  const lastFocusedTargetRef = useRef<string | null>(null);
+  const matchedEntry = useMemo(
+    () =>
+      visible.find(
+        (e) =>
+          (selectedVersionId !== null && e.current.version.id === selectedVersionId) ||
+          (selectedVersionId === null &&
+            selectedPolicyId !== null &&
+            e.policy.id === selectedPolicyId),
+      ) ?? null,
+    [visible, selectedVersionId, selectedPolicyId],
+  );
+  const targetKey = selectedVersionId ?? selectedPolicyId;
+
+  useEffect(() => {
+    if (!targetKey || !matchedEntry) return;
+    const matchedId = matchedEntry.current.version.id;
+    const focusToken = `${targetKey}:${matchedId}`;
+    if (lastFocusedTargetRef.current === focusToken) return;
+    lastFocusedTargetRef.current = focusToken;
+    focusHandoff.requestFocus([matchedId]);
+  }, [targetKey, matchedEntry, focusHandoff]);
 
   return (
     <div className="space-y-5">
@@ -129,6 +169,7 @@ export function ApprovalsScreen() {
             key={entry.current.version.id}
             entry={entry}
             currentUserId={user.id}
+            highlighted={matchedEntry?.current.version.id === entry.current.version.id}
             headingRef={focusHandoff.register(entry.current.version.id)}
             onDecisionStart={() => setStatusMessage(null)}
             onDecided={(id, policyName, versionNumber, kind) => {
@@ -153,6 +194,7 @@ function shortId(id: string, currentUserId: string): string {
 interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
+  highlighted?: boolean;
   headingRef: (node: HTMLElement | null) => void;
   onDecisionStart: () => void;
   onDecided: (
@@ -166,6 +208,7 @@ interface ApprovalCardProps {
 function ApprovalCard({
   entry,
   currentUserId,
+  highlighted = false,
   headingRef,
   onDecisionStart,
   onDecided,
@@ -214,7 +257,10 @@ function ApprovalCard({
   return (
     <article
       aria-label={`Approval review for ${policy.name} version ${version.version}`}
-      className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
+      data-highlighted={highlighted ? 'true' : undefined}
+      className={`rounded-xl border bg-white shadow-xs overflow-hidden ${
+        highlighted ? 'border-primary ring-2 ring-primary/25' : 'border-slate-200'
+      }`}
     >
       <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">

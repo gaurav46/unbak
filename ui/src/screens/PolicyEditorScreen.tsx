@@ -1,6 +1,17 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Plus, Save, Send, ShieldCheck, Trash2, Users } from 'lucide-react';
+import {
+  AlertTriangle,
+  GitCompare,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Send,
+  ShieldCheck,
+  Trash2,
+  Users,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   latestSnapshot,
@@ -31,8 +42,15 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
-import { useSession } from '../context/SessionContext';
+import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatNumber } from '../lib/format';
+import { diffPolicyDefinitions } from '../lib/policyDiff';
+import {
+  clearPolicyDraft,
+  loadPolicyDraft,
+  savePolicyDraft,
+  type PolicyDraftState,
+} from '../lib/policyDraftStorage';
 
 const COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
@@ -76,15 +94,55 @@ function asLabel(value: string | null | undefined): ClassificationLabel | null {
     : null;
 }
 
-export function PolicyEditorScreen() {
+export interface PolicyDirtyGuard {
+  policyName: string;
+  nextVersion: number;
+  discard: () => void;
+  save: () => Promise<void>;
+}
+
+export interface PolicyEditorScreenProps {
+  selectedPolicyId?: string | null;
+  selectedTable?: string | null;
+  onSelectPolicy?: (policyId: string) => void;
+  onSelectTable?: (policyId: string, tableKey: string | null) => void;
+  onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
+  onRequestNavigation?: (action: () => void) => boolean;
+}
+
+export function PolicyEditorScreen({
+  selectedPolicyId: routePolicyId = null,
+  selectedTable = null,
+  onSelectPolicy,
+  onSelectTable,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
+}: PolicyEditorScreenProps = {}) {
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
 
   const policiesQuery = usePolicies();
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
-  const [selectedPolicyId, setSelectedPolicyId] = useState<string | null>(null);
+  const [localPolicyId, setLocalPolicyId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
-  const policy = policies.find((p) => p.id === selectedPolicyId) ?? policies[0];
+  const effectivePolicyId = onSelectPolicy ? routePolicyId : localPolicyId;
+  const policy = policies.find((p) => p.id === effectivePolicyId) ?? policies[0];
+
+  const handleSelectPolicy = (nextPolicyId: string) => {
+    if (nextPolicyId === policy?.id) return;
+    const apply = () => {
+      if (onSelectPolicy) {
+        onSelectPolicy(nextPolicyId);
+      } else {
+        setLocalPolicyId(nextPolicyId);
+      }
+    };
+    if (onRequestNavigation) {
+      onRequestNavigation(apply);
+    } else {
+      apply();
+    }
+  };
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -112,8 +170,8 @@ export function PolicyEditorScreen() {
                 <div {...panelProps}>
                   <CreatePolicyForm
                     onCreated={(created) => {
-                      setSelectedPolicyId(created.id);
                       setShowCreate(false);
+                      handleSelectPolicy(created.id);
                     }}
                   />
                 </div>
@@ -135,7 +193,7 @@ export function PolicyEditorScreen() {
               <button
                 type="button"
                 aria-pressed={policy?.id === p.id}
-                onClick={() => setSelectedPolicyId(p.id)}
+                onClick={() => handleSelectPolicy(p.id)}
                 className={`w-full rounded-lg px-2.5 py-2 text-left text-sm ${
                   policy?.id === p.id
                     ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
@@ -154,7 +212,13 @@ export function PolicyEditorScreen() {
 
       <div className="lg:col-span-9">
         {policy ? (
-          <PolicyVersionEditor key={policy.id} policy={policy} />
+          <PolicyVersionEditor
+            key={policy.id}
+            policy={policy}
+            routeTable={selectedTable}
+            onSelectTable={onSelectTable}
+            onRegisterDirtyGuard={onRegisterDirtyGuard}
+          />
         ) : (
           !policiesQuery.isLoading && (
             <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
@@ -290,7 +354,20 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
   );
 }
 
-function PolicyVersionEditor({ policy }: { policy: Policy }) {
+interface PolicyVersionEditorProps {
+  policy: Policy;
+  routeTable: string | null;
+  onSelectTable?: (policyId: string, tableKey: string | null) => void;
+  onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
+}
+
+function PolicyVersionEditor({
+  policy,
+  routeTable,
+  onSelectTable,
+  onRegisterDirtyGuard,
+}: PolicyVersionEditorProps) {
+  const user = useCurrentUser();
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
 
@@ -305,19 +382,46 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
   const catalogQuery = useCatalog(snapshot?.id ?? null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
 
-  const [editState, setEditState] = useState<{
-    baseVersionId: string | null;
-    draft: PolicyDefinition;
-  } | null>(null);
+  const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
+    loadPolicyDraft(user.id, policy.id),
+  );
   const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
-  const [selectedTable, setSelectedTable] = useState<string | null>(null);
+  const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
+  const [showConflictDiff, setShowConflictDiff] = useState(false);
 
-  const baseVersionId = latest?.id ?? null;
-  const dirty = editState !== null && editState.baseVersionId === baseVersionId;
+  const dirty = editState !== null && editState.policyId === policy.id;
   const draft: PolicyDefinition = useMemo(
     () => (dirty ? editState.draft : (latest?.definition ?? { tables: [] })),
     [dirty, editState, latest],
   );
+  const hasConflict =
+    dirty &&
+    latest !== undefined &&
+    ((editState.baseVersionId !== null && latest.id !== editState.baseVersionId) ||
+      latest.version > editState.baseVersionNumber);
+
+  const conflictDiff = useMemo(
+    () => (hasConflict && latest ? diffPolicyDefinitions(latest.definition, draft) : []),
+    [hasConflict, latest, draft],
+  );
+
+  // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id).
+  useEffect(() => {
+    if (dirty && editState) {
+      savePolicyDraft(user.id, editState);
+    }
+  }, [dirty, editState, user.id]);
+
+  // Warn before closing or reloading the browser tab while edits are unsaved.
+  useEffect(() => {
+    if (!dirty) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [dirty]);
 
   const editable = canAuthor;
   const allTableKeys = useMemo(() => {
@@ -326,16 +430,33 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
     return [...keys];
   }, [catalogTables, draft.tables]);
   const firstIncluded = draft.tables[0];
+  const selectedTable = onSelectTable ? routeTable : localSelectedTable;
   const activeKey =
     selectedTable ?? (firstIncluded ? tableKey(firstIncluded) : (allTableKeys[0] ?? null));
 
+  const handleSelectTable = (key: string) => {
+    if (onSelectTable) {
+      onSelectTable(policy.id, key);
+    } else {
+      setLocalSelectedTable(key);
+    }
+  };
+
   const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
     setEditState((prev) => {
-      const current =
-        prev && prev.baseVersionId === baseVersionId
-          ? prev.draft
-          : structuredClone(latest?.definition ?? { tables: [] });
-      return { baseVersionId, draft: { tables: mutator(current.tables) } };
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      const current = hasActiveDraft
+        ? prev.draft
+        : structuredClone(latest?.definition ?? { tables: [] });
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: { tables: mutator(current.tables) },
+        updatedAt: new Date().toISOString(),
+      };
     });
     setMessage(null);
   };
@@ -348,18 +469,61 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
         ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
         : tables.filter((t) => tableKey(t) !== key),
     );
-    setSelectedTable(key);
+    handleSelectTable(key);
   };
 
+  const discardDraft = useCallback(() => {
+    clearPolicyDraft(user.id, policy.id);
+    setEditState(null);
+    setShowConflictDiff(false);
+    setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
+  }, [user.id, policy.id]);
+
+  const reloadLatestVersion = useCallback(() => {
+    clearPolicyDraft(user.id, policy.id);
+    setEditState(null);
+    setShowConflictDiff(false);
+    setMessage({
+      tone: 'ok',
+      text: `Reloaded v${latest?.version ?? policy.latest_version}.`,
+    });
+  }, [user.id, policy.id, latest?.version, policy.latest_version]);
+
+  const saveVersionAsync = useCallback(async (): Promise<void> => {
+    const created = await createVersion.mutateAsync(draft);
+    clearPolicyDraft(user.id, policy.id);
+    setEditState(null);
+    setShowConflictDiff(false);
+    setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
+  }, [createVersion, draft, user.id, policy.id]);
+
   const saveVersion = () => {
-    createVersion.mutate(draft, {
-      onSuccess: (created) => {
-        setEditState(null);
-        setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-      },
-      onError: (err) => setMessage({ tone: 'error', text: errorMessage(err) }),
+    void saveVersionAsync().catch((err: unknown) => {
+      setMessage({ tone: 'error', text: errorMessage(err) });
     });
   };
+
+  const saveVersionRef = useRef(saveVersionAsync);
+  const discardDraftRef = useRef(discardDraft);
+  useEffect(() => {
+    saveVersionRef.current = saveVersionAsync;
+    discardDraftRef.current = discardDraft;
+  }, [saveVersionAsync, discardDraft]);
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!dirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      policyName: policy.name,
+      nextVersion: policy.latest_version + 1,
+      discard: () => discardDraftRef.current(),
+      save: () => saveVersionRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [dirty, onRegisterDirtyGuard, policy.name, policy.latest_version]);
 
   const submitForApproval = () => {
     if (!latest) return;
@@ -383,7 +547,16 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
               {policy.target_mode}
             </p>
           </div>
-          <div className="flex items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {dirty && (
+              <span
+                data-testid="unsaved-changes-badge"
+                className="inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900"
+              >
+                <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                Unsaved changes
+              </span>
+            )}
             {latest ? (
               <>
                 <span className="font-mono">v{latest.version}</span>
@@ -409,6 +582,16 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
             <Save className="h-3.5 w-3.5" aria-hidden="true" />
             Save as v{policy.latest_version + 1} (draft)
           </button>
+          {dirty && (
+            <OutlinedButton
+              disabled={!editable || createVersion.isPending}
+              onClick={discardDraft}
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              Discard draft
+            </OutlinedButton>
+          )}
           {latest && (
             <OutlinedButton
               disabled={!editable || dirty || latest?.state !== 'draft' || submitVersion.isPending}
@@ -444,6 +627,109 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
         )}
       </div>
 
+      {hasConflict && latest && editState && (
+        <section
+          aria-label="Policy version conflict"
+          data-testid="policy-conflict-banner"
+          className="rounded-xl border border-amber-600 bg-amber-50 px-4 py-3.5 text-amber-900 space-y-3"
+        >
+          <div className="flex items-start gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+            <div className="min-w-0 flex-1 space-y-1 text-xs">
+              <p className="font-semibold text-sm text-amber-900">
+                Newer version v{latest.version} is available
+              </p>
+              <p>
+                Version <span className="font-mono font-semibold">v{latest.version}</span> was saved
+                while you were editing{' '}
+                <span className="font-mono font-semibold">v{editState.baseVersionNumber}</span>.
+                Your local edits have been preserved.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <OutlinedButton
+              aria-expanded={showConflictDiff}
+              onClick={() => setShowConflictDiff((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+            >
+              <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
+              {showConflictDiff ? 'Hide comparison' : 'Compare changes'}
+            </OutlinedButton>
+            <button
+              type="button"
+              disabled={!editable || createVersion.isPending}
+              onClick={saveVersion}
+              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              Save my edits as v{policy.latest_version + 1}
+            </button>
+            <OutlinedButton
+              disabled={createVersion.isPending}
+              onClick={reloadLatestVersion}
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Reload v{latest.version}
+            </OutlinedButton>
+          </div>
+
+          {showConflictDiff && (
+            <div
+              data-testid="policy-conflict-diff"
+              className="rounded-lg border border-amber-600 bg-white overflow-x-auto"
+            >
+              {conflictDiff.length === 0 ? (
+                <p className="px-3.5 py-2.5 text-xs text-slate-600">
+                  No differences between your local draft and v{latest.version}.
+                </p>
+              ) : (
+                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                  <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <tr>
+                      <th scope="col" className="px-3 py-2">
+                        Change
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Table
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Target
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Server v{latest.version}
+                      </th>
+                      <th scope="col" className="px-3 py-2">
+                        Your draft
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {conflictDiff.map((entry, idx) => (
+                      <tr key={`${entry.table}-${entry.target}-${idx}`}>
+                        <td className="px-3 py-2 font-semibold capitalize text-slate-800">
+                          {entry.changeType}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-slate-900">{entry.table}</td>
+                        <td className="px-3 py-2 font-mono text-slate-700">{entry.target}</td>
+                        <td className="px-3 py-2 font-mono text-rose-800 bg-rose-50/40">
+                          {entry.before ?? '—'}
+                        </td>
+                        <td className="px-3 py-2 font-mono text-emerald-900 bg-emerald-50/40">
+                          {entry.after ?? '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          )}
+        </section>
+      )}
+
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
@@ -474,7 +760,7 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
                   <button
                     type="button"
                     aria-pressed={activeKey === key}
-                    onClick={() => setSelectedTable(key)}
+                    onClick={() => handleSelectTable(key)}
                     className={`flex-1 text-left font-mono text-xs ${
                       activeKey === key ? 'font-bold text-indigo-800' : 'text-slate-700'
                     }`}

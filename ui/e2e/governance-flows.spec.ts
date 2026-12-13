@@ -71,19 +71,19 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(page.getByRole('button', { name: /add sink/i })).toBeDisabled();
 
     // Classification Queue: samples hidden and review/unmask disabled.
-    await page.getByRole('button', { name: /classification queue/i }).click();
+    await page.getByRole('link', { name: /classification queue/i }).click();
     const ssn = page.getByRole('article', { name: /dbo\.Patients\.ssn/i });
     await expect(ssn).toContainText(/samples are not shown for your role/i);
     await expect(ssn.getByRole('button', { name: /unmask \(audited\)/i })).toHaveCount(0);
     await expect(ssn.getByRole('button', { name: /^accept$/i })).toHaveCount(0);
 
     // Policy Editor: authoring disabled.
-    await page.getByRole('button', { name: /policy editor/i }).click();
+    await page.getByRole('link', { name: /policy editor/i }).click();
     await expect(page.getByRole('button', { name: /new policy/i })).toBeDisabled();
     await expect(page.getByText(/editing requires the data steward or admin role/i)).toBeVisible();
 
     // Pipelines: creation and start run disabled.
-    await page.getByRole('button', { name: /pipelines & runs/i }).click();
+    await page.getByRole('link', { name: /pipelines & runs/i }).click();
     await expect(page.getByRole('button', { name: /new pipeline/i })).toBeDisabled();
     await expect(
       page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }),
@@ -129,7 +129,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     page,
   }) => {
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /catalog explorer/i }).click();
+    await page.getByRole('link', { name: /catalog explorer/i }).click();
     await page.getByRole('button', { name: /WideClinicalRegistry/ }).click();
 
     await expect(page.getByText(/showing 1,040 of 1,040 columns/i)).toBeVisible();
@@ -155,7 +155,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
   }) => {
     // 1. Approver: audited unmask and re-mask.
     await signIn(page, 'morgan.approver');
-    await page.getByRole('button', { name: /classification queue/i }).click();
+    await page.getByRole('link', { name: /classification queue/i }).click();
 
     const ssn = page.getByRole('article', { name: /dbo\.Patients\.ssn/i });
     await expect(ssn.getByText('***-**-4821')).toBeVisible();
@@ -182,7 +182,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await page.getByLabel('Username').fill('alex.steward');
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: /^sign in$/i }).click();
-    await page.getByRole('button', { name: /classification queue/i }).click();
+    await page.getByRole('link', { name: /classification queue/i }).click();
 
     const zipCard = page.getByRole('article', { name: /dbo\.Patients\.zip_code/i });
     await zipCard.getByLabel(/override label for dbo\.Patients\.zip_code/i).selectOption('pii');
@@ -203,7 +203,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     page,
   }) => {
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /policy editor/i }).click();
+    await page.getByRole('link', { name: /policy editor/i }).click();
     await expect(page.getByRole('heading', { name: 'Lower-Env Clinical De-ID' })).toBeVisible();
 
     // Lower-env refuses `keep` on a `phi.direct` column (`mrn`).
@@ -231,7 +231,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     page,
   }) => {
     await signIn(page, 'morgan.approver');
-    await page.getByRole('button', { name: /approvals/i }).click();
+    await page.getByRole('link', { name: /approvals/i }).click();
 
     await page.getByLabel(/show decided and draft versions/i).check();
     await expect(
@@ -256,7 +256,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     page,
   }) => {
     await signIn(page, 'riley.operator');
-    await page.getByRole('button', { name: /pipelines & runs/i }).click();
+    await page.getByRole('link', { name: /pipelines & runs/i }).click();
 
     // Create new pipeline bound to approved Claims Sandbox Subset v1.
     await page.getByRole('button', { name: /new pipeline/i }).click();
@@ -292,7 +292,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     page,
   }) => {
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /policy editor/i }).click();
+    await page.getByRole('link', { name: /policy editor/i }).click();
     await expect(page.getByRole('heading', { name: 'Lower-Env Clinical De-ID' })).toBeVisible();
 
     const tableList = page.getByRole('region', { name: /table allow-list/i });
@@ -334,7 +334,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     page,
   }) => {
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /classification queue/i }).click();
+    await page.getByRole('link', { name: /classification queue/i }).click();
 
     await expect(page.getByTestId('classification-match-count')).toContainText(
       /showing 5 of 5 suggestions/i,
