@@ -28,6 +28,14 @@ pub const MIGRATION_0003_UP: &str =
 pub const MIGRATION_0003_DOWN: &str =
     include_str!("../../../migrations/0003_pipeline_policy_bindings.down.sql");
 
+/// Embedded SQL for `migrations/0004_lineage_edges_unique_index.up.sql`.
+pub const MIGRATION_0004_UP: &str =
+    include_str!("../../../migrations/0004_lineage_edges_unique_index.up.sql");
+
+/// Embedded SQL for `migrations/0004_lineage_edges_unique_index.down.sql`.
+pub const MIGRATION_0004_DOWN: &str =
+    include_str!("../../../migrations/0004_lineage_edges_unique_index.down.sql");
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -189,6 +197,29 @@ INSERT INTO secrets (
 RETURNING id, name, purpose, kek_id, algorithm, version, created_by, created_at, rotated_at;
 "#;
 
+/// Idempotently insert a column lineage edge for a run, ignoring duplicates reported across
+/// partitions.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `run_id` (`UUID`)
+/// - `$3`: `policy_version_id` (`UUID`)
+/// - `$4`: `source_table` (`TEXT`)
+/// - `$5`: `source_column` (`TEXT`)
+/// - `$6`: `rule` (`TEXT`)
+/// - `$7`: `dest_table` (`TEXT`)
+/// - `$8`: `dest_column` (`TEXT`)
+pub const INSERT_LINEAGE_EDGE_SQL: &str = r#"
+INSERT INTO lineage_edges (
+    id, run_id, policy_version_id,
+    source_table, source_column, rule, dest_table, dest_column
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)
+DO NOTHING
+RETURNING id, run_id, policy_version_id,
+          source_table, source_column, rule, dest_table, dest_column, created_at;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +319,19 @@ mod tests {
             MIGRATION_0003_DOWN.contains("DROP CONSTRAINT IF EXISTS fk_pipelines_policy_bindings")
         );
         assert!(MIGRATION_0003_DOWN.contains("DROP CONSTRAINT IF EXISTS uq_policies_bindings"));
+
+        // Migration 0004: deduplicate lineage_edges and enforce per-run uniqueness with rollback.
+        assert!(MIGRATION_0004_UP.contains("DELETE FROM lineage_edges"));
+        assert!(MIGRATION_0004_UP.contains("ROW_NUMBER() OVER"));
+        assert!(MIGRATION_0004_UP.contains("CREATE UNIQUE INDEX idx_lineage_edges_run_unique"));
+        assert!(MIGRATION_0004_UP.contains(
+            "ON lineage_edges (run_id, source_table, source_column, rule, dest_table, dest_column)"
+        ));
+        assert!(MIGRATION_0004_DOWN.contains("DROP INDEX IF EXISTS idx_lineage_edges_run_unique;"));
+        assert!(INSERT_LINEAGE_EDGE_SQL.contains("INSERT INTO lineage_edges"));
+        assert!(INSERT_LINEAGE_EDGE_SQL.contains(
+            "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
+        ));
+        assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
     }
 }

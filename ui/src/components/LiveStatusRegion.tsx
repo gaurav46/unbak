@@ -1,0 +1,156 @@
+import type { ReactNode } from 'react';
+import { AlertCircle, CheckCircle2, Info } from 'lucide-react';
+
+export type LiveStatusTone = 'success' | 'info' | 'error';
+
+export interface LiveStatusRegionProps {
+  /** Current status or error message. Pass `null` or `""` when idle. */
+  message: string | null;
+  /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
+  tone?: LiveStatusTone;
+  /** Optional callback to render a Dismiss button inside the inline banner. */
+  onDismiss?: () => void;
+  /** Accessible label for the Dismiss button. Defaults to `"Dismiss"`. */
+  dismissLabel?: string;
+  /** Optional class applied only when a visible banner is rendered. */
+  className?: string;
+  /** Optional `data-testid` applied to the persistent `role="status"` container. */
+  testId?: string;
+  /** Optional `data-testid` applied to the `role="alert"` error banner. */
+  alertTestId?: string;
+}
+
+const BANNER_STYLES: Record<LiveStatusTone, { container: string; icon: string; button: string }> = {
+  success: {
+    container: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+    icon: 'text-emerald-700',
+    button: 'border-emerald-600 text-emerald-900 hover:bg-emerald-100',
+  },
+  info: {
+    container: 'border-indigo-200 bg-indigo-50 text-indigo-900',
+    icon: 'text-indigo-700',
+    button: 'border-primary text-indigo-900 hover:bg-indigo-100',
+  },
+  error: {
+    container: 'border-rose-200 bg-rose-50 text-rose-800',
+    icon: 'text-rose-700',
+    button: 'border-rose-600 text-rose-900 hover:bg-rose-100',
+  },
+};
+
+function ToneIcon({ tone }: { tone: LiveStatusTone }) {
+  const iconClass = `h-4 w-4 shrink-0 ${BANNER_STYLES[tone].icon}`;
+  if (tone === 'error') {
+    return <AlertCircle className={iconClass} aria-hidden="true" />;
+  }
+  if (tone === 'info') {
+    return <Info className={iconClass} aria-hidden="true" />;
+  }
+  return <CheckCircle2 className={iconClass} aria-hidden="true" />;
+}
+
+/**
+ * Shared inline live status region following WCAG 4.1.3 (ARIA22 / G199).
+ *
+ * Keeps a persistent `role="status"` (`aria-live="polite"`, `aria-atomic="true"`) container
+ * mounted in the DOM before text is injected so NVDA, JAWS, and VoiceOver reliably announce
+ * the first message. Error messages render in a separate `role="alert"` container.
+ *
+ * Intentionally separate from `RealtimeToastStack` so local form/review confirmations never
+ * collide with concurrent WebSocket notifications.
+ */
+export function LiveStatusRegion({
+  message,
+  tone = 'success',
+  onDismiss,
+  dismissLabel = 'Dismiss',
+  className,
+  testId,
+  alertTestId,
+}: LiveStatusRegionProps) {
+  const text = message?.trim() ? message : null;
+  const isError = tone === 'error';
+  const politeMessage = !isError ? text : null;
+  const alertMessage = isError ? text : null;
+  const styles = BANNER_STYLES[tone];
+
+  return (
+    <>
+      <div
+        className={
+          politeMessage
+            ? `w-full rounded-xl border px-4 py-2.5 flex items-center justify-between gap-4 text-sm font-medium ${styles.container} ${className ?? ''}`
+            : undefined
+        }
+      >
+        <div className={politeMessage ? 'flex items-center gap-2.5 min-w-0' : undefined}>
+          {politeMessage && <ToneIcon tone={tone} />}
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid={testId}
+            className={politeMessage ? 'break-words' : undefined}
+          >
+            {politeMessage}
+          </div>
+        </div>
+        {politeMessage && onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
+          >
+            {dismissLabel}
+          </button>
+        )}
+      </div>
+
+      {alertMessage && (
+        <div
+          role="alert"
+          data-testid={alertTestId}
+          className={`w-full rounded-xl border px-4 py-2.5 flex items-center justify-between gap-4 text-sm font-medium ${styles.container} ${className ?? ''}`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0">
+            <ToneIcon tone="error" />
+            <span className="break-words">{alertMessage}</span>
+          </div>
+          {onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              className={`rounded-md border px-2.5 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.button}`}
+            >
+              {dismissLabel}
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+export interface LoadingStatusProps {
+  children: ReactNode;
+  className?: string;
+  as?: 'div' | 'p';
+}
+
+/**
+ * Shared accessible loading status message exposing `role="status"` (`aria-live="polite"`).
+ */
+export function LoadingStatus({ children, className, as = 'div' }: LoadingStatusProps) {
+  if (as === 'p') {
+    return (
+      <p role="status" aria-live="polite" aria-atomic="true" className={className}>
+        {children}
+      </p>
+    );
+  }
+  return (
+    <div role="status" aria-live="polite" aria-atomic="true" className={className}>
+      {children}
+    </div>
+  );
+}

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   GitCompare,
@@ -12,9 +12,11 @@ import {
 import { errorMessage } from '../api/client';
 import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
 import { Checkbox, TextArea } from '../components/FormControls';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 function DiffBadge({ changeType }: { changeType: ChangeType }) {
   if (changeType === 'added') {
@@ -43,40 +45,72 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
 
 export function ApprovalsScreen() {
   const user = useCurrentUser();
-  const { entries, isLoading, error } = useApprovalQueue();
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
+  const [decidedPolicyIds, setDecidedPolicyIds] = useState<ReadonlySet<string>>(new Set());
+  const { entries, isLoading, error } = useApprovalQueue({
+    showAll,
+    includePolicyIds: decidedPolicyIds,
+  });
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [lastDecidedId, setLastDecidedId] = useState<string | null>(null);
 
-  const visible = showAll
-    ? entries
-    : entries.filter(
-        (e) => e.current.version.state === 'in_review' || decidedIds.has(e.current.version.id),
-      );
+  const visible = useMemo(
+    () =>
+      showAll
+        ? entries
+        : entries.filter(
+            (e) => e.current.version.state === 'in_review' || decidedIds.has(e.current.version.id),
+          ),
+    [showAll, entries, decidedIds],
+  );
+  const focusHandoff = useFocusHandoff([visible]);
 
   return (
     <div className="space-y-5">
-      <div
-        role="note"
-        className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex flex-wrap items-center justify-between gap-3"
-      >
-        <div className="flex items-center gap-2.5 text-sm text-slate-800">
-          <ShieldCheck className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
-          <span>
-            <strong>Four-eyes dual control:</strong> a policy version must be approved by an{' '}
-            <strong>Approver</strong> who did not author it. The server enforces this.
-          </span>
+      <div>
+        <div
+          ref={focusHandoff.register('approvals-notice')}
+          tabIndex={-1}
+          role="note"
+          className="rounded-xl border border-slate-200 bg-white px-5 py-4 shadow-xs flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5 text-sm text-slate-800">
+            <ShieldCheck className="h-5 w-5 text-indigo-600 shrink-0" aria-hidden="true" />
+            <span>
+              <strong>Four-eyes dual control:</strong> a policy version must be approved by an{' '}
+              <strong>Approver</strong> who did not author it. The server enforces this.
+            </span>
+          </div>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+            <Checkbox checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
+            Show decided and draft versions
+          </label>
         </div>
-        <label className="inline-flex items-center gap-2 text-xs text-slate-700">
-          <Checkbox checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
-          Show decided and draft versions
-        </label>
+
+        <LiveStatusRegion
+          message={statusMessage}
+          tone="success"
+          testId="approval-status-region"
+          className="mt-4"
+          onDismiss={() => {
+            setStatusMessage(null);
+            const firstVisibleId = visible[0]?.current.version.id;
+            const candidates = [
+              ...(lastDecidedId ? [lastDecidedId] : []),
+              ...(firstVisibleId && firstVisibleId !== lastDecidedId ? [firstVisibleId] : []),
+              'approvals-notice',
+            ];
+            focusHandoff.requestFocus(candidates);
+          }}
+        />
       </div>
 
       {isLoading && (
-        <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
+        <LoadingStatus className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
           Loading approval queue…
-        </div>
+        </LoadingStatus>
       )}
       {error && (
         <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-800">
@@ -95,7 +129,16 @@ export function ApprovalsScreen() {
             key={entry.current.version.id}
             entry={entry}
             currentUserId={user.id}
-            onDecided={(id) => setDecidedIds((prev) => new Set(prev).add(id))}
+            headingRef={focusHandoff.register(entry.current.version.id)}
+            onDecisionStart={() => setStatusMessage(null)}
+            onDecided={(id, policyName, versionNumber, kind) => {
+              setDecidedIds((prev) => new Set(prev).add(id));
+              setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
+              setLastDecidedId(id);
+              const verb = kind === 'approve' ? 'Approved' : 'Rejected';
+              setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);
+              focusHandoff.requestFocus([id]);
+            }}
           />
         ))}
       </div>
@@ -110,10 +153,23 @@ function shortId(id: string, currentUserId: string): string {
 interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
-  onDecided: (versionId: string) => void;
+  headingRef: (node: HTMLElement | null) => void;
+  onDecisionStart: () => void;
+  onDecided: (
+    versionId: string,
+    policyName: string,
+    versionNumber: number,
+    kind: 'approve' | 'reject',
+  ) => void;
 }
 
-function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
+function ApprovalCard({
+  entry,
+  currentUserId,
+  headingRef,
+  onDecisionStart,
+  onDecided,
+}: ApprovalCardProps) {
   const { hasPermission } = useSession();
   const decision = usePolicyDecision();
   const [comment, setComment] = useState('');
@@ -137,6 +193,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
 
   const submit = (kind: 'approve' | 'reject') => {
     setFeedback(null);
+    onDecisionStart();
     decision.mutate(
       {
         policyId: policy.id,
@@ -147,7 +204,7 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
       {
         onSuccess: () => {
           setComment('');
-          onDecided(version.id);
+          onDecided(version.id, policy.name, version.version, kind);
         },
         onError: (err) => setFeedback(errorMessage(err, 'Decision failed.')),
       },
@@ -162,7 +219,11 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
       <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-base font-semibold text-slate-900">
+            <h2
+              ref={headingRef}
+              tabIndex={-1}
+              className="rounded-sm text-base font-semibold text-slate-900"
+            >
               {policy.name} <span className="font-mono text-indigo-700">v{version.version}</span>
             </h2>
             <PolicyStateBadge state={version.state} />

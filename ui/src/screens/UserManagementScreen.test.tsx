@@ -1,9 +1,12 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import { App } from '../App';
 import { formatTimestamp } from '../lib/format';
 import * as pqcVerifyClient from '../lib/pqcVerifyClient';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum Security)', () => {
@@ -235,6 +238,177 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     // Format timestamp fallback edge case coverage.
     expect(formatTimestamp('not-a-date')).toBe('not-a-date');
     expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+
+  it('paginates the audit log and warns when client-side verification checks only a partial page', async () => {
+    const user = userEvent.setup();
+    const seenQueries: { limit: string | null; offset: string | null }[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        seenQueries.push({
+          limit: url.searchParams.get('limit'),
+          offset: url.searchParams.get('offset'),
+        });
+        const total = 150;
+        const pageEntries =
+          offset === 0
+            ? [
+                {
+                  id: 'audit-page-1-entry',
+                  seq: 1,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.page1.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.page1_doc',
+                  metadata: {},
+                  prev_hash: '0'.repeat(64),
+                  entry_hash: 'a'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T09:00:00Z',
+                },
+              ]
+            : [
+                {
+                  id: 'audit-page-2-entry',
+                  seq: 101,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.page2.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.page2_doc',
+                  metadata: {},
+                  prev_hash: 'a'.repeat(64),
+                  entry_hash: 'b'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T10:00:00Z',
+                },
+              ];
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: pageEntries,
+          total,
+          limit,
+          offset,
+          has_more: offset + limit < total,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'users');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    expect(
+      screen.getByText(/client-side verification checks only the currently loaded page/i),
+    ).toBeInTheDocument();
+
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(paginationNav).getByRole('button', { name: /^previous$/i })).toBeDisabled();
+    expect(within(paginationNav).getByRole('button', { name: /^next$/i })).toBeEnabled();
+
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    expect(
+      await screen.findByText(
+        /audit signatures on this page verified locally in browser \(150 total entries/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+    expect(await screen.findByText('audit.page2.event')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/audit signatures on this page verified locally in browser/i),
+    ).not.toBeInTheDocument();
+    const page2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(page2Nav).getByRole('button', { name: /^previous$/i })).toBeEnabled();
+    expect(within(page2Nav).getByRole('button', { name: /^next$/i })).toBeDisabled();
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '0' });
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '100' });
+  });
+
+  it('hides partial-page range and banner while page 2 is loading or fails with 429', async () => {
+    const user = userEvent.setup();
+    let resolvePage2: (() => void) | null = null;
+    const page2Pending = new Promise<void>((resolve) => {
+      resolvePage2 = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (offset === 0) {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-page-1-entry',
+                seq: 1,
+                actor_id: null,
+                actor_role: 'admin',
+                action: 'audit.page1.event',
+                resource_kind: 'doc',
+                resource_id: 'dbo.page1_doc',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'a'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T09:00:00Z',
+              },
+            ],
+            total: 150,
+            limit,
+            offset: 0,
+            has_more: true,
+          });
+        }
+
+        await page2Pending;
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'too_many_requests',
+              message: 'Audit verification busy; please retry shortly.',
+            },
+          },
+          { status: 429 },
+        );
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'users');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+
+    // While page 2 is loading, partial-page header range and note must not render bogus 0–100 of 0 values.
+    expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
+
+    // When page 2 fails with 429, show error alert and still suppress the partial-page banner/range.
+    resolvePage2!();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/audit verification busy/i);
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
   });
 
   it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {

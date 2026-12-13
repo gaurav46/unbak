@@ -26,6 +26,7 @@ import type {
   TargetMode,
 } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
 
@@ -100,7 +101,9 @@ export function PolicyEditorScreen() {
             }}
           />
         )}
-        {policiesQuery.isLoading && <div className="p-4 text-xs text-slate-500">Loading…</div>}
+        {policiesQuery.isLoading && (
+          <LoadingStatus className="p-4 text-xs text-slate-500">Loading…</LoadingStatus>
+        )}
         {policiesQuery.error && (
           <div role="alert" className="p-4 text-xs text-rose-700">
             {errorMessage(policiesQuery.error)}

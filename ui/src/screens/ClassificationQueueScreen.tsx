@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useClassifications, useReviewClassifications, useUnmaskSample } from '../api/hooks';
@@ -10,12 +10,18 @@ import type {
   UnmaskSampleResponse,
 } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import {
+  LiveStatusRegion,
+  LoadingStatus,
+  type LiveStatusTone,
+} from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 type StatusFilter = 'all' | SuggestionStatus;
 const STATUS_FILTERS: readonly StatusFilter[] = [
@@ -46,6 +52,31 @@ interface ClassificationQueueScreenProps {
 
 const EMPTY_SELECTED_IDS = new Set<string>();
 
+function formatReviewConfirmation(
+  reviewedItems: readonly ClassificationSuggestion[],
+  reviewedCount: number,
+  decision: ReviewDecision,
+  label?: ClassificationLabel,
+): string {
+  const firstItem = reviewedItems[0];
+  if (reviewedCount === 1 && reviewedItems.length === 1 && firstItem) {
+    const qualified = `${firstItem.table_ref}.${firstItem.column_name}`;
+    if (decision === 'accept') return `Accepted ${qualified}.`;
+    if (decision === 'reject') return `Rejected ${qualified}.`;
+    return `Overridden ${qualified} to ${label ?? firstItem.suggested_label}.`;
+  }
+  const noun = reviewedCount === 1 ? 'suggestion' : 'suggestions';
+  if (decision === 'accept') return `Accepted ${reviewedCount} ${noun}.`;
+  if (decision === 'reject') return `Rejected ${reviewedCount} ${noun}.`;
+  return `Overridden ${reviewedCount} ${noun} to ${label ?? 'selected label'}.`;
+}
+
+function decisionToStatus(decision: ReviewDecision): SuggestionStatus {
+  if (decision === 'accept') return 'accepted';
+  if (decision === 'reject') return 'rejected';
+  return 'overridden';
+}
+
 export function ClassificationQueueScreen({
   selection,
   onChangeSelection,
@@ -63,20 +94,37 @@ export function ClassificationQueueScreen({
     snapshotId: string | null;
     selectedIds: Set<string>;
     reviewMessage: string | null;
+    reviewTone: LiveStatusTone;
   }>({
     snapshotId: selection.snapshotId,
     selectedIds: EMPTY_SELECTED_IDS,
     reviewMessage: null,
+    reviewTone: 'success',
   });
 
   const isCurrentSnapshot = queueState.snapshotId === selection.snapshotId;
   const selectedIds = isCurrentSnapshot ? queueState.selectedIds : EMPTY_SELECTED_IDS;
   const reviewMessage = isCurrentSnapshot ? queueState.reviewMessage : null;
+  const reviewTone: LiveStatusTone = isCurrentSnapshot ? queueState.reviewTone : 'success';
 
   const suggestions = useMemo(() => {
     const all = suggestionsQuery.data ?? [];
     return statusFilter === 'all' ? all : all.filter((s) => s.status === statusFilter);
   }, [suggestionsQuery.data, statusFilter]);
+
+  const focusHandoff = useFocusHandoff([suggestions]);
+  const viewGenRef = useRef(0);
+  const currentViewRef = useRef({ snapshotId: selection.snapshotId, statusFilter });
+
+  useEffect(() => {
+    if (
+      currentViewRef.current.snapshotId !== selection.snapshotId ||
+      currentViewRef.current.statusFilter !== statusFilter
+    ) {
+      viewGenRef.current += 1;
+      currentViewRef.current = { snapshotId: selection.snapshotId, statusFilter };
+    }
+  }, [selection.snapshotId, statusFilter]);
 
   const toggleSelect = (id: string) => {
     setQueueState((prev) => {
@@ -89,6 +137,7 @@ export function ClassificationQueueScreen({
         snapshotId: selection.snapshotId,
         selectedIds: next,
         reviewMessage: prev.snapshotId === selection.snapshotId ? prev.reviewMessage : null,
+        reviewTone: prev.snapshotId === selection.snapshotId ? prev.reviewTone : 'success',
       };
     });
   };
@@ -99,6 +148,7 @@ export function ClassificationQueueScreen({
       snapshotId: selection.snapshotId,
       selectedIds: allSelected ? EMPTY_SELECTED_IDS : new Set(suggestions.map((s) => s.id)),
       reviewMessage: prev.snapshotId === selection.snapshotId ? prev.reviewMessage : null,
+      reviewTone: prev.snapshotId === selection.snapshotId ? prev.reviewTone : 'success',
     }));
   };
 
@@ -107,10 +157,31 @@ export function ClassificationQueueScreen({
     decision: ReviewDecision,
     label?: ClassificationLabel,
   ) => {
+    const reviewedIdSet = new Set(ids);
+    const reviewedItems = suggestions.filter((s) => reviewedIdSet.has(s.id));
+    const firstIndex = suggestions.findIndex((s) => reviewedIdSet.has(s.id));
+    const pivot = firstIndex >= 0 ? firstIndex : 0;
+    const remainingAfter = suggestions
+      .slice(pivot)
+      .filter((s) => !reviewedIdSet.has(s.id))
+      .map((s) => s.id);
+    const remainingBefore = suggestions
+      .slice(0, pivot)
+      .filter((s) => !reviewedIdSet.has(s.id))
+      .reverse()
+      .map((s) => s.id);
+    const remainingIds = [...remainingAfter, ...remainingBefore];
+    const leavesFilteredList =
+      statusFilter !== 'all' && statusFilter !== decisionToStatus(decision);
+    const startGen = viewGenRef.current;
+    const startSnapshotId = selection.snapshotId;
+    const startStatusFilter = statusFilter;
+
     setQueueState((prev) => ({
       snapshotId: selection.snapshotId,
       selectedIds: prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
       reviewMessage: null,
+      reviewTone: 'success',
     }));
     review.mutate(
       ids.map((suggestionId) => ({
@@ -119,14 +190,53 @@ export function ClassificationQueueScreen({
       })),
       {
         onSuccess: ({ reviewed, failures }) => {
-          setQueueState({
-            snapshotId: selection.snapshotId,
-            selectedIds: EMPTY_SELECTED_IDS,
-            reviewMessage:
-              failures.length > 0
-                ? `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`
-                : null,
-          });
+          const isStaleSnapshot = currentViewRef.current.snapshotId !== startSnapshotId;
+          const isStaleView =
+            viewGenRef.current !== startGen ||
+            isStaleSnapshot ||
+            currentViewRef.current.statusFilter !== startStatusFilter;
+
+          if (failures.length > 0) {
+            if (!isStaleSnapshot) {
+              setQueueState({
+                snapshotId: startSnapshotId,
+                selectedIds: EMPTY_SELECTED_IDS,
+                reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
+                reviewTone: 'error',
+              });
+            }
+            if (!isStaleView) {
+              const failedIds = failures.map((f) => f.suggestionId);
+              focusHandoff.requestFocus([
+                ...failedIds,
+                ...remainingIds,
+                'empty-state',
+                'filter-group',
+              ]);
+            }
+            return;
+          }
+
+          if (!isStaleSnapshot) {
+            setQueueState({
+              snapshotId: startSnapshotId,
+              selectedIds: EMPTY_SELECTED_IDS,
+              reviewMessage: formatReviewConfirmation(reviewedItems, reviewed, decision, label),
+              reviewTone: 'success',
+            });
+          }
+
+          if (isStaleView) {
+            return;
+          }
+
+          if (!leavesFilteredList) {
+            focusHandoff.requestFocus([...ids, 'filter-group']);
+          } else if (remainingIds.length > 0) {
+            focusHandoff.requestFocus([...remainingIds, 'empty-state', 'filter-group']);
+          } else {
+            focusHandoff.requestFocus(['empty-state', 'filter-group'], { waitForRemoval: ids });
+          }
         },
       },
     );
@@ -150,74 +260,112 @@ export function ClassificationQueueScreen({
         </span>
       </div>
 
-      <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-3">
-        <SnapshotPicker idPrefix="classifications" value={selection} onChange={onChangeSelection} />
-        <div className="flex flex-wrap items-center justify-between gap-4">
-          <div
-            className="flex flex-wrap items-center gap-1.5"
-            role="group"
-            aria-label="Filter by status"
-          >
-            {STATUS_FILTERS.map((tab) => (
-              <button
-                key={tab}
-                type="button"
-                aria-pressed={statusFilter === tab}
-                onClick={() => setStatusFilter(tab)}
-                className={`rounded-full px-3 py-2 sm:py-1.5 text-xs font-semibold capitalize transition-colors ${
-                  statusFilter === tab
-                    ? 'bg-indigo-100 text-indigo-900'
-                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                }`}
+      <div>
+        <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-3">
+          <SnapshotPicker
+            idPrefix="classifications"
+            value={selection}
+            onChange={(next) => {
+              if (next.snapshotId !== selection.snapshotId) {
+                viewGenRef.current += 1;
+                currentViewRef.current = { snapshotId: next.snapshotId, statusFilter };
+              }
+              focusHandoff.cancelFocus();
+              onChangeSelection(next);
+            }}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div
+              ref={focusHandoff.register('filter-group')}
+              tabIndex={-1}
+              className="flex flex-wrap items-center gap-1.5 rounded-lg"
+              role="group"
+              aria-label="Filter by status"
+            >
+              {STATUS_FILTERS.map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  aria-pressed={statusFilter === tab}
+                  onClick={() => {
+                    if (tab !== statusFilter) {
+                      viewGenRef.current += 1;
+                      currentViewRef.current = {
+                        snapshotId: selection.snapshotId,
+                        statusFilter: tab,
+                      };
+                    }
+                    focusHandoff.cancelFocus();
+                    setStatusFilter(tab);
+                  }}
+                  className={`rounded-full px-3 py-2 sm:py-1.5 text-xs font-semibold capitalize transition-colors ${
+                    statusFilter === tab
+                      ? 'bg-indigo-100 text-indigo-900'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {tab}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <OutlinedButton
+                onClick={toggleSelectAllVisible}
+                className="rounded-full px-3 py-1.5 text-xs font-medium"
               >
-                {tab}
+                Toggle Select All ({selectedIds.size})
+              </OutlinedButton>
+              <button
+                type="button"
+                disabled={!canReview || selectedIds.size === 0 || review.isPending}
+                onClick={() => runReviews([...selectedIds], 'accept')}
+                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Accept Selected ({selectedIds.size})
               </button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <OutlinedButton
-              onClick={toggleSelectAllVisible}
-              className="rounded-full px-3 py-1.5 text-xs font-medium"
-            >
-              Toggle Select All ({selectedIds.size})
-            </OutlinedButton>
-            <button
-              type="button"
-              disabled={!canReview || selectedIds.size === 0 || review.isPending}
-              onClick={() => runReviews([...selectedIds], 'accept')}
-              className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-              Accept Selected ({selectedIds.size})
-            </button>
-            <button
-              type="button"
-              disabled={!canReview || selectedIds.size === 0 || review.isPending}
-              onClick={() => runReviews([...selectedIds], 'reject')}
-              className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
-              Reject Selected ({selectedIds.size})
-            </button>
+              <button
+                type="button"
+                disabled={!canReview || selectedIds.size === 0 || review.isPending}
+                onClick={() => runReviews([...selectedIds], 'reject')}
+                className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
+                Reject Selected ({selectedIds.size})
+              </button>
+            </div>
           </div>
         </div>
+
+        <LiveStatusRegion
+          message={reviewMessage}
+          tone={reviewTone}
+          testId="classification-status-region"
+          className="mt-4"
+          onDismiss={() => {
+            setQueueState((prev) => ({
+              snapshotId: selection.snapshotId,
+              selectedIds:
+                prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
+              reviewMessage: null,
+              reviewTone: 'success',
+            }));
+            const fallbackTarget = suggestions[0]?.id;
+            focusHandoff.requestFocus(
+              fallbackTarget
+                ? [fallbackTarget, 'empty-state', 'filter-group']
+                : ['empty-state', 'filter-group'],
+            );
+          }}
+        />
       </div>
-
-      {reviewMessage && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
-        >
-          {reviewMessage}
-        </div>
-      )}
 
       <div className="space-y-3">
         {suggestionsQuery.isLoading && (
-          <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
+          <LoadingStatus className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
             Loading classification suggestions…
-          </div>
+          </LoadingStatus>
         )}
         {suggestionsQuery.error && (
           <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-800">
@@ -226,7 +374,13 @@ export function ClassificationQueueScreen({
         )}
         {suggestionsQuery.isSuccess && suggestions.length === 0 && (
           <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
-            No suggestions for this snapshot and filter.
+            <h2
+              ref={focusHandoff.register('empty-state')}
+              tabIndex={-1}
+              className="inline-block rounded-sm text-sm font-medium text-slate-600"
+            >
+              No suggestions for this snapshot and filter.
+            </h2>
           </div>
         )}
 
@@ -239,6 +393,7 @@ export function ClassificationQueueScreen({
             canReview={canReview}
             canUnmask={canUnmask}
             reviewPending={review.isPending}
+            headingRef={focusHandoff.register(sug.id)}
             onReview={(decision, label) => runReviews([sug.id], decision, label)}
           />
         ))}
@@ -254,6 +409,7 @@ interface SuggestionCardProps {
   canReview: boolean;
   canUnmask: boolean;
   reviewPending: boolean;
+  headingRef: (node: HTMLElement | null) => void;
   onReview: (decision: ReviewDecision, label?: ClassificationLabel) => void;
 }
 
@@ -264,6 +420,7 @@ function SuggestionCard({
   canReview,
   canUnmask,
   reviewPending,
+  headingRef,
   onReview,
 }: SuggestionCardProps) {
   const unmask = useUnmaskSample();
@@ -323,7 +480,11 @@ function SuggestionCard({
           />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+              <h2
+                ref={headingRef}
+                tabIndex={-1}
+                className="rounded-sm font-mono text-sm font-bold text-slate-900 break-all sm:break-normal"
+              >
                 {qualifiedName}
               </h2>
               <ClassificationBadge label={sug.suggested_label} />

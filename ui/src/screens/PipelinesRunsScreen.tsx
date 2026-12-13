@@ -18,6 +18,7 @@ import {
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, TargetMode } from '../api/types';
 import { OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { SESSION_RUNS_KEY } from '../context/RealtimeContext';
@@ -389,7 +390,13 @@ function RunDetail({ runId }: { runId: string }) {
   const [abortReason, setAbortReason] = useState('');
   const [abortError, setAbortError] = useState<string | null>(null);
 
-  if (runQuery.isLoading) return <p className="text-sm text-slate-500">Loading run…</p>;
+  if (runQuery.isLoading) {
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-500">
+        Loading run…
+      </LoadingStatus>
+    );
+  }
   if (runQuery.error || !run) {
     return (
       <div role="alert" className="text-sm text-rose-700">
