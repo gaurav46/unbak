@@ -1762,6 +1762,9 @@ impl PageWindowSource for SelectiveV2Source<'_> {
         let lob_ref = (lob_store.page_count() > 0).then_some(&lob_store);
 
         while let Some(&mtf_off) = self.target_pages.get(self.page_idx) {
+            if ctx.cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
             if ctx.reached_max_rows() {
                 break;
             }
@@ -2254,6 +2257,9 @@ impl PageWindowSource for StreamingV2Source<'_> {
             return Ok(WindowOutcome::Continue);
         };
         while let Some(&page_mtf_offset) = active.plan.page_offsets.get(active.page_idx) {
+            if ctx.cancel.is_cancelled() {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
             if ctx.reached_max_rows() {
                 break;
             }
