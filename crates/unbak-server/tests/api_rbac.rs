@@ -2872,3 +2872,555 @@ async fn policy_list_exposes_latest_version_state_across_lifecycle() {
     assert_eq!(listed["latest_version"], 2);
     assert_eq!(listed["latest_version_state"], "rejected");
 }
+
+#[tokio::test]
+async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun_history() {
+    let h = setup_harness().await;
+
+    // Unauthenticated callers are rejected.
+    let (st, _) = send_json(&h.app, Method::GET, "/api/runs", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Create connection, sink, approved policy, and two pipelines.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "runs-list-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "runs-list-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://ch.local:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "runs-list-policy",
+            "description": "Policy for run list test",
+            "environment": "lower-env",
+            "target_mode": "raw",
+            "connection_id": conn_id,
+            "sink_id": sink_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [
+                        { "column": "patient_id", "classification": "public", "action": "keep" }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved for run list test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe_a) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-alpha",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_a_id = pipe_a["id"].as_str().expect("pipe_a id");
+
+    let (st, pipe_b) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-beta",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_b_id = pipe_b["id"].as_str().expect("pipe_b id");
+
+    // Start run 1 on pipe_a and abort it.
+    let (st, run_1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_a_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_1_id = run_1["id"].as_str().expect("run_1 id").to_owned();
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_1_id}/abort"),
+        Some(&h.operator_tok),
+        Some(json!({ "reason": "maintenance window" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Start run 2 on pipe_b and fail one partition permanently with a value-free error_detail.
+    let (st, run_2) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_b_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_2_id = run_2["id"].as_str().expect("run_2 id").to_owned();
+
+    let (st, leased) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-1", "run_id": run_2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part_row_id = leased["partition"]["id"].as_str().expect("partition id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_row_id}/fail"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "worker_id": "worker-1",
+            "retryable": false,
+            "error_kind": "transient",
+            "error_detail": "sink write timeout after 30s"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Viewer (`catalog:read`) can list runs and inspect partition error details.
+    let (st, all_runs) =
+        send_json(&h.app, Method::GET, "/api/runs", Some(&h.viewer_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let runs_arr = all_runs.as_array().expect("runs array");
+    assert_eq!(runs_arr.len(), 2);
+    // Newest first (run_2 was started after run_1).
+    let ids: Vec<&str> = runs_arr
+        .iter()
+        .map(|r| r["id"].as_str().expect("run id"))
+        .collect();
+    assert!(ids.contains(&run_1_id.as_str()));
+    assert!(ids.contains(&run_2_id.as_str()));
+    let started_0 = runs_arr[0]["started_at"].as_str().expect("started_at 0");
+    let started_1 = runs_arr[1]["started_at"].as_str().expect("started_at 1");
+    assert!(
+        started_0 >= started_1,
+        "runs must be sorted started_at DESC"
+    );
+
+    // Filter by pipeline_id.
+    let (st, pipe_a_runs) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?pipeline_id={pipe_a_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pipe_a_arr = pipe_a_runs.as_array().expect("pipe_a runs");
+    assert_eq!(pipe_a_arr.len(), 1);
+    assert_eq!(pipe_a_arr[0]["id"].as_str(), Some(run_1_id.as_str()));
+
+    // Filter by status=failed and verify error_kind + error_detail are returned.
+    let (st, failed_runs) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?status=failed",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let failed_arr = failed_runs.as_array().expect("failed runs");
+    assert_eq!(failed_arr.len(), 1);
+    assert_eq!(failed_arr[0]["id"].as_str(), Some(run_2_id.as_str()));
+    assert_eq!(
+        failed_arr[0]["partitions"][0]["error_kind"].as_str(),
+        Some("transient")
+    );
+    assert_eq!(
+        failed_arr[0]["partitions"][0]["error_detail"].as_str(),
+        Some("sink write timeout after 30s")
+    );
+
+    // Pagination: limit=1 & offset=1 returns the second item.
+    let (st, page_1) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=0",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st2, page_2) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=1",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(page_1.as_array().expect("page 1").len(), 1);
+    assert_eq!(page_2.as_array().expect("page 2").len(), 1);
+    assert_ne!(
+        page_1[0]["id"].as_str(),
+        page_2[0]["id"].as_str(),
+        "offset=1 must return the next run"
+    );
+
+    // Viewer cannot re-run a failed pipeline (403); operator can re-run and original run stays immutable.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_b_id}/runs"),
+        Some(&h.viewer_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, rerun) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_b_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rerun_id = rerun["id"].as_str().expect("rerun id");
+    assert_ne!(rerun_id, run_2_id);
+
+    // Original failed run remains immutable.
+    let (st, orig_failed) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_2_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(orig_failed["status"].as_str(), Some("failed"));
+
+    // Failing a partition with embedded credentials, tokens, control characters, and an oversized
+    // detail string must persist a sanitized, length-bounded error_detail in GET /api/runs.
+    let (st, leased_rerun) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-2", "run_id": rerun_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rerun_part_id = leased_rerun["partition"]["id"]
+        .as_str()
+        .expect("rerun partition id");
+
+    let hostile_detail = format!(
+        "sink error\r\n\x00postgres://svc_acct:canary_uri_pw@db.example.invalid:5432/app Authorization: Bearer canary_bearer_tok unbak_pqt_canary_sig.part password=canary_kv_pw api_key=\"canary_api_key\" {}",
+        "x".repeat(600)
+    );
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{rerun_part_id}/fail"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "worker_id": "worker-2",
+            "retryable": false,
+            "error_kind": "transient",
+            "error_detail": hostile_detail
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, runs_after_hostile) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?pipeline_id={pipe_b_id}&status=failed"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rerun_entry = runs_after_hostile
+        .as_array()
+        .expect("failed runs array")
+        .iter()
+        .find(|r| r["id"].as_str() == Some(rerun_id))
+        .expect("rerun present in GET /api/runs");
+    let sanitized_detail = rerun_entry["partitions"][0]["error_detail"]
+        .as_str()
+        .expect("sanitized error_detail");
+    assert!(
+        sanitized_detail.chars().count() <= unbak_server::MAX_ERROR_DETAIL_CHARS,
+        "error_detail must be bounded to MAX_ERROR_DETAIL_CHARS"
+    );
+    assert!(
+        !sanitized_detail.chars().any(char::is_control),
+        "error_detail must not contain control characters"
+    );
+    for canary in [
+        "svc_acct",
+        "canary_uri_pw",
+        "canary_bearer_tok",
+        "unbak_pqt_canary_sig",
+        "canary_kv_pw",
+        "canary_api_key",
+    ] {
+        assert!(
+            !sanitized_detail.contains(canary),
+            "GET /api/runs must redact `{canary}` from error_detail: {sanitized_detail}"
+        );
+    }
+    assert!(sanitized_detail.contains("postgres://<redacted>@db.example.invalid:5432/app"));
+    assert!(sanitized_detail.contains("Bearer <redacted>"));
+    assert!(sanitized_detail.contains("password=<redacted>"));
+}
+
+#[tokio::test]
+async fn create_secret_with_pqc_envelope_unwraps_wraps_under_kek_and_enforces_aad() {
+    use base64::Engine as _;
+    use unbak_keys::encapsulate_seal;
+    use unbak_server::RealtimeEventKind;
+
+    let h = setup_harness().await;
+
+    // 1. Fetch active ML-KEM-768 public key from GET /api/crypto/pqc-keys.
+    let (st, pqc_keys) = send_json(&h.app, Method::GET, "/api/crypto/pqc-keys", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let kem_key_id = pqc_keys["credential_kem"]["key_id"]
+        .as_str()
+        .expect("kem key_id");
+    let kem_pk_b64 = pqc_keys["credential_kem"]["public_key_b64"]
+        .as_str()
+        .expect("kem public_key_b64");
+    let kem_pk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(kem_pk_b64)
+        .expect("decode kem pk");
+
+    let secret_plaintext = "synthetic-s3-credential-canary-9981";
+    let (st, ch1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_1 = ch1["challenge"].as_str().expect("challenge 1");
+    let mut valid_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:s3-backup-cred:connection_credential:{challenge_1}").as_bytes(),
+        secret_plaintext.as_bytes(),
+    )
+    .expect("encapsulate secret");
+    valid_env.challenge = Some(challenge_1.to_owned());
+
+    // 2. Upload sealed secret via POST /api/keys -> 201 Created, never leaks plaintext.
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "s3-backup-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": valid_env,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "pqc secret create failed: {created}"
+    );
+    assert_eq!(created["name"], "s3-backup-cred");
+    assert_eq!(created["purpose"], "connection_credential");
+    assert_eq!(created["algorithm"], "AES-256-GCM");
+    assert_eq!(created["version"], 1);
+    assert!(!created.to_string().contains(secret_plaintext));
+
+    // 3. Audit log must not contain secret plaintext.
+    let (st, audit) = send_json(&h.app, Method::GET, "/api/audit", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!audit.to_string().contains(secret_plaintext));
+
+    // 4. Reject mismatched AAD (envelope sealed for a different name/purpose).
+    let (st, ch2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_2 = ch2["challenge"].as_str().expect("challenge 2");
+    let mut wrong_aad_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:wrong-name:connection_credential:{challenge_2}").as_bytes(),
+        b"other-secret",
+    )
+    .expect("encapsulate wrong aad");
+    wrong_aad_env.challenge = Some(challenge_2.to_owned());
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "actual-name",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": wrong_aad_env,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Reject mixing pqc_encrypted_secret with ciphertext_hex/wrapped_dek_hex.
+    let (st, ch3) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_3 = ch3["challenge"].as_str().expect("challenge 3");
+    let mut mix_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:mixed-cred:connection_credential:{challenge_3}").as_bytes(),
+        b"mixed-secret",
+    )
+    .expect("encapsulate mixed");
+    mix_env.challenge = Some(challenge_3.to_owned());
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "mixed-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe",
+            "pqc_encrypted_secret": mix_env,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Reject partial pre-wrapped hex (wrapped_dek_hex omitted).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "partial-hex",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "ciphertext_hex": "deadbeef",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Key events route to the `keys` screen.
+    assert_eq!(RealtimeEventKind::KeyCreated.default_screen(), "keys");
+    assert_eq!(RealtimeEventKind::KeyRotated.default_screen(), "keys");
+}
