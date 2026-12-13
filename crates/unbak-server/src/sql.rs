@@ -20,12 +20,28 @@ pub const MIGRATION_0002_UP: &str =
 pub const MIGRATION_0002_DOWN: &str =
     include_str!("../../../migrations/0002_rbac_permissions_pqc.down.sql");
 
-/// Embedded SQL for `migrations/0004_discovery_jobs.up.sql`.
-pub const MIGRATION_0004_UP: &str = include_str!("../../../migrations/0004_discovery_jobs.up.sql");
+/// Embedded SQL for `migrations/0003_pipeline_policy_bindings.up.sql`.
+pub const MIGRATION_0003_UP: &str =
+    include_str!("../../../migrations/0003_pipeline_policy_bindings.up.sql");
 
-/// Embedded SQL for `migrations/0004_discovery_jobs.down.sql`.
+/// Embedded SQL for `migrations/0003_pipeline_policy_bindings.down.sql`.
+pub const MIGRATION_0003_DOWN: &str =
+    include_str!("../../../migrations/0003_pipeline_policy_bindings.down.sql");
+
+/// Embedded SQL for `migrations/0004_lineage_edges_unique_index.up.sql`.
+pub const MIGRATION_0004_UP: &str =
+    include_str!("../../../migrations/0004_lineage_edges_unique_index.up.sql");
+
+/// Embedded SQL for `migrations/0004_lineage_edges_unique_index.down.sql`.
 pub const MIGRATION_0004_DOWN: &str =
-    include_str!("../../../migrations/0004_discovery_jobs.down.sql");
+    include_str!("../../../migrations/0004_lineage_edges_unique_index.down.sql");
+
+/// Embedded SQL for `migrations/0005_discovery_jobs.up.sql`.
+pub const MIGRATION_0005_UP: &str = include_str!("../../../migrations/0005_discovery_jobs.up.sql");
+
+/// Embedded SQL for `migrations/0005_discovery_jobs.down.sql`.
+pub const MIGRATION_0005_DOWN: &str =
+    include_str!("../../../migrations/0005_discovery_jobs.down.sql");
 
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
@@ -186,6 +202,29 @@ INSERT INTO secrets (
     kek_id, algorithm, version, kem_ciphertext, pqc_key_id, created_by
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
 RETURNING id, name, purpose, kek_id, algorithm, version, created_by, created_at, rotated_at;
+"#;
+
+/// Idempotently insert a column lineage edge for a run, ignoring duplicates reported across
+/// partitions.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `run_id` (`UUID`)
+/// - `$3`: `policy_version_id` (`UUID`)
+/// - `$4`: `source_table` (`TEXT`)
+/// - `$5`: `source_column` (`TEXT`)
+/// - `$6`: `rule` (`TEXT`)
+/// - `$7`: `dest_table` (`TEXT`)
+/// - `$8`: `dest_column` (`TEXT`)
+pub const INSERT_LINEAGE_EDGE_SQL: &str = r#"
+INSERT INTO lineage_edges (
+    id, run_id, policy_version_id,
+    source_table, source_column, rule, dest_table, dest_column
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)
+DO NOTHING
+RETURNING id, run_id, policy_version_id,
+          source_table, source_column, rule, dest_table, dest_column, created_at;
 "#;
 
 /// Atomically lease the next pending or expired-lease snapshot discovery job using
@@ -356,11 +395,42 @@ mod tests {
         assert!(REVOKE_USER_TOKENS_SQL.contains("revoked_at = now()"));
         assert!(INSERT_PQC_KEY_SQL.contains("pqc_keys"));
 
-        // Migration 0004: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
-        assert!(MIGRATION_0004_UP.contains("CREATE TABLE discovery_jobs "));
-        assert!(MIGRATION_0004_UP.contains("ux_discovery_jobs_active_connection"));
-        assert!(MIGRATION_0004_UP.contains("idx_discovery_jobs_leaseable"));
-        assert!(MIGRATION_0004_DOWN.contains("DROP TABLE IF EXISTS discovery_jobs;"));
+        // Migration 0003: composite policy binding constraints on policies and pipelines.
+        assert!(MIGRATION_0003_UP.contains("ADD CONSTRAINT uq_policies_bindings"));
+        assert!(MIGRATION_0003_UP.contains("UNIQUE (id, connection_id, sink_id, target_mode)"));
+        assert!(MIGRATION_0003_UP.contains("ADD CONSTRAINT fk_pipelines_policy_bindings"));
+        assert!(
+            MIGRATION_0003_UP
+                .contains("FOREIGN KEY (policy_id, connection_id, sink_id, target_mode)")
+        );
+        assert!(
+            MIGRATION_0003_UP
+                .contains("REFERENCES policies (id, connection_id, sink_id, target_mode)")
+        );
+        assert!(
+            MIGRATION_0003_DOWN.contains("DROP CONSTRAINT IF EXISTS fk_pipelines_policy_bindings")
+        );
+        assert!(MIGRATION_0003_DOWN.contains("DROP CONSTRAINT IF EXISTS uq_policies_bindings"));
+
+        // Migration 0004: deduplicate lineage_edges and enforce per-run uniqueness with rollback.
+        assert!(MIGRATION_0004_UP.contains("DELETE FROM lineage_edges"));
+        assert!(MIGRATION_0004_UP.contains("ROW_NUMBER() OVER"));
+        assert!(MIGRATION_0004_UP.contains("CREATE UNIQUE INDEX idx_lineage_edges_run_unique"));
+        assert!(MIGRATION_0004_UP.contains(
+            "ON lineage_edges (run_id, source_table, source_column, rule, dest_table, dest_column)"
+        ));
+        assert!(MIGRATION_0004_DOWN.contains("DROP INDEX IF EXISTS idx_lineage_edges_run_unique;"));
+        assert!(INSERT_LINEAGE_EDGE_SQL.contains("INSERT INTO lineage_edges"));
+        assert!(INSERT_LINEAGE_EDGE_SQL.contains(
+            "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
+        ));
+        assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+
+        // Migration 0005: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
+        assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));
+        assert!(MIGRATION_0005_UP.contains("ux_discovery_jobs_active_connection"));
+        assert!(MIGRATION_0005_UP.contains("idx_discovery_jobs_leaseable"));
+        assert!(MIGRATION_0005_DOWN.contains("DROP TABLE IF EXISTS discovery_jobs;"));
         assert!(LEASE_NEXT_DISCOVERY_JOB_SQL.contains("FOR UPDATE SKIP LOCKED"));
         assert!(HEARTBEAT_DISCOVERY_JOB_SQL.contains("lease_expires_at"));
         assert!(COMPLETE_DISCOVERY_JOB_SQL.contains("status = 'completed'"));

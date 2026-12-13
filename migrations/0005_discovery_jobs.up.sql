@@ -1,5 +1,5 @@
 -- Asynchronous worker-driven snapshot discovery job queue.
--- Reversible via 0004_discovery_jobs.down.sql.
+-- Reversible via 0005_discovery_jobs.down.sql.
 -- Keeps source connector I/O strictly inside `unbak-worker` while coordinating leases via
 -- `FOR UPDATE SKIP LOCKED` in PostgreSQL.
 

@@ -41,6 +41,17 @@ function toScreenId(raw: string): ScreenId | null {
   return VALID_SCREENS.has(raw as ScreenId) ? (raw as ScreenId) : null;
 }
 
+function formatUnreadCount(count: number): string {
+  return count > 99 ? '99+' : String(count);
+}
+
+function focusMainContent(): void {
+  const main = document.getElementById('main-content');
+  if (main instanceof HTMLElement) {
+    main.focus();
+  }
+}
+
 function transportLabel(kind: RealtimeTransportKind): string {
   switch (kind) {
     case 'shared-worker':
@@ -92,11 +103,21 @@ interface RealtimeHeaderControlsProps {
  * interactive Live Activity Feed bell & popover. Responsive from 375px iPhone SE to 4K Apple TV.
  */
 export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsProps) {
-  const { connectionState, transportKind, feed, unreadCount, markAllRead, clearFeed } =
-    useRealtime();
+  const {
+    connectionState,
+    transportKind,
+    feed,
+    unreadCount,
+    persistToasts,
+    markAllRead,
+    clearFeed,
+    setPersistToasts,
+  } = useRealtime();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bellButtonRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const closeAndRestoreFocus = () => {
     setOpen(false);
@@ -105,6 +126,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
 
   useEffect(() => {
     if (!open) return;
+    dialogRef.current?.focus();
     const handlePointerDown = (ev: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(ev.target as Node)) {
         setOpen(false);
@@ -126,18 +148,26 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
 
   const isLive = connectionState === 'connected';
   const isReconnecting = connectionState === 'reconnecting' || connectionState === 'connecting';
+  const formattedUnread = unreadCount > 0 ? formatUnreadCount(unreadCount) : null;
 
   const handleJump = (event: RealtimeEvent) => {
     const target = toScreenId(event.screen);
     if (target) {
       onNavigate(target);
       setOpen(false);
+      focusMainContent();
     }
+  };
+
+  const handleClearFeed = () => {
+    clearFeed();
+    closeButtonRef.current?.focus();
   };
 
   return (
     <div ref={containerRef} className="relative flex items-center gap-1.5">
       <span
+        role="group"
         aria-label={`Live sync status: ${connectionState} via ${transportLabel(transportKind)}`}
         title={`Real-time updates: ${connectionState} (${transportLabel(transportKind)})`}
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
@@ -162,42 +192,59 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
       <button
         ref={bellButtonRef}
         type="button"
-        aria-label={
-          unreadCount > 0 ? `Live notifications (${unreadCount} unread)` : 'Live notifications'
-        }
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => {
-          setOpen((prev) => {
-            const next = !prev;
-            if (next && unreadCount > 0) markAllRead();
-            return next;
-          });
+          const next = !open;
+          setOpen(next);
+          if (next && unreadCount > 0) markAllRead();
         }}
         className="relative inline-flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full border border-outline bg-white text-slate-700 hover:bg-slate-50"
       >
         <Bell className="h-4 w-4" aria-hidden="true" />
-        {unreadCount > 0 && (
-          <span className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-bold text-white">
-            {unreadCount > 99 ? '99+' : unreadCount}
+        <span className="sr-only">
+          {formattedUnread
+            ? `Live notifications (${formattedUnread} unread)`
+            : 'Live notifications'}
+        </span>
+        {formattedUnread && (
+          <span
+            aria-hidden="true"
+            className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-bold text-white"
+          >
+            {formattedUnread}
           </span>
         )}
       </button>
 
       {open && (
         <div
+          ref={dialogRef}
+          tabIndex={-1}
           role="dialog"
           aria-label="Live activity notifications"
-          className="fixed left-3 right-3 top-16 z-50 sm:absolute sm:left-auto sm:right-0 sm:top-10 sm:w-96 max-h-[70vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-xl"
+          className="fixed left-3 right-3 top-16 z-50 sm:absolute sm:left-auto sm:right-0 sm:top-10 sm:w-[26rem] max-h-[70vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-xl"
         >
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
             <div>
               <div className="text-sm font-semibold text-slate-900">Live Activity</div>
               <div className="text-[11px] text-slate-500">
                 {transportLabel(transportKind)} · {connectionState}
               </div>
             </div>
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                aria-pressed={persistToasts}
+                onClick={() => setPersistToasts(!persistToasts)}
+                className={`rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                  persistToasts
+                    ? 'border-primary bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                    : 'border-outline bg-white text-slate-600 hover:bg-slate-50'
+                }`}
+              >
+                Keep toasts open
+              </button>
               {feed.length > 0 && (
                 <>
                   <button
@@ -211,7 +258,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
                   </button>
                   <button
                     type="button"
-                    onClick={clearFeed}
+                    onClick={handleClearFeed}
                     title="Clear activity"
                     aria-label="Clear live activity"
                     className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
@@ -221,6 +268,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
                 </>
               )}
               <button
+                ref={closeButtonRef}
                 type="button"
                 onClick={closeAndRestoreFocus}
                 aria-label="Close notifications"
@@ -287,7 +335,29 @@ interface RealtimeToastStackProps {
  * reliably announce the very first notification.
  */
 export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
-  const { toasts, dismissToast } = useRealtime();
+  const { toasts, dismissToast, pauseToast, resumeToast } = useRealtime();
+  const toastRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const hoveredToastIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const hoveredIds = hoveredToastIdsRef.current;
+    return () => {
+      hoveredIds.clear();
+    };
+  }, []);
+
+  const handleDismiss = (eventId: string, index: number) => {
+    const nextToast = toasts[index + 1] ?? toasts[index - 1];
+    hoveredToastIdsRef.current.delete(eventId);
+    dismissToast(eventId);
+    if (nextToast) {
+      const nextEl = toastRefs.current.get(nextToast.id);
+      const focusTarget = nextEl?.querySelector<HTMLElement>('button') ?? nextEl;
+      focusTarget?.focus();
+    } else {
+      focusMainContent();
+    }
+  };
 
   return (
     <section
@@ -296,14 +366,41 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
       aria-atomic="false"
       className="fixed bottom-4 left-3 right-3 sm:left-auto sm:right-5 sm:w-96 z-40 flex flex-col gap-2 pointer-events-none"
     >
-      {toasts.map((event) => {
+      {toasts.map((event, index) => {
         const { border, bg, text, Icon } = severityStyles(event.severity);
         const screenId = toScreenId(event.screen);
         return (
           <div
             key={event.id}
+            ref={(el) => {
+              if (el) {
+                toastRefs.current.set(event.id, el);
+              } else {
+                toastRefs.current.delete(event.id);
+                hoveredToastIdsRef.current.delete(event.id);
+              }
+            }}
             role="region"
             aria-label={`Live update: ${event.summary}`}
+            onMouseEnter={() => {
+              hoveredToastIdsRef.current.add(event.id);
+              pauseToast(event.id);
+            }}
+            onMouseLeave={(ev) => {
+              hoveredToastIdsRef.current.delete(event.id);
+              if (!ev.currentTarget.contains(document.activeElement)) {
+                resumeToast(event.id);
+              }
+            }}
+            onFocus={() => pauseToast(event.id)}
+            onBlur={(ev) => {
+              if (
+                !ev.currentTarget.contains(ev.relatedTarget) &&
+                !hoveredToastIdsRef.current.has(event.id)
+              ) {
+                resumeToast(event.id);
+              }
+            }}
             className={`pointer-events-auto rounded-2xl border ${border} ${bg} ${text} px-3.5 py-3 shadow-lg flex items-start gap-2.5 text-xs`}
           >
             <Icon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
@@ -313,8 +410,10 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
                 <button
                   type="button"
                   onClick={() => {
+                    hoveredToastIdsRef.current.delete(event.id);
                     onNavigate(screenId);
                     dismissToast(event.id);
+                    focusMainContent();
                   }}
                   className="inline-flex items-center gap-0.5 font-semibold underline underline-offset-2"
                 >
@@ -326,7 +425,7 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
             <button
               type="button"
               aria-label={`Dismiss notification: ${event.summary}`}
-              onClick={() => dismissToast(event.id)}
+              onClick={() => handleDismiss(event.id, index)}
               className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-full hover:bg-slate-900/10"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
