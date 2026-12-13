@@ -58,15 +58,15 @@ use crate::models::{
 use crate::store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
     NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_error_detail,
+    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
-const MAX_DISCOVERY_ERROR_LEN: usize = 256;
 
 /// Documented cap on concurrently active (`pending` or `leased`) snapshot discovery jobs.
 pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
@@ -89,15 +89,12 @@ const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
 const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn sanitize_discovery_error_detail(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return "source discovery failed".to_owned();
+    let sanitized = sanitize_error_detail(raw);
+    if sanitized.is_empty() {
+        "source discovery failed".to_owned()
+    } else {
+        sanitized
     }
-    collapsed.chars().take(MAX_DISCOVERY_ERROR_LEN).collect()
 }
 
 struct StoredUser {

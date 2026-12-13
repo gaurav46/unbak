@@ -12,13 +12,13 @@ use arrow_array::RecordBatch;
 use futures::StreamExt;
 use source_mssql_bak::MssqlBakSource;
 use tokio_util::sync::CancellationToken;
-use unbak_classify::{Classifier, SampleMasker, SensitivityLabel};
+use unbak_classify::{Classifier, SampleMasker};
 use unbak_core::{
     BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source,
 };
 use unbak_server::models::{
-    CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
-    CompleteDiscoveryJobRequest, Connection, LeasedDiscoveryJob, ReportedClassificationSuggestion,
+    CatalogColumnDto, CatalogFkDto, CatalogTableDto, CompleteDiscoveryJobRequest, Connection,
+    LeasedDiscoveryJob, ReportedClassificationSuggestion,
 };
 use uuid::Uuid;
 
@@ -126,7 +126,7 @@ pub async fn discover_and_classify_source(
             suggestions.push(ReportedClassificationSuggestion {
                 table_ref: suggestion.table,
                 column_name: suggestion.column,
-                suggested_label: map_sensitivity_label(suggestion.suggested_label),
+                suggested_label: suggestion.suggested_label,
                 detector: suggestion.detector,
                 score: f64::from(suggestion.score),
                 match_rate: Some(f64::from(suggestion.match_rate)),
@@ -480,16 +480,4 @@ fn catalog_to_dtos(catalog: &Catalog) -> Vec<CatalogTableDto> {
                 .collect(),
         })
         .collect()
-}
-
-const fn map_sensitivity_label(label: SensitivityLabel) -> ClassificationLabel {
-    match label {
-        SensitivityLabel::PhiDirect => ClassificationLabel::PhiDirect,
-        SensitivityLabel::PhiQuasi => ClassificationLabel::PhiQuasi,
-        SensitivityLabel::Pii => ClassificationLabel::Pii,
-        SensitivityLabel::Secret => ClassificationLabel::Secret,
-        SensitivityLabel::Confidential => ClassificationLabel::Confidential,
-        SensitivityLabel::Public => ClassificationLabel::Public,
-        SensitivityLabel::FreeTextPossiblePhi => ClassificationLabel::FreeTextPossiblePhi,
-    }
 }

@@ -650,15 +650,15 @@ function DiscoveryStatusStrip({
           {job.error_detail ?? 'Worker reported an error while scanning this source.'}
         </span>
         {canScan && (
-          <button
-            type="button"
+          <OutlinedButton
+            tone="danger"
             disabled={isTriggering}
             onClick={onRetry}
-            className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-white px-2.5 py-1 text-xs font-semibold text-rose-700 hover:bg-rose-50 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
           >
             <RefreshCw className="h-3 w-3" aria-hidden="true" />
             Retry Scan
-          </button>
+          </OutlinedButton>
         )}
       </div>
     );
