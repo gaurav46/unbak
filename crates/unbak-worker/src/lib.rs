@@ -14,7 +14,7 @@ pub mod error;
 pub mod lineage;
 pub mod runner;
 
-pub use client::{HttpLeaseClient, PartitionLeaseClient};
+pub use client::{HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient};
 pub use error::{Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};
 pub use runner::{DEFAULT_BYTE_BUDGET, DEFAULT_CHANNEL_CAPACITY, WorkerConfig, WorkerRunner};
