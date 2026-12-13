@@ -26,6 +26,7 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
+  DiscoveryJob,
   EventSeverity,
   LoginRequest,
   Permission,
@@ -94,6 +95,7 @@ interface MockStateSyncSnapshot {
   connections: MockState['connections'];
   sinks: MockState['sinks'];
   snapshots: MockState['snapshots'];
+  discoveryJobs: MockState['discoveryJobs'];
   catalogs: [string, NonNullable<ReturnType<MockState['catalogs']['get']>>][];
   suggestions: MockState['suggestions'];
   policies: MockState['policies'];
@@ -130,6 +132,7 @@ function serializeStateSync(): MockStateSyncSnapshot {
     connections: state.connections.map((c) => ({ ...c })),
     sinks: state.sinks.map((s) => ({ ...s })),
     snapshots: state.snapshots.map((s) => ({ ...s })),
+    discoveryJobs: state.discoveryJobs.map((j) => ({ ...j })),
     catalogs: [...state.catalogs.entries()].map(([id, cat]) => [
       id,
       {
@@ -167,6 +170,7 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   state.connections = snap.connections;
   state.sinks = snap.sinks;
   state.snapshots = snap.snapshots;
+  state.discoveryJobs = snap.discoveryJobs ?? [];
   if (Array.isArray(snap.catalogs)) {
     state.catalogs = new Map(snap.catalogs);
   }
@@ -254,6 +258,16 @@ function emitMockEvent(
   });
 }
 
+const pendingMockTimers = new Set<ReturnType<typeof setTimeout>>();
+
+function scheduleMockTask(fn: () => void, delayMs: number): void {
+  const timer = setTimeout(() => {
+    pendingMockTimers.delete(timer);
+    fn();
+  }, delayMs);
+  pendingMockTimers.add(timer);
+}
+
 const mockRunTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 function clearMockRunTimer(runId: string): void {
@@ -306,6 +320,10 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
 }
 
 export function resetMockState(): void {
+  for (const timer of pendingMockTimers) {
+    clearTimeout(timer);
+  }
+  pendingMockTimers.clear();
   clearAllMockRunTimers();
   state = createInitialMockState();
   mockEventSeq = 0;
@@ -1628,6 +1646,200 @@ export const handlers: HttpHandler[] = [
     });
     return { ...secret };
   }),
+  route('get', '/connections/{id}/discovery-jobs', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const id = params.id ?? '';
+    const conn = state.connections.find((c) => c.id === id);
+    if (!conn) throw notFound('connection', id);
+    return state.discoveryJobs
+      .filter((j) => j.connection_id === id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }),
+  route(
+    'post',
+    '/connections/{id}/discover',
+    async ({ params, caller }) => {
+      requirePermission(caller, 'connections:manage');
+      const id = params.id ?? '';
+      const conn = state.connections.find((c) => c.id === id);
+      if (!conn) throw notFound('connection', id);
+      const hasActive = state.discoveryJobs.some(
+        (j) => j.connection_id === id && (j.status === 'pending' || j.status === 'leased'),
+      );
+      if (hasActive) {
+        throw conflict('a discovery scan is already pending or in progress for this connection');
+      }
+      const now = new Date().toISOString();
+      const job: DiscoveryJob = {
+        id: nextMockId(MOCK_ID_KIND.discoveryJob),
+        connection_id: id,
+        status: 'pending',
+        requested_by: caller.id,
+        lease_owner: null,
+        lease_expires_at: null,
+        snapshot_id: null,
+        tables_discovered: 0,
+        suggestions_registered: 0,
+        error_detail: null,
+        created_at: now,
+        started_at: null,
+        finished_at: null,
+      };
+      state.discoveryJobs.unshift(job);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'discovery.enqueue',
+        resource_kind: 'discovery_job',
+        resource_id: job.id,
+        metadata: { connection_id: id },
+      });
+
+      // Simulate asynchronous worker lease -> complete progression without mutating inside GET.
+      const enqueuedState = state;
+      scheduleMockTask(() => {
+        if (state !== enqueuedState || job.status !== 'pending') return;
+        job.status = 'leased';
+        job.lease_owner = 'worker-local-1';
+        job.lease_expires_at = new Date(Date.now() + 60_000).toISOString();
+        job.started_at = new Date().toISOString();
+
+        scheduleMockTask(() => {
+          void (async () => {
+            if (state !== enqueuedState || job.status !== 'leased') return;
+            const finishedAt = new Date().toISOString();
+            const existingSnap = state.snapshots.find((s) => s.connection_id === id);
+            const snapId = nextMockId(MOCK_ID_KIND.snapshot);
+            const snapKey = `snap-${finishedAt.slice(0, 10)}-scan-${snapId.slice(-4)}`;
+            const newSnap = {
+              id: snapId,
+              connection_id: id,
+              snapshot_key: snapKey,
+              database_name: existingSnap?.database_name ?? conn.name,
+              backup_lsn: existingSnap?.backup_lsn ?? '00000024:000001a8:0001',
+              content_hash: `sha256:synthetic-${snapId.slice(-8)}`,
+              discovered_at: finishedAt,
+            };
+            state.snapshots.push(newSnap);
+
+            const templateCatalog = existingSnap ? state.catalogs.get(existingSnap.id) : undefined;
+            const tables =
+              templateCatalog && templateCatalog.tables.length > 0
+                ? templateCatalog.tables
+                : [
+                    {
+                      id: nextMockId(MOCK_ID_KIND.table),
+                      schema_name: 'dbo',
+                      table_name: 'discovered_records',
+                      primary_key: ['record_id'],
+                      estimated_rows: 1200,
+                      estimated_bytes: 98_304,
+                      description: 'Synthetic table discovered by unbak-worker.',
+                      columns: [
+                        {
+                          id: nextMockId(MOCK_ID_KIND.column),
+                          ordinal: 0,
+                          name: 'record_id',
+                          native_type: 'bigint',
+                          logical_type: 'Int64',
+                          nullable: false,
+                          is_primary_key: true,
+                          unsupported_reason: null,
+                          classification_label: null,
+                          description: null,
+                        },
+                        {
+                          id: nextMockId(MOCK_ID_KIND.column),
+                          ordinal: 1,
+                          name: 'contact_email',
+                          native_type: 'varchar(128)',
+                          logical_type: 'Utf8',
+                          nullable: true,
+                          is_primary_key: false,
+                          unsupported_reason: null,
+                          classification_label: null,
+                          description: null,
+                        },
+                      ],
+                      foreign_keys: [],
+                    },
+                  ];
+            state.catalogs.set(snapId, { snapshotId: snapId, tables });
+
+            const existingSuggestions = existingSnap
+              ? state.suggestions.filter((s) => s.snapshot_id === existingSnap.id)
+              : [];
+            const fallbackTable = tables[0];
+            const fallbackCol = fallbackTable?.columns[1] ?? fallbackTable?.columns[0];
+            const newSuggestions =
+              existingSuggestions.length > 0
+                ? existingSuggestions.map((s) => ({
+                    ...s,
+                    id: nextMockId(MOCK_ID_KIND.suggestion),
+                    snapshot_id: snapId,
+                    status: 'pending' as const,
+                    approved_classification: null,
+                    masked_samples: [...s.masked_samples],
+                  }))
+                : fallbackTable && fallbackCol
+                  ? [
+                      {
+                        id: nextMockId(MOCK_ID_KIND.suggestion),
+                        snapshot_id: snapId,
+                        column_id: fallbackCol.id,
+                        table_ref: `${fallbackTable.schema_name}.${fallbackTable.table_name}`,
+                        column_name: fallbackCol.name,
+                        suggested_label: 'pii' as const,
+                        detector: 'pii.email',
+                        score: 0.96,
+                        match_rate: 0.98,
+                        evidence_hash: `sha256:mock-${snapId.slice(-8)}`,
+                        masked_samples: ['a***@example.invalid', 'b***@example.invalid'],
+                        status: 'pending' as const,
+                        approved_classification: null,
+                      },
+                    ]
+                  : [];
+            state.suggestions.push(...newSuggestions);
+
+            job.status = 'completed';
+            job.lease_expires_at = null;
+            job.snapshot_id = snapId;
+            job.tables_discovered = tables.length;
+            job.suggestions_registered = newSuggestions.length;
+            job.finished_at = finishedAt;
+
+            await appendMockAuditEntry(state, {
+              actor_id: caller.id,
+              actor_role: primaryRoleOf(caller),
+              action: 'discovery.complete',
+              resource_kind: 'discovery_job',
+              resource_id: job.id,
+              metadata: {
+                connection_id: id,
+                snapshot_id: snapId,
+                snapshot_key: snapKey,
+                worker_id: 'worker-local-1',
+                tables_discovered: tables.length,
+                suggestions_registered: newSuggestions.length,
+              },
+            });
+            emitMockEvent(caller, {
+              kind: 'snapshot_discovered',
+              resourceKind: 'snapshot',
+              resourceId: snapId,
+              parentId: id,
+              summary: `worker-local-1 discovered snapshot "${snapKey}" for "${conn.name}"`,
+              severity: 'success',
+            });
+          })();
+        }, 250);
+      }, 150);
+
+      return job;
+    },
+    { status: 202 },
+  ),
   route('get', '/snapshots/{id}/catalog', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';
@@ -1951,6 +2163,18 @@ export const handlers: HttpHandler[] = [
         stage_id: `stage-${runId.slice(-6)}`,
       };
       state.runs.push(run);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'run.start',
+        resource_kind: 'run',
+        resource_id: run.id,
+        metadata: {
+          pipeline_id: pipeline.id,
+          policy_version_id: pv.id,
+          partition_count: run.partitions.length,
+        },
+      });
       emitMockEvent(caller, {
         kind: 'run_started',
         resourceKind: 'run',
@@ -1964,6 +2188,29 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('get', '/runs', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipelineId = url.searchParams.get('pipeline_id');
+    const status = url.searchParams.get('status');
+    const rawLimit = url.searchParams.get('limit');
+    const rawOffset = url.searchParams.get('offset');
+    const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 50;
+    const effectiveLimit = Number.isFinite(parsedLimit)
+      ? Math.min(500, Math.max(1, parsedLimit))
+      : 50;
+    const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+    const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
+
+    const filtered = state.runs
+      .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
+      .filter((r) => !status || r.status === status)
+      .slice()
+      .sort((a, b) => b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
+
+    const start = Math.min(effectiveOffset, filtered.length);
+    const end = Math.min(start + effectiveLimit, filtered.length);
+    return filtered.slice(start, end);
+  }),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     return findRun(params.id ?? '');

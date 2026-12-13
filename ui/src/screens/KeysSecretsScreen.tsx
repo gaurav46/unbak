@@ -5,6 +5,7 @@ import { useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
 import { OutlinedButton, TextInput } from '../components/FormControls';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 
@@ -180,8 +181,13 @@ export function KeysSecretsScreen() {
               <div className="px-5 py-6 text-sm text-slate-500">Loading keys…</div>
             )}
             {keysQuery.error && (
-              <div role="alert" className="px-5 py-4 text-sm text-rose-700">
-                {errorMessage(keysQuery.error)}
+              <div className="p-5">
+                <QueryErrorBanner
+                  error={keysQuery.error}
+                  title="Unable to load envelope-encrypted keys."
+                  onRetry={() => void keysQuery.refetch()}
+                  isRetrying={keysQuery.isFetching}
+                />
               </div>
             )}
 

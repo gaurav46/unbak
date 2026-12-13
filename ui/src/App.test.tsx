@@ -143,7 +143,9 @@ describe('navigation and Connections screen', () => {
     expect(document.title).toBe('Approvals (Four-Eyes) - unbak');
 
     await user.click(within(nav).getByRole('link', { name: /pipelines & runs/i }));
-    expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/pipelines');
     expect(document.title).toBe('Pipelines & Runs - unbak');
 
@@ -237,7 +239,9 @@ describe('navigation and Connections screen', () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
 
-    expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
   });
 
   it('deep-links to the exact approval item when clicking a live notification toast', async () => {
