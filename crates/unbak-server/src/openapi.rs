@@ -146,6 +146,28 @@ fn build_paths() -> Value {
         json!({ "get": op("getOpenApi", "system", "Serve OpenAPI 3.1.0 specification", false, json!([]), None, "200", json!({ "type": "object" })) }),
     );
     add(
+        "/api/events/ws",
+        json!({
+            "get": {
+                "operationId": "streamRealtimeEvents",
+                "tags": ["realtime"],
+                "summary": "Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL)",
+                "responses": {
+                    "101": {
+                        "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth)",
+                        "content": {
+                            "application/json": {
+                                "schema": ref_schema("RealtimeEvent")
+                            }
+                        }
+                    },
+                    "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "429": { "description": "WebSocket concurrent connection limit exceeded (includes Retry-After)", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                }
+            }
+        }),
+    );
+    add(
         "/api/crypto/pqc-keys",
         json!({ "get": op("getPqcKeys", "crypto", "Fetch active and retired NIST PQC public keys (ML-KEM-768 and ML-DSA-65)", false, json!([]), None, "200", ref_schema("PqcPublicKeysResponse")) }),
     );
@@ -1506,6 +1528,87 @@ fn build_schemas() -> Value {
             }
         }),
     );
+    add(
+        "RealtimeEventKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "connection_created",
+                "sink_created",
+                "snapshot_discovered",
+                "catalog_doc_updated",
+                "classification_reviewed",
+                "sample_unmasked",
+                "policy_created",
+                "policy_version_created",
+                "policy_version_submitted",
+                "policy_version_approved",
+                "policy_version_rejected",
+                "pipeline_created",
+                "run_started",
+                "run_updated",
+                "run_committed",
+                "run_aborted",
+                "user_created",
+                "user_updated",
+                "user_deleted",
+                "user_password_reset",
+                "user_sessions_revoked",
+                "role_created",
+                "role_updated",
+                "role_deleted",
+                "key_created",
+                "key_rotated",
+                "pqc_keys_rotated"
+            ]
+        }),
+    );
+    add(
+        "EventSeverity",
+        json!({
+            "type": "string",
+            "enum": ["info", "success", "warning"]
+        }),
+    );
+    add(
+        "RealtimeEvent",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "seq",
+                "occurred_at",
+                "kind",
+                "screen",
+                "actor_id",
+                "actor_username",
+                "actor_role",
+                "resource_kind",
+                "resource_id",
+                "summary",
+                "severity"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "seq": { "type": "integer", "minimum": 1 },
+                "occurred_at": { "type": "string", "format": "date-time" },
+                "kind": ref_schema("RealtimeEventKind"),
+                "screen": { "type": "string" },
+                "actor_id": { "type": ["string", "null"], "format": "uuid" },
+                "actor_username": { "type": "string" },
+                "actor_role": { "type": "string" },
+                "resource_kind": { "type": "string" },
+                "resource_id": { "type": "string" },
+                "parent_id": { "type": ["string", "null"] },
+                "summary": { "type": "string" },
+                "affected_user_ids": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string", "format": "uuid" }
+                },
+                "severity": ref_schema("EventSeverity")
+            }
+        }),
+    );
 
     Value::Object(schemas)
 }
@@ -1524,6 +1627,7 @@ mod tests {
         let paths = spec["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/healthz"));
         assert!(paths.contains_key("/api/openapi.json"));
+        assert!(paths.contains_key("/api/events/ws"));
         assert!(paths.contains_key("/api/crypto/pqc-keys"));
         assert!(paths.contains_key("/api/crypto/pqc-keys/rotate"));
         assert!(paths.contains_key("/api/permissions"));
