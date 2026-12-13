@@ -6,8 +6,8 @@ use async_trait::async_trait;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LeasedDiscoveryJob, PartitionWriteManifest, ReportedLineageEdge,
     RunPartition,
 };
@@ -64,6 +64,14 @@ pub trait DiscoveryLeaseClient: Send + Sync {
         worker_id: &str,
         lease_ttl_secs: i64,
     ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Renew an active discovery job lease owned by `worker_id`.
+    async fn heartbeat_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<DiscoveryJob>;
 
     /// Report successful discovery completion with catalog metadata and masked suggestions.
     async fn complete_discovery(
@@ -294,6 +302,24 @@ impl DiscoveryLeaseClient for HttpLeaseClient {
             .post_json("lease_next_discovery", "/api/worker/discovery/lease", &req)
             .await?;
         Ok(resp.lease)
+    }
+
+    async fn heartbeat_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<DiscoveryJob> {
+        let req = HeartbeatDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        self.post_json(
+            "heartbeat_discovery",
+            &format!("/api/worker/discovery/{job_id}/heartbeat"),
+            &req,
+        )
+        .await
     }
 
     async fn complete_discovery(

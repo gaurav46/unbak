@@ -20,13 +20,14 @@ use crate::models::{
     CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
     DeleteRoleResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
-    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission,
+    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -178,6 +179,14 @@ pub trait MetadataStore: Send + Sync {
         req: LeaseDiscoveryJobRequest,
         now: Timestamp,
     ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Renew an active discovery job lease owned by a worker.
+    async fn heartbeat_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: HeartbeatDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<DiscoveryJob>;
 
     /// Complete a leased discovery job by registering its snapshot, catalog tables, and masked
     /// classification suggestions, and appending an audit entry.

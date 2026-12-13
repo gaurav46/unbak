@@ -34,14 +34,14 @@ use crate::models::{
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
     DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest,
-    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse,
+    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
@@ -56,6 +56,13 @@ const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
 const MAX_DISCOVERY_ERROR_LEN: usize = 256;
+
+/// Documented cap on concurrently active (`pending` or `leased`) snapshot discovery jobs.
+pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
+
+/// Documented cap on total snapshot discovery jobs retained in memory (oldest terminal jobs are
+/// evicted once reached).
+pub const MAX_DISCOVERY_JOBS: usize = 1_024;
 
 fn sanitize_discovery_error_detail(raw: &str) -> String {
     let cleaned: String = raw
@@ -1117,6 +1124,62 @@ impl MetadataStore for InMemoryStore {
                 id: connection_id.to_string(),
             })?;
 
+        // Deduplicate active scans per connection (matches `ux_discovery_jobs_active_connection`).
+        let has_active_for_conn = guard.discovery_jobs.values().any(|j| {
+            j.connection_id == connection_id
+                && matches!(
+                    j.status,
+                    DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                )
+        });
+        if has_active_for_conn {
+            return Err(ServerError::Conflict(
+                "a discovery scan is already pending or in progress for this connection".to_owned(),
+            ));
+        }
+
+        // Enforce documented active-queue cap (`docs/CODING_GUIDELINES.md` §2).
+        let active_count = guard
+            .discovery_jobs
+            .values()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                )
+            })
+            .count();
+        if active_count >= MAX_ACTIVE_DISCOVERY_JOBS {
+            return Err(ServerError::TooManyRequests(
+                "discovery job queue capacity reached; try again later".to_owned(),
+            ));
+        }
+
+        // Enforce documented retained-job cap by evicting the oldest terminal jobs first.
+        while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+            let oldest_terminal_id = guard
+                .discovery_jobs
+                .values()
+                .filter(|j| {
+                    matches!(
+                        j.status,
+                        DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed
+                    )
+                })
+                .min_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|j| j.id);
+            let Some(evict_id) = oldest_terminal_id else {
+                return Err(ServerError::TooManyRequests(
+                    "discovery job queue capacity reached; try again later".to_owned(),
+                ));
+            };
+            guard.discovery_jobs.remove(&evict_id);
+        }
+
         let job = DiscoveryJob {
             id: Uuid::new_v4(),
             connection_id,
@@ -1228,6 +1291,37 @@ impl MetadataStore for InMemoryStore {
         Ok(Some(LeasedDiscoveryJob { job, connection }))
     }
 
+    async fn heartbeat_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: HeartbeatDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let mut guard = self.write()?;
+        let job = guard
+            .discovery_jobs
+            .get_mut(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
+        if job.status != DiscoveryJobStatus::Leased
+            || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+        {
+            return Err(ServerError::Conflict(
+                "discovery job lease is no longer owned by this worker".to_owned(),
+            ));
+        }
+        job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+        Ok(job.clone())
+    }
+
     async fn complete_discovery_job(
         &self,
         actor: &AuthUser,
@@ -1240,8 +1334,11 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
+        // Perform lease verification, idempotency check, snapshot + suggestion registration, job
+        // completion, and audit append atomically under a single write lock so a losing worker in
+        // a lease-expiry race can never persist orphaned snapshots or suggestions.
+        let mut guard = self.write()?;
         let connection_id = {
-            let guard = self.read()?;
             let job = guard
                 .discovery_jobs
                 .get(&job_id)
@@ -1249,6 +1346,20 @@ impl MetadataStore for InMemoryStore {
                     resource: "discovery_job",
                     id: job_id.to_string(),
                 })?;
+
+            // Support idempotent completion retries from the same worker for the same snapshot key.
+            if job.status == DiscoveryJobStatus::Completed
+                && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                && let Some(existing_snap_id) = job.snapshot_id
+                && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                && existing_snap.snapshot_key == req.snapshot_key
+            {
+                return Ok(CompleteDiscoveryJobResponse {
+                    job: job.clone(),
+                    snapshot: existing_snap.clone(),
+                });
+            }
+
             if job.status != DiscoveryJobStatus::Leased
                 || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
             {
@@ -1259,6 +1370,25 @@ impl MetadataStore for InMemoryStore {
             job.connection_id
         };
 
+        if !guard.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+
+        // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
+        if guard
+            .snapshots
+            .values()
+            .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
+        {
+            return Err(ServerError::Conflict(format!(
+                "snapshot `{}` is already registered for connection `{connection_id}`",
+                req.snapshot_key
+            )));
+        }
+
         let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
         for table in &req.tables {
             let table_ref = format!("{}.{}", table.schema_name, table.table_name);
@@ -1268,15 +1398,23 @@ impl MetadataStore for InMemoryStore {
         }
         let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
 
-        let snapshot = self
-            .register_snapshot(
-                connection_id,
-                req.snapshot_key,
-                req.database_name,
-                req.backup_lsn,
-                req.tables,
-            )
-            .await?;
+        let now = Timestamp::now();
+        let mut snap_hasher = Sha256::new();
+        snap_hasher.update(connection_id.as_bytes());
+        snap_hasher.update(req.snapshot_key.as_bytes());
+        let content_hash = hex::encode(snap_hasher.finalize());
+
+        let snapshot = SourceSnapshot {
+            id: Uuid::new_v4(),
+            connection_id,
+            snapshot_key: req.snapshot_key,
+            database_name: req.database_name,
+            backup_lsn: req.backup_lsn,
+            content_hash: Some(content_hash),
+            discovered_at: now,
+        };
+        guard.snapshots.insert(snapshot.id, snapshot.clone());
+        guard.catalog_tables.insert(snapshot.id, req.tables);
 
         let mut suggestions_registered = 0u32;
         for reported in req.suggestions {
@@ -1285,24 +1423,36 @@ impl MetadataStore for InMemoryStore {
             else {
                 continue;
             };
-            let _ = self
-                .register_classification_suggestion(NewClassificationSuggestion {
-                    snapshot_id: snapshot.id,
-                    column_id,
-                    table_ref: reported.table_ref,
-                    column_name: reported.column_name,
-                    suggested_label: reported.suggested_label,
-                    detector: reported.detector,
-                    score: reported.score.clamp(0.0, 1.0),
-                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
-                    masked_samples: reported.masked_samples,
-                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
-                })
-                .await?;
+            let suggestion_id = Uuid::new_v4();
+            let mut hasher = Sha256::new();
+            hasher.update(snapshot.id.as_bytes());
+            hasher.update(column_id.as_bytes());
+            hasher.update(reported.detector.as_bytes());
+            hasher.update(reported.suggested_label.as_str().as_bytes());
+            let evidence_hash = hex::encode(hasher.finalize());
+
+            let record = ClassificationSuggestion {
+                id: suggestion_id,
+                snapshot_id: snapshot.id,
+                column_id,
+                table_ref: reported.table_ref,
+                column_name: reported.column_name,
+                suggested_label: reported.suggested_label,
+                detector: reported.detector,
+                score: reported.score.clamp(0.0, 1.0),
+                match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
+                evidence_hash,
+                masked_samples: reported.masked_samples,
+                status: SuggestionStatus::Pending,
+                approved_classification: None,
+            };
+            guard.suggestions.insert(suggestion_id, record);
+            guard
+                .unmasked_samples
+                .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
             suggestions_registered = suggestions_registered.saturating_add(1);
         }
 
-        let mut guard = self.write()?;
         let job = {
             let job = guard
                 .discovery_jobs
@@ -1311,20 +1461,13 @@ impl MetadataStore for InMemoryStore {
                     resource: "discovery_job",
                     id: job_id.to_string(),
                 })?;
-            if job.status != DiscoveryJobStatus::Leased
-                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-            {
-                return Err(ServerError::Conflict(
-                    "discovery job lease is not owned by this worker".to_owned(),
-                ));
-            }
             job.status = DiscoveryJobStatus::Completed;
             job.lease_expires_at = None;
             job.snapshot_id = Some(snapshot.id);
             job.tables_discovered = tables_discovered;
             job.suggestions_registered = suggestions_registered;
             job.error_detail = None;
-            job.finished_at = Some(Timestamp::now());
+            job.finished_at = Some(now);
             job.clone()
         };
 

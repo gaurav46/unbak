@@ -121,8 +121,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
-    // Initial seeded completed job status strip is visible for clinical-backups-s3.
-    expect(await screen.findByText(/last scan completed by/i)).toBeInTheDocument();
+    // Initial seeded completed job status strip is visible for clinical-backups-s3, and does NOT
+    // carry a noisy live `role="status"` region on mount.
+    const completedStrip = await screen.findByText(/last scan completed by/i);
+    expect(completedStrip).toBeInTheDocument();
+    expect(completedStrip.closest('[role="status"]')).toBeNull();
 
     // Trigger a new scan on claims-postgres (which has no initial discovery job).
     const scanButton = screen.getByRole('button', {
@@ -131,10 +134,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(scanButton).toBeEnabled();
     await user.click(scanButton);
 
-    // Mock handler advances pending -> leased -> completed across polls and adds a new snapshot.
-    expect(
-      await screen.findByText(/snap-.*-scan-/i, {}, { timeout: 6000 }),
-    ).toBeInTheDocument();
+    // Mock handler advances pending -> leased -> completed asynchronously and adds a new snapshot.
+    expect(await screen.findByText(/snap-.*-scan-/i, {}, { timeout: 6000 })).toBeInTheDocument();
   });
 
   it('disables Scan for Snapshots when the user lacks connections:manage', async () => {

@@ -72,7 +72,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         .json(&json!({
             "name": "synthetic-pg",
             "kind": "postgres",
-            "config": { "mode": "in-memory-empty" },
+            "config": { "host": "db.example.invalid" },
             "secret_id": null
         }))
         .send()
@@ -296,12 +296,104 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         .expect("bak jobs json");
     assert_eq!(bak_jobs.len(), 1);
     assert_eq!(bak_jobs[0].status, DiscoveryJobStatus::Failed);
+    let err_detail = bak_jobs[0].error_detail.as_deref().unwrap_or("");
+    assert!(!err_detail.is_empty());
+    // Must not expose path-existence oracle or filesystem path.
+    assert!(!err_detail.contains("does not exist"));
+    assert!(!err_detail.contains("synthetic-missing.bak"));
+
+    // 6. Verify graceful cancellation leaves the job Leased (not permanently Failed).
+    let cancel_conn: Connection = http
+        .post(format!("{base_url}/api/connections"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "cancel-test-bak",
+            "kind": "mssql-bak",
+            "config": { "uri": "file:///synthetic/cancel.bak" },
+            "secret_id": null
+        }))
+        .send()
+        .await
+        .expect("create cancel conn")
+        .json()
+        .await
+        .expect("cancel conn json");
+    let cancel_enqueue = http
+        .post(format!(
+            "{base_url}/api/connections/{}/discover",
+            cancel_conn.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("enqueue cancel");
+    assert_eq!(cancel_enqueue.status(), reqwest::StatusCode::ACCEPTED);
+
+    let cancel_tok = CancellationToken::new();
+    let handled_cancel = unbak_worker::poll_discovery_once_with(
+        &lease_client,
+        "worker-cancel-1",
+        60,
+        Arc::clone(&budget),
+        cancel_tok.clone(),
+        |_wid, _conn, _b, c| async move {
+            c.cancel();
+            Err(unbak_worker::WorkerError::Core(
+                unbak_core::Error::Cancelled,
+            ))
+        },
+    )
+    .await
+    .expect("poll_discovery_once_with cancel");
+    assert!(handled_cancel);
+
+    let cancel_jobs: Vec<DiscoveryJob> = http
+        .get(format!(
+            "{base_url}/api/connections/{}/discovery-jobs",
+            cancel_conn.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("list cancel jobs")
+        .json()
+        .await
+        .expect("cancel jobs json");
+    assert_eq!(cancel_jobs.len(), 1);
+    assert_eq!(
+        cancel_jobs[0].status,
+        DiscoveryJobStatus::Leased,
+        "graceful cancellation must leave job leased for reclaim instead of marking Failed"
+    );
+
+    // 7. Verify ByteBudget permits are reserved during sampling and released after masking.
+    let budget_stats = budget.stats();
     assert!(
-        bak_jobs[0]
-            .error_detail
-            .as_deref()
-            .unwrap_or("")
-            .contains("does not exist")
+        budget_stats.peak_in_use > 0,
+        "ByteBudget permits must be acquired during sampling"
+    );
+    assert_eq!(
+        budget_stats.in_use, 0,
+        "ByteBudget permits must be released after masking"
+    );
+
+    let tiny_budget = Arc::new(ByteBudget::new(8).expect("tiny budget"));
+    let tiny_ctx = Ctx::new(
+        RunId::new("discovery-budget-test"),
+        tiny_budget,
+        CancellationToken::new(),
+    );
+    let budget_err =
+        discover_and_classify_source(&tiny_ctx, "worker-local-1", &leased.connection, &pg_source)
+            .await;
+    assert!(
+        matches!(
+            budget_err,
+            Err(unbak_worker::WorkerError::Core(
+                unbak_core::Error::BudgetExceeded { .. }
+            ))
+        ),
+        "sampling exceeding ByteBudget must fail with BudgetExceeded instead of silently skipping PHI"
     );
 
     server_handle.abort();

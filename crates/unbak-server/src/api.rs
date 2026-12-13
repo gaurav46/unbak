@@ -34,9 +34,10 @@ use crate::models::{
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
     CreateSinkRequest, CreateUserRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
     DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, Permission, PermissionInfo,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PqcEncryptedEnvelope,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
+    LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
@@ -270,6 +271,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/worker/partitions/{id}/fail", post(fail_partition))
         .route("/api/worker/discovery/lease", post(lease_discovery_job))
+        .route(
+            "/api/worker/discovery/{job_id}/heartbeat",
+            post(heartbeat_discovery_job),
+        )
         .route(
             "/api/worker/discovery/{job_id}/complete",
             post(complete_discovery_job),
@@ -1270,6 +1275,21 @@ async fn lease_discovery_job(
         .lease_next_discovery_job(req, Timestamp::now())
         .await?;
     Ok(Json(LeaseDiscoveryJobResponse { lease }))
+}
+
+async fn heartbeat_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    Json(req): Json<HeartbeatDiscoveryJobRequest>,
+) -> Result<Json<DiscoveryJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    Ok(Json(
+        state
+            .store
+            .heartbeat_discovery_job(job_id, req, Timestamp::now())
+            .await?,
+    ))
 }
 
 async fn complete_discovery_job(

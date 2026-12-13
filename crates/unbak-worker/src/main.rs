@@ -3,16 +3,15 @@
 #![forbid(unsafe_code)]
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
-use unbak_core::{ByteBudget, Sensitive, Zeroizing};
+use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::PartitionWriteManifest;
-use unbak_worker::{HttpLeaseClient, PartitionLeaseClient, WorkerConfig, poll_discovery_once};
+use unbak_worker::{HttpLeaseClient, WorkerConfig, WorkerRunner};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,68 +54,25 @@ async fn run_worker(
     let mut cfg = WorkerConfig::new(args.worker_id.clone());
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
-    let budget = Arc::new(
-        ByteBudget::new(cfg.byte_budget_bytes).context("invalid worker ByteBudget memory limit")?,
-    );
+    let runner = WorkerRunner::new(cfg)?;
 
     tracing::info!(
         worker_id = %args.worker_id,
         "unbak-worker starting discovery and partition lease loop"
     );
-    let mut completed = 0usize;
-    let mut idle_polls = 0usize;
-
-    while !cancel.is_cancelled() {
-        let did_discovery = poll_discovery_once(
-            &client,
-            &cfg.worker_id,
-            cfg.lease_ttl_secs,
-            Arc::clone(&budget),
-            cancel.child_token(),
-        )
+    let completed = runner
+        .run_lease_loop_with_discovery(&client, None, &cancel, max_idle_polls, |part| async move {
+            tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
+            let manifest = PartitionWriteManifest {
+                partition_id: part.partition_id.clone(),
+                rows_in: 0,
+                rows_out: 0,
+                bytes_written: 0,
+                artifact_ids: vec![format!("noop-{}", part.partition_id)],
+            };
+            Ok((manifest, Vec::new()))
+        })
         .await?;
-        if did_discovery {
-            idle_polls = 0;
-            completed = completed.saturating_add(1);
-            continue;
-        }
-
-        let leased = client
-            .lease_next(&cfg.worker_id, None, cfg.lease_ttl_secs)
-            .await?;
-        let Some(part) = leased else {
-            idle_polls = idle_polls.saturating_add(1);
-            if let Some(limit) = max_idle_polls
-                && idle_polls >= limit
-            {
-                break;
-            }
-            tokio::select! {
-                () = cancel.cancelled() => break,
-                () = tokio::time::sleep(cfg.poll_interval) => {}
-            }
-            continue;
-        };
-
-        idle_polls = 0;
-        let row_id = part.id;
-        let _ = client
-            .heartbeat(row_id, &cfg.worker_id, cfg.lease_ttl_secs, None)
-            .await;
-
-        tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
-        let manifest = PartitionWriteManifest {
-            partition_id: part.partition_id.clone(),
-            rows_in: 0,
-            rows_out: 0,
-            bytes_written: 0,
-            artifact_ids: vec![format!("noop-{}", part.partition_id)],
-        };
-        client
-            .complete(row_id, &cfg.worker_id, manifest, Vec::new())
-            .await?;
-        completed = completed.saturating_add(1);
-    }
 
     tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
     Ok(completed)

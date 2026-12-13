@@ -1791,6 +1791,15 @@ pub struct LeaseDiscoveryJobRequest {
     pub lease_ttl_secs: Option<i64>,
 }
 
+/// Request body for `POST /api/worker/discovery/{job_id}/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeartbeatDiscoveryJobRequest {
+    /// Worker ID that owns the active discovery lease.
+    pub worker_id: String,
+    /// Renewed lease duration in seconds (clamped to `[5, 3600]`, default `60`).
+    pub lease_ttl_secs: Option<i64>,
+}
+
 /// A leased discovery job paired with its non-secret source connection descriptor.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LeasedDiscoveryJob {

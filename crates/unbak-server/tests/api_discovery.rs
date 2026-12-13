@@ -170,6 +170,17 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     assert_eq!(job.connection_id, conn_id);
     assert_eq!(job.status, DiscoveryJobStatus::Pending);
 
+    // Enqueuing a second active scan for the same connection is rejected with HTTP 409 Conflict.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
     // Viewer can read discovery job status (`catalog:read`).
     let (status, jobs_val) = send_json(
         &app,
@@ -212,6 +223,66 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     assert_eq!(leased.job.status, DiscoveryJobStatus::Leased);
     assert_eq!(leased.job.lease_owner.as_deref(), Some("worker-local-1"));
     assert_eq!(leased.connection.name, "first-run-bak");
+
+    // Heartbeat renewal enforces RBAC (`runs:execute`) and lease ownership.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/heartbeat", job.id),
+        Some(&viewer_tok),
+        Some(json!({ "worker_id": "worker-local-1", "lease_ttl_secs": 120 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/heartbeat", job.id),
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-other", "lease_ttl_secs": 120 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, hb_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/heartbeat", job.id),
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-local-1", "lease_ttl_secs": 120 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hb_job: DiscoveryJob = serde_json::from_value(hb_val).expect("hb job");
+    assert!(hb_job.lease_expires_at >= leased.job.lease_expires_at);
+
+    // Losing worker attempting to complete does NOT persist any orphaned snapshot or suggestion.
+    let losing_req = CompleteDiscoveryJobRequest {
+        worker_id: "worker-stale".to_owned(),
+        snapshot_key: "snap-orphaned-should-not-exist".to_owned(),
+        database_name: Some("SyntheticClinic".to_owned()),
+        backup_lsn: None,
+        tables: Vec::new(),
+        suggestions: Vec::new(),
+    };
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", job.id),
+        Some(&operator_tok),
+        Some(serde_json::to_value(&losing_req).expect("serialize")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(
+        store
+            .list_snapshots(conn_id)
+            .await
+            .expect("list snapshots")
+            .is_empty(),
+        "losing worker must not leave orphaned snapshots"
+    );
 
     // Second lease while active returns null.
     let (status, empty_lease_val) = send_json(
@@ -296,6 +367,21 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     assert_eq!(completed.job.tables_discovered, 1);
     assert_eq!(completed.job.suggestions_registered, 1);
     assert_eq!(completed.job.snapshot_id, Some(completed.snapshot.id));
+
+    // Idempotent completion retry from the same worker returns the exact same snapshot without duplicating.
+    let (status, retry_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", job.id),
+        Some(&operator_tok),
+        Some(serde_json::to_value(&complete_req).expect("serialize")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let retried: CompleteDiscoveryJobResponse =
+        serde_json::from_value(retry_val).expect("retry complete resp");
+    assert_eq!(retried.snapshot.id, completed.snapshot.id);
+    assert_eq!(store.list_snapshots(conn_id).await.expect("snaps").len(), 1);
 
     // Snapshots, catalog, and classifications endpoints now return the discovered snapshot.
     let (status, snaps_val) = send_json(

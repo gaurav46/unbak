@@ -399,6 +399,10 @@ fn build_paths() -> Value {
         json!({ "post": op("leaseDiscoveryJob", "worker", "Lease the next pending or expired discovery job for a worker (runs:execute)", true, json!([]), Some(req_body("LeaseDiscoveryJobRequest")), "200", ref_schema("LeaseDiscoveryJobResponse")) }),
     );
     add(
+        "/api/worker/discovery/{job_id}/heartbeat",
+        json!({ "post": op("heartbeatDiscoveryJob", "worker", "Renew an active discovery job lease (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("HeartbeatDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+    );
+    add(
         "/api/worker/discovery/{job_id}/complete",
         json!({ "post": op("completeDiscoveryJob", "worker", "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteDiscoveryJobRequest")), "200", ref_schema("CompleteDiscoveryJobResponse")) }),
     );
@@ -1669,6 +1673,17 @@ fn build_schemas() -> Value {
     );
     add(
         "LeaseDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+            }
+        }),
+    );
+    add(
+        "HeartbeatDiscoveryJobRequest",
         json!({
             "type": "object",
             "required": ["worker_id"],

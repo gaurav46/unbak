@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -525,7 +525,10 @@ function DiscoveryStatusStrip({
         className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
       >
         <span className="inline-flex items-center gap-2">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
           <span>Discovery scan queued — waiting for an active unbak-worker…</span>
         </span>
         <span className="text-slate-500 whitespace-nowrap">
@@ -542,7 +545,10 @@ function DiscoveryStatusStrip({
         className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900"
       >
         <span className="inline-flex items-center gap-2">
-          <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
           <span>
             Scanning source via{' '}
             <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
@@ -581,10 +587,7 @@ function DiscoveryStatusStrip({
   }
 
   return (
-    <div
-      role="status"
-      className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900"
-    >
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900">
       <span>
         Last scan completed by{' '}
         <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
@@ -613,14 +616,19 @@ function ConnectionSnapshots({
   const discoveryJobsQuery = useDiscoveryJobs(connection.id);
   const triggerDiscovery = useTriggerDiscovery(connection.id);
 
-  const snapshots = [...(snapshotsQuery.data ?? [])].sort((a, b) =>
-    a.discovered_at.localeCompare(b.discovered_at),
+  const snapshots = useMemo(
+    () =>
+      [...(snapshotsQuery.data ?? [])].sort((a, b) =>
+        a.discovered_at.localeCompare(b.discovered_at),
+      ),
+    [snapshotsQuery.data],
   );
   const latestJob = discoveryJobsQuery.data?.[0];
   const isActiveJob = latestJob?.status === 'pending' || latestJob?.status === 'leased';
 
   const lastCompletedIdRef = useRef<string | null>(null);
   useEffect(() => {
+    if (!snapshotsQuery.isSuccess) return;
     if (latestJob?.status === 'completed' && latestJob.id !== lastCompletedIdRef.current) {
       const hadPrevious = lastCompletedIdRef.current !== null;
       lastCompletedIdRef.current = latestJob.id;
@@ -628,9 +636,20 @@ function ConnectionSnapshots({
         void queryClient.invalidateQueries({
           queryKey: ['connections', connection.id, 'snapshots'],
         });
+        void queryClient.invalidateQueries({
+          queryKey: ['snapshots'],
+        });
       }
     }
-  }, [connection.id, latestJob?.id, latestJob?.snapshot_id, latestJob?.status, queryClient, snapshots]);
+  }, [
+    connection.id,
+    latestJob?.id,
+    latestJob?.snapshot_id,
+    latestJob?.status,
+    queryClient,
+    snapshots,
+    snapshotsQuery.isSuccess,
+  ]);
 
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {

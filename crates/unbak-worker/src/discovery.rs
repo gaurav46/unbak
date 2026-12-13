@@ -3,16 +3,19 @@
 //! Keeps source I/O (`source-mssql-bak`, `source-postgres`) and `unbak-classify` sampling strictly
 //! inside the data-plane worker so `unbak-server` never reads backup files or raw sample values.
 
-use std::path::{Path, PathBuf};
+use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use futures::StreamExt;
 use source_mssql_bak::MssqlBakSource;
-use source_postgres::{InMemoryPostgresBackend, PostgresSource};
 use tokio_util::sync::CancellationToken;
 use unbak_classify::{Classifier, SampleMasker, SensitivityLabel};
-use unbak_core::{ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source};
+use unbak_core::{
+    BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source,
+};
 use unbak_server::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
     CompleteDiscoveryJobRequest, Connection, LeasedDiscoveryJob, ReportedClassificationSuggestion,
@@ -55,23 +58,9 @@ pub async fn execute_discovery_job(
             let source = MssqlBakSource::from_path(&path);
             discover_and_classify_source(&ctx, worker_id, connection, &source).await
         }
-        "postgres" => {
-            let mode = connection
-                .config
-                .get("mode")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            if mode == "in-memory-empty" {
-                let backend = Arc::new(InMemoryPostgresBackend::new());
-                let source = PostgresSource::new(backend);
-                discover_and_classify_source(&ctx, worker_id, connection, &source).await
-            } else {
-                Err(WorkerError::InvalidConfig(
-                    "postgres live discovery requires a configured PostgresBackend driver"
-                        .to_owned(),
-                ))
-            }
-        }
+        "postgres" => Err(WorkerError::InvalidConfig(
+            "postgres live discovery requires a configured PostgresBackend driver".to_owned(),
+        )),
         other => Err(WorkerError::InvalidConfig(format!(
             "unsupported source kind `{other}` for snapshot discovery"
         ))),
@@ -81,10 +70,13 @@ pub async fn execute_discovery_job(
 /// Discover catalog metadata and run bounded [`Classifier`] + [`SampleMasker`] profiling over any
 /// [`Source`] implementation under `ctx.budget()`.
 ///
-/// Raw sample values are dropped after masking and are never included in the returned request.
+/// Raw sample values are budgeted via [`ByteBudget`] permits while retained for classification and
+/// masking, dropped immediately after masking each table, and never included in the returned
+/// request.
 ///
 /// # Errors
-/// Returns [`WorkerError`] on source discovery, sampling, or classifier initialization failures.
+/// Returns [`WorkerError`] on source discovery, sampling, budget exhaustion, cancellation, or
+/// classifier initialization failures.
 pub async fn discover_and_classify_source(
     ctx: &Ctx,
     worker_id: &str,
@@ -103,7 +95,8 @@ pub async fn discover_and_classify_source(
             return Err(WorkerError::Core(unbak_core::Error::Cancelled));
         }
 
-        let batches = sample_table_batches(ctx, source, table, DEFAULT_DISCOVERY_SAMPLE_ROWS).await;
+        let (batches, _permits) =
+            sample_table_batches(ctx, source, table, DEFAULT_DISCOVERY_SAMPLE_ROWS).await?;
         let table_suggestions = classifier.classify_table(table, &batches);
 
         for suggestion in table_suggestions {
@@ -140,6 +133,7 @@ pub async fn discover_and_classify_source(
                 masked_samples,
             });
         }
+        // `_permits` and `batches` drop here, releasing ByteBudget capacity before the next table.
     }
 
     let (snapshot_key, backup_lsn) = derive_snapshot_identity(connection, &catalog);
@@ -155,11 +149,12 @@ pub async fn discover_and_classify_source(
     })
 }
 
-/// Poll `client` once for a pending discovery job, execute it under `budget` and `cancel`, and
-/// report completion or sanitized failure back to `unbak-server`.
+/// Poll `client` once for a pending discovery job, execute it under `budget` and `cancel` with
+/// periodic lease heartbeats, and report completion or sanitized failure back to `unbak-server`.
 ///
-/// Returns `Ok(true)` if a discovery job was leased and processed (whether it completed or failed),
-/// or `Ok(false)` when no discovery job was available.
+/// Returns `Ok(true)` if a discovery job was leased and processed (whether it completed, failed,
+/// or was interrupted by graceful cancellation), or `Ok(false)` when no discovery job was
+/// available.
 ///
 /// # Errors
 /// Returns [`WorkerError`] only if control-plane HTTP communication fails while leasing or
@@ -171,6 +166,38 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
 ) -> Result<bool> {
+    poll_discovery_once_with(
+        client,
+        worker_id,
+        lease_ttl_secs,
+        budget,
+        cancel,
+        |wid, conn, b, c| async move { execute_discovery_job(&wid, &conn, b, c).await },
+    )
+    .await
+}
+
+/// Poll `client` once for a pending discovery job and execute it with a caller-supplied executor
+/// while periodically renewing the discovery lease via `heartbeat_discovery`.
+///
+/// Useful for injecting synthetic or custom [`Source`] implementations in tests without adding
+/// test-only branches to production discovery code.
+///
+/// # Errors
+/// Returns [`WorkerError`] if leasing or reporting completion fails over HTTP.
+pub async fn poll_discovery_once_with<C, F, Fut>(
+    client: &C,
+    worker_id: &str,
+    lease_ttl_secs: i64,
+    budget: Arc<ByteBudget>,
+    cancel: CancellationToken,
+    executor: F,
+) -> Result<bool>
+where
+    C: DiscoveryLeaseClient,
+    F: FnOnce(String, Connection, Arc<ByteBudget>, CancellationToken) -> Fut,
+    Fut: Future<Output = Result<CompleteDiscoveryJobRequest>>,
+{
     let Some(leased) = client
         .lease_next_discovery(worker_id, lease_ttl_secs)
         .await?
@@ -178,17 +205,33 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
         return Ok(false);
     };
 
-    process_leased_discovery(client, worker_id, leased, budget, cancel).await?;
+    process_leased_discovery(
+        client,
+        worker_id,
+        lease_ttl_secs,
+        leased,
+        budget,
+        cancel,
+        executor,
+    )
+    .await?;
     Ok(true)
 }
 
-async fn process_leased_discovery<C: DiscoveryLeaseClient>(
+async fn process_leased_discovery<C, F, Fut>(
     client: &C,
     worker_id: &str,
+    lease_ttl_secs: i64,
     leased: LeasedDiscoveryJob,
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
-) -> Result<()> {
+    executor: F,
+) -> Result<()>
+where
+    C: DiscoveryLeaseClient,
+    F: FnOnce(String, Connection, Arc<ByteBudget>, CancellationToken) -> Fut,
+    Fut: Future<Output = Result<CompleteDiscoveryJobRequest>>,
+{
     let job_id = leased.job.id;
     tracing::info!(
         job_id = %job_id,
@@ -197,7 +240,39 @@ async fn process_leased_discovery<C: DiscoveryLeaseClient>(
         "leased snapshot discovery job"
     );
 
-    match execute_discovery_job(worker_id, &leased.connection, budget, cancel).await {
+    let exec_fut = executor(
+        worker_id.to_owned(),
+        leased.connection,
+        budget,
+        cancel.clone(),
+    );
+    tokio::pin!(exec_fut);
+
+    let heartbeat_secs = u64::try_from((lease_ttl_secs / 2).max(1)).unwrap_or(1);
+    let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_secs));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the first renewal fires after `heartbeat_secs`.
+    ticker.tick().await;
+
+    let outcome = loop {
+        tokio::select! {
+            res = &mut exec_fut => break res,
+            _ = ticker.tick() => {
+                if let Err(hb_err) = client
+                    .heartbeat_discovery(job_id, worker_id, lease_ttl_secs)
+                    .await
+                {
+                    tracing::warn!(
+                        job_id = %job_id,
+                        error_kind = hb_err.kind_label(),
+                        "discovery lease heartbeat failed"
+                    );
+                }
+            }
+        }
+    };
+
+    match outcome {
         Ok(complete_req) => {
             let resp = client.complete_discovery(job_id, complete_req).await?;
             tracing::info!(
@@ -206,6 +281,14 @@ async fn process_leased_discovery<C: DiscoveryLeaseClient>(
                 tables = resp.job.tables_discovered,
                 suggestions = resp.job.suggestions_registered,
                 "completed snapshot discovery job"
+            );
+        }
+        Err(WorkerError::Core(unbak_core::Error::Cancelled)) => {
+            // Leave the lease to expire so another active worker can reclaim and finish the scan
+            // instead of permanently marking a gracefully interrupted job as Failed.
+            tracing::info!(
+                job_id = %job_id,
+                "snapshot discovery interrupted by cancellation; releasing lease for reclaim"
             );
         }
         Err(err) => {
@@ -260,6 +343,8 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
     collapsed.chars().take(MAX_SANITIZED_ERROR_LEN).collect()
 }
 
+/// Parse a local backup path from connection config without performing blocking filesystem
+/// metadata calls on the async executor or exposing a path-existence oracle.
 fn resolve_local_bak_path(config: &serde_json::Value) -> Result<PathBuf> {
     let raw = config
         .get("uri")
@@ -274,7 +359,7 @@ fn resolve_local_bak_path(config: &serde_json::Value) -> Result<PathBuf> {
         })?;
 
     let local_str = if let Some(rest) = raw.strip_prefix("file://") {
-        rest
+        rest.trim()
     } else if raw.contains("://") {
         return Err(WorkerError::InvalidConfig(
             "remote object-store URIs are not readable locally; configure a local file:// backup path"
@@ -284,13 +369,12 @@ fn resolve_local_bak_path(config: &serde_json::Value) -> Result<PathBuf> {
         raw
     };
 
-    let path = Path::new(local_str);
-    if !path.is_file() {
+    if local_str.is_empty() {
         return Err(WorkerError::InvalidConfig(
-            "configured backup path does not exist or is not a readable file".to_owned(),
+            "connection config must specify a non-empty `uri` or `path`".to_owned(),
         ));
     }
-    Ok(path.to_path_buf())
+    Ok(PathBuf::from(local_str))
 }
 
 async fn sample_table_batches(
@@ -298,36 +382,40 @@ async fn sample_table_batches(
     source: &dyn Source,
     table: &unbak_core::TableMeta,
     max_rows: usize,
-) -> Vec<RecordBatch> {
+) -> Result<(Vec<RecordBatch>, Vec<BudgetPermit>)> {
     if table.columns.is_empty() || max_rows == 0 {
-        return Vec::new();
+        return Ok((Vec::new(), Vec::new()));
     }
     let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
-    let Ok(projection) = Projection::for_table(&table.id, col_names) else {
-        return Vec::new();
-    };
+    let projection = Projection::for_table(&table.id, col_names)?;
     let req = SampleRequest {
         table: table.id.clone(),
         projection,
         max_rows,
     };
-    let Ok(mut stream) = source.sample(ctx, req).await else {
-        return Vec::new();
-    };
+    let mut stream = source.sample(ctx, req).await?;
 
     let mut batches = Vec::new();
+    let mut permits = Vec::new();
     let mut rows_collected = 0usize;
     while let Some(item) = stream.next().await {
-        if ctx.is_cancelled() || rows_collected >= max_rows {
+        if ctx.is_cancelled() {
+            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+        }
+        if rows_collected >= max_rows {
             break;
         }
-        let Ok(batch) = item else {
-            break;
-        };
+        let batch = item?;
+        let batch_bytes = batch.get_array_memory_size().max(1);
+        let permit = ctx
+            .budget()
+            .acquire_cancellable(batch_bytes, ctx.cancel())
+            .await?;
         rows_collected = rows_collected.saturating_add(batch.num_rows());
         batches.push(batch);
+        permits.push(permit);
     }
-    batches
+    Ok((batches, permits))
 }
 
 fn derive_snapshot_identity(
