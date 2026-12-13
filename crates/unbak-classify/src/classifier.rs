@@ -14,6 +14,7 @@ use crate::profilers::{ProfilerConfig, ProfilerHit, profile_column};
 use crate::rules::{CompiledRulePack, RuleMatch, RulePack};
 use crate::types::{
     ClassificationSuggestion, EvidenceDigestInput, SensitivityLabel, compute_evidence_hash,
+    severity_rank,
 };
 
 /// Default upper bound on sampled non-null rows profiled per column (`docs/plan/03-governance-deid.md`, §3.2).
@@ -327,11 +328,7 @@ fn select_winning_candidate(
     candidates.sort_by(|a, b| {
         score_sort_key(b.score)
             .cmp(&score_sort_key(a.score))
-            .then_with(|| {
-                b.suggested_label
-                    .severity_rank()
-                    .cmp(&a.suggested_label.severity_rank())
-            })
+            .then_with(|| severity_rank(b.suggested_label).cmp(&severity_rank(a.suggested_label)))
             .then_with(|| a.detector.cmp(&b.detector))
     });
     candidates.into_iter().next()

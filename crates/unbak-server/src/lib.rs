@@ -31,17 +31,15 @@ pub use audit::{
     verify_chain_segment_with_pqc_decoded, verify_chain_with_pqc, verify_chain_with_pqc_decoded,
 };
 pub use auth::{
-    Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, TOKEN_PREFIX,
-    ZeroizingSecret, argon2_max_concurrency, authenticate_bearer_token,
-    default_login_concurrency_limit, dummy_password_hash, dummy_password_hash_async,
-    enforce_four_eyes, generate_bearer_token, hash_bearer_token, hash_password,
-    hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
-    verify_password, verify_password_async, verify_pqc_bearer_token,
-    verify_pqc_bearer_token_decoded,
+    Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, ZeroizingSecret,
+    argon2_max_concurrency, authenticate_bearer_token, default_login_concurrency_limit,
+    dummy_password_hash, dummy_password_hash_async, enforce_four_eyes, hash_bearer_token,
+    hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, verify_password, verify_password_async, verify_pqc_bearer_token_decoded,
 };
-pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
+pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
-    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
+    BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
     DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL,
     DEFAULT_WS_PING_PQC_COOLDOWN, EventHub, EventSeverity, RealtimeEvent, RealtimeEventDraft,
     RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
@@ -50,11 +48,11 @@ pub use events::{
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use store::{
-    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
-    validate_username,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
+    MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
+    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_sql_ident, validate_username,
 };
 pub use store_memory::InMemoryStore;

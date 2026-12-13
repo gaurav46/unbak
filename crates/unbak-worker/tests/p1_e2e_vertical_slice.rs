@@ -439,19 +439,12 @@ fn verify_classification_and_masking(
         }
     }
 
-    // Convert steward-approved classifier labels into PolicyCompiler ClassificationLabels.
+    // Pass steward-approved canonical labels directly from classifier to PolicyCompiler.
     let mut approved = BTreeMap::new();
     for col in &table.columns {
-        let label = match by_col.get(col.name.as_str()).map(|s| s.suggested_label) {
-            Some(SensitivityLabel::PhiDirect) => ClassificationLabel::PhiDirect,
-            Some(SensitivityLabel::PhiQuasi) => ClassificationLabel::PhiQuasi,
-            Some(SensitivityLabel::Pii) => ClassificationLabel::Pii,
-            Some(SensitivityLabel::Secret) => ClassificationLabel::Secret,
-            Some(SensitivityLabel::Confidential | SensitivityLabel::FreeTextPossiblePhi) => {
-                ClassificationLabel::Confidential
-            }
-            Some(SensitivityLabel::Public) | None => ClassificationLabel::Public,
-        };
+        let label = by_col
+            .get(col.name.as_str())
+            .map_or(ClassificationLabel::Public, |s| s.suggested_label);
         approved.insert(col.name.clone(), label);
     }
     approved

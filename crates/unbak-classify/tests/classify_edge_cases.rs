@@ -14,9 +14,10 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use unbak_classify::{
     Classifier, ClassifierConfig, ClassifyError, ColumnRule, ColumnTypeClass, ProfilerConfig,
-    RulePack, SampleMasker, SensitivityLabel, contains_free_text_phi_token, is_high_entropy_secret,
-    is_jwt, is_pem_material, is_valid_email, is_valid_luhn_card, is_valid_npi, is_valid_ssn,
-    is_valid_us_phone, is_valid_us_zip, luhn_check, timestamp_year_and_is_midnight,
+    RulePack, SampleMasker, SensitivityLabel, SensitivityLabelExt, contains_free_text_phi_token,
+    is_high_entropy_secret, is_jwt, is_pem_material, is_valid_email, is_valid_luhn_card,
+    is_valid_npi, is_valid_ssn, is_valid_us_phone, is_valid_us_zip, luhn_check,
+    timestamp_year_and_is_midnight,
 };
 use unbak_core::{ColumnMeta, Sensitive, TableId, TableMeta};
 use unbak_types::{LogicalType, NativeType};

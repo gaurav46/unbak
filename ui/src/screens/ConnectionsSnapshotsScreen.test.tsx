@@ -177,10 +177,16 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     const { unmount } = renderAppAs('riley.operator', 'connections');
-    const alerts = await screen.findAllByRole('alert');
-    expect(alerts.map((a) => a.textContent)).toEqual(
-      expect.arrayContaining(['connections query failed', 'sinks query failed']),
-    );
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert');
+      expect(alerts.map((a) => a.textContent)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining('connections query failed'),
+          expect.stringContaining('sinks query failed'),
+        ]),
+      );
+      expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(2);
+    });
     unmount();
     server.resetHandlers();
 
@@ -193,11 +199,13 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     renderAppAs('riley.operator', 'connections');
-    expect(await screen.findAllByRole('alert')).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ textContent: 'snapshot discovery failed' }),
-      ]),
-    );
+    await waitFor(() => {
+      const snapshotAlerts = screen.getAllByRole('alert');
+      expect(snapshotAlerts.map((a) => a.textContent)).toEqual(
+        expect.arrayContaining([expect.stringContaining('snapshot discovery failed')]),
+      );
+      expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(1);
+    });
   });
 
   it('enqueues a discovery scan, polls until completion, and refreshes discovered snapshots', async () => {

@@ -453,17 +453,31 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
         Some(&operator_tok),
         Some(json!({
             "worker_id": "worker-local-1",
-            "error_detail": "backup path\nnot\tfound"
+            "error_detail": "backup path\nnot\tfound for postgres://svc:canary_uri_pw@db.example.invalid/app Bearer canary_bearer_tok password=canary_kv_pw unbak_pqt_canary_sig.part"
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let failed: DiscoveryJob = serde_json::from_value(failed_val).expect("failed job");
     assert_eq!(failed.status, DiscoveryJobStatus::Failed);
-    assert_eq!(
-        failed.error_detail.as_deref(),
-        Some("backup path not found")
+    let detail = failed.error_detail.as_deref().unwrap_or("");
+    assert!(
+        detail
+            .starts_with("backup path not found for postgres://<redacted>@db.example.invalid/app")
     );
+    assert!(detail.contains("Bearer <redacted>"));
+    assert!(detail.contains("password=<redacted>"));
+    for canary in [
+        "canary_uri_pw",
+        "canary_bearer_tok",
+        "canary_kv_pw",
+        "unbak_pqt_canary_sig",
+    ] {
+        assert!(
+            !detail.contains(canary),
+            "discovery error_detail must redact `{canary}`: {detail}"
+        );
+    }
 
     // Verify audit log integrity after enqueue, complete, and fail events.
     let (status, verify_val) = send_json(

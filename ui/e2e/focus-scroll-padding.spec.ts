@@ -164,7 +164,7 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
       await signInAsAdmin(page);
 
       for (const screen of REVERSE_TAB_SCREENS) {
-        await page.getByRole('button', { name: screen.navLabel }).click();
+        await page.getByRole('link', { name: screen.navLabel }).click();
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
         await page.waitForLoadState('networkidle');
 
@@ -209,7 +209,7 @@ test.describe('sticky header scroll-padding-top & WCAG 2.4.11/2.4.12 focus visib
       document.documentElement.style.removeProperty('font-size');
     });
     await page.setViewportSize({ width: 1280, height: 720 });
-    await page.getByRole('button', { name: /catalog explorer/i }).click();
+    await page.getByRole('link', { name: /catalog explorer/i }).click();
     await expect(page.getByRole('heading', { name: 'Catalog Explorer', level: 1 })).toBeVisible();
     await expect(page.getByTestId('virtualized-column-grid')).toBeVisible();
 

@@ -175,6 +175,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/crypto/pqc-challenge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key */
+        post: operations["issuePqcChallenge"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/crypto/pqc-keys": {
         parameters: {
             query?: never;
@@ -1402,8 +1419,15 @@ export interface components {
         };
         /** @enum {string} */
         PolicyVersionState: "draft" | "in_review" | "approved" | "retired" | "rejected";
+        PqcChallengeResponse: {
+            challenge: string;
+            /** Format: date-time */
+            expires_at: string;
+            key_id: string;
+        };
         PqcEncryptedEnvelope: {
             algorithm: string;
+            challenge: string;
             ciphertext_b64: string;
             kem_ciphertext_b64: string;
             key_id: string;
@@ -2397,6 +2421,71 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SourceSnapshot"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    issuePqcChallenge: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PqcChallengeResponse"];
                 };
             };
             /** @description Unauthorized */

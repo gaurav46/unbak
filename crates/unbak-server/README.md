@@ -67,9 +67,19 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
-    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
-  - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` decapsulate
-    `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
+    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
+    and invalidates all pending KEM challenges on `rotate_kem`.
+  - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
+    challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
+    pending-challenge capacity of 4,096 with FIFO/expiry eviction).
+  - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` require
+    `PqcEncryptedEnvelope.challenge` and bind it into AAD as `<op>:<principal>:<challenge>`
+    (`auth.login:<username>:<challenge>`, `users.create:<username>:<challenge>`,
+    `users.reset-password:<user_id>:<challenge>`). Each challenge is atomically consumed on first
+    use and validated against a bounded envelope replay cache (`SHA-256` length-prefixed digest of
+    `(key_id, kem_ciphertext, nonce)`, 600-second TTL, max 8,192 entries) managed behind a dedicated
+    mutex decoupled from the global store `RwLock`, with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
+    decapsulation offloaded to `spawn_blocking` after locks are released.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and use hash-before-PQC
     verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
     offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
@@ -123,6 +133,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   (`runs:execute`). Active-job deduplication prevents concurrent scans for the same connection,
   queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
   completion atomically verifies lease ownership and persists the snapshot, catalog, masked-only
-  suggestions, and audit event (with idempotent retries), and error details are sanitized.
+  suggestions, and audit event (with idempotent retries), and error details are sanitized and
+  bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
+  control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
+  and credential key-value pairs).
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.
