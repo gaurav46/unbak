@@ -10,7 +10,7 @@
 
 - **Direct clean-room `.bak` decoding (no SQL Server required):** Decodes MTF 1.0 & `MSSQLBAK` v2 containers, `[MS-XCA]` XPRESS, SQL Server 2025 ZSTD (`ruzstd`), Differential DCM overlays, AES-256 / TDE decryption, `ROW` & `PAGE` compression, row-overflow/LOB chains, and Columnstore segments directly into Apache Arrow batches at **313 MB/s E2E per core** (**2,540 / 2,540 cells byte-exact** vs SQL Server 2022 restore oracles).
 - **Selective I/O:** Reads only the pages and compressed chunks needed for selected tables (`IAM`/`PFS` + seek index — measured **1.7% of compressed chunks** on factory backups, vs ≤ 10% target) with mandatory projection pushdown so unselected columns and LOBs are never decoded.
-- **Flat, bounded memory:** Every worker enforces a single FIFO-fair `ByteBudget` (`--memory-limit`) across decompression, decryption, record decoding, Arrow builders, and sink writes, scaling horizontally across stateless workers to sustain **10 TB in ≤ 2 hours** ([ADR 0010](docs/adr/0010-distributed-runs.md)).
+- **Flat, bounded memory:** Every worker enforces a single FIFO-fair `ByteBudget` (`--memory-limit-bytes`) across decompression, decryption, record decoding, Arrow builders, and sink writes, scaling horizontally across stateless workers to sustain **10 TB in ≤ 2 hours** ([ADR 0010](docs/adr/0010-distributed-runs.md)).
 - **Deny-by-default governance, granular RBAC & NIST Post-Quantum Cryptography:** Built-in HIPAA-18 and Secrets classifiers, masked steward review, **four-eyes policy approval**, lower-environment guards forbidding `keep` on `phi.direct` / `secret`, **16 granular permissions** with custom roles & `deny`-wins per-user overrides, **end-to-end NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`)** credential transport, signed bearer tokens, browser-verifiable audit logs, and v1/v2 hybrid envelope-encrypted keys ([ADR 0012](docs/adr/0012-rbac-permissions-and-pqc.md)), deterministic HMAC/FPE tokenization preserving cross-table FK joins, per-entity date shifting, realistic fakes, Safe Harbor ZIP3 generalization, and immutable per-run compliance reports with column lineage.
 - **Modular sources & sinks (Goal G5):** Adding a new source or sink is a single crate implementing frozen v0 traits ([ADR 0011](docs/adr/0011-trait-contracts-v0.md)) with zero edits to `unbak-core` or `unbak-types` — proven by `crates/source-postgres`.
 - **Memory-safe & clean-room:** `#![forbid(unsafe_code)]` across all 14 Rust workspace crates, pure-Rust classical & post-quantum crypto + compression (zero `openssl`, zero GPL/AGPL dependencies — [ADR 0007](docs/adr/0007-clean-room-licensing.md)), and **7 `cargo-fuzz` targets** running in CI.
@@ -67,6 +67,8 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
                                                                            Apache Iceberg (Parquet/ZSTD + CAS)
 ```
 
+> **Current runtime status:** The diagram above shows the target platform architecture. Today, `unbak-server` keeps its state in memory via `InMemoryStore` (data is lost on restart; Postgres-backed control-plane persistence is not yet wired up), and the standalone `unbak-worker` binary runs a no-op partition lease handler that acknowledges leased partitions with `noop-<id>` manifests and zero rows (the full decode → de-id → sink pipeline is exercised in `crates/unbak-worker/tests/`). See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for current local runtime details.
+
 ### Worker Pipeline
 `range read → decompress (XPRESS / ZSTD) → decrypt (AES-256 / TDE) → page route → record / columnstore decode → Arrow batch → select / filter → de-id → encode (ClickHouse Native / Parquet ZSTD) → parallel write → single coordinator commit`
 
@@ -99,10 +101,10 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
 | [crates/unbak-cli](crates/unbak-cli/README.md) | `unbak` CLI (`catalog`, `plan`, `run`, `verify`, `lake views`, `openapi`) with stable `--json` v1 contract |
 | [crates/unbak-testkit](crates/unbak-testkit/README.md) | Synthetic backup factory driver, Arrow IPC oracle diffing, and fail-closed `CanaryScanner` |
 | [ui/](ui/README.md) | React 19 + strict TypeScript + Vite 8 + Tailwind v4 Governance Console (7 screens, `SharedWorker` WebSocket live sync & notifications, browser `ML-KEM-768` & `ML-DSA-65`) |
-| [migrations/](migrations/0001_initial_schema.up.sql) | Reversible Postgres schema (`0001` core metadata, leases, append-only audit, Iceberg catalog; `0002` granular RBAC, custom roles, PQC keys & signatures) |
+| [migrations/](migrations/0001_initial_schema.up.sql) | Reversible Postgres schema (`0001_initial_schema`: core metadata, leases, append-only audit, Iceberg catalog; `0002_rbac_permissions_pqc`: granular RBAC, custom roles, PQC keys & signatures; `0003_pipeline_policy_bindings`: pipeline-to-policy binding constraints; `0004_lineage_edges_unique_index`: deduplicated per-run column lineage uniqueness) |
 | [deploy/](deploy/README.md) | Docker Compose dev stack + hardened production Kubernetes Helm chart ([deploy/helm/unbak/](deploy/helm/unbak/Chart.yaml)) |
 | [testdata/factory/](testdata/README.md) | Ephemeral `--network none` SQL Server 2022 Docker synthetic `.bak` generator & canonical oracles |
-| [fuzz/](fuzz/Cargo.toml) | 7 `cargo-fuzz` targets covering `.bak` container, XPRESS, pages/records, `ROW`/`PAGE` compression, columnstore, and `PGCOPY` |
+| [fuzz/](fuzz/Cargo.toml) | 7 `cargo-fuzz` targets (`mssql_type_mapping`, `mssql_xpress`, `mssql_container`, `mssql_page_record`, `mssql_cd_record`, `mssql_page_compression`, `postgres_copy_binary`) |
 
 ---
 
@@ -141,6 +143,8 @@ Open `http://localhost:5173` and sign in with any synthetic mock account (`pat.v
 
 Generate throwaway dev secrets (never reuse in staging/production — `.dev-secrets/` is git-ignored) and launch Postgres, ClickHouse, S3 object storage, `unbak-server`, sandboxed `unbak-worker`, and the UI wired to the live server:
 
+> **Note:** In the current runtime, `unbak-server` stores state in memory via `InMemoryStore` (state resets on restart rather than persisting to Postgres), and `unbak-worker` executes a no-op lease handler that acknowledges leased partitions with `noop-<id>` manifests and zero rows. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for details.
+
 ```bash
 mkdir -p .dev-secrets
 DEV_KEK_B64="$(openssl rand -base64 32)"
@@ -165,8 +169,8 @@ See [deploy/README.md](deploy/README.md) for the hardened Helm chart ([deploy/he
 | **Single-core throughput** | **312.4 MB/s** XPRESS decompression · **312.8 MB/s** full E2E (`--release`) → ~30 cores for 1.4 GB/s (10 TB / 2 h) |
 | **Selective read ratio** | **1.7%** of compressed chunks read (`1 / 59` on factory `p0_xpress.bak`; target ≤ 10%) |
 | **Canary leak scan** | **0 / 25** planted PHI canaries survive across `.bak → de-id → live ClickHouse 24.8` and `Postgres → de-id` |
-| **Rust test suite & coverage** | **401 passed, 0 failed** (+ 3 Docker `smoke_*`) across 14 crates · **95.4% lines** baseline (`≥ 93.2%` per crate) · real-TCP WebSocket RBAC/revocation & cross-language FIPS 203/204 PQC vectors verified |
-| **UI test suite & E2E** | **113 Vitest tests** (20 files) + **22 Playwright E2E tests** (governance flows, ML-KEM-768/ML-DSA-65 admin console, multi-tab real-time sync & live revocation, 7 screens × 7 Apple device viewports with 0 px overflow) |
+| **Rust test suite & coverage** | Unit, integration, real-TCP WebSocket RBAC/revocation, and cross-language FIPS 203/204 PQC tests across all 14 workspace crates, plus Docker-backed `smoke_*` integration tests — run `cargo test --workspace --all-features --locked` and `cargo test --workspace --all-features --locked -- --ignored smoke_` |
+| **UI test suite & E2E** | Vitest unit/contract suite and Playwright E2E suite (governance flows, ML-KEM-768/ML-DSA-65 admin console, multi-tab real-time sync & live revocation, responsive layout checks across all 7 screens) — run `cd ui && npm test` and `cd ui && npm run test:e2e` |
 | **Fuzzing & supply chain** | **7 `cargo-fuzz` targets × 60 s** green in CI · `cargo deny check` green (zero `openssl`, zero GPL/AGPL) |
 
 ---
