@@ -183,7 +183,11 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
         .write(&ctx, &handle, &p0, batches_stream(vec![p0_b0, p0_b1]))
         .await
         .expect("write p0");
-    assert_eq!(w0.artifact_ids.len(), 2);
+    assert_eq!(
+        w0.artifact_ids.len(),
+        1,
+        "multi-batch partition below target_file_size_bytes must emit one consolidated Parquet file"
+    );
 
     // First attempt for partition 1.
     let w1_first = sink
@@ -268,7 +272,7 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
     let snap = meta.current_snapshot().expect("current snapshot");
     assert_eq!(
         snap.summary.get("added-data-files").map(String::as_str),
-        Some("4")
+        Some("3")
     );
     assert_eq!(
         snap.summary.get("added-records").map(String::as_str),
@@ -302,7 +306,7 @@ async fn run_oracle_roundtrip(oracle: &OracleTable, mode: WriteMode, run_id: &st
         .load_current_manifest()
         .expect("load manifest")
         .expect("manifest exists");
-    assert_eq!(manifest.data_files.len(), 4);
+    assert_eq!(manifest.data_files.len(), 3);
 
     let mut read_batches = Vec::new();
     let mut manifest_rows: u64 = 0;
@@ -928,6 +932,12 @@ async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_fil
     assert!(matches!(schema_err, Error::InvalidInput { .. }));
     assert_eq!(budget_abort.stats().in_use, 0);
 
+    // Unrolled partial partition must have removed its active .tmp-* file immediately and never
+    // renamed to the target path.
+    let data_dir = sink
+        .table_location("dbo", "p0_synthetic_patients")
+        .expect("table_location")
+        .join("data");
     let partial_file = deterministic_data_file_path(
         &sink
             .table_location("dbo", "p0_synthetic_patients")
@@ -937,7 +947,19 @@ async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_fil
         0,
     )
     .expect("partial path");
-    assert!(partial_file.exists());
+    assert!(
+        !partial_file.exists(),
+        "unrolled partial partition must not leave a finalized file on mid-partition error"
+    );
+    let tmp_files: Vec<_> = std::fs::read_dir(&data_dir)
+        .expect("read data dir")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        tmp_files.is_empty(),
+        "mid-partition error must remove active .tmp-* file immediately, found: {tmp_files:?}"
+    );
 
     sink.abort(&ctx_abort, h_abort).await.expect("abort run");
     assert!(
@@ -946,7 +968,7 @@ async fn byte_budget_releases_to_zero_on_error_cancellation_and_abort_cleans_fil
     );
     assert!(
         !partial_file.exists(),
-        "abort must delete partially written Parquet file"
+        "abort must leave no partial Parquet file"
     );
     assert!(
         committed_file.exists(),
@@ -1098,4 +1120,1121 @@ proptest! {
         prop_assert!(!ddl.is_empty());
         prop_assert!(ddl.is_ascii());
     }
+}
+
+fn synthetic_rolling_schema() -> Arc<Schema> {
+    Arc::new(Schema::new(vec![
+        LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        LogicalType::Utf8
+            .to_arrow_field("payload", true)
+            .expect("payload"),
+        LogicalType::Float64
+            .to_arrow_field("metric", true)
+            .expect("metric"),
+    ]))
+}
+
+fn synthetic_rolling_batch(
+    schema: &Arc<Schema>,
+    start_id: i64,
+    rows: usize,
+    payload_bytes: usize,
+) -> RecordBatch {
+    use arrow_array::{Float64Array, Int64Array, StringArray};
+
+    let mut ids = Vec::with_capacity(rows);
+    let mut payloads: Vec<Option<String>> = Vec::with_capacity(rows);
+    let mut metrics: Vec<Option<f64>> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let id = start_id + i64::try_from(i).expect("i64");
+        ids.push(id);
+        if i % 10 == 0 {
+            payloads.push(None);
+        } else {
+            // Deterministic varied string so ZSTD does not collapse the entire batch to a few bytes.
+            let mut s = format!("row-{id:08}-");
+            while s.len() < payload_bytes {
+                let n = (id.unsigned_abs().wrapping_mul(6364136223846793005))
+                    .wrapping_add(u64::try_from(s.len()).expect("u64"));
+                s.push_str(&format!("{n:016x}"));
+            }
+            s.truncate(payload_bytes);
+            payloads.push(Some(s));
+        }
+        if i % 7 == 0 {
+            metrics.push(None);
+        } else if i % 11 == 0 {
+            metrics.push(Some(f64::NAN));
+        } else {
+            metrics.push(Some(f64::from(u32::try_from(i).expect("u32")) * 0.5));
+        }
+    }
+    RecordBatch::try_new(
+        Arc::clone(schema),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(payloads)),
+            Arc::new(Float64Array::from(metrics)),
+        ],
+    )
+    .expect("synthetic batch")
+}
+
+fn make_synthetic_partition(table: &TableId, ordinal: u64) -> Partition {
+    let selection = Selection::new(
+        table.clone(),
+        Projection::new(vec![
+            "id".to_owned(),
+            "payload".to_owned(),
+            "metric".to_owned(),
+        ])
+        .expect("proj"),
+    );
+    Partition::new(
+        "synthetic",
+        selection,
+        PartitionSpec::Range {
+            ordinal,
+            start_offset: ordinal * 10_000,
+            end_offset: (ordinal + 1) * 10_000,
+        },
+        None,
+    )
+}
+
+#[tokio::test]
+async fn rolling_partition_emits_deterministic_files_metrics_retries_and_distributed_commit() {
+    let warehouse = TempWarehouse::new("rolling-multi-file");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let config = IcebergConfig::new(warehouse.path(), "dbo")
+        .with_target_file_size_bytes(8 * 1024)
+        .with_max_row_group_bytes(4 * 1024);
+
+    let worker = IcebergSink::new(config.clone(), Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+        .expect("worker");
+    let coordinator = IcebergSink::new(config, Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+        .expect("coordinator");
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "rolling_events");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("run-roll-01"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let coord_handle = coordinator
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("coord prepare");
+    let worker_handle = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("worker prepare");
+
+    let p0 = make_synthetic_partition(&table, 0);
+    let p1 = make_synthetic_partition(&table, 1);
+
+    // 8 batches × 50 rows = 400 rows per partition; small target_file_size_bytes forces rolling.
+    let p0_batches: Vec<RecordBatch> = (0..8)
+        .map(|i| synthetic_rolling_batch(&schema, i * 50, 50, 128))
+        .collect();
+    let p1_batches: Vec<RecordBatch> = (0..8)
+        .map(|i| synthetic_rolling_batch(&schema, 10_000 + i * 50, 50, 128))
+        .collect();
+
+    let w0_first = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p0,
+            batches_stream(p0_batches.clone()),
+        )
+        .await
+        .expect("write p0 attempt 1");
+    assert!(
+        w0_first.artifact_ids.len() >= 2,
+        "partition exceeding target_file_size_bytes must roll into multiple files, got {}",
+        w0_first.artifact_ids.len()
+    );
+    assert!(w0_first.artifact_ids[0].ends_with("-000000.parquet"));
+    assert!(w0_first.artifact_ids[1].ends_with("-000001.parquet"));
+
+    let first_attempt_bytes: Vec<Vec<u8>> = w0_first
+        .artifact_ids
+        .iter()
+        .map(|p| std::fs::read(p).expect("read attempt 1"))
+        .collect();
+
+    // Retry partition 0: must produce byte-identical files at identical paths.
+    let w0_retry = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p0,
+            batches_stream(p0_batches.clone()),
+        )
+        .await
+        .expect("write p0 retry");
+    assert_eq!(w0_retry, w0_first);
+    let retry_bytes: Vec<Vec<u8>> = w0_retry
+        .artifact_ids
+        .iter()
+        .map(|p| std::fs::read(p).expect("read retry"))
+        .collect();
+    assert_eq!(
+        first_attempt_bytes, retry_bytes,
+        "retried rolling partition must produce byte-identical Parquet files"
+    );
+
+    let w1 = worker
+        .write(
+            &ctx,
+            &worker_handle,
+            &p1,
+            batches_stream(p1_batches.clone()),
+        )
+        .await
+        .expect("write p1");
+    assert!(w1.artifact_ids.len() >= 2);
+    assert_eq!(budget.stats().in_use, 0);
+
+    // Distributed commit in shuffled order.
+    let commit_info = coordinator
+        .commit(&ctx, coord_handle, vec![w1, w0_retry])
+        .await
+        .expect("distributed commit");
+    assert_eq!(commit_info.partitions_committed, 2);
+    assert_eq!(commit_info.total_rows, 800);
+
+    // Verify exact row counts, byte sizes, null counts, and NaN counts in manifest + on-disk data.
+    let entry = catalog
+        .load_table("dbo", "rolling_events")
+        .await
+        .expect("load")
+        .expect("exists");
+    let meta = TableMetadataV2::load_from_file(Path::new(&entry.metadata_location)).expect("meta");
+    let manifest = meta
+        .load_current_manifest()
+        .expect("manifest")
+        .expect("some");
+
+    let mut total_manifest_rows = 0_u64;
+    let mut total_payload_nulls = 0_u64;
+    let mut total_metric_nulls = 0_u64;
+    let mut read_batches = Vec::new();
+    for df in &manifest.data_files {
+        let on_disk_len = std::fs::metadata(&df.file_path).expect("stat").len();
+        assert_eq!(df.file_size_in_bytes, on_disk_len);
+        total_manifest_rows += df.record_count;
+        total_payload_nulls += df.column_metrics[1].null_value_count;
+        total_metric_nulls += df.column_metrics[2].null_value_count;
+        let (_s, batches) = read_parquet_batches(Path::new(&df.file_path)).expect("read");
+        read_batches.extend(batches);
+    }
+    assert_eq!(total_manifest_rows, 800);
+    // Each 50-row batch has 5 payload nulls (i % 10 == 0) and 8 metric nulls (i % 7 == 0: 0,7,14,21,28,35,42,49).
+    assert_eq!(total_payload_nulls, 16 * 5);
+    assert_eq!(total_metric_nulls, 16 * 8);
+
+    // Verify exact accumulated NaN counts via same-process rolling commit as well.
+    let same_proc_handle = worker
+        .prepare(&ctx, &target, WriteMode::Raw)
+        .await
+        .expect("same-proc prepare");
+    let same_proc_w0 = worker
+        .write(
+            &ctx,
+            &same_proc_handle,
+            &p0,
+            batches_stream(p0_batches.clone()),
+        )
+        .await
+        .expect("same-proc write");
+    let same_proc_w1 = worker
+        .write(
+            &ctx,
+            &same_proc_handle,
+            &p1,
+            batches_stream(p1_batches.clone()),
+        )
+        .await
+        .expect("same-proc write p1");
+    worker
+        .commit(&ctx, same_proc_handle, vec![same_proc_w1, same_proc_w0])
+        .await
+        .expect("same-proc commit");
+    let entry2 = catalog
+        .load_table("dbo", "rolling_events")
+        .await
+        .expect("load 2")
+        .expect("exists 2");
+    let meta2 = TableMetadataV2::load_from_file(Path::new(&entry2.metadata_location)).expect("m2");
+    let manifest2 = meta2
+        .load_current_manifest()
+        .expect("manifest 2")
+        .expect("some 2");
+    let total_metric_nans: u64 = manifest2
+        .data_files
+        .iter()
+        .map(|df| df.column_metrics[2].nan_value_count)
+        .sum();
+    // Each 50-row batch has 4 NaN values where i % 11 == 0 and i % 7 != 0 (11, 22, 33, 44).
+    assert_eq!(total_metric_nans, 16 * 4);
+
+    let mut expected_batches = p0_batches;
+    expected_batches.extend(p1_batches);
+    compare_batch_slices(
+        &expected_batches,
+        &read_batches,
+        CompareOrder::SortByKeys(&["id"]),
+    )
+    .expect("distributed rolling snapshot must match all input rows exactly");
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn mid_partition_error_after_roll_cleans_tmp_immediately_and_abort_removes_rolled_files() {
+    let warehouse = TempWarehouse::new("error-after-roll");
+    let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+    let sink = IcebergSink::new(
+        IcebergConfig::new(warehouse.path(), "dbo")
+            .with_target_file_size_bytes(4 * 1024)
+            .with_max_row_group_bytes(2 * 1024),
+        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+    )
+    .expect("sink");
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "abort_roll_events");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    // 1. Commit an initial snapshot that must survive abort untouched.
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx1 = Ctx::new(
+        RunId::new("run-keep"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h1 = sink
+        .prepare(&ctx1, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 1");
+    let p0 = make_synthetic_partition(&table, 0);
+    let w1 = sink
+        .write(
+            &ctx1,
+            &h1,
+            &p0,
+            batches_stream(vec![synthetic_rolling_batch(&schema, 0, 10, 64)]),
+        )
+        .await
+        .expect("write 1");
+    let committed_file = PathBuf::from(&w1.artifact_ids[0]);
+    sink.commit(&ctx1, h1, vec![w1]).await.expect("commit 1");
+    assert!(committed_file.exists());
+
+    // 2. Start a second run where batch 0 rolls file 000000.parquet, batch 1 stays buffered in
+    //    .tmp-*, and batch 2 fails with a schema mismatch.
+    let ctx2 = Ctx::new(
+        RunId::new("run-fail-roll"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let h2 = sink
+        .prepare(&ctx2, &target, WriteMode::Raw)
+        .await
+        .expect("prepare 2");
+    let p1 = make_synthetic_partition(&table, 1);
+
+    let big_batch = synthetic_rolling_batch(&schema, 100, 400, 256);
+    let small_batch = synthetic_rolling_batch(&schema, 300, 2, 16);
+    let bad_schema = Arc::new(Schema::new(vec![Field::new(
+        "wrong",
+        DataType::Int32,
+        false,
+    )]));
+    let bad_batch = RecordBatch::new_empty(bad_schema);
+
+    let err = sink
+        .write(
+            &ctx2,
+            &h2,
+            &p1,
+            batches_stream(vec![big_batch, small_batch, bad_batch]),
+        )
+        .await
+        .expect_err("schema mismatch must fail");
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    assert_eq!(budget.stats().in_use, 0);
+
+    let table_loc = sink
+        .table_location("dbo", "abort_roll_events")
+        .expect("loc");
+    let rolled_file =
+        deterministic_data_file_path(&table_loc, "run-fail-roll", &p1.id, 0).expect("rolled path");
+    assert!(
+        rolled_file.exists(),
+        "batch 0 should have rolled to 000000.parquet before batch 2 failed"
+    );
+
+    // Zero .tmp-* files may remain after error.
+    let data_dir = table_loc.join("data");
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&data_dir)
+        .expect("read_dir")
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "open .tmp-* file must be deleted immediately on error, found: {leftover_tmps:?}"
+    );
+
+    // Abort deletes already-rolled files from run-fail-roll without touching committed_file.
+    sink.abort(&ctx2, h2).await.expect("abort");
+    assert!(
+        !rolled_file.exists(),
+        "abort must delete already-rolled uncommitted files"
+    );
+    assert!(
+        committed_file.exists(),
+        "abort must never delete previously committed snapshot files"
+    );
+    assert_eq!(budget.stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn rolling_writer_reduces_file_count_and_commit_overhead_vs_per_batch_splitting() {
+    use std::time::Instant;
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "bench_events");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    let num_partitions: u64 = 4;
+    let batches_per_partition: usize = 20;
+    let rows_per_batch: usize = 64;
+    let expected_total_rows =
+        num_partitions * u64::try_from(batches_per_partition * rows_per_batch).expect("u64");
+
+    let run_workload = |label: &'static str, target_file_size_bytes: u64| {
+        let schema = Arc::clone(&schema);
+        let table = table.clone();
+        let target = target.clone();
+        async move {
+            let warehouse = TempWarehouse::new(label);
+            let catalog = Arc::new(InMemorySqlCatalog::new("bench_lake").expect("catalog"));
+            let cfg = IcebergConfig::new(warehouse.path(), "dbo")
+                .with_target_file_size_bytes(target_file_size_bytes);
+            let worker =
+                IcebergSink::new(cfg.clone(), Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+                    .expect("worker");
+            let coordinator = IcebergSink::new(cfg, Arc::clone(&catalog) as Arc<dyn LakeCatalog>)
+                .expect("coordinator");
+
+            let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new(format!("run-{label}")),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+
+            let coord_handle = coordinator
+                .prepare(&ctx, &target, WriteMode::Raw)
+                .await
+                .expect("coord prepare");
+            let worker_handle = worker
+                .prepare(&ctx, &target, WriteMode::Raw)
+                .await
+                .expect("worker prepare");
+
+            let write_start = Instant::now();
+            let mut writes = Vec::new();
+            for p_idx in 0..num_partitions {
+                let part = make_synthetic_partition(&table, p_idx);
+                let base_id = i64::try_from(p_idx).expect("i64") * 100_000;
+                let batches: Vec<RecordBatch> = (0..batches_per_partition)
+                    .map(|b| {
+                        synthetic_rolling_batch(
+                            &schema,
+                            base_id + i64::try_from(b * rows_per_batch).expect("i64"),
+                            rows_per_batch,
+                            64,
+                        )
+                    })
+                    .collect();
+                let pw = worker
+                    .write(&ctx, &worker_handle, &part, batches_stream(batches))
+                    .await
+                    .expect("write");
+                writes.push(pw);
+            }
+            let write_elapsed = write_start.elapsed();
+
+            let total_files: usize = writes.iter().map(|w| w.artifact_ids.len()).sum();
+
+            let commit_start = Instant::now();
+            let info = coordinator
+                .commit(&ctx, coord_handle, writes)
+                .await
+                .expect("distributed commit");
+            let commit_elapsed = commit_start.elapsed();
+
+            assert_eq!(info.total_rows, expected_total_rows);
+            assert_eq!(budget.stats().in_use, 0);
+
+            (total_files, write_elapsed, commit_elapsed)
+        }
+    };
+
+    // Baseline simulated per-batch splitting (target_file_size_bytes = 1 rolls every batch).
+    let (per_batch_files, per_batch_write, per_batch_commit) =
+        run_workload("per-batch-baseline", 1).await;
+
+    // Rolling default (128 MiB target file size consolidates each partition to 1 file).
+    let (rolling_files, rolling_write, rolling_commit) =
+        run_workload("rolling-default", 128 * 1024 * 1024).await;
+
+    eprintln!(
+        "sink-iceberg benchmark ({num_partitions} partitions x {batches_per_partition} batches): \
+         per-batch files={per_batch_files} write={per_batch_write:?} commit={per_batch_commit:?} | \
+         rolling files={rolling_files} write={rolling_write:?} commit={rolling_commit:?}"
+    );
+
+    // Regression guard: rolling mode must emit 1 file per partition, never 1 file per batch.
+    assert_eq!(
+        per_batch_files,
+        usize::try_from(num_partitions).expect("usize") * batches_per_partition
+    );
+    assert_eq!(
+        rolling_files,
+        usize::try_from(num_partitions).expect("usize")
+    );
+    assert!(
+        rolling_files < per_batch_files,
+        "rolling writer must reduce Parquet file count vs per-batch splitting"
+    );
+}
+
+struct BudgetedBatch {
+    batch: RecordBatch,
+    _permit: unbak_core::BudgetPermit,
+}
+
+struct BudgetedBatchStream {
+    rx: tokio::sync::mpsc::Receiver<unbak_core::Result<BudgetedBatch>>,
+}
+
+impl futures::Stream for BudgetedBatchStream {
+    type Item = unbak_core::Result<RecordBatch>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        match self.rx.poll_recv(cx) {
+            std::task::Poll::Ready(Some(Ok(item))) => std::task::Poll::Ready(Some(Ok(item.batch))),
+            std::task::Poll::Ready(Some(Err(err))) => std::task::Poll::Ready(Some(Err(err))),
+            std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test]
+async fn shared_budget_mpsc_channel_backpressure_completes_without_deadlock_or_bypass() {
+    use std::time::Duration;
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "mpsc_tight_budget");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+    let part = make_synthetic_partition(&table, 0);
+
+    // 24 multi-row batches, each ~4-6 KiB in Arrow array memory (~120+ KiB total).
+    let num_batches: usize = 24;
+    let rows_per_batch: usize = 48;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|b| {
+            synthetic_rolling_batch(
+                &schema,
+                i64::try_from(b * rows_per_batch).expect("i64"),
+                rows_per_batch,
+                64,
+            )
+        })
+        .collect();
+    let max_batch_array_bytes = batches
+        .iter()
+        .map(RecordBatch::get_array_memory_size)
+        .max()
+        .expect("non-empty batches");
+    let single_batch_reserve = max_batch_array_bytes + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES;
+
+    // Shared-budget mpsc channel pipeline: channel_capacity = 4 (up to 5 in-flight producer
+    // permits) + bounded max_row_group_bytes + single batch reserve, all fitting in a tight
+    // budget that is far smaller than the total 24-batch stream so real backpressure occurs
+    // without bypassing ByteBudget or deadlocking.
+    let channel_capacity: usize = 4;
+    let max_row_group_bytes = 16 * 1024;
+    let tight_capacity =
+        (channel_capacity + 1) * max_batch_array_bytes + max_row_group_bytes + single_batch_reserve;
+    let total_stream_bytes: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+    assert!(
+        tight_capacity < total_stream_bytes,
+        "tight shared budget ({tight_capacity}) must be smaller than total stream ({total_stream_bytes})"
+    );
+
+    // Exercise both rolling multi-file mode and single-file consolidation mode under the tight
+    // shared budget, and verify byte-identical output against an ample 32 MiB budget (ADR 0010).
+    for (mode_label, target_file_size_bytes) in [
+        ("rolling", 8_u64 * 1024),
+        ("consolidated", 128_u64 * 1024 * 1024),
+    ] {
+        let run_once = |budget_bytes: usize, dir_label: String| {
+            let batches_owned = batches.clone();
+            let target_ref = &target;
+            let part_ref = &part;
+            async move {
+                let warehouse = TempWarehouse::new(&dir_label);
+                let catalog = Arc::new(InMemorySqlCatalog::new("mpsc_lake").expect("catalog"));
+                let sink = IcebergSink::new(
+                    IcebergConfig::new(warehouse.path(), "dbo")
+                        .with_target_file_size_bytes(target_file_size_bytes)
+                        .with_max_row_group_bytes(max_row_group_bytes),
+                    Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+                )
+                .expect("sink");
+
+                let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+                let ctx = Ctx::new(
+                    RunId::new(format!("mpsc-tight-{mode_label}")),
+                    Arc::clone(&budget),
+                    CancellationToken::new(),
+                );
+                let stage = sink
+                    .prepare(&ctx, target_ref, WriteMode::Raw)
+                    .await
+                    .expect("prepare");
+
+                let (tx, rx) = tokio::sync::mpsc::channel::<unbak_core::Result<BudgetedBatch>>(
+                    channel_capacity,
+                );
+                let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+                let sink_fut = sink.write(&ctx, &stage, part_ref, sink_stream);
+
+                let producer_budget = Arc::clone(&budget);
+                let producer_cancel = ctx.cancel().clone();
+                let producer_fut = async move {
+                    for batch in batches_owned {
+                        let batch_bytes = batch.get_array_memory_size().max(1);
+                        let permit = producer_budget
+                            .acquire_cancellable(batch_bytes, &producer_cancel)
+                            .await?;
+                        tx.send(Ok(BudgetedBatch {
+                            batch,
+                            _permit: permit,
+                        }))
+                        .await
+                        .map_err(|_| Error::transient("mpsc_producer", "channel closed"))?;
+                    }
+                    drop(tx);
+                    Ok::<(), Error>(())
+                };
+
+                let (producer_res, sink_res) =
+                    tokio::time::timeout(Duration::from_secs(15), async {
+                        tokio::join!(producer_fut, sink_fut)
+                    })
+                    .await
+                    .expect("shared-budget mpsc + IcebergSink must not deadlock");
+                producer_res.expect("producer succeeds");
+                let write = sink_res.expect("sink write succeeds");
+
+                let stats = budget.stats();
+                assert_eq!(
+                    stats.in_use, 0,
+                    "ByteBudget must return to 0 after partition"
+                );
+                assert_eq!(
+                    stats.rejections, 0,
+                    "strict ByteBudget reservation must not inflate rejections"
+                );
+                assert!(stats.peak_in_use > 0, "ByteBudget must be exercised");
+                assert!(
+                    stats.peak_in_use <= budget_bytes,
+                    "peak_in_use ({}) must never exceed budget capacity ({budget_bytes})",
+                    stats.peak_in_use
+                );
+
+                let expected_rows = u64::try_from(num_batches * rows_per_batch).expect("u64");
+                assert_eq!(write.rows_written, expected_rows);
+
+                let file_bytes: Vec<(String, Vec<u8>)> = write
+                    .artifact_ids
+                    .iter()
+                    .map(|p| {
+                        let name = Path::new(p)
+                            .file_name()
+                            .expect("file name")
+                            .to_string_lossy()
+                            .into_owned();
+                        let bytes = std::fs::read(p).expect("read parquet");
+                        (name, bytes)
+                    })
+                    .collect();
+
+                let commit = sink.commit(&ctx, stage, vec![write]).await.expect("commit");
+                assert_eq!(commit.total_rows, expected_rows);
+                file_bytes
+            }
+        };
+
+        let tight_files = run_once(tight_capacity, format!("tight-{mode_label}")).await;
+        let large_files = run_once(32 * 1024 * 1024, format!("large-{mode_label}")).await;
+
+        assert!(
+            !tight_files.is_empty(),
+            "{mode_label} must emit at least one Parquet file"
+        );
+        if mode_label == "rolling" {
+            assert!(
+                tight_files.len() >= 2,
+                "rolling mode must emit multiple Parquet files, got {}",
+                tight_files.len()
+            );
+        } else {
+            assert_eq!(
+                tight_files.len(),
+                1,
+                "consolidated mode must emit exactly 1 Parquet file"
+            );
+        }
+        assert_eq!(
+            tight_files, large_files,
+            "{mode_label}: tight shared ByteBudget must produce byte-identical filenames and Parquet bytes as ample budget (ADR 0010)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn concurrent_partitions_sharing_tight_budget_complete_without_abba_deadlock() {
+    use std::time::Duration;
+
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "concurrent_tight_budget");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+
+    let num_partitions: usize = 4;
+    let batches_per_partition: usize = 12;
+    let rows_per_batch: usize = 48;
+
+    let partition_batches: Vec<(Partition, Vec<RecordBatch>)> = (0..num_partitions)
+        .map(|p_idx| {
+            let part = make_synthetic_partition(&table, u64::try_from(p_idx).expect("u64"));
+            let batches: Vec<RecordBatch> = (0..batches_per_partition)
+                .map(|b_idx| {
+                    let start_id =
+                        i64::try_from((p_idx * batches_per_partition + b_idx) * rows_per_batch)
+                            .expect("i64");
+                    synthetic_rolling_batch(&schema, start_id, rows_per_batch, 64)
+                })
+                .collect();
+            (part, batches)
+        })
+        .collect();
+
+    let max_batch_array_bytes = partition_batches
+        .iter()
+        .flat_map(|(_, bs)| bs.iter())
+        .map(RecordBatch::get_array_memory_size)
+        .max()
+        .expect("non-empty batches");
+    let max_row_group_bytes: usize = 32 * 1024;
+    let writer_reservation =
+        max_row_group_bytes + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES + max_batch_array_bytes;
+
+    // Budget is strictly less than `2 * writer_reservation` so at most one partition can hold an
+    // active Parquet file reservation at a time. Under hold-and-wait incremental acquisition, two
+    // concurrent partitions could each hold partial permits and ABBA-deadlock permanently; atomic
+    // zero-held upfront reservation guarantees deadlock-free completion for all 4 partitions.
+    let tight_capacity = writer_reservation + (writer_reservation / 2);
+    assert!(
+        tight_capacity > writer_reservation && tight_capacity < 2 * writer_reservation,
+        "tight_capacity ({tight_capacity}) must lie strictly between 1x and 2x writer_reservation ({writer_reservation})"
+    );
+
+    for (mode_label, target_file_size_bytes) in [
+        ("rolling", 8_u64 * 1024),
+        ("consolidated", 128_u64 * 1024 * 1024),
+    ] {
+        let run_once = |budget_bytes: usize, dir_label: String| {
+            let partition_batches_ref = &partition_batches;
+            let target_ref = &target;
+            async move {
+                let warehouse = TempWarehouse::new(&dir_label);
+                let catalog = Arc::new(InMemorySqlCatalog::new("conc_lake").expect("catalog"));
+                let sink = Arc::new(
+                    IcebergSink::new(
+                        IcebergConfig::new(warehouse.path(), "dbo")
+                            .with_target_file_size_bytes(target_file_size_bytes)
+                            .with_max_row_group_bytes(max_row_group_bytes),
+                        Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+                    )
+                    .expect("sink"),
+                );
+
+                let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+                let ctx = Arc::new(Ctx::new(
+                    RunId::new(format!("conc-tight-{mode_label}")),
+                    Arc::clone(&budget),
+                    CancellationToken::new(),
+                ));
+                let stage = sink
+                    .prepare(&ctx, target_ref, WriteMode::Raw)
+                    .await
+                    .expect("prepare");
+
+                let mut handles = Vec::with_capacity(num_partitions);
+                for (part, batches) in partition_batches_ref {
+                    let sink_clone = Arc::clone(&sink);
+                    let ctx_clone = Arc::clone(&ctx);
+                    let stage_clone = stage.clone();
+                    let part_clone = part.clone();
+                    let batches_clone = batches.clone();
+                    handles.push(tokio::spawn(async move {
+                        sink_clone
+                            .write(
+                                &ctx_clone,
+                                &stage_clone,
+                                &part_clone,
+                                batches_stream(batches_clone),
+                            )
+                            .await
+                    }));
+                }
+
+                let joined = tokio::time::timeout(Duration::from_secs(15), async {
+                    let mut out = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let write = h.await.expect("task join").expect("partition write");
+                        out.push(write);
+                    }
+                    out
+                })
+                .await
+                .expect("4 concurrent partitions on tight shared ByteBudget must not deadlock");
+
+                let stats = budget.stats();
+                assert_eq!(
+                    stats.in_use, 0,
+                    "ByteBudget must return to 0 after all concurrent partitions complete"
+                );
+                assert_eq!(
+                    stats.rejections, 0,
+                    "atomic upfront reservation must not inflate ByteBudget rejections"
+                );
+                assert!(
+                    stats.peak_in_use >= writer_reservation,
+                    "peak_in_use ({}) must reflect full upfront writer reservation ({writer_reservation})",
+                    stats.peak_in_use
+                );
+                assert!(
+                    stats.peak_in_use <= budget_bytes,
+                    "peak_in_use ({}) must never exceed budget capacity ({budget_bytes})",
+                    stats.peak_in_use
+                );
+
+                let mut files: Vec<(String, Vec<u8>)> = joined
+                    .iter()
+                    .flat_map(|w| w.artifact_ids.iter())
+                    .map(|p| {
+                        let name = Path::new(p)
+                            .file_name()
+                            .expect("file name")
+                            .to_string_lossy()
+                            .into_owned();
+                        let bytes = std::fs::read(p).expect("read parquet");
+                        (name, bytes)
+                    })
+                    .collect();
+                files.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let expected_rows =
+                    u64::try_from(num_partitions * batches_per_partition * rows_per_batch)
+                        .expect("u64");
+                let commit = sink.commit(&ctx, stage, joined).await.expect("commit");
+                assert_eq!(commit.total_rows, expected_rows);
+                files
+            }
+        };
+
+        let tight_files = run_once(tight_capacity, format!("conc-tight-{mode_label}")).await;
+        let large_files = run_once(32 * 1024 * 1024, format!("conc-large-{mode_label}")).await;
+
+        if mode_label == "rolling" {
+            assert!(
+                tight_files.len() > num_partitions,
+                "rolling mode must emit multiple files per partition, got {}",
+                tight_files.len()
+            );
+        } else {
+            assert_eq!(
+                tight_files.len(),
+                num_partitions,
+                "consolidated mode must emit 1 file per partition"
+            );
+        }
+        assert_eq!(
+            tight_files, large_files,
+            "{mode_label}: concurrent tight shared ByteBudget must produce byte-identical Parquet output to ample budget (ADR 0010)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_config_smaller_shared_budget_mpsc_channel_does_not_deadlock() {
+    use std::time::Duration;
+
+    // Default `IcebergConfig` has `max_row_group_bytes = 16 MiB`, which exceeds a `4 MiB` worker
+    // `ByteBudget`. Clamping the blocking upfront reservation to `budget_capacity` (100% of the
+    // budget) would deadlock permanently against an upstream bounded-channel producer holding
+    // queued batch permits. Acquiring `reserve_bytes` + non-blocking headroom avoids deadlocking
+    // while keeping `ArrowWriter` memory budgeted and output byte-identical (ADR 0010).
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "default_cfg_small_budget");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+    let part = make_synthetic_partition(&table, 0);
+
+    let num_batches: usize = 16;
+    let rows_per_batch: usize = 64;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|b| {
+            synthetic_rolling_batch(
+                &schema,
+                i64::try_from(b * rows_per_batch).expect("i64"),
+                rows_per_batch,
+                64,
+            )
+        })
+        .collect();
+
+    let run_once = |budget_bytes: usize, dir_label: &'static str| {
+        let batches_owned = batches.clone();
+        let target_ref = &target;
+        let part_ref = &part;
+        async move {
+            let warehouse = TempWarehouse::new(dir_label);
+            let catalog = Arc::new(InMemorySqlCatalog::new("small_mpsc_lake").expect("catalog"));
+            let sink = IcebergSink::new(
+                IcebergConfig::new(warehouse.path(), "dbo"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+            )
+            .expect("sink");
+
+            let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new("default-cfg-small-budget"),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let stage = sink
+                .prepare(&ctx, target_ref, WriteMode::Raw)
+                .await
+                .expect("prepare");
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<unbak_core::Result<BudgetedBatch>>(8);
+            let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+            let sink_fut = sink.write(&ctx, &stage, part_ref, sink_stream);
+
+            let producer_budget = Arc::clone(&budget);
+            let producer_cancel = ctx.cancel().clone();
+            let producer_fut = async move {
+                for batch in batches_owned {
+                    let batch_bytes = batch.get_array_memory_size().max(1);
+                    let permit = producer_budget
+                        .acquire_cancellable(batch_bytes, &producer_cancel)
+                        .await?;
+                    tx.send(Ok(BudgetedBatch {
+                        batch,
+                        _permit: permit,
+                    }))
+                    .await
+                    .map_err(|_| Error::transient("mpsc_producer", "channel closed"))?;
+                }
+                drop(tx);
+                Ok::<(), Error>(())
+            };
+
+            let (producer_res, sink_res) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(producer_fut, sink_fut)
+            })
+            .await
+            .expect("default IcebergConfig on 4 MiB shared-budget mpsc channel must not deadlock");
+            producer_res.expect("producer succeeds");
+            let write = sink_res.expect("sink write succeeds");
+
+            assert_eq!(budget.stats().in_use, 0);
+            assert!(budget.stats().peak_in_use <= budget_bytes);
+            assert_eq!(write.artifact_ids.len(), 1);
+            std::fs::read(&write.artifact_ids[0]).expect("read parquet")
+        }
+    };
+
+    let small_budget_bytes = run_once(4 * 1024 * 1024, "default-cfg-4mib").await;
+    let large_budget_bytes = run_once(32 * 1024 * 1024, "default-cfg-32mib").await;
+    assert_eq!(
+        small_budget_bytes, large_budget_bytes,
+        "4 MiB shared-budget output must be byte-identical to 32 MiB output (ADR 0010)"
+    );
+}
+
+#[tokio::test]
+async fn default_config_smaller_shared_budget_slow_producer_larger_batch1_does_not_deadlock() {
+    use std::time::Duration;
+
+    // Regression test for slow/yielding upstream producer when `desired_upfront > budget_capacity`:
+    // batch 0 is small and drains completely so the mpsc channel is empty (`available == capacity`)
+    // when `PartitionParquetWriter` opens the active file, and then batch 1 is substantially
+    // larger than batch 0. The writer must leave sufficient headroom in `ByteBudget` so the slow
+    // producer can acquire batch 1's permit instead of deadlocking against `batches.next().await`.
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "default_cfg_slow_prod");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+    let part = make_synthetic_partition(&table, 0);
+
+    let batch0 = synthetic_rolling_batch(&schema, 0, 16, 32);
+    let batch1 = synthetic_rolling_batch(&schema, 16, 1024, 256);
+    let batch2 = synthetic_rolling_batch(&schema, 1040, 512, 256);
+    assert!(
+        batch1.get_array_memory_size() > batch0.get_array_memory_size() * 10,
+        "batch 1 must be substantially larger than batch 0"
+    );
+    let batches = vec![batch0, batch1, batch2];
+
+    let run_once = |budget_bytes: usize, dir_label: &'static str| {
+        let batches_owned = batches.clone();
+        let target_ref = &target;
+        let part_ref = &part;
+        async move {
+            let warehouse = TempWarehouse::new(dir_label);
+            let catalog = Arc::new(InMemorySqlCatalog::new("slow_mpsc_lake").expect("catalog"));
+            let sink = IcebergSink::new(
+                IcebergConfig::new(warehouse.path(), "dbo"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+            )
+            .expect("sink");
+
+            let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new("default-cfg-slow-prod"),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let stage = sink
+                .prepare(&ctx, target_ref, WriteMode::Raw)
+                .await
+                .expect("prepare");
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<unbak_core::Result<BudgetedBatch>>(8);
+            let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+            let sink_fut = sink.write(&ctx, &stage, part_ref, sink_stream);
+
+            let producer_budget = Arc::clone(&budget);
+            let producer_cancel = ctx.cancel().clone();
+            let batch0_reserve = batches_owned[0].get_array_memory_size()
+                + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES;
+            let producer_fut = async move {
+                for (idx, batch) in batches_owned.into_iter().enumerate() {
+                    if idx == 1 {
+                        // Deterministically wait until the sink has drained batch 0 from the
+                        // channel and opened `ActiveParquetFile` while the channel is empty
+                        // (`in_use >= batch0_reserve`), then assert substantial headroom
+                        // (`>= budget_bytes / 8`) remains free for larger subsequent batches.
+                        for _ in 0..500 {
+                            if producer_budget.stats().in_use > batch0_reserve {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        assert!(
+                            producer_budget.stats().in_use > batch0_reserve,
+                            "expected sink to acquire writer headroom after batch 0 (in_use={})",
+                            producer_budget.stats().in_use
+                        );
+                        if budget_bytes < sink_iceberg::DEFAULT_MAX_ROW_GROUP_BYTES {
+                            assert!(
+                                producer_budget.available() >= budget_bytes / 8,
+                                "fallback reservation must leave >= budget/8 free for slow producer (avail={})",
+                                producer_budget.available()
+                            );
+                        }
+                    }
+                    let batch_bytes = batch.get_array_memory_size().max(1);
+                    let permit = producer_budget
+                        .acquire_cancellable(batch_bytes, &producer_cancel)
+                        .await?;
+                    tx.send(Ok(BudgetedBatch {
+                        batch,
+                        _permit: permit,
+                    }))
+                    .await
+                    .map_err(|_| Error::transient("mpsc_producer", "channel closed"))?;
+                }
+                drop(tx);
+                Ok::<(), Error>(())
+            };
+
+            let (producer_res, sink_res) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(producer_fut, sink_fut)
+            })
+            .await
+            .expect("slow producer with larger batch 1 on 4 MiB shared budget must not deadlock");
+            producer_res.expect("producer succeeds");
+            let write = sink_res.expect("sink write succeeds");
+
+            assert_eq!(budget.stats().in_use, 0);
+            assert!(budget.stats().peak_in_use <= budget_bytes);
+            assert_eq!(write.rows_written, 16 + 1024 + 512);
+            assert_eq!(write.artifact_ids.len(), 1);
+            std::fs::read(&write.artifact_ids[0]).expect("read parquet")
+        }
+    };
+
+    let small_budget_bytes = run_once(4 * 1024 * 1024, "slow-prod-4mib").await;
+    let large_budget_bytes = run_once(32 * 1024 * 1024, "slow-prod-32mib").await;
+    assert_eq!(
+        small_budget_bytes, large_budget_bytes,
+        "4 MiB slow-producer output must be byte-identical to 32 MiB output (ADR 0010)"
+    );
 }
