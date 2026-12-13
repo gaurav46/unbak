@@ -83,6 +83,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
   const [sinkKind, setSinkKind] = useState<string>(SINK_KINDS[0].value);
   const [sinkUrl, setSinkUrl] = useState('');
   const [sinkConfig, setSinkConfig] = useState('{}');
+  const [sinkSecretId, setSinkSecretId] = useState('');
   const [sinkError, setSinkError] = useState<string | null>(null);
 
   const handleCreateConnection = (event: FormEvent<HTMLFormElement>) => {
@@ -125,11 +126,13 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
         kind: sinkKind,
         config: config.value,
         object_store_url: sinkUrl.trim() || null,
+        secret_id: sinkSecretId.trim() || null,
       },
       {
         onSuccess: () => {
           setSinkName('');
           setSinkUrl('');
+          setSinkSecretId('');
           setShowSinkForm(false);
         },
         onError: (err) => setSinkError(errorMessage(err)),
@@ -379,6 +382,21 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                     className={`${INPUT_CLASS} font-mono text-xs`}
                   />
                 </div>
+                <div className="sm:col-span-2">
+                  <label
+                    htmlFor="sink-secret-id"
+                    className="block text-xs font-medium text-slate-700"
+                  >
+                    Secret ID (optional, from Keys)
+                  </label>
+                  <input
+                    id="sink-secret-id"
+                    type="text"
+                    value={sinkSecretId}
+                    onChange={(e) => setSinkSecretId(e.target.value)}
+                    className={`${INPUT_CLASS} font-mono`}
+                  />
+                </div>
               </div>
               {sinkError && (
                 <div role="alert" className="text-xs text-rose-700">
@@ -430,6 +448,11 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                 <div className="mt-1 text-xs font-mono text-slate-500 truncate">
                   {configSummary(sink.config)}
                 </div>
+                {sink.secret_id && (
+                  <div className="mt-1 text-xs text-slate-500">
+                    Secret: <span className="font-mono">{sink.secret_id}</span>
+                  </div>
+                )}
               </div>
             ))}
           </div>
