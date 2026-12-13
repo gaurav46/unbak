@@ -978,3 +978,69 @@ async fn websocket_isolates_pre_auth_slots_from_authenticated_pool_and_enforces_
     drop(viewer_ws_1);
     drop(viewer_ws_2);
 }
+
+async fn read_ws_text<S>(stream: &mut S) -> String
+where
+    S: futures::Stream<Item = Result<Message, WsError>> + Unpin,
+{
+    timeout(Duration::from_secs(3), async {
+        while let Some(msg) = stream.next().await {
+            match msg.expect("ws msg") {
+                Message::Text(text) => return text.to_string(),
+                Message::Ping(_) | Message::Pong(_) => continue,
+                other => panic!("unexpected ws frame before text: {other:?}"),
+            }
+        }
+        panic!("ws stream closed unexpectedly");
+    })
+    .await
+    .expect("timed out waiting for ws text frame")
+}
+
+#[tokio::test]
+async fn websocket_fanout_delivers_identical_preserialized_wire_json_to_subscribers() {
+    let srv = spawn_test_server().await;
+    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+    let viewer_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+
+    let (mut admin_ws, _) = connect_async(&srv.ws_url).await.expect("admin connect");
+    let (mut viewer_ws_1, _) = connect_async(&srv.ws_url).await.expect("viewer 1 connect");
+    let (mut viewer_ws_2, _) = connect_async(&srv.ws_url).await.expect("viewer 2 connect");
+
+    for (ws, tok, expected_id) in [
+        (&mut admin_ws, &admin_token, srv.admin_id),
+        (&mut viewer_ws_1, &viewer_token, srv.viewer_id),
+        (&mut viewer_ws_2, &viewer_token, srv.viewer_id),
+    ] {
+        ws.send(Message::Text(auth_frame_json(tok).into()))
+            .await
+            .expect("send auth");
+        assert!(matches!(
+            read_ws_frame(ws).await,
+            WsServerFrame::Authenticated { user_id, .. } if user_id == expected_id
+        ));
+    }
+
+    let published = srv.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::PolicyVersionSubmitted,
+        actor_id: Some(srv.admin_id),
+        actor_username: "ws.admin".to_owned(),
+        actor_role: "admin".to_owned(),
+        resource_kind: "policy_version".to_owned(),
+        resource_id: "pol-v42".to_owned(),
+        parent_id: Some("pol-parent".to_owned()),
+        summary: "Submitted policy version for review".to_owned(),
+        affected_user_ids: None,
+        severity: EventSeverity::Info,
+    });
+    let expected_json = serde_json::to_string(&WsServerFrame::Event { event: published })
+        .expect("expected event JSON");
+
+    let admin_raw = read_ws_text(&mut admin_ws).await;
+    let viewer_1_raw = read_ws_text(&mut viewer_ws_1).await;
+    let viewer_2_raw = read_ws_text(&mut viewer_ws_2).await;
+
+    assert_eq!(admin_raw, expected_json);
+    assert_eq!(viewer_1_raw, expected_json);
+    assert_eq!(viewer_2_raw, expected_json);
+}
