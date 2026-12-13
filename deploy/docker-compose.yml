@@ -104,7 +104,7 @@ services:
       - cargo_target:/cargo-target
 
   # Control-plane API (profile: app). It currently keeps its state in memory (no DATABASE_URL
-  # yet), so users and sessions are lost on restart; the bootstrap admin is recreated each start.
+  # yet), so users and sessions are lost on restart; the bootstrap admin and approver are recreated each start.
   unbak-server:
     profiles: ["app"]
     image: rust:1.100.0-bookworm
@@ -116,6 +116,10 @@ services:
       - ${UNBAK_DEV_ADMIN_USER:-admin}
       - --bootstrap-admin-password-file
       - /run/secrets/admin_password
+      - --bootstrap-approver-user
+      - ${UNBAK_DEV_APPROVER_USER:-approver}
+      - --bootstrap-approver-password-file
+      - /run/secrets/approver_password
     # The server drains on Ctrl-C (SIGINT); Docker would otherwise send SIGTERM and wait 10 s.
     stop_signal: SIGINT
     environment:
@@ -124,6 +128,7 @@ services:
     secrets:
       - unbak_kek
       - admin_password
+      - approver_password
     ports:
       - "127.0.0.1:8080:8080"
     volumes:
@@ -240,6 +245,8 @@ secrets:
     file: ../.dev-secrets/kek.json
   admin_password:
     file: ../.dev-secrets/admin-password
+  approver_password:
+    file: ../.dev-secrets/approver-password
 
 volumes:
   postgres_data:

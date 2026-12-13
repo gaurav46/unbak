@@ -75,6 +75,42 @@ const HIGH_RISK_PERMISSIONS = new Set<Permission>([
   'roles:manage',
 ]);
 
+const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>(['samples:unmask', 'policies:approve']);
+
+function canGrantPermission(
+  callerPermissions: readonly Permission[],
+  perm: Permission,
+  isSelf: boolean,
+): boolean {
+  if (callerPermissions.includes(perm)) return true;
+  return (
+    !isSelf &&
+    callerPermissions.includes('users:manage') &&
+    DELEGABLE_APPROVER_PERMISSIONS.has(perm)
+  );
+}
+
+function missingGrantablePermissions(
+  callerPermissions: readonly Permission[],
+  targetPermissions: readonly Permission[],
+  isSelf: boolean,
+): Permission[] {
+  return targetPermissions.filter((p) => !canGrantPermission(callerPermissions, p, isSelf));
+}
+
+function isDelegatedApproverRole(
+  role: RoleRecord,
+  callerPermissions: readonly Permission[],
+  isSelf: boolean,
+): boolean {
+  if (isSelf || !callerPermissions.includes('users:manage')) return false;
+  const usesDelegation = role.permissions.some(
+    (p) => !callerPermissions.includes(p) && DELEGABLE_APPROVER_PERMISSIONS.has(p),
+  );
+  if (!usesDelegation) return false;
+  return missingGrantablePermissions(callerPermissions, role.permissions, false).length === 0;
+}
+
 function groupPermissions(infos: readonly PermissionInfo[]): [string, PermissionInfo[]][] {
   const groups = new Map<string, PermissionInfo[]>();
   for (const info of infos) {
@@ -240,6 +276,7 @@ export function UserManagementScreen({
                 return (
                   <UsersTab
                     currentUserId={currentUser.id}
+                    callerPermissions={currentUser.permissions}
                     permissions={permissions}
                     pqcKeys={pqcKeys}
                   />
@@ -272,11 +309,12 @@ export function UserManagementScreen({
 
 interface UsersTabProps {
   currentUserId: string;
+  callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   pqcKeys: PqcPublicKeysResponse | undefined;
 }
 
-function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
+function UsersTab({ currentUserId, callerPermissions, permissions, pqcKeys }: UsersTabProps) {
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -472,6 +510,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                 <CreateUserForm
                   roles={roles}
                   permissions={permissions}
+                  callerPermissions={callerPermissions}
                   pqcKeys={pqcKeys}
                   pending={createUser.isPending}
                   onSubmit={async (payload) => {
@@ -661,8 +700,10 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                           <div {...editDisclosure.panelProps}>
                             <EditUserAccessPanel
                               user={u}
+                              isSelf={isSelf}
                               roles={roles}
                               permissions={permissions}
+                              callerPermissions={callerPermissions}
                               pending={updateUser.isPending}
                               onSave={async (body) => {
                                 const updated = await updateUser.mutateAsync({
@@ -732,6 +773,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
 interface CreateUserFormProps {
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
   pending: boolean;
   onSubmit: (body: {
@@ -747,6 +789,7 @@ interface CreateUserFormProps {
 function CreateUserForm({
   roles,
   permissions,
+  callerPermissions,
   pqcKeys,
   pending,
   onSubmit,
@@ -774,6 +817,16 @@ function CreateUserForm({
         .map(([perm]) => perm),
     [effectiveMap],
   );
+  const includesDelegatedApprover = useMemo(
+    () =>
+      selectedRoles.includes('approver') ||
+      [...effectiveMap.entries()].some(
+        ([perm, src]) => src !== 'deny' && DELEGABLE_APPROVER_PERMISSIONS.has(perm),
+      ),
+    [selectedRoles, effectiveMap],
+  );
+  const canApplyOverride =
+    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, false);
 
   const toggleRole = (roleName: string) => {
     setSelectedRoles((prev) =>
@@ -782,6 +835,7 @@ function CreateUserForm({
   };
 
   const addOverride = () => {
+    if (!canApplyOverride) return;
     setOverrides((prev) => [
       ...prev.filter((ov) => ov.permission !== overridePerm),
       { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
@@ -900,23 +954,43 @@ function CreateUserForm({
         <div className="flex flex-wrap gap-2 pt-1">
           {roles.map((r) => {
             const checked = selectedRoles.includes(r.name);
+            const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
+            const disabled = !checked && missing.length > 0;
+            const delegated = isDelegatedApproverRole(r, callerPermissions, false);
             return (
-              <label
-                key={r.id}
-                className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                  checked
-                    ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-                }`}
-              >
-                <Checkbox checked={checked} onChange={() => toggleRole(r.name)} />
-                <span>{r.display_name}</span>
-                {!r.built_in && (
-                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                    Custom
+              <div key={r.id} className="inline-flex items-center gap-1.5">
+                <label
+                  title={
+                    disabled
+                      ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                    disabled
+                      ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                      : checked
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                  }`}
+                >
+                  <Checkbox
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => toggleRole(r.name)}
+                  />
+                  <span>{r.display_name}</span>
+                  {!r.built_in && (
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                      Custom
+                    </span>
+                  )}
+                </label>
+                {delegated && (
+                  <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                    Delegated
                   </span>
                 )}
-              </label>
+              </div>
             );
           })}
         </div>
@@ -934,11 +1008,17 @@ function CreateUserForm({
             onChange={(e) => setOverridePerm(e.target.value as Permission)}
             className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
           >
-            {permissions.map((p) => (
-              <option key={p.permission} value={p.permission}>
-                {p.permission} — {p.label}
-              </option>
-            ))}
+            {permissions.map((p) => {
+              const permDisabled =
+                overrideEffect === 'grant' &&
+                !canGrantPermission(callerPermissions, p.permission, false);
+              return (
+                <option key={p.permission} value={p.permission} disabled={permDisabled}>
+                  {p.permission} — {p.label}
+                  {permDisabled ? ' (unheld)' : ''}
+                </option>
+              );
+            })}
           </Select>
           <Select
             aria-label="Override effect"
@@ -959,8 +1039,9 @@ function CreateUserForm({
           />
           <OutlinedButton
             tone="primary"
+            disabled={!canApplyOverride}
             onClick={addOverride}
-            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
+            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
           >
             Add override
           </OutlinedButton>
@@ -1010,6 +1091,12 @@ function CreateUserForm({
               log).
             </span>
           </label>
+          {includesDelegatedApprover && (
+            <p className="pl-6 text-[11px] text-amber-900">
+              Separation of duties enforced: you cannot assign Approver to yourself, and policy
+              authors cannot approve their own versions.
+            </p>
+          )}
         </div>
       )}
 
@@ -1044,8 +1131,10 @@ function CreateUserForm({
 
 interface EditUserAccessPanelProps {
   user: UserProfile;
+  isSelf: boolean;
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pending: boolean;
   onSave: (body: {
     display_name: string;
@@ -1057,8 +1146,10 @@ interface EditUserAccessPanelProps {
 
 function EditUserAccessPanel({
   user,
+  isSelf,
   roles,
   permissions,
+  callerPermissions,
   pending,
   onSave,
   onCancel,
@@ -1089,6 +1180,12 @@ function EditUserAccessPanel({
         .map(([perm]) => perm),
     [effectiveMap, user.permissions],
   );
+  const newlyGrantsApprover = useMemo(
+    () => newlyGrantedHighRisk.some((perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm)),
+    [newlyGrantedHighRisk],
+  );
+  const canApplyOverride =
+    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
@@ -1142,30 +1239,55 @@ function EditUserAccessPanel({
           <div className="flex flex-wrap gap-1.5 pt-1">
             {roles.map((r) => {
               const checked = selectedRoles.includes(r.name);
+              const missing = missingGrantablePermissions(callerPermissions, r.permissions, isSelf);
+              const disabled = !checked && missing.length > 0;
+              const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
               return (
-                <label
-                  key={r.id}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
-                    checked
-                      ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium'
-                      : 'border-slate-200 bg-slate-50 text-slate-700'
-                  }`}
-                >
-                  <Checkbox
-                    checked={checked}
-                    onChange={() =>
-                      setSelectedRoles((prev) =>
-                        prev.includes(r.name)
-                          ? prev.filter((item) => item !== r.name)
-                          : [...prev, r.name],
-                      )
+                <div key={r.id} className="inline-flex items-center gap-1">
+                  <label
+                    title={
+                      disabled
+                        ? isSelf
+                          ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                          : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                        : undefined
                     }
-                  />
-                  {r.display_name}
-                </label>
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                      disabled
+                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                        : checked
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() =>
+                        setSelectedRoles((prev) =>
+                          prev.includes(r.name)
+                            ? prev.filter((item) => item !== r.name)
+                            : [...prev, r.name],
+                        )
+                      }
+                    />
+                    <span>{r.display_name}</span>
+                  </label>
+                  {delegated && (
+                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                      Delegated
+                    </span>
+                  )}
+                </div>
               );
             })}
           </div>
+          {isSelf && (
+            <p className="mt-2 text-[11px] text-slate-600">
+              Separation of duties: you cannot assign Approver or grant unheld permissions to your
+              own account.
+            </p>
+          )}
         </fieldset>
       </div>
 
@@ -1181,11 +1303,17 @@ function EditUserAccessPanel({
             onChange={(e) => setOverridePerm(e.target.value as Permission)}
             className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
           >
-            {permissions.map((p) => (
-              <option key={p.permission} value={p.permission}>
-                {p.permission} — {p.label}
-              </option>
-            ))}
+            {permissions.map((p) => {
+              const permDisabled =
+                overrideEffect === 'grant' &&
+                !canGrantPermission(callerPermissions, p.permission, isSelf);
+              return (
+                <option key={p.permission} value={p.permission} disabled={permDisabled}>
+                  {p.permission} — {p.label}
+                  {permDisabled ? (isSelf ? ' (self-escalation blocked)' : ' (unheld)') : ''}
+                </option>
+              );
+            })}
           </Select>
           <Select
             aria-label="Edit override effect"
@@ -1206,14 +1334,16 @@ function EditUserAccessPanel({
           />
           <OutlinedButton
             tone="primary"
+            disabled={!canApplyOverride}
             onClick={() => {
+              if (!canApplyOverride) return;
               setOverrides((prev) => [
                 ...prev.filter((ov) => ov.permission !== overridePerm),
                 { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
               ]);
               setOverrideReason('');
             }}
-            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
+            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
           >
             Apply override
           </OutlinedButton>
@@ -1314,6 +1444,12 @@ function EditUserAccessPanel({
             />
             <span>I confirm granting elevated high-risk permissions to {user.username}.</span>
           </label>
+          {!isSelf && newlyGrantsApprover && (
+            <p className="pl-6 text-[11px] text-amber-900">
+              Separation of duties enforced: you cannot assign Approver to yourself, and policy
+              authors cannot approve their own versions.
+            </p>
+          )}
         </div>
       )}
 

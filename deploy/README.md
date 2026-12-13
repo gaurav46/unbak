@@ -39,13 +39,17 @@ fi
 chmod 0400 .dev-secrets/kek.json
 ```
 
-Then the bootstrap admin's password (the server creates user `admin` with it on every start):
+Then the bootstrap admin and bootstrap approver passwords (the server creates users `admin` and `approver` with them on every start so four-eyes policy approval works out of the box):
 
 ```bash
 if [ ! -f .dev-secrets/admin-password ]; then
   openssl rand -base64 18 > .dev-secrets/admin-password
 fi
 chmod 0600 .dev-secrets/admin-password
+if [ ! -f .dev-secrets/approver-password ]; then
+  openssl rand -base64 18 > .dev-secrets/approver-password
+fi
+chmod 0600 .dev-secrets/approver-password
 ```
 
 **2. Start the full dev stack:**
@@ -57,7 +61,7 @@ docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 The first start takes a few minutes while the server and worker compile. The services start in this order:
 
 1. `unbak-build` (one-shot) runs `cargo build --locked -p unbak-server -p unbak-worker` with the toolchain pinned in `rust-toolchain.toml`. The source tree is mounted read-only and the build goes to the `cargo_target` volume, so it never touches a native `target/` on your machine.
-2. `unbak-server` runs the built binary on `127.0.0.1:8080`, with the KEK and the admin password as Compose secrets (`/run/secrets/unbak_kek` and `/run/secrets/admin_password`). It keeps its state in memory for now, so users and sessions are lost when it restarts. `UNBAK_KEK_FILE` is mounted and exported for forward compatibility but ignored by `unbak-server` today. `deploy/docker-compose.yml` sets `stop_signal: SIGINT` because `unbak-server` handles only `SIGINT` (`tokio::signal::ctrl_c()`) and ignores `SIGTERM`.
+2. `unbak-server` runs the built binary on `127.0.0.1:8080`, with the KEK, admin password, and approver password as Compose secrets (`/run/secrets/unbak_kek`, `/run/secrets/admin_password`, and `/run/secrets/approver_password`), provisioning both `Bootstrap Administrator` (`admin`) and `Bootstrap Approver` (`approver`) for four-eyes testing. It keeps its state in memory for now, so users and sessions are lost when it restarts. `UNBAK_KEK_FILE` is mounted and exported for forward compatibility but ignored by `unbak-server` today. `deploy/docker-compose.yml` sets `stop_signal: SIGINT` because `unbak-server` handles only `SIGINT` (`tokio::signal::ctrl_c()`) and ignores `SIGTERM`.
 3. `worker-secrets` (one-shot) logs in as `admin` (`POST /api/auth/login`), because the worker needs the bearer token of an Operator or Admin user. It writes the token, and a copy of the KEK, into the `worker_secrets` volume with mode `0400`, owned by the worker's uid. (The worker cannot read the bind-mounted `.dev-secrets/` files directly: they keep your host owner, and the worker has no capabilities.) The helper is [`dev/stage_worker_secrets.py`](dev/stage_worker_secrets.py). It never prints the password, the token or the key.
 4. `unbak-worker` runs the built binary in a sandbox: non-root (`65532`), read-only root filesystem, every capability dropped, `no-new-privileges`, a 64 MiB `/tmp`, a 512 MiB memory limit and no inbound ports. It reads `--token-file /run/unbak-worker/token` and has `UNBAK_KEK_FILE=/run/unbak-worker/kek.json` staged for forward compatibility (ignored by `unbak-worker` today). Like `unbak-server`, it uses `stop_signal: SIGINT` because it handles only `SIGINT` and ignores `SIGTERM`. Today `unbak-worker` executes a no-op lease handler returning `rows_in: 0`, `rows_out: 0`, `bytes_written: 0`, and `artifact_ids: ["noop-<id>"]`. It has no source tree and no writable toolchain, so it never builds anything itself.
 5. `ui` serves the console on <http://localhost:5173> with the MSW mocks off (`VITE_USE_MOCKS=false`) and proxies `/api` to the server (`VITE_API_PROXY_TARGET=http://unbak-server:8080`). Its `node_modules` lives in a volume, so it never replaces a native `ui/node_modules`.

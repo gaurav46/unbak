@@ -340,6 +340,40 @@ function requirePermission(caller: UserProfile, perm: Permission): void {
   }
 }
 
+const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>(['samples:unmask', 'policies:approve']);
+
+const HIGH_RISK_PERMISSIONS = new Set<Permission>([
+  'samples:unmask',
+  'policies:approve',
+  'keys:manage',
+  'users:manage',
+  'roles:manage',
+]);
+
+function delegablePermissionsFor(callerPerms: readonly Permission[]): Set<Permission> {
+  const allowed = new Set<Permission>(callerPerms);
+  if (allowed.has('users:manage')) {
+    for (const p of DELEGABLE_APPROVER_PERMISSIONS) allowed.add(p);
+  }
+  return allowed;
+}
+
+function touchesApproverPermissions(perms: readonly Permission[]): boolean {
+  return perms.some((p) => DELEGABLE_APPROVER_PERMISSIONS.has(p));
+}
+
+function requirePermissionSubset(
+  allowed: ReadonlySet<Permission> | readonly Permission[],
+  required: readonly Permission[],
+  context: string,
+): void {
+  const allowedSet = allowed instanceof Set ? allowed : new Set(allowed);
+  const missing = [...new Set(required.filter((p) => !allowedSet.has(p)))];
+  if (missing.length > 0) {
+    throw forbidden(`${context}: caller lacks permission(s) [${missing.join(', ')}]`);
+  }
+}
+
 function requireAnyPermission(caller: UserProfile, perms: readonly Permission[]): void {
   if (!perms.some((p) => caller.permissions.includes(p))) {
     throw forbidden(`endpoint requires one of permissions [${perms.join(', ')}]`);
@@ -1008,6 +1042,12 @@ export const handlers: HttpHandler[] = [
       }
       const roles = validateRolesList(body.roles ?? []);
       const overrides = validateOverrides(body.permission_overrides ?? []);
+      const grantedPerms = resolveEffectivePermissions(roles, overrides, state.roles);
+      requirePermissionSubset(
+        delegablePermissionsFor(caller.permissions),
+        grantedPerms,
+        'privilege escalation blocked: cannot grant permissions you do not hold',
+      );
       const created = {
         id: nextMockId(MOCK_ID_KIND.user),
         username,
@@ -1020,6 +1060,7 @@ export const handlers: HttpHandler[] = [
       };
       state.users.push(created);
       const profile = toProfile(created, state);
+      const highRisk = profile.permissions.some((p) => HIGH_RISK_PERMISSIONS.has(p));
       await appendMockAuditEntry(state, {
         actor_id: caller.id,
         actor_role: primaryRoleOf(caller),
@@ -1031,6 +1072,7 @@ export const handlers: HttpHandler[] = [
           roles: profile.roles,
           override_count: profile.permission_overrides.length,
           transport_crypto: transport,
+          high_risk: highRisk,
         },
       });
       emitMockEvent(caller, {
@@ -1063,6 +1105,32 @@ export const handlers: HttpHandler[] = [
       ? validateOverrides(body.permission_overrides)
       : existing.permission_overrides.map((ov) => ({ ...ov }));
     const nextPerms = resolveEffectivePermissions(nextRoles, nextOverrides, state.roles);
+
+    if (userId === caller.id) {
+      const escalated = nextPerms.filter((p) => !prevPerms.includes(p));
+      if (escalated.length > 0) {
+        throw forbidden(
+          `self-escalation blocked: cannot grant yourself new permission(s) [${escalated.join(', ')}]`,
+        );
+      }
+      requirePermissionSubset(
+        caller.permissions,
+        nextPerms,
+        'privilege escalation blocked: cannot grant permissions you do not hold',
+      );
+    } else {
+      const delegable = delegablePermissionsFor(caller.permissions);
+      requirePermissionSubset(
+        delegable,
+        prevPerms,
+        'target-dominance violation: cannot modify a user with permissions you do not hold',
+      );
+      requirePermissionSubset(
+        delegable,
+        nextPerms,
+        'privilege escalation blocked: cannot grant permissions you do not hold',
+      );
+    }
 
     if (userId === caller.id) {
       if (!nextActive) {
@@ -1100,6 +1168,13 @@ export const handlers: HttpHandler[] = [
     existing.permission_overrides = nextOverrides;
 
     const downgraded = !nextActive || prevPerms.some((p) => !nextPerms.includes(p));
+    const newlyGrantedHighRisk = nextPerms.some(
+      (p) => HIGH_RISK_PERMISSIONS.has(p) && !prevPerms.includes(p),
+    );
+    const highRisk =
+      newlyGrantedHighRisk ||
+      touchesApproverPermissions(prevPerms) ||
+      touchesApproverPermissions(nextPerms);
     const revokedSessions = downgraded ? revokeUserTokens(userId) : 0;
 
     const updated = toProfile(existing, state);
@@ -1114,6 +1189,7 @@ export const handlers: HttpHandler[] = [
         active: updated.active,
         roles: updated.roles,
         revoked_sessions: revokedSessions,
+        high_risk: highRisk,
       },
     });
     emitMockEvent(caller, {
@@ -1136,6 +1212,17 @@ export const handlers: HttpHandler[] = [
     }
     const idx = state.users.findIndex((u) => u.id === userId);
     if (idx === -1) throw notFound('user', userId);
+    const targetUser = state.users[idx]!;
+    const targetPrevPerms = resolveEffectivePermissions(
+      targetUser.roles,
+      targetUser.permission_overrides,
+      state.roles,
+    );
+    requirePermissionSubset(
+      delegablePermissionsFor(caller.permissions),
+      targetPrevPerms,
+      'target-dominance violation: cannot delete a user with permissions you do not hold',
+    );
     if (countActiveFullAdmins() > 0 && countActiveFullAdmins({ excludeUserId: userId }) === 0) {
       throw conflict('last-admin protection: cannot delete the last active administrator');
     }
@@ -1165,6 +1252,16 @@ export const handlers: HttpHandler[] = [
     const userId = params.id ?? '';
     const existing = state.users.find((u) => u.id === userId);
     if (!existing) throw notFound('user', userId);
+    const targetPrevPerms = resolveEffectivePermissions(
+      existing.roles,
+      existing.permission_overrides,
+      state.roles,
+    );
+    requirePermissionSubset(
+      userId === caller.id ? caller.permissions : delegablePermissionsFor(caller.permissions),
+      targetPrevPerms,
+      'target-dominance violation: cannot reset password for a user with permissions you do not hold',
+    );
     const body = await jsonBody<ResetPasswordRequest>(request);
     const { password, transport } = await resolvePasswordInput(
       `users.reset-password:${userId}`,
@@ -1205,6 +1302,17 @@ export const handlers: HttpHandler[] = [
     const userId = params.id ?? '';
     const existing = state.users.find((u) => u.id === userId);
     if (!existing) throw notFound('user', userId);
+    const targetPrevPerms = resolveEffectivePermissions(
+      existing.roles,
+      existing.permission_overrides,
+      state.roles,
+    );
+    requirePermissionSubset(
+      userId === caller.id ? caller.permissions : delegablePermissionsFor(caller.permissions),
+      targetPrevPerms,
+      'target-dominance violation: cannot revoke sessions for a user with permissions you do not hold',
+    );
+    const highRisk = targetPrevPerms.some((p) => HIGH_RISK_PERMISSIONS.has(p));
     const revoked = revokeUserTokens(userId);
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -1212,7 +1320,7 @@ export const handlers: HttpHandler[] = [
       action: 'user.sessions_revoke',
       resource_kind: 'user',
       resource_id: userId,
-      metadata: { username: existing.username, revoked_count: revoked },
+      metadata: { username: existing.username, revoked_count: revoked, high_risk: highRisk },
     });
     emitMockEvent(caller, {
       kind: 'user_sessions_revoked',

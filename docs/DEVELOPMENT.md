@@ -132,16 +132,16 @@ and `lake views`. Run any of them with `--help` for its options.
 The server currently keeps its state **in memory** (`InMemoryStore`); the Postgres-backed store is
 still to come, so data is lost on restart and no database is needed to run it.
 
-Create a throwaway bootstrap admin password in a file (never pass passwords on the command line):
+Create throwaway bootstrap admin and approver passwords in files (never pass passwords on the command line):
 
 ```bash
-mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password
+mkdir -p .dev-secrets && openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
 ```
 
-`.dev-secrets/` is git-ignored. Start the server:
+`.dev-secrets/` is git-ignored. Start the server with both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
 
 ```bash
-RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --cors-origin http://localhost:5173
+RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173
 ```
 
 Check it from another terminal:
