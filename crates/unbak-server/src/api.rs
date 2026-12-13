@@ -39,12 +39,12 @@ use crate::models::{
     LoginResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
     PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest,
     ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::store::{AuditListParams, MetadataStore, validate_password_strength};
+use crate::store::{AuditListParams, MetadataStore, RunListParams, validate_password_strength};
 
 const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
@@ -274,6 +274,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
+        .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
         .route("/api/runs/{id}/abort", post(abort_run))
@@ -1083,6 +1084,33 @@ async fn start_run(
         EventSeverity::Info,
     );
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+#[derive(Debug, Deserialize)]
+struct RunListQuery {
+    pipeline_id: Option<Uuid>,
+    status: Option<RunStatus>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_runs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<RunListQuery>,
+) -> Result<Json<Vec<Run>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_runs(RunListParams {
+                pipeline_id: query.pipeline_id,
+                status: query.status,
+                limit: query.limit,
+                offset: query.offset,
+            })
+            .await?,
+    ))
 }
 
 async fn get_run(

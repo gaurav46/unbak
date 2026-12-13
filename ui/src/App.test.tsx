@@ -85,7 +85,9 @@ describe('navigation and Connections screen', () => {
     expect(document.title).toBe('Approvals (Four-Eyes) - unbak');
 
     await user.click(within(nav).getByRole('button', { name: /pipelines & runs/i }));
-    expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
     expect(document.title).toBe('Pipelines & Runs - unbak');
 
     await user.click(within(nav).getByRole('button', { name: /users & access/i }));

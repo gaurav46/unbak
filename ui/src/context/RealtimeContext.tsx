@@ -125,6 +125,7 @@ export function applyRealtimeEventToCache(queryClient: QueryClient, event: Realt
       queryClient.setQueryData<string[]>(SESSION_RUNS_KEY, (prev = []) =>
         prev.includes(event.resource_id) ? prev : [event.resource_id, ...prev],
       );
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
       void queryClient.invalidateQueries({ queryKey: ['runs', event.resource_id] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;

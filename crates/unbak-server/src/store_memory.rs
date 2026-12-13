@@ -51,10 +51,11 @@ use crate::models::{
     UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
+    has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
+    render_duckdb_views_sql, validate_object_store_url, validate_policy_definition_with_catalog,
+    validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -2459,6 +2460,39 @@ impl MetadataStore for InMemoryStore {
             };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
+            .clamp(1, MAX_RUNS_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let guard = self.read()?;
+        let mut runs: Vec<Run> = guard
+            .runs
+            .values()
+            .filter(|run| {
+                params
+                    .pipeline_id
+                    .is_none_or(|pipeline_id| run.pipeline_id == pipeline_id)
+            })
+            .filter(|run| params.status.is_none_or(|status| run.status == status))
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let total = runs.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let mut page = runs[start..end].to_vec();
+        for run in &mut page {
+            run.partitions = guard.run_partitions_for(run.id);
+        }
+        Ok(page)
     }
 
     async fn get_run(&self, run_id: Uuid) -> Result<Run> {

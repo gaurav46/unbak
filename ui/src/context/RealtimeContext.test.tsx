@@ -139,6 +139,23 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
     }
 
+    const runKinds: RealtimeEventKind[] = [
+      'run_started',
+      'run_updated',
+      'run_committed',
+      'run_aborted',
+    ];
+    for (const kind of runKinds) {
+      invalidateSpy.mockClear();
+      applyRealtimeEventToCache(
+        queryClient,
+        remoteEvent({ kind, resource_kind: 'run', resource_id: 'run-cache-test-1' }),
+      );
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'run-cache-test-1'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    }
+
     // Verify a live WebSocket event authored by the SAME signed-in user (e.g. another tab or CLI)
     // still triggers cache invalidation even without `fromRemoteTab`, without popping a self-toast.
     const operatorSession = issueMockSession('riley.operator');

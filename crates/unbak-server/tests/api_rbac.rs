@@ -2872,3 +2872,316 @@ async fn policy_list_exposes_latest_version_state_across_lifecycle() {
     assert_eq!(listed["latest_version"], 2);
     assert_eq!(listed["latest_version_state"], "rejected");
 }
+
+#[tokio::test]
+async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun_history() {
+    let h = setup_harness().await;
+
+    // Unauthenticated callers are rejected.
+    let (st, _) = send_json(&h.app, Method::GET, "/api/runs", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Create connection, sink, approved policy, and two pipelines.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "runs-list-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "runs-list-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://ch.local:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "runs-list-policy",
+            "description": "Policy for run list test",
+            "environment": "lower-env",
+            "target_mode": "raw",
+            "connection_id": conn_id,
+            "sink_id": sink_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [
+                        { "column": "patient_id", "classification": "public", "action": "keep" }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved for run list test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe_a) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-alpha",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_a_id = pipe_a["id"].as_str().expect("pipe_a id");
+
+    let (st, pipe_b) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-beta",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_b_id = pipe_b["id"].as_str().expect("pipe_b id");
+
+    // Start run 1 on pipe_a and abort it.
+    let (st, run_1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_a_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_1_id = run_1["id"].as_str().expect("run_1 id").to_owned();
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_1_id}/abort"),
+        Some(&h.operator_tok),
+        Some(json!({ "reason": "maintenance window" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Start run 2 on pipe_b and fail one partition permanently with a value-free error_detail.
+    let (st, run_2) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_b_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_2_id = run_2["id"].as_str().expect("run_2 id").to_owned();
+
+    let (st, leased) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-1", "run_id": run_2_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part_row_id = leased["partition"]["id"].as_str().expect("partition id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_row_id}/fail"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "worker_id": "worker-1",
+            "retryable": false,
+            "error_kind": "transient",
+            "error_detail": "sink write timeout after 30s"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Viewer (`catalog:read`) can list runs and inspect partition error details.
+    let (st, all_runs) =
+        send_json(&h.app, Method::GET, "/api/runs", Some(&h.viewer_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let runs_arr = all_runs.as_array().expect("runs array");
+    assert_eq!(runs_arr.len(), 2);
+    // Newest first (run_2 was started after run_1).
+    let ids: Vec<&str> = runs_arr
+        .iter()
+        .map(|r| r["id"].as_str().expect("run id"))
+        .collect();
+    assert!(ids.contains(&run_1_id.as_str()));
+    assert!(ids.contains(&run_2_id.as_str()));
+    let started_0 = runs_arr[0]["started_at"].as_str().expect("started_at 0");
+    let started_1 = runs_arr[1]["started_at"].as_str().expect("started_at 1");
+    assert!(
+        started_0 >= started_1,
+        "runs must be sorted started_at DESC"
+    );
+
+    // Filter by pipeline_id.
+    let (st, pipe_a_runs) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?pipeline_id={pipe_a_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pipe_a_arr = pipe_a_runs.as_array().expect("pipe_a runs");
+    assert_eq!(pipe_a_arr.len(), 1);
+    assert_eq!(pipe_a_arr[0]["id"].as_str(), Some(run_1_id.as_str()));
+
+    // Filter by status=failed and verify error_kind + error_detail are returned.
+    let (st, failed_runs) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?status=failed",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let failed_arr = failed_runs.as_array().expect("failed runs");
+    assert_eq!(failed_arr.len(), 1);
+    assert_eq!(failed_arr[0]["id"].as_str(), Some(run_2_id.as_str()));
+    assert_eq!(
+        failed_arr[0]["partitions"][0]["error_kind"].as_str(),
+        Some("transient")
+    );
+    assert_eq!(
+        failed_arr[0]["partitions"][0]["error_detail"].as_str(),
+        Some("sink write timeout after 30s")
+    );
+
+    // Pagination: limit=1 & offset=1 returns the second item.
+    let (st, page_1) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=0",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st2, page_2) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=1",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    assert_eq!(page_1.as_array().expect("page 1").len(), 1);
+    assert_eq!(page_2.as_array().expect("page 2").len(), 1);
+    assert_ne!(
+        page_1[0]["id"].as_str(),
+        page_2[0]["id"].as_str(),
+        "offset=1 must return the next run"
+    );
+
+    // Viewer cannot re-run a failed pipeline (403); operator can re-run and original run stays immutable.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_b_id}/runs"),
+        Some(&h.viewer_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, rerun) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_b_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let rerun_id = rerun["id"].as_str().expect("rerun id");
+    assert_ne!(rerun_id, run_2_id);
+
+    // Original failed run remains immutable.
+    let (st, orig_failed) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_2_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(orig_failed["status"].as_str(), Some("failed"));
+}

@@ -1672,6 +1672,18 @@ export const handlers: HttpHandler[] = [
         stage_id: `stage-${runId.slice(-6)}`,
       };
       state.runs.push(run);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'run.start',
+        resource_kind: 'run',
+        resource_id: run.id,
+        metadata: {
+          pipeline_id: pipeline.id,
+          policy_version_id: pv.id,
+          partition_count: run.partitions.length,
+        },
+      });
       emitMockEvent(caller, {
         kind: 'run_started',
         resourceKind: 'run',
@@ -1684,6 +1696,29 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('get', '/runs', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipelineId = url.searchParams.get('pipeline_id');
+    const status = url.searchParams.get('status');
+    const rawLimit = url.searchParams.get('limit');
+    const rawOffset = url.searchParams.get('offset');
+    const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 50;
+    const effectiveLimit = Number.isFinite(parsedLimit)
+      ? Math.min(500, Math.max(1, parsedLimit))
+      : 50;
+    const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+    const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
+
+    const filtered = state.runs
+      .filter((r) => !pipelineId || r.pipeline_id === pipelineId)
+      .filter((r) => !status || r.status === status)
+      .slice()
+      .sort((a, b) => b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
+
+    const start = Math.min(effectiveOffset, filtered.length);
+    const end = Math.min(start + effectiveLimit, filtered.length);
+    return filtered.slice(start, end);
+  }),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
