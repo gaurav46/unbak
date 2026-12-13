@@ -10,7 +10,8 @@ on:
     - cron: "23 5 * * 2"
   workflow_dispatch:
 
-permissions: read-all
+permissions:
+  contents: read
 
 env:
   # This repository uses SHA-256 object IDs. actions/checkout runs `git init` with Git's default
@@ -22,6 +23,8 @@ jobs:
     if: vars.ENABLE_CODE_SCANNING == 'true'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+      actions: read
       security-events: write
       id-token: write
     steps:
