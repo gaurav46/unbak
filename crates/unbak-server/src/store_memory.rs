@@ -45,7 +45,7 @@ use crate::models::{
     PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReviewClassificationRequest,
     ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, SuggestionStatus, UnmaskSampleRequest, UnmaskSampleResponse,
+    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
@@ -2114,6 +2114,13 @@ impl MetadataStore for InMemoryStore {
                         id: req.sink_id.to_string(),
                     });
                 }
+                let policy = guard
+                    .policies
+                    .get(&req.policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: req.policy_id.to_string(),
+                    })?;
                 let pv = guard
                     .policy_versions
                     .get(&(req.policy_id, req.policy_version))
@@ -2127,6 +2134,7 @@ impl MetadataStore for InMemoryStore {
                         req.policy_version, pv.state
                     )));
                 }
+                validate_policy_bindings(policy, req.connection_id, req.sink_id, req.target_mode)?;
                 if guard.pipelines.values().any(|p| p.name == req.name) {
                     return Err(ServerError::Conflict(format!(
                         "pipeline `{}` already exists",
@@ -2180,6 +2188,19 @@ impl MetadataStore for InMemoryStore {
                 resource: "connection",
                 id: pipeline.connection_id.to_string(),
             })?;
+        let policy = guard
+            .policies
+            .get(&pipeline.policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: pipeline.policy_id.to_string(),
+            })?;
+        validate_policy_bindings(
+            policy,
+            pipeline.connection_id,
+            pipeline.sink_id,
+            pipeline.target_mode,
+        )?;
         let pv = guard
             .policy_versions
             .get(&(pipeline.policy_id, pipeline.policy_version))
@@ -2213,122 +2234,135 @@ impl MetadataStore for InMemoryStore {
         req: StartRunRequest,
     ) -> Result<Run> {
         let audit_permit = self.reserve_audit_slot().await?;
-        let (result, audit_rx) = {
-            let mut guard = self.write()?;
-            let (result, audit_event) =
-                {
-                    let pipeline = guard.pipelines.get(&pipeline_id).cloned().ok_or(
-                        ServerError::NotFound {
-                            resource: "pipeline",
-                            id: pipeline_id.to_string(),
-                        },
-                    )?;
-                    let conn = guard
-                        .connections
-                        .get(&pipeline.connection_id)
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "connection",
-                            id: pipeline.connection_id.to_string(),
-                        })?;
-                    let pv = guard
-                        .policy_versions
-                        .get(&(pipeline.policy_id, pipeline.policy_version))
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "policy_version",
-                            id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
-                        })?;
+        let (result, audit_rx) =
+            {
+                let mut guard = self.write()?;
+                let (result, audit_event) =
+                    {
+                        let pipeline = guard.pipelines.get(&pipeline_id).cloned().ok_or(
+                            ServerError::NotFound {
+                                resource: "pipeline",
+                                id: pipeline_id.to_string(),
+                            },
+                        )?;
+                        let conn = guard
+                            .connections
+                            .get(&pipeline.connection_id)
+                            .cloned()
+                            .ok_or(ServerError::NotFound {
+                                resource: "connection",
+                                id: pipeline.connection_id.to_string(),
+                            })?;
+                        let policy = guard.policies.get(&pipeline.policy_id).ok_or(
+                            ServerError::NotFound {
+                                resource: "policy",
+                                id: pipeline.policy_id.to_string(),
+                            },
+                        )?;
+                        validate_policy_bindings(
+                            policy,
+                            pipeline.connection_id,
+                            pipeline.sink_id,
+                            pipeline.target_mode,
+                        )?;
+                        let pv = guard
+                            .policy_versions
+                            .get(&(pipeline.policy_id, pipeline.policy_version))
+                            .cloned()
+                            .ok_or(ServerError::NotFound {
+                                resource: "policy_version",
+                                id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
+                            })?;
 
-                    if pv.state != PolicyVersionState::Approved {
-                        return Err(ServerError::Validation(
-                            "cannot start a run with an unapproved policy version".to_owned(),
-                        ));
-                    }
+                        if pv.state != PolicyVersionState::Approved {
+                            return Err(ServerError::Validation(
+                                "cannot start a run with an unapproved policy version".to_owned(),
+                            ));
+                        }
 
-                    let (read_mode, planned) = plan_deterministic_partitions(
-                        &conn.kind,
-                        &pv,
-                        req.partition_count.unwrap_or(4),
-                    )?;
+                        let (read_mode, planned) = plan_deterministic_partitions(
+                            &conn.kind,
+                            &pv,
+                            req.partition_count.unwrap_or(4),
+                        )?;
 
-                    // Collect referenced key versions (IDs/versions only, never key material).
-                    let mut key_versions = BTreeMap::new();
-                    for table in &pv.definition.tables {
-                        for col in &table.columns {
-                            if let Some(key_name) = &col.key_name {
-                                let version = guard
-                                    .secrets
-                                    .values()
-                                    .find(|s| s.meta.name == *key_name)
-                                    .map(|s| s.meta.version)
-                                    .unwrap_or(1);
-                                key_versions.insert(key_name.clone(), version);
+                        // Collect referenced key versions (IDs/versions only, never key material).
+                        let mut key_versions = BTreeMap::new();
+                        for table in &pv.definition.tables {
+                            for col in &table.columns {
+                                if let Some(key_name) = &col.key_name {
+                                    let version = guard
+                                        .secrets
+                                        .values()
+                                        .find(|s| s.meta.name == *key_name)
+                                        .map(|s| s.meta.version)
+                                        .unwrap_or(1);
+                                    key_versions.insert(key_name.clone(), version);
+                                }
                             }
                         }
-                    }
 
-                    let run_id = Uuid::new_v4();
-                    let stage_id = format!("stage_{}", run_id.simple());
-                    let mut created_partitions = Vec::with_capacity(planned.len());
-                    for planned_part in planned {
-                        let part = RunPartition {
-                            id: Uuid::new_v4(),
-                            run_id,
-                            partition_id: planned_part.partition_id,
-                            table_schema: planned_part.schema_name,
-                            table_name: planned_part.table_name,
-                            spec: planned_part.spec,
-                            status: PartitionStatus::Pending,
-                            lease_owner: None,
-                            lease_expires_at: None,
-                            attempts: 0,
-                            max_attempts: DEFAULT_MAX_ATTEMPTS,
-                            checkpoint: None,
-                            write_manifest: None,
-                            error_kind: None,
-                            error_detail: None,
+                        let run_id = Uuid::new_v4();
+                        let stage_id = format!("stage_{}", run_id.simple());
+                        let mut created_partitions = Vec::with_capacity(planned.len());
+                        for planned_part in planned {
+                            let part = RunPartition {
+                                id: Uuid::new_v4(),
+                                run_id,
+                                partition_id: planned_part.partition_id,
+                                table_schema: planned_part.schema_name,
+                                table_name: planned_part.table_name,
+                                spec: planned_part.spec,
+                                status: PartitionStatus::Pending,
+                                lease_owner: None,
+                                lease_expires_at: None,
+                                attempts: 0,
+                                max_attempts: DEFAULT_MAX_ATTEMPTS,
+                                checkpoint: None,
+                                write_manifest: None,
+                                error_kind: None,
+                                error_detail: None,
+                            };
+                            guard.partitions.insert(part.id, part.clone());
+                            created_partitions.push(part);
+                        }
+
+                        let run = Run {
+                            id: run_id,
+                            pipeline_id,
+                            snapshot_id: req.snapshot_id,
+                            policy_version_id: pv.id,
+                            status: RunStatus::Planned,
+                            read_mode,
+                            stage_id: Some(stage_id),
+                            commit_id: None,
+                            key_versions,
+                            rows_in: 0,
+                            rows_out: 0,
+                            bytes_written: 0,
+                            triggered_by: actor.id(),
+                            started_at: Timestamp::now(),
+                            finished_at: None,
+                            partitions: created_partitions,
                         };
-                        guard.partitions.insert(part.id, part.clone());
-                        created_partitions.push(part);
-                    }
-
-                    let run = Run {
-                        id: run_id,
-                        pipeline_id,
-                        snapshot_id: req.snapshot_id,
-                        policy_version_id: pv.id,
-                        status: RunStatus::Planned,
-                        read_mode,
-                        stage_id: Some(stage_id),
-                        commit_id: None,
-                        key_versions,
-                        rows_in: 0,
-                        rows_out: 0,
-                        bytes_written: 0,
-                        triggered_by: actor.id(),
-                        started_at: Timestamp::now(),
-                        finished_at: None,
-                        partitions: created_partitions,
+                        guard.runs.insert(run_id, run.clone());
+                        let audit_event = AuditEvent {
+                            actor_id: Some(actor.id()),
+                            actor_role: actor.primary_role_label(),
+                            action: "run.start".to_owned(),
+                            resource_kind: "run".to_owned(),
+                            resource_id: run_id.to_string(),
+                            metadata: json!({
+                                "pipeline_id": pipeline_id,
+                                "policy_version_id": pv.id,
+                                "partition_count": run.partitions.len()
+                            }),
+                        };
+                        (run, audit_event)
                     };
-                    guard.runs.insert(run_id, run.clone());
-                    let audit_event = AuditEvent {
-                        actor_id: Some(actor.id()),
-                        actor_role: actor.primary_role_label(),
-                        action: "run.start".to_owned(),
-                        resource_kind: "run".to_owned(),
-                        resource_id: run_id.to_string(),
-                        metadata: json!({
-                            "pipeline_id": pipeline_id,
-                            "policy_version_id": pv.id,
-                            "partition_count": run.partitions.len()
-                        }),
-                    };
-                    (run, audit_event)
-                };
-            let audit_rx = audit_permit.enqueue(audit_event);
-            (result, audit_rx)
-        };
+                let audit_rx = audit_permit.enqueue(audit_event);
+                (result, audit_rx)
+            };
         await_audit_entry(audit_rx).await?;
         Ok(result)
     }
@@ -3887,6 +3921,42 @@ fn validate_unique_overrides(overrides: &[PermissionOverride]) -> Result<()> {
     Ok(())
 }
 
+fn validate_policy_bindings(
+    policy: &Policy,
+    connection_id: Uuid,
+    sink_id: Uuid,
+    target_mode: TargetMode,
+) -> Result<()> {
+    if connection_id != policy.connection_id {
+        return Err(ServerError::Validation(format!(
+            "pipeline connection_id `{connection_id}` does not match policy `{}` connection_id `{}`",
+            policy.id, policy.connection_id
+        )));
+    }
+    if sink_id != policy.sink_id {
+        return Err(ServerError::Validation(format!(
+            "pipeline sink_id `{sink_id}` does not match policy `{}` sink_id `{}`",
+            policy.id, policy.sink_id
+        )));
+    }
+    if target_mode != policy.target_mode {
+        return Err(ServerError::Validation(format!(
+            "pipeline target_mode `{}` does not match policy `{}` target_mode `{}`",
+            target_mode_label(target_mode),
+            policy.id,
+            target_mode_label(policy.target_mode),
+        )));
+    }
+    Ok(())
+}
+
+fn target_mode_label(mode: TargetMode) -> &'static str {
+    match mode {
+        TargetMode::Raw => "raw",
+        TargetMode::Lake => "lake",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4667,6 +4737,238 @@ mod tests {
             report.entries_checked,
             u64::try_from(rotations).unwrap_or(0)
         );
+    }
+
+    #[tokio::test]
+    async fn dry_run_and_start_run_enforce_parent_policy_bindings_and_existence() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let steward = mk_user(&store, "steward", vec![Role::DataSteward]).await;
+        let approver = mk_user(&store, "approver", vec![Role::Approver]).await;
+
+        let conn_a = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "conn-a".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn_a");
+        let conn_b = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "conn-b".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("conn_b");
+        let sink_a = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "sink-a".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink_a");
+        let sink_b = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "sink-b".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-dev".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("sink_b");
+
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prod-pol".to_owned(),
+                    description: String::new(),
+                    connection_id: conn_a.id,
+                    sink_id: sink_a.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "patients".to_owned(),
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "mrn".to_owned(),
+                                classification: Some(ClassificationLabel::PhiDirect),
+                                action: ColumnAction::Keep,
+                                entity_type: None,
+                                key_name: None,
+                            }],
+                            rows: vec![],
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "ok".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "valid-pipe".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink_a.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect("valid pipeline");
+
+        // Mutate stored pipeline bindings directly to verify defense-in-depth in dry_run and start_run.
+        for (mut_conn, mut_sink, mut_mode, expected_field) in [
+            (conn_b.id, sink_a.id, TargetMode::Raw, "connection_id"),
+            (conn_a.id, sink_b.id, TargetMode::Raw, "sink_id"),
+            (conn_a.id, sink_a.id, TargetMode::Lake, "target_mode"),
+        ] {
+            {
+                let mut guard = store.write().expect("write");
+                let p = guard.pipelines.get_mut(&pipeline.id).expect("pipeline");
+                p.connection_id = mut_conn;
+                p.sink_id = mut_sink;
+                p.target_mode = mut_mode;
+            }
+            let dry_err = store
+                .dry_run_pipeline(pipeline.id)
+                .await
+                .expect_err("dry_run must reject mismatched binding");
+            assert!(
+                matches!(&dry_err, ServerError::Validation(msg) if msg.contains(expected_field)),
+                "unexpected dry_run error: {dry_err:?}"
+            );
+            let run_err = store
+                .start_run(
+                    &op,
+                    pipeline.id,
+                    StartRunRequest {
+                        snapshot_id: None,
+                        partition_count: Some(1),
+                    },
+                )
+                .await
+                .expect_err("start_run must reject mismatched binding");
+            assert!(
+                matches!(&run_err, ServerError::Validation(msg) if msg.contains(expected_field)),
+                "unexpected start_run error: {run_err:?}"
+            );
+        }
+
+        // Remove parent policy while policy_version still exists -> NotFound across all three methods.
+        {
+            let mut guard = store.write().expect("write");
+            let p = guard.pipelines.get_mut(&pipeline.id).expect("pipeline");
+            p.connection_id = conn_a.id;
+            p.sink_id = sink_a.id;
+            p.target_mode = TargetMode::Raw;
+            guard.policies.remove(&policy.id);
+        }
+
+        let create_err = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "orphan-pipe".to_owned(),
+                    connection_id: conn_a.id,
+                    sink_id: sink_a.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    schedule_cron: None,
+                },
+            )
+            .await
+            .expect_err("create_pipeline must return NotFound for missing parent policy");
+        assert!(matches!(
+            create_err,
+            ServerError::NotFound {
+                resource: "policy",
+                ..
+            }
+        ));
+
+        let dry_err = store
+            .dry_run_pipeline(pipeline.id)
+            .await
+            .expect_err("dry_run must return NotFound for missing parent policy");
+        assert!(matches!(
+            dry_err,
+            ServerError::NotFound {
+                resource: "policy",
+                ..
+            }
+        ));
+
+        let run_err = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect_err("start_run must return NotFound for missing parent policy");
+        assert!(matches!(
+            run_err,
+            ServerError::NotFound {
+                resource: "policy",
+                ..
+            }
+        ));
     }
 
     fn mk_table_policy_def(tables: &[(&str, &str)]) -> PolicyDefinition {
