@@ -765,9 +765,17 @@ pub struct CreateSecretRequest {
     /// Identifier of the external KEK used to wrap the DEK.
     pub kek_id: String,
     /// Optional hex-encoded ciphertext (when uploading an encrypted secret; omitted to generate a key).
+    #[serde(default)]
     pub ciphertext_hex: Option<String>,
     /// Optional hex-encoded wrapped DEK.
+    #[serde(default)]
     pub wrapped_dek_hex: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated secret envelope sealed in the
+    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) with AAD
+    /// `keys.create:<name>:<purpose>`. The server unwraps into zeroizing memory and re-encrypts
+    /// under a fresh 256-bit DEK wrapped by the KEK (ADR 0008).
+    #[serde(default)]
+    pub pqc_encrypted_secret: Option<PqcEncryptedEnvelope>,
 }
 
 impl fmt::Debug for CreateSecretRequest {
@@ -778,6 +786,10 @@ impl fmt::Debug for CreateSecretRequest {
             .field("kek_id", &self.kek_id)
             .field("ciphertext_hex", &"<redacted>")
             .field("wrapped_dek_hex", &"<redacted>")
+            .field(
+                "pqc_encrypted_secret",
+                &self.pqc_encrypted_secret.as_ref().map(|e| &e.key_id),
+            )
             .finish()
     }
 }
@@ -1990,6 +2002,7 @@ mod tests {
             kek_id: "kek-1".to_owned(),
             ciphertext_hex: Some("deadbeef".to_owned()),
             wrapped_dek_hex: Some("cafebabe".to_owned()),
+            pqc_encrypted_secret: None,
         };
         let sec_dbg = format!("{secret_req:?}");
         assert!(sec_dbg.contains("<redacted>"));

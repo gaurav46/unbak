@@ -31,9 +31,14 @@ describe('ConnectionsSnapshotsScreen', () => {
       /config must be a json object/i,
     );
 
-    // Operator lacks keys:read and keys:manage -> secret dropdown and + New Secret are disabled.
-    expect(within(connForm).getByLabelText(/credential secret \(optional\)/i)).toBeDisabled();
-    expect(within(connForm).getByRole('button', { name: /\+ new secret/i })).toBeDisabled();
+    // Operator lacks keys:read -> renders a TextInput fallback so they can still attach a secret_id UUID.
+    const operatorSecretInput = within(connForm).getByLabelText(/credential secret \(optional\)/i);
+    expect(operatorSecretInput).toBeEnabled();
+    expect(operatorSecretInput.tagName).toBe('INPUT');
+    expect(
+      within(connForm).queryByRole('button', { name: /\+ new secret/i }),
+    ).not.toBeInTheDocument();
+    await user.type(operatorSecretInput, '00000000-0000-4000-8014-000000000002');
 
     // Clear Advanced JSON and trigger server 409 conflict error.
     server.use(
@@ -68,9 +73,14 @@ describe('ConnectionsSnapshotsScreen', () => {
       screen.queryByRole('form', { name: /register source connection/i }),
     ).not.toBeInTheDocument();
 
-    // Sink form: Iceberg malformed Advanced JSON error, server URL validation error, then Cancel.
+    // Sink form: Iceberg malformed Advanced JSON error, server URL validation error, Operator secret TextInput fallback, then Cancel.
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     const sinkForm = screen.getByRole('form', { name: /register target sink/i });
+    const operatorSinkSecretInput = within(sinkForm).getByLabelText(
+      /credential secret \(optional\)/i,
+    );
+    expect(operatorSinkSecretInput).toBeEnabled();
+    expect(operatorSinkSecretInput.tagName).toBe('INPUT');
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'bad-sink');
     await user.selectOptions(within(sinkForm).getByLabelText(/sink engine/i), 'iceberg');
     await user.type(within(sinkForm).getByLabelText(/object store url/i), 'http://invalid-scheme');
@@ -185,7 +195,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ]);
   });
 
-  it('lets admin create a secret inline via + New Secret and trigger Discover Snapshots', async () => {
+  it('lets admin create a secret inline via + New Secret and auto-selects it on Add Source', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');
     const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
@@ -221,31 +231,6 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(await within(sourcesSection).findByText('nightly-ehr-s3')).toBeInTheDocument();
     // Plaintext secret must never appear anywhere in the DOM.
     expect(screen.queryByText(/super-secret-token-value/)).not.toBeInTheDocument();
-
-    // Trigger Discover Snapshots on clinical-backups-s3 -> persists and increments snapshot count.
-    const discoverBtn = screen.getByRole('button', {
-      name: /discover snapshots for clinical-backups-s3/i,
-    });
-    expect(screen.getByText('(2 snapshots)')).toBeInTheDocument();
-    await user.click(discoverBtn);
-    expect(await screen.findByText('(3 snapshots)')).toBeInTheDocument();
-
-    // Surface explicit timeout / error recovery message when discovery fails.
-    server.use(
-      http.post(`${API_BASE}/connections/:id/discover`, () =>
-        HttpResponse.json(
-          {
-            error: {
-              code: 'gateway_timeout',
-              message: 'snapshot discovery timed out after 15s; verify source reachability',
-            },
-          },
-          { status: 504 },
-        ),
-      ),
-    );
-    await user.click(discoverBtn);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/timed out after 15s/i);
   });
 
   it('shows alerts when connections, sinks, or snapshots queries fail', async () => {

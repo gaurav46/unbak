@@ -67,7 +67,8 @@ const ID = {
   audit: 16,
   classification: 17,
   role: 18,
-  secret: 19,
+  // 19 reserved for discoveryJob (#98)
+  secret: 20,
 } as const;
 export { ID as MOCK_ID_KIND };
 

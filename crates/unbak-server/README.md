@@ -57,8 +57,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
-    never emits sample values or secrets, re-validates tokens on targeted auth mutations,
+    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
+    (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
+    to `"users"`), never emits sample values or secrets, re-validates tokens on targeted auth mutations,
     `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
     while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
     `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
@@ -68,8 +69,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
-  - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` decapsulate
-    `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
+  - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
+    `POST /api/keys` (`pqc_encrypted_secret`) decapsulate `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
+    credential/secret envelopes with operation+principal AAD.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and use hash-before-PQC
     verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
     offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
@@ -110,8 +112,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `GET /api/audit/verify` run off-lock on `tokio::task::spawn_blocking` behind a bounded
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)
     when saturated.
-- **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
-  returned, logged, or persisted in the metadata store.
+- **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only (`EnvelopeCipher`
+  under `UNBAK_KEK_FILE` when configured); browser-uploaded secrets arrive sealed to the server's
+  `ML-KEM-768` public key (`pqc_encrypted_secret`), are unwrapped into zeroizing buffers, and are
+  re-encrypted under a fresh 256-bit DEK wrapped by the KEK. Plaintext is never returned, logged,
+  or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so

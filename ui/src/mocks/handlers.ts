@@ -40,7 +40,6 @@ import type {
   Run,
   RunPartition,
   SecretRef,
-  SourceSnapshot,
   StartRunRequest,
   UnmaskSampleRequest,
   UpdateRoleRequest,
@@ -1356,81 +1355,6 @@ export const handlers: HttpHandler[] = [
     if (!state.connections.some((c) => c.id === id)) throw notFound('connection', id);
     return state.snapshots.filter((s) => s.connection_id === id);
   }),
-  route('post', '/connections/{id}/discover', async ({ params, caller }) => {
-    requirePermission(caller, 'connections:manage');
-    const id = params.id ?? '';
-    const conn = state.connections.find((c) => c.id === id);
-    if (!conn) throw notFound('connection', id);
-
-    const cfg =
-      conn.config !== null && typeof conn.config === 'object'
-        ? (conn.config as Record<string, unknown>)
-        : {};
-
-    let snapshotKey: string;
-    let databaseName: string | null = null;
-    if (conn.kind === 'mssql-bak') {
-      const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
-      if (!uri) {
-        throw validation(
-          `connection "${conn.name}" (mssql-bak) is missing a non-empty uri; update the connection configuration and retry discovery`,
-        );
-      }
-      const dbFilter =
-        typeof cfg.database_filter === 'string' && cfg.database_filter.trim()
-          ? cfg.database_filter.trim()
-          : null;
-      const trimmed = uri.replace(/\/+$/, '');
-      const segment = trimmed.split('/').pop() || 'backup';
-      snapshotKey = segment.endsWith('.bak') ? segment : `${dbFilter ?? segment}_full.bak`;
-      databaseName = dbFilter ?? snapshotKey.replace(/\.bak$/i, '');
-    } else if (conn.kind === 'postgres') {
-      const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
-      const database = typeof cfg.database === 'string' ? cfg.database.trim() : '';
-      if (!host || !database) {
-        throw validation(
-          `connection "${conn.name}" (postgres) is missing host or database; update the connection configuration and retry discovery`,
-        );
-      }
-      snapshotKey = `pg://${host}/${database}@latest`;
-      databaseName = database;
-    } else {
-      throw validation(`unsupported source kind "${conn.kind}" for snapshot discovery`);
-    }
-
-    const existing = state.snapshots.filter((s) => s.connection_id === conn.id);
-    if (!existing.some((s) => s.snapshot_key === snapshotKey)) {
-      const created: SourceSnapshot = {
-        id: nextMockId(MOCK_ID_KIND.snapshot),
-        connection_id: conn.id,
-        snapshot_key: snapshotKey,
-        database_name: databaseName,
-        backup_lsn: null,
-        content_hash: `sha256:discovered-${conn.id.slice(-6)}`,
-        discovered_at: new Date().toISOString(),
-      };
-      state.snapshots.push(created);
-      state.catalogs.set(created.id, { snapshotId: created.id, tables: [] });
-      await appendMockAuditEntry(state, {
-        actor_id: caller.id,
-        actor_role: primaryRoleOf(caller),
-        action: 'snapshot.discover',
-        resource_kind: 'snapshot',
-        resource_id: created.id,
-        metadata: { connection_id: conn.id, snapshot_key: created.snapshot_key },
-      });
-      emitMockEvent(caller, {
-        kind: 'snapshot_discovered',
-        resourceKind: 'snapshot',
-        resourceId: created.id,
-        parentId: conn.id,
-        summary: `${caller.username} discovered snapshot "${created.snapshot_key}" on "${conn.name}"`,
-        severity: 'success',
-      });
-    }
-
-    return state.snapshots.filter((s) => s.connection_id === conn.id);
-  }),
 
   // --- envelope-encrypted keys & secrets (ADR 0008) -------------------------------------------
   route('get', '/keys', ({ caller }) => {
@@ -1443,10 +1367,46 @@ export const handlers: HttpHandler[] = [
     async ({ request, caller }) => {
       requirePermission(caller, 'keys:manage');
       const body = await jsonBody<CreateSecretRequest>(request);
-      if (!body.name?.trim() || !body.purpose?.trim() || !body.kek_id?.trim()) {
+      const name = body.name?.trim() ?? '';
+      const purpose = body.purpose?.trim() ?? '';
+      const kekId = body.kek_id?.trim() ?? '';
+      if (!name || !purpose || !kekId) {
         throw validation('secret name, purpose, and kek_id must be non-empty');
       }
-      const hexRe = /^[0-9a-fA-F]*$/;
+      const hasPqc = body.pqc_encrypted_secret != null;
+      const hasCt = body.ciphertext_hex != null;
+      const hasDek = body.wrapped_dek_hex != null;
+      if (hasPqc && (hasCt || hasDek)) {
+        throw validation(
+          'pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex',
+        );
+      }
+      if (hasCt !== hasDek) {
+        throw validation(
+          'ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted',
+        );
+      }
+      if (body.pqc_encrypted_secret != null) {
+        const pqc = await ensureMockPqc(state);
+        const aad = `keys.create:${name}:${purpose}`;
+        let plaintext: string;
+        try {
+          plaintext = await decapsulatePassword(
+            pqc.kemSecretKey,
+            pqc.kemKeyId,
+            aad,
+            body.pqc_encrypted_secret,
+          );
+        } catch (err) {
+          throw validation(
+            `failed to decapsulate ML-KEM-768 secret envelope: ${err instanceof Error ? err.message : 'invalid ciphertext'}`,
+          );
+        }
+        if (!plaintext) {
+          throw validation('decrypted secret value must be non-empty');
+        }
+      }
+      const hexRe = /^[0-9a-fA-F]+$/;
       if (
         body.ciphertext_hex != null &&
         (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
@@ -1459,14 +1419,14 @@ export const handlers: HttpHandler[] = [
       ) {
         throw validation('invalid hex wrapped_dek');
       }
-      if (state.secrets.some((s) => s.name === body.name.trim())) {
-        throw conflict(`secret "${body.name.trim()}" already exists`);
+      if (state.secrets.some((s) => s.name === name)) {
+        throw conflict(`secret "${name}" already exists`);
       }
       const created: SecretRef = {
         id: nextMockId(MOCK_ID_KIND.secret),
-        name: body.name.trim(),
-        purpose: body.purpose.trim(),
-        kek_id: body.kek_id.trim(),
+        name,
+        purpose,
+        kek_id: kekId,
         algorithm: 'AES-256-GCM',
         version: 1,
         created_by: caller.id,

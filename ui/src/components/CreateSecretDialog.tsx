@@ -1,8 +1,8 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import { useCreateKey } from '../api/hooks';
-import type { SecretRef } from '../api/types';
+import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 
@@ -59,20 +59,38 @@ export function CreateSecretDialog({
   const createKey = useCreateKey();
   const [name, setName] = useState('');
   const [purpose, setPurpose] = useState<string>(defaultPurpose);
+  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${defaultPurpose}`);
   const [kekId, setKekId] = useState('kek-primary-2026');
   const [secretValue, setSecretValue] = useState('');
   const [sealing, setSealing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const previouslyFocusedRef = useRef<HTMLElement | null>(null);
+
+  const syncKey = `${open}:${defaultPurpose}`;
+  if (syncKey !== prevSyncKey) {
+    setPrevSyncKey(syncKey);
+    if (open) {
+      setPurpose(defaultPurpose);
+      setError(null);
+    }
+  }
 
   useEffect(() => {
     if (!open) return;
+    previouslyFocusedRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    nameInputRef.current?.focus();
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         onClose();
       }
     };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      previouslyFocusedRef.current?.focus();
+    };
   }, [open, onClose]);
 
   if (!open) return null;
@@ -94,17 +112,19 @@ export function CreateSecretDialog({
     }
 
     setError(null);
-    let ciphertextHex: string | null = null;
-    let wrappedDekHex: string | null = null;
+    let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
 
     if (!isServerGenerated) {
       try {
         setSealing(true);
-        const sealed = await sealSecretForUpload(secretValue);
-        ciphertextHex = sealed.ciphertext_hex;
-        wrappedDekHex = sealed.wrapped_dek_hex;
+        const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+        pqcEncryptedSecret = await sealSecretForUpload(
+          pqcKeys.credential_kem,
+          trimmedName,
+          purpose,
+          secretValue,
+        );
       } catch (err) {
-        setSealing(false);
         setError(errorMessage(err));
         return;
       } finally {
@@ -119,8 +139,9 @@ export function CreateSecretDialog({
         name: trimmedName,
         purpose,
         kek_id: trimmedKek,
-        ciphertext_hex: ciphertextHex,
-        wrapped_dek_hex: wrappedDekHex,
+        ciphertext_hex: null,
+        wrapped_dek_hex: null,
+        pqc_encrypted_secret: pqcEncryptedSecret,
       },
       {
         onSuccess: (created) => {
@@ -175,6 +196,7 @@ export function CreateSecretDialog({
               Secret Name
             </label>
             <TextInput
+              ref={nameInputRef}
               id="secret-name"
               type="text"
               required

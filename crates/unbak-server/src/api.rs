@@ -24,7 +24,6 @@ use crate::audit::AuditEvent;
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
 };
-use crate::discover::{DefaultSnapshotDiscoverer, SnapshotDiscoverer};
 use crate::error::{Result, ServerError};
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
@@ -62,9 +61,6 @@ pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default end-to-end request timeout applied to non-WebSocket HTTP routes.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Default timeout bounding connector snapshot discovery in `POST /api/connections/{id}/discover`.
-pub const DEFAULT_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -83,11 +79,6 @@ pub struct AppState {
     pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
-    /// Pluggable connector discovery delegate for `POST /api/connections/{id}/discover`.
-    pub snapshot_discoverer: Arc<dyn SnapshotDiscoverer>,
-    /// Explicit timeout bounding connector snapshot discovery so unreachable sources cannot block
-    /// the control plane.
-    pub discovery_timeout: Duration,
 }
 
 impl AppState {
@@ -104,8 +95,6 @@ impl AppState {
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
-            snapshot_discoverer: Arc::new(DefaultSnapshotDiscoverer),
-            discovery_timeout: DEFAULT_DISCOVERY_TIMEOUT,
         }
     }
 
@@ -130,20 +119,6 @@ impl AppState {
     #[must_use]
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
-        self
-    }
-
-    /// Override the connector snapshot discoverer used by `POST /api/connections/{id}/discover`.
-    #[must_use]
-    pub fn with_snapshot_discoverer(mut self, discoverer: Arc<dyn SnapshotDiscoverer>) -> Self {
-        self.snapshot_discoverer = discoverer;
-        self
-    }
-
-    /// Override the explicit timeout applied to `POST /api/connections/{id}/discover`.
-    #[must_use]
-    pub fn with_discovery_timeout(mut self, timeout: Duration) -> Self {
-        self.discovery_timeout = timeout;
         self
     }
 
@@ -270,7 +245,6 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/sinks", get(list_sinks).post(create_sink))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
-        .route("/api/connections/{id}/discover", post(discover_snapshots))
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/catalog/docs", put(upsert_doc))
         .route(
@@ -776,73 +750,6 @@ async fn list_snapshots(
     Path(connection_id): Path<Uuid>,
 ) -> Result<Json<Vec<SourceSnapshot>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_snapshots(connection_id).await?))
-}
-
-async fn discover_snapshots(
-    user: AuthUser,
-    State(state): State<AppState>,
-    Path(connection_id): Path<Uuid>,
-) -> Result<Json<Vec<SourceSnapshot>>> {
-    user.require_permission(Permission::ConnectionsManage)?;
-    let connection = state
-        .store
-        .list_connections()
-        .await?
-        .into_iter()
-        .find(|c| c.id == connection_id)
-        .ok_or(ServerError::NotFound {
-            resource: "connection",
-            id: connection_id.to_string(),
-        })?;
-
-    let discovered = tokio::time::timeout(
-        state.discovery_timeout,
-        state.snapshot_discoverer.discover_snapshots(&connection),
-    )
-    .await
-    .map_err(|_| {
-        ServerError::Timeout(format!(
-            "snapshot discovery for connection `{}` timed out after {}s; verify source reachability, credentials, and network rules, then retry",
-            connection.name,
-            state.discovery_timeout.as_secs().max(1)
-        ))
-    })??;
-
-    let existing = state.store.list_snapshots(connection_id).await?;
-    let mut known_keys: std::collections::HashSet<String> =
-        existing.into_iter().map(|s| s.snapshot_key).collect();
-
-    for item in discovered {
-        if !known_keys.insert(item.snapshot_key.clone()) {
-            continue;
-        }
-        let registered = state
-            .store
-            .register_snapshot(
-                connection_id,
-                item.snapshot_key,
-                item.database_name,
-                item.backup_lsn,
-                item.tables,
-            )
-            .await?;
-        emit_event(
-            &state,
-            &user,
-            RealtimeEventKind::SnapshotDiscovered,
-            "snapshot",
-            registered.id.to_string(),
-            Some(connection_id.to_string()),
-            format!(
-                "{} discovered snapshot \"{}\" on \"{}\"",
-                user.profile.username, registered.snapshot_key, connection.name
-            ),
-            None,
-            EventSeverity::Success,
-        );
-    }
-
     Ok(Json(state.store.list_snapshots(connection_id).await?))
 }
 

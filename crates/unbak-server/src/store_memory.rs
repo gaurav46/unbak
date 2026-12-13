@@ -15,10 +15,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
-    PartitionId, PartitionSpec, Projection, Selection, Sensitive, TableId, Zeroizing,
+    PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
 };
 use unbak_keys::{
-    MlDsa65Keypair, MlDsa65VerifyingKey, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM,
+    EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
+    MlDsa65VerifyingKey, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, WrappedSecret,
     decapsulate_open,
 };
 use uuid::Uuid;
@@ -109,10 +110,97 @@ struct StoredToken {
     expires_at: Timestamp,
 }
 
+enum StoredSecretMaterial {
+    /// Genuine ADR 0008 AES-256-GCM envelope produced by [`EnvelopeCipher`] (decryptable under
+    /// the configured [`KekProvider`]).
+    Envelope(Sensitive<WrappedSecret>),
+    /// Pre-wrapped ciphertext + wrapped DEK uploaded directly by a CLI or external KMS caller.
+    PreWrapped {
+        _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
+        _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
+    },
+}
+
 struct StoredSecret {
     meta: SecretRef,
-    _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
-    _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
+    material: StoredSecretMaterial,
+}
+
+/// Ephemeral in-memory [`KekProvider`] backed by the OS CSPRNG for local dev and tests when
+/// `UNBAK_KEK_FILE` is not configured.
+struct EphemeralKekProvider {
+    keys: StdMutex<BTreeMap<String, SecretBytes>>,
+}
+
+impl EphemeralKekProvider {
+    fn new() -> Self {
+        Self {
+            keys: StdMutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl KekProvider for EphemeralKekProvider {
+    async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+        Ok("default".to_owned())
+    }
+
+    async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+        let mut guard = self.keys.lock().map_err(|_| KeyError::InvalidKeyFile {
+            path: "<ephemeral>".to_owned(),
+            reason: "ephemeral KEK provider mutex poisoned".to_owned(),
+        })?;
+        if let Some(existing) = guard.get(kek_id) {
+            return KekMaterial::from_bytes(kek_id, existing.expose_secret().to_vec());
+        }
+        let mut raw = Zeroizing::new(vec![0u8; KEK_LEN]);
+        getrandom::fill(&mut raw).map_err(|_| KeyError::RngFailed)?;
+        let mat = KekMaterial::from_bytes(kek_id, raw.to_vec())?;
+        guard.insert(kek_id.to_owned(), SecretBytes::new(raw.to_vec()));
+        Ok(mat)
+    }
+}
+
+/// Adapter binding a caller-selected `kek_id` as the active KEK for [`EnvelopeCipher`].
+struct RequestedKekProvider {
+    inner: Arc<dyn KekProvider>,
+    kek_id: String,
+}
+
+#[async_trait]
+impl KekProvider for RequestedKekProvider {
+    async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+        Ok(self.kek_id.clone())
+    }
+
+    async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+        self.inner.get_kek(kek_id).await
+    }
+}
+
+fn default_kek_provider() -> Arc<dyn KekProvider> {
+    match FileKekProvider::from_env() {
+        Ok(provider) => Arc::new(provider),
+        Err(KeyError::MissingEnvVar { .. }) => Arc::new(EphemeralKekProvider::new()),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to load UNBAK_KEK_FILE; falling back to ephemeral in-memory KEK provider"
+            );
+            Arc::new(EphemeralKekProvider::new())
+        }
+    }
+}
+
+fn map_key_error(err: KeyError) -> ServerError {
+    match err {
+        KeyError::KekNotFound { kek_id } => {
+            ServerError::Validation(format!("unknown kek_id `{kek_id}`"))
+        }
+        KeyError::InvalidMetadata { reason } => ServerError::Validation(reason.to_owned()),
+        other => ServerError::Crypto(other.to_string()),
+    }
 }
 
 struct StoredSampleAccess {
@@ -757,6 +845,7 @@ pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
     pqc: Arc<RwLock<PqcKeyState>>,
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
+    kek_provider: Arc<dyn KekProvider>,
     audit_log: Arc<RwLock<AuditLogState>>,
     audit_tx: mpsc::Sender<AuditQueueItem>,
     audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
@@ -800,6 +889,7 @@ impl InMemoryStore {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
+            kek_provider: default_kek_provider(),
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
@@ -814,6 +904,36 @@ impl InMemoryStore {
             store.spawn_audit_worker_on(&handle);
         }
         store
+    }
+
+    /// Override the [`KekProvider`] used for ADR 0008 envelope encryption of secrets.
+    #[must_use]
+    pub fn with_kek_provider(mut self, kek_provider: Arc<dyn KekProvider>) -> Self {
+        self.kek_provider = kek_provider;
+        self
+    }
+
+    /// Test helper: unwrap a stored ADR 0008 envelope secret using the store's [`KekProvider`].
+    #[cfg(test)]
+    pub(crate) async fn unwrap_secret_for_test(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        let wrapped = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            match &stored.material {
+                StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
+                StoredSecretMaterial::PreWrapped { .. } => {
+                    return Err(ServerError::Validation(
+                        "secret was uploaded pre-wrapped without server-managed envelope metadata"
+                            .to_owned(),
+                    ));
+                }
+            }
+        };
+        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+        cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
     }
 
     /// Test helper: create a store with custom audit verification concurrency limits.
@@ -1254,51 +1374,96 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
-        if req.name.trim().is_empty()
-            || req.purpose.trim().is_empty()
-            || req.kek_id.trim().is_empty()
-        {
+        let name = req.name.trim().to_owned();
+        let purpose = req.purpose.trim().to_owned();
+        let kek_id = req.kek_id.trim().to_owned();
+        if name.is_empty() || purpose.is_empty() || kek_id.is_empty() {
             return Err(ServerError::Validation(
                 "secret name, purpose, and kek_id must be non-empty".to_owned(),
             ));
         }
-        let ciphertext = match req.ciphertext_hex {
-            Some(hex_str) => hex::decode(hex_str)
-                .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?,
-            None => {
-                let mut buf = vec![0u8; 32];
-                getrandom::fill(&mut buf)
-                    .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-                buf
+
+        let has_pqc = req.pqc_encrypted_secret.is_some();
+        let has_ct = req.ciphertext_hex.is_some();
+        let has_dek = req.wrapped_dek_hex.is_some();
+        if has_pqc && (has_ct || has_dek) {
+            return Err(ServerError::Validation(
+                "pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex"
+                    .to_owned(),
+            ));
+        }
+        if has_ct != has_dek {
+            return Err(ServerError::Validation(
+                "ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted"
+                    .to_owned(),
+            ));
+        }
+
+        let secret_id = Uuid::new_v4();
+        let secret_id_str = secret_id.to_string();
+
+        let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+            let aad = format!("keys.create:{name}:{purpose}");
+            let decrypted = self.decrypt_pqc_credential(&aad, envelope).await?;
+            if decrypted.expose_secret().is_empty() {
+                return Err(ServerError::Validation(
+                    "decrypted secret value must be non-empty".to_owned(),
+                ));
             }
-        };
-        let wrapped_dek = match req.wrapped_dek_hex {
-            Some(hex_str) => hex::decode(hex_str)
-                .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?,
-            None => {
-                let mut buf = vec![0u8; 48];
-                getrandom::fill(&mut buf)
-                    .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-                buf
+            let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
+                inner: Arc::clone(&self.kek_provider),
+                kek_id: kek_id.clone(),
+            }));
+            let wrapped = cipher
+                .wrap_secret(
+                    &secret_id_str,
+                    &purpose,
+                    decrypted.expose_secret().as_bytes(),
+                )
+                .await
+                .map_err(map_key_error)?;
+            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
+        } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex) {
+            let ciphertext = hex::decode(ct_hex)
+                .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?;
+            let wrapped_dek = hex::decode(dek_hex)
+                .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?;
+            if ciphertext.is_empty() || wrapped_dek.is_empty() {
+                return Err(ServerError::Validation(
+                    "ciphertext_hex and wrapped_dek_hex must be non-empty".to_owned(),
+                ));
             }
+            StoredSecretMaterial::PreWrapped {
+                _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
+                _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
+            }
+        } else {
+            let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
+                inner: Arc::clone(&self.kek_provider),
+                kek_id: kek_id.clone(),
+            }));
+            let wrapped = cipher
+                .generate_and_wrap_key(&secret_id_str, &purpose)
+                .await
+                .map_err(map_key_error)?;
+            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
         };
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
-                if guard.secrets.values().any(|s| s.meta.name == req.name) {
+                if guard.secrets.values().any(|s| s.meta.name == name) {
                     return Err(ServerError::Conflict(format!(
-                        "secret `{}` already exists",
-                        req.name
+                        "secret `{name}` already exists",
                     )));
                 }
 
                 let meta = SecretRef {
-                    id: Uuid::new_v4(),
-                    name: req.name,
-                    purpose: req.purpose,
-                    kek_id: req.kek_id,
+                    id: secret_id,
+                    name,
+                    purpose,
+                    kek_id,
                     algorithm: "AES-256-GCM".to_owned(),
                     version: 1,
                     created_by: Some(actor.id()),
@@ -1309,8 +1474,7 @@ impl MetadataStore for InMemoryStore {
                     meta.id,
                     StoredSecret {
                         meta: meta.clone(),
-                        _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
-                        _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
+                        material,
                     },
                 );
                 let audit_event = AuditEvent {
@@ -1336,14 +1500,41 @@ impl MetadataStore for InMemoryStore {
         secret_id: Uuid,
         req: RotateSecretRequest,
     ) -> Result<SecretRef> {
-        if req.kek_id.trim().is_empty() || req.reason.trim().is_empty() {
+        let new_kek_id = req.kek_id.trim().to_owned();
+        if new_kek_id.is_empty() || req.reason.trim().is_empty() {
             return Err(ServerError::Validation(
                 "kek_id and reason must be non-empty".to_owned(),
             ));
         }
+
+        let existing_envelope = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            match &stored.material {
+                StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
+                StoredSecretMaterial::PreWrapped { .. } => None,
+            }
+        };
+
+        let rotated_material = if let Some(wrapped) = existing_envelope {
+            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+            let rewrapped = cipher
+                .rewrap_dek(&wrapped, Some(&new_kek_id))
+                .await
+                .map_err(map_key_error)?;
+            Some(StoredSecretMaterial::Envelope(Sensitive::new(rewrapped)))
+        } else {
+            None
+        };
+
         let mut new_wrapped_dek = Zeroizing::new(vec![0u8; 48]);
-        getrandom::fill(&mut new_wrapped_dek)
-            .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        if rotated_material.is_none() {
+            getrandom::fill(&mut new_wrapped_dek)
+                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        }
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
@@ -1356,13 +1547,19 @@ impl MetadataStore for InMemoryStore {
                         resource: "secret",
                         id: secret_id.to_string(),
                     })?;
-                stored.meta.kek_id = req.kek_id;
+                stored.meta.kek_id = new_kek_id;
                 stored.meta.version =
                     stored.meta.version.checked_add(1).ok_or_else(|| {
                         ServerError::Internal("secret version overflow".to_owned())
                     })?;
                 stored.meta.rotated_at = Some(Timestamp::now());
-                stored._wrapped_dek = Sensitive::new(new_wrapped_dek);
+                if let Some(new_mat) = rotated_material {
+                    stored.material = new_mat;
+                } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
+                    &mut stored.material
+                {
+                    *_wrapped_dek = Sensitive::new(new_wrapped_dek);
+                }
                 let updated = stored.meta.clone();
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -6524,5 +6721,79 @@ mod tests {
                 ("dbo.visits", "visit_date", "keep"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn pqc_uploaded_secret_is_wrapped_under_kek_and_survives_kek_rotation() {
+        use base64::Engine as _;
+        use unbak_keys::encapsulate_seal;
+
+        let store = InMemoryStore::new();
+        let admin = store
+            .create_user(NewUser {
+                username: "key.admin".to_owned(),
+                display_name: "Key Admin".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("admin user");
+        let auth = AuthUser { profile: admin };
+
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+
+        let plaintext = "synthetic-db-password-roundtrip-2026!";
+        let env = encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            b"keys.create:pg-cred:connection_credential",
+            plaintext.as_bytes(),
+        )
+        .expect("seal secret");
+
+        let created = store
+            .create_secret(
+                &auth,
+                CreateSecretRequest {
+                    name: "pg-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: "kek-2026-q1".to_owned(),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect("create_secret");
+
+        let unwrapped = store
+            .unwrap_secret_for_test(created.id)
+            .await
+            .expect("unwrap secret");
+        assert_eq!(unwrapped.expose_secret(), plaintext.as_bytes());
+
+        // Rotating the KEK re-wraps the DEK so the secret remains decryptable under the new KEK.
+        let rotated = store
+            .rotate_secret(
+                &auth,
+                created.id,
+                RotateSecretRequest {
+                    kek_id: "kek-2026-q2".to_owned(),
+                    reason: "scheduled KEK rotation".to_owned(),
+                },
+            )
+            .await
+            .expect("rotate_secret");
+        assert_eq!(rotated.version, 2);
+        assert_eq!(rotated.kek_id, "kek-2026-q2");
+
+        let unwrapped_after_rotate = store
+            .unwrap_secret_for_test(created.id)
+            .await
+            .expect("unwrap secret after rotation");
+        assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
     }
 }

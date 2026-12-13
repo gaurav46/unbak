@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
@@ -39,13 +39,36 @@ export function KeysSecretsScreen() {
   const [rotateReason, setRotateReason] = useState('');
   const [rotateError, setRotateError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
+  const rotateTriggerRef = useRef<HTMLElement | null>(null);
+
+  const closeRotateModal = useCallback(() => {
+    setRotatingSecret(null);
+  }, []);
 
   const openRotateModal = (secret: SecretRef) => {
+    rotateTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setRotatingSecret(secret);
     setRotateKekId(secret.kek_id);
     setRotateReason('');
     setRotateError(null);
   };
+
+  useEffect(() => {
+    if (!rotatingSecret) return;
+    rotateKekInputRef.current?.focus();
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        closeRotateModal();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      rotateTriggerRef.current?.focus();
+    };
+  }, [rotatingSecret, closeRotateModal]);
 
   const handleRotateSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -264,7 +287,7 @@ export function KeysSecretsScreen() {
               className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
               role="presentation"
               onClick={(e) => {
-                if (e.target === e.currentTarget) setRotatingSecret(null);
+                if (e.target === e.currentTarget) closeRotateModal();
               }}
             >
               <div
@@ -287,10 +310,7 @@ export function KeysSecretsScreen() {
                   aria-label="Confirm key rotation"
                   className="space-y-3.5 px-5 py-4"
                 >
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2.5 rounded-lg border border-amber-600 bg-amber-50 p-3 text-xs text-amber-900"
-                  >
+                  <div className="flex items-start gap-2.5 rounded-lg border border-amber-600 bg-amber-50 p-3 text-xs text-amber-900">
                     <AlertTriangle
                       className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
                       aria-hidden="true"
@@ -317,6 +337,7 @@ export function KeysSecretsScreen() {
                       Target KEK ID
                     </label>
                     <TextInput
+                      ref={rotateKekInputRef}
                       id="rotate-kek-id"
                       type="text"
                       required
@@ -353,7 +374,7 @@ export function KeysSecretsScreen() {
 
                   <div className="flex justify-end gap-2 pt-1">
                     <OutlinedButton
-                      onClick={() => setRotatingSecret(null)}
+                      onClick={closeRotateModal}
                       className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
                     >
                       Cancel

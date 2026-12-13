@@ -47,7 +47,7 @@ describe('KeysSecretsScreen', () => {
             name: String(body.name),
             purpose: String(body.purpose),
             kek_id: String(body.kek_id),
-            algorithm: String(body.algorithm),
+            algorithm: 'AES-256-GCM',
             version: 1,
             created_by: 'u-admin',
             created_at: new Date().toISOString(),
@@ -75,7 +75,7 @@ describe('KeysSecretsScreen', () => {
     });
     expect(capturedCreates[0]?.ciphertext_hex ?? null).toBeNull();
 
-    // 2. Create a connection credential sealed with Web Crypto envelope (plaintext never sent).
+    // 2. Create a connection credential sealed with ML-KEM-768 PQC envelope (plaintext never sent).
     await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
     const credDialog = await screen.findByRole('dialog');
     await user.type(within(credDialog).getByLabelText(/secret name/i), 'ch-prod-password');
@@ -91,19 +91,37 @@ describe('KeysSecretsScreen', () => {
     expect(capturedCreates[1]).toMatchObject({
       name: 'ch-prod-password',
       purpose: 'connection_credential',
+      ciphertext_hex: null,
+      wrapped_dek_hex: null,
     });
     expect(JSON.stringify(capturedCreates[1])).not.toContain('my-top-secret-password');
-    const ciphertextHex = capturedCreates[1]?.ciphertext_hex;
-    const wrappedDekHex = capturedCreates[1]?.wrapped_dek_hex;
-    expect(typeof ciphertextHex === 'string' && ciphertextHex.length > 0).toBe(true);
-    expect(typeof wrappedDekHex === 'string' && wrappedDekHex.length > 0).toBe(true);
+    const pqcEnv = capturedCreates[1]?.pqc_encrypted_secret as Record<string, unknown> | null;
+    expect(typeof pqcEnv?.key_id === 'string' && pqcEnv.key_id.length > 0).toBe(true);
+    expect(
+      typeof pqcEnv?.kem_ciphertext_b64 === 'string' && pqcEnv.kem_ciphertext_b64.length > 0,
+    ).toBe(true);
+    expect(typeof pqcEnv?.nonce_b64 === 'string' && pqcEnv.nonce_b64.length > 0).toBe(true);
+    expect(typeof pqcEnv?.ciphertext_b64 === 'string' && pqcEnv.ciphertext_b64.length > 0).toBe(
+      true,
+    );
     expect(screen.queryByText(/my-top-secret-password/)).not.toBeInTheDocument();
 
     // Reset handlers so default MSW rotate updates the in-memory store.
     server.resetHandlers();
 
-    // 3. Rotate a tokenization key -> displays join-continuity warning and increments version.
-    await user.click(screen.getByRole('button', { name: /rotate key patient-token-key/i }));
+    // 3. Rotate a tokenization key -> static warning is not role="alert", Escape dismisses and restores focus.
+    const rotateTrigger = screen.getByRole('button', { name: /rotate key patient-token-key/i });
+    await user.click(rotateTrigger);
+    const firstRotateDialog = await screen.findByRole('dialog');
+    expect(within(firstRotateDialog).queryByRole('alert')).not.toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(rotateTrigger).toHaveFocus();
+
+    // Reopen and confirm rotation -> displays join-continuity warning and increments version.
+    await user.click(rotateTrigger);
     const rotateDialog = await screen.findByRole('dialog');
     expect(
       within(rotateDialog).getByText(

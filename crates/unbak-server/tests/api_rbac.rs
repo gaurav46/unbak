@@ -2874,169 +2874,130 @@ async fn policy_list_exposes_latest_version_state_across_lifecycle() {
 }
 
 #[tokio::test]
-async fn discover_snapshots_enforces_rbac_persists_emits_event_and_is_idempotent() {
+async fn create_secret_with_pqc_envelope_unwraps_wraps_under_kek_and_enforces_aad() {
+    use base64::Engine as _;
+    use unbak_keys::encapsulate_seal;
+    use unbak_server::RealtimeEventKind;
+
     let h = setup_harness().await;
 
-    // Register an mssql-bak source connection.
-    let (st, conn) = send_json(
+    // 1. Fetch active ML-KEM-768 public key from GET /api/crypto/pqc-keys.
+    let (st, pqc_keys) = send_json(&h.app, Method::GET, "/api/crypto/pqc-keys", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let kem_key_id = pqc_keys["credential_kem"]["key_id"]
+        .as_str()
+        .expect("kem key_id");
+    let kem_pk_b64 = pqc_keys["credential_kem"]["public_key_b64"]
+        .as_str()
+        .expect("kem public_key_b64");
+    let kem_pk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(kem_pk_b64)
+        .expect("decode kem pk");
+
+    let secret_plaintext = "synthetic-s3-credential-canary-9981";
+    let valid_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        b"keys.create:s3-backup-cred:connection_credential",
+        secret_plaintext.as_bytes(),
+    )
+    .expect("encapsulate secret");
+
+    // 2. Upload sealed secret via POST /api/keys -> 201 Created, never leaks plaintext.
+    let (st, created) = send_json(
         &h.app,
         Method::POST,
-        "/api/connections",
-        Some(&h.operator_tok),
+        "/api/keys",
+        Some(&h.admin_tok),
         Some(json!({
-            "name": "clinical-s3-discover",
-            "kind": "mssql-bak",
-            "config": {
-                "uri": "s3://synthetic-backups/mssql/clinical/",
-                "database_filter": "ClinicalDW"
-            }
+            "name": "s3-backup-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": valid_env,
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let conn_id = conn["id"].as_str().expect("connection id");
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "pqc secret create failed: {created}"
+    );
+    assert_eq!(created["name"], "s3-backup-cred");
+    assert_eq!(created["purpose"], "connection_credential");
+    assert_eq!(created["algorithm"], "AES-256-GCM");
+    assert_eq!(created["version"], 1);
+    assert!(!created.to_string().contains(secret_plaintext));
 
-    // Viewer, DataSteward, and Approver lack `connections:manage` -> 403.
-    for tok in [&h.viewer_tok, &h.steward_tok, &h.approver_tok] {
-        let (st, _) = send_json(
-            &h.app,
-            Method::POST,
-            &format!("/api/connections/{conn_id}/discover"),
-            Some(tok),
-            None,
-        )
-        .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
-    }
+    // 3. Audit log must not contain secret plaintext.
+    let (st, audit) = send_json(&h.app, Method::GET, "/api/audit", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!audit.to_string().contains(secret_plaintext));
 
-    // Unknown connection -> 404.
+    // 4. Reject mismatched AAD (envelope sealed for a different name/purpose).
+    let wrong_aad_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        b"keys.create:wrong-name:connection_credential",
+        b"other-secret",
+    )
+    .expect("encapsulate wrong aad");
     let (st, _) = send_json(
         &h.app,
         Method::POST,
-        &format!("/api/connections/{}/discover", Uuid::new_v4()),
-        Some(&h.operator_tok),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::NOT_FOUND);
-
-    // Operator discovers snapshots -> 200 OK with persisted snapshot.
-    let (st, discovered) = send_json(
-        &h.app,
-        Method::POST,
-        &format!("/api/connections/{conn_id}/discover"),
-        Some(&h.operator_tok),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "discover failed: {discovered}");
-    let snaps = discovered.as_array().expect("snapshots array");
-    assert_eq!(snaps.len(), 1);
-    assert_eq!(snaps[0]["snapshot_key"], "ClinicalDW_full.bak");
-    assert_eq!(snaps[0]["database_name"], "ClinicalDW");
-
-    // Repeat discovery is idempotent (no duplicate snapshot created).
-    let (st, discovered_again) = send_json(
-        &h.app,
-        Method::POST,
-        &format!("/api/connections/{conn_id}/discover"),
+        "/api/keys",
         Some(&h.admin_tok),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(discovered_again.as_array().expect("array").len(), 1);
-
-    // GET /api/connections/{id}/snapshots returns the same persisted snapshot.
-    let (st, listed) = send_json(
-        &h.app,
-        Method::GET,
-        &format!("/api/connections/{conn_id}/snapshots"),
-        Some(&h.viewer_tok),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(listed.as_array().expect("array").len(), 1);
-}
-
-#[tokio::test]
-async fn discover_snapshots_enforces_explicit_timeout_and_emits_event() {
-    use async_trait::async_trait;
-    use std::time::Duration;
-    use unbak_server::models::Connection;
-    use unbak_server::{DiscoveredSnapshotInput, EventHub, RealtimeEventKind, SnapshotDiscoverer};
-
-    struct HangingDiscoverer;
-
-    #[async_trait]
-    impl SnapshotDiscoverer for HangingDiscoverer {
-        async fn discover_snapshots(
-            &self,
-            _connection: &Connection,
-        ) -> unbak_server::Result<Vec<DiscoveredSnapshotInput>> {
-            std::future::pending().await
-        }
-    }
-
-    let store = Arc::new(InMemoryStore::new());
-    let events = EventHub::new();
-    let mut rx = events.subscribe();
-
-    let app = build_router(
-        AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>)
-            .with_events(events.clone())
-            .with_snapshot_discoverer(Arc::new(HangingDiscoverer))
-            .with_discovery_timeout(Duration::from_millis(50)),
-    );
-
-    let tok = create_and_login(
-        &app,
-        &store,
-        "op.discover",
-        "synthetic-discover-pass-1",
-        vec![Role::Operator],
-    )
-    .await;
-    let (st, conn) = send_json(
-        &app,
-        Method::POST,
-        "/api/connections",
-        Some(&tok),
         Some(json!({
-            "name": "slow-source",
-            "kind": "mssql-bak",
-            "config": { "uri": "s3://synthetic-backups/slow/" }
+            "name": "actual-name",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": wrong_aad_env,
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::CREATED);
-    let conn_id = conn["id"].as_str().expect("conn id");
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Drain connection_created event.
-    let first_ev = rx.recv().await.expect("connection_created");
-    assert_eq!(first_ev.kind, RealtimeEventKind::ConnectionCreated);
-
-    // Hanging discoverer hits explicit discovery_timeout -> 504 gateway_timeout.
-    let (st, err) = send_json(
-        &app,
+    // 5. Reject mixing pqc_encrypted_secret with ciphertext_hex/wrapped_dek_hex.
+    let mix_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        b"keys.create:mixed-cred:connection_credential",
+        b"mixed-secret",
+    )
+    .expect("encapsulate mixed");
+    let (st, _) = send_json(
+        &h.app,
         Method::POST,
-        &format!("/api/connections/{conn_id}/discover"),
-        Some(&tok),
-        None,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "mixed-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe",
+            "pqc_encrypted_secret": mix_env,
+        })),
     )
     .await;
-    assert_eq!(st, StatusCode::GATEWAY_TIMEOUT, "expected 504, got {err}");
-    assert_eq!(err["error"]["code"], "gateway_timeout");
-    assert!(
-        err["error"]["message"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("timed out"),
-        "expected actionable timeout message, got {err}"
-    );
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // Key events route to the `keys` screen.
+    // 6. Reject partial pre-wrapped hex (wrapped_dek_hex omitted).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "partial-hex",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "ciphertext_hex": "deadbeef",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Key events route to the `keys` screen.
     assert_eq!(RealtimeEventKind::KeyCreated.default_screen(), "keys");
     assert_eq!(RealtimeEventKind::KeyRotated.default_screen(), "keys");
 }

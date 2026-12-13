@@ -73,22 +73,6 @@ export function useSnapshots(connectionId: string | null) {
   });
 }
 
-/** Trigger bounded server-side connector snapshot discovery for a connection (`connections:manage`). */
-export function useDiscoverSnapshots() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (connectionId: string) =>
-      apiCall('post', '/connections/{id}/discover', { path: { id: connectionId } }),
-    onSuccess: (snapshots, connectionId) => {
-      queryClient.setQueryData(['connections', connectionId, 'snapshots'], snapshots);
-      void queryClient.invalidateQueries({
-        queryKey: ['connections', connectionId, 'snapshots'],
-      });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-    },
-  });
-}
-
 /** The most recently discovered snapshot, used where the UI needs "the current" catalog. */
 export function latestSnapshot(snapshots: readonly SourceSnapshot[] | undefined) {
   if (!snapshots || snapshots.length === 0) return undefined;

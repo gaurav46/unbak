@@ -9,7 +9,6 @@ import {
   HardDrive,
   Layers,
   Plus,
-  RefreshCw,
   Server,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -17,7 +16,6 @@ import {
   useConnections,
   useCreateConnection,
   useCreateSink,
-  useDiscoverSnapshots,
   useKeys,
   useSinks,
   useSnapshots,
@@ -74,7 +72,7 @@ function secretLabel(secret: SecretRef): string {
 
 export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
   const { hasPermission } = useSession();
-  // Mirrors the server's granular RBAC for POST /connections, POST /sinks, POST /discover, and /keys.
+  // Mirrors the server's granular RBAC for POST /connections, POST /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
@@ -253,8 +251,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
     <div className="space-y-6">
       {!canRegister && (
         <p role="note" className="text-xs text-slate-500">
-          Registering sources, sinks, and triggering snapshot discovery requires the Operator or
-          Admin role.
+          Registering sources and sinks requires the Operator or Admin role.
         </p>
       )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
@@ -477,36 +474,44 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                     Credential Secret (optional)
                   </label>
                   <div className="mt-1 flex items-center gap-2">
-                    <Select
-                      id="conn-secret-id"
-                      disabled={!canReadKeys}
-                      value={connSecretId}
-                      onChange={(e) => setConnSecretId(e.target.value)}
-                      className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
-                    >
-                      <option value="">
-                        {canReadKeys
-                          ? 'Select a secret from Keys...'
-                          : 'Requires keys:read to list secrets'}
-                      </option>
-                      {secrets.map((sec) => (
-                        <option key={sec.id} value={sec.id}>
-                          {secretLabel(sec)}
-                        </option>
-                      ))}
-                    </Select>
-                    <OutlinedButton
-                      disabled={!canManageKeys}
-                      onClick={() => setSecretDialogTarget('connection')}
-                      title={
-                        canManageKeys
-                          ? 'Create a new envelope-encrypted secret'
-                          : 'Creating secrets requires keys:manage (Admin role)'
-                      }
-                      className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
-                    >
-                      + New Secret
-                    </OutlinedButton>
+                    {canReadKeys ? (
+                      <>
+                        <Select
+                          id="conn-secret-id"
+                          value={connSecretId}
+                          onChange={(e) => setConnSecretId(e.target.value)}
+                          className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+                        >
+                          <option value="">Select a secret from Keys...</option>
+                          {secrets.map((sec) => (
+                            <option key={sec.id} value={sec.id}>
+                              {secretLabel(sec)}
+                            </option>
+                          ))}
+                        </Select>
+                        <OutlinedButton
+                          disabled={!canManageKeys}
+                          onClick={() => setSecretDialogTarget('connection')}
+                          title={
+                            canManageKeys
+                              ? 'Create a new envelope-encrypted secret'
+                              : 'Creating secrets requires keys:manage (Admin role)'
+                          }
+                          className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                        >
+                          + New Secret
+                        </OutlinedButton>
+                      </>
+                    ) : (
+                      <TextInput
+                        id="conn-secret-id"
+                        type="text"
+                        value={connSecretId}
+                        onChange={(e) => setConnSecretId(e.target.value)}
+                        placeholder="Optional secret UUID from Keys"
+                        className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                      />
+                    )}
                   </div>
                   <p className="mt-1 text-[11px] text-slate-500">
                     Secrets are envelope-encrypted and never stored in config JSON.
@@ -749,36 +754,44 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                     Credential Secret (optional)
                   </label>
                   <div className="mt-1 flex items-center gap-2">
-                    <Select
-                      id="sink-secret-id"
-                      disabled={!canReadKeys}
-                      value={sinkSecretId}
-                      onChange={(e) => setSinkSecretId(e.target.value)}
-                      className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
-                    >
-                      <option value="">
-                        {canReadKeys
-                          ? 'Select a secret from Keys...'
-                          : 'Requires keys:read to list secrets'}
-                      </option>
-                      {secrets.map((sec) => (
-                        <option key={sec.id} value={sec.id}>
-                          {secretLabel(sec)}
-                        </option>
-                      ))}
-                    </Select>
-                    <OutlinedButton
-                      disabled={!canManageKeys}
-                      onClick={() => setSecretDialogTarget('sink')}
-                      title={
-                        canManageKeys
-                          ? 'Create a new envelope-encrypted secret'
-                          : 'Creating secrets requires keys:manage (Admin role)'
-                      }
-                      className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
-                    >
-                      + New Secret
-                    </OutlinedButton>
+                    {canReadKeys ? (
+                      <>
+                        <Select
+                          id="sink-secret-id"
+                          value={sinkSecretId}
+                          onChange={(e) => setSinkSecretId(e.target.value)}
+                          className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+                        >
+                          <option value="">Select a secret from Keys...</option>
+                          {secrets.map((sec) => (
+                            <option key={sec.id} value={sec.id}>
+                              {secretLabel(sec)}
+                            </option>
+                          ))}
+                        </Select>
+                        <OutlinedButton
+                          disabled={!canManageKeys}
+                          onClick={() => setSecretDialogTarget('sink')}
+                          title={
+                            canManageKeys
+                              ? 'Create a new envelope-encrypted secret'
+                              : 'Creating secrets requires keys:manage (Admin role)'
+                          }
+                          className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                        >
+                          + New Secret
+                        </OutlinedButton>
+                      </>
+                    ) : (
+                      <TextInput
+                        id="sink-secret-id"
+                        type="text"
+                        value={sinkSecretId}
+                        onChange={(e) => setSinkSecretId(e.target.value)}
+                        placeholder="Optional secret UUID from Keys"
+                        className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                      />
+                    )}
                   </div>
                   <p className="mt-1 text-[11px] text-slate-500">
                     Secrets are envelope-encrypted and never stored in config JSON.
@@ -860,12 +873,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
         </div>
         <div className="p-4 sm:p-5 space-y-4">
           {(connectionsQuery.data ?? []).map((conn) => (
-            <ConnectionSnapshots
-              key={conn.id}
-              connection={conn}
-              canDiscover={canRegister}
-              onInspect={onInspectSnapshot}
-            />
+            <ConnectionSnapshots key={conn.id} connection={conn} onInspect={onInspectSnapshot} />
           ))}
         </div>
       </section>
@@ -890,123 +898,67 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
 function ConnectionSnapshots({
   connection,
-  canDiscover,
   onInspect,
 }: {
   connection: Connection;
-  canDiscover: boolean;
   onInspect: (selection: SnapshotSelection) => void;
 }) {
   const snapshotsQuery = useSnapshots(connection.id);
-  const discover = useDiscoverSnapshots();
-  const [discoverError, setDiscoverError] = useState<string | null>(null);
-
   const snapshots = [...(snapshotsQuery.data ?? [])].sort((a, b) =>
     a.discovered_at.localeCompare(b.discovered_at),
   );
 
-  const handleDiscover = () => {
-    setDiscoverError(null);
-    discover.mutate(connection.id, {
-      onError: (err) => setDiscoverError(errorMessage(err)),
-    });
-  };
-
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <div className="flex items-center gap-2">
-          <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-          <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
-          <span className="text-xs text-slate-500">
-            ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
-          </span>
-        </div>
-        <OutlinedButton
-          disabled={!canDiscover || discover.isPending}
-          onClick={handleDiscover}
-          aria-label={`Discover snapshots for ${connection.name}`}
-          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
-        >
-          <RefreshCw
-            className={`h-3.5 w-3.5 ${discover.isPending ? 'animate-spin' : ''}`}
-            aria-hidden="true"
-          />
-          {discover.isPending ? 'Discovering…' : 'Discover Snapshots'}
-        </OutlinedButton>
+      <div className="flex items-center gap-2 mb-3">
+        <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
+        <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
+        <span className="text-xs text-slate-500">
+          ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
+        </span>
       </div>
-      {discoverError && (
-        <div
-          role="alert"
-          className="mb-3 rounded-md border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {discoverError}
-        </div>
-      )}
       {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
       {snapshotsQuery.error && (
         <div role="alert" className="text-xs text-rose-700">
           {errorMessage(snapshotsQuery.error)}
         </div>
       )}
-      {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 ? (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-white px-4 py-5 text-center">
-          <p className="text-xs text-slate-600">
-            No snapshots discovered yet for <span className="font-semibold">{connection.name}</span>
-            .
-          </p>
-          {canDiscover && (
-            <OutlinedButton
-              disabled={discover.isPending}
-              onClick={handleDiscover}
-              className="mt-2.5 inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-semibold"
-            >
-              <RefreshCw
-                className={`h-3.5 w-3.5 ${discover.isPending ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {discover.isPending ? 'Discovering…' : 'Run Snapshot Discovery'}
-            </OutlinedButton>
-          )}
-        </div>
-      ) : (
-        <ul className="space-y-2">
-          {snapshots.map((snap) => (
-            <li
-              key={snap.id}
-              className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
-            >
-              <div className="space-y-1 min-w-0">
-                <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
-                  {snap.snapshot_key}
-                </div>
-                <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
-                  {snap.database_name && (
-                    <span>
-                      Database: <strong>{snap.database_name}</strong>
-                    </span>
-                  )}
-                  {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
-                  {snap.content_hash && (
-                    <span className="font-mono text-slate-500">
-                      Hash: {formatShortHash(snap.content_hash)}
-                    </span>
-                  )}
-                  <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
-                </div>
+      <ul className="space-y-2">
+        {snapshots.map((snap) => (
+          <li
+            key={snap.id}
+            className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
+          >
+            <div className="space-y-1 min-w-0">
+              <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
+                {snap.snapshot_key}
               </div>
-              <OutlinedButton
-                onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
-                aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                Inspect Catalog
-                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-              </OutlinedButton>
-            </li>
-          ))}
-        </ul>
-      )}
+              <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                {snap.database_name && (
+                  <span>
+                    Database: <strong>{snap.database_name}</strong>
+                  </span>
+                )}
+                {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
+                {snap.content_hash && (
+                  <span className="font-mono text-slate-500">
+                    Hash: {formatShortHash(snap.content_hash)}
+                  </span>
+                )}
+                <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
+              </div>
+            </div>
+            <OutlinedButton
+              onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+              aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Inspect Catalog
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </OutlinedButton>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
