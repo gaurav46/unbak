@@ -1,5 +1,5 @@
 -- Deduplicate existing column lineage rows per run and enforce uniqueness across partitions.
--- Reversible via 0003_lineage_edges_unique_index.down.sql.
+-- Reversible via 0004_lineage_edges_unique_index.down.sql.
 
 DELETE FROM lineage_edges
 WHERE id IN (
