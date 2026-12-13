@@ -956,9 +956,9 @@ async fn pqc_credential_envelopes_reject_replay_missing_unknown_expired_and_rota
     .await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
-    // 7. Expired challenge is rejected with 422.
+    // 7. Expired challenge is rejected deterministically with 422 (no wall-clock sleep).
     let short_ttl_store =
-        Arc::new(InMemoryStore::new().with_pqc_challenge_ttl(SignedDuration::from_millis(20)));
+        Arc::new(InMemoryStore::new().with_pqc_challenge_ttl(SignedDuration::ZERO));
     let short_ttl_app = build_router(AppState::new(short_ttl_store.clone()));
     bootstrap_admin(&short_ttl_store, "casey.admin", "synthetic-admin-pass-1").await;
     let short_keys = fetch_pqc_keys(&short_ttl_app).await;
@@ -969,7 +969,6 @@ async fn pqc_credential_envelopes_reject_replay_missing_unknown_expired_and_rota
         "synthetic-admin-pass-1",
     )
     .await;
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
     let (st, body) = send_json(
         &short_ttl_app,
         Method::POST,
@@ -985,5 +984,9 @@ async fn pqc_credential_envelopes_reject_replay_missing_unknown_expired_and_rota
         st,
         StatusCode::UNPROCESSABLE_ENTITY,
         "expired challenge must be rejected: {body}"
+    );
+    assert!(
+        body.to_string().contains("has expired"),
+        "expected specific expired-challenge error message, got: {body}"
     );
 }

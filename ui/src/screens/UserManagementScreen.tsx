@@ -623,11 +623,14 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                     pending={resetPassword.isPending}
                     onSubmit={async (newPassword) => {
                       if (!pqcKeys) throw new Error('PQC keys are still loading.');
-                      const challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
                       const activeKeys =
                         pqcKeys.credential_kem.key_id === challengeRes.key_id
                           ? pqcKeys
                           : await apiCall('get', '/crypto/pqc-keys');
+                      if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+                        challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                      }
                       const env = await encapsulateChallengedPassword(
                         activeKeys.credential_kem,
                         `users.reset-password:${u.id}`,
@@ -733,11 +736,14 @@ function CreateUserForm({
     }
     try {
       const trimmedUser = username.trim();
-      const challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
       const activeKeys =
         pqcKeys.credential_kem.key_id === challengeRes.key_id
           ? pqcKeys
           : await apiCall('get', '/crypto/pqc-keys');
+      if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+        challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      }
       const envelope = await encapsulateChallengedPassword(
         activeKeys.credential_kem,
         `users.create:${trimmedUser}`,

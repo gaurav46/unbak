@@ -90,14 +90,14 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
 
   const login = useCallback(
     async (username: string, password: string) => {
-      const [initialKeys, challengeRes] = await Promise.all([
-        apiCall('get', '/crypto/pqc-keys'),
-        apiCall('post', '/crypto/pqc-challenge'),
-      ]);
-      const pqcKeys =
-        initialKeys.credential_kem.key_id === challengeRes.key_id
-          ? initialKeys
-          : await apiCall('get', '/crypto/pqc-keys');
+      let pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
+        pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+        if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
+          challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+        }
+      }
       const pqcEncryptedPassword = await encapsulateChallengedPassword(
         pqcKeys.credential_kem,
         `auth.login:${username}`,
