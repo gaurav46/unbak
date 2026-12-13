@@ -174,10 +174,11 @@ describe('ApprovalsScreen', () => {
     }
   });
 
-  it('emits zero exports for latest_version 0 and falls back to fetching when latest_version_state is omitted', async () => {
+  it('emits zero exports for latest_version 0 and falls back to fetching when latest_version_state is omitted or null', async () => {
     const exportGets: string[] = [];
     const unversionedId = '00000000-0000-4000-8008-000000000099';
     const legacyPolicyId = '00000000-0000-4000-8008-000000000003';
+    const nullStatePolicyId = '00000000-0000-4000-8008-000000000001';
     const draftPolicyId = '00000000-0000-4000-8008-000000000098';
 
     server.use(
@@ -221,6 +222,19 @@ describe('ApprovalsScreen', () => {
             created_by: '00000000-0000-4000-8001-000000000002',
             created_at: '2026-11-20T09:00:00Z',
           },
+          {
+            id: nullStatePolicyId,
+            name: 'Unexpected Null State Policy',
+            description: 'Server returned null latest_version_state for latest_version > 0',
+            environment: 'prod-analytics',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 1,
+            latest_version_state: null,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-19T09:00:00Z',
+          },
         ]),
       ),
     );
@@ -239,8 +253,13 @@ describe('ApprovalsScreen', () => {
       expect(
         await screen.findByText(/no policy versions are waiting for review/i),
       ).toBeInTheDocument();
-      // Only the policy missing latest_version_state was fetched as a safe fallback.
-      expect(exportGets).toEqual([`${API_BASE}/policies/${legacyPolicyId}/export?version=1`]);
+      // Only policies missing or null latest_version_state with latest_version > 0 were fetched as a safe fallback.
+      expect([...exportGets].sort()).toEqual(
+        [
+          `${API_BASE}/policies/${legacyPolicyId}/export?version=1`,
+          `${API_BASE}/policies/${nullStatePolicyId}/export?version=1`,
+        ].sort(),
+      );
     } finally {
       server.events.removeListener('request:start', onRequest);
     }

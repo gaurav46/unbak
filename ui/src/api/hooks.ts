@@ -219,8 +219,8 @@ export interface UseApprovalQueueOptions {
  * Policy versions for the approvals screen. The server has no approvals list, so the queue is
  * composed from `GET /policies` plus `GET /policies/{id}/export` for each relevant latest version
  * (and the version before it, for the diff). By default only `in_review` policies (plus any
- * explicitly retained `includePolicyIds` or policies whose server omitted `latest_version_state`)
- * are fetched.
+ * explicitly retained `includePolicyIds` or policies whose server omitted or returned `null` for
+ * `latest_version_state`) are fetched.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
   const { showAll = false, includePolicyIds } = options;
@@ -230,7 +230,7 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
       p.latest_version > 0 &&
       (showAll ||
         p.latest_version_state === 'in_review' ||
-        p.latest_version_state === undefined ||
+        p.latest_version_state == null ||
         Boolean(includePolicyIds?.has(p.id))),
   );
 
