@@ -73,11 +73,14 @@ describe('PolicyEditorScreen', () => {
       screen.getByText(/dbo\.FeatureKeys is not in the allow-list, so nothing from it is read/i),
     ).toBeInTheDocument();
 
-    // Include the wide table to verify the 200-row truncation notice, then exclude it again.
+    // Include the wide table to verify virtualization with no 200-row truncation notice, then exclude it again.
     await user.click(wideCheckbox);
-    expect(
-      await screen.findByText(/showing 200 of 1040 columns\. filter to see the rest\./i),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/showing 1,040 matching columns/i)).toBeInTheDocument();
+    expect(screen.queryByText(/showing 200 of 1040 columns/i)).not.toBeInTheDocument();
+    const wideGrid = screen.getByTestId('policy-column-grid');
+    const renderedWideRows = wideGrid.querySelectorAll('[data-index]').length;
+    expect(renderedWideRows).toBeGreaterThan(0);
+    expect(renderedWideRows).toBeLessThan(60);
     await user.click(wideCheckbox);
     expect(
       screen.getByText(/registry\.WideClinicalRegistry is not in the allow-list/i),
@@ -108,19 +111,19 @@ describe('PolicyEditorScreen', () => {
     await user.click(zipCheckbox);
     expect(zipCheckbox).not.toBeChecked();
 
-    // Filter columns by name and by Allowed only.
+    // Filter columns by name and by allow state.
     const filterInput = screen.getByLabelText(/filter columns/i);
     await user.type(filterInput, 'mrn');
     expect(screen.getByRole('checkbox', { name: /allow column mrn/i })).toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: /allow column ssn/i })).not.toBeInTheDocument();
     await user.clear(filterInput);
 
-    const allowedOnly = screen.getByLabelText(/allowed only/i);
-    await user.click(allowedOnly);
+    const allowStateFilter = screen.getByLabelText(/filter by allow state/i);
+    await user.selectOptions(allowStateFilter, 'allowed');
     expect(
       screen.queryByRole('checkbox', { name: /allow column zip_code/i }),
     ).not.toBeInTheDocument();
-    await user.click(allowedOnly);
+    await user.selectOptions(allowStateFilter, 'all');
 
     // Row rules: blank expression is a no-op; add exclude_when, add conditional `when`, and delete one.
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
@@ -209,5 +212,80 @@ describe('PolicyEditorScreen', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/version export failed/i);
     expect(screen.getByText(/no snapshot discovered for this source/i)).toBeInTheDocument();
     expect(screen.getByText(/select a table\./i)).toBeInTheDocument();
+  });
+
+  it('supports multi-criteria filters and bulk actions across 50+ columns on WideClinicalRegistry', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    const wideCheckbox = await within(tableList).findByRole('checkbox', {
+      name: /include table registry\.WideClinicalRegistry/i,
+    });
+    await user.click(wideCheckbox);
+
+    // Filter to 100 columns (`measure_00` matches measure_0001..measure_0099 = 99 columns).
+    await user.type(screen.getByLabelText(/filter columns/i), 'measure_00');
+    expect(screen.getByTestId('policy-column-match-count')).toHaveTextContent(
+      /showing 99 matching columns/i,
+    );
+
+    // Select all 99 visible columns and bulk allow (deny-by-default action must default to `drop`).
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    await user.click(screen.getByRole('checkbox', { name: /select all visible columns/i }));
+    expect(within(bulkBar).getByText(/99 selected/i)).toBeInTheDocument();
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(
+      screen.getByRole('heading', { name: /column allow-list \(99 of 1,040 allowed\)/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Action for measure_0001')).toHaveValue('drop');
+
+    // Bulk update classification, action (tokenize), and shared key name in one Apply step.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk classification/i), 'phi.direct');
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'tokenize');
+    await user.type(within(bulkBar).getByLabelText(/bulk key name/i), 'clinical-measure-key');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(screen.getByLabelText('Classification for measure_0001')).toHaveValue('phi.direct');
+    expect(screen.getByLabelText('Action for measure_0001')).toHaveValue('tokenize');
+    expect(screen.getByLabelText('Key name for measure_0001')).toHaveValue('clinical-measure-key');
+
+    // Filter by classification, allow state, and action.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(screen.getByTestId('policy-column-match-count')).toHaveTextContent(
+      /showing 1,040 matching columns/i,
+    );
+
+    await user.selectOptions(screen.getByLabelText(/filter by classification/i), 'phi.direct');
+    await user.selectOptions(screen.getByLabelText(/filter by allow state/i), 'allowed');
+    await user.selectOptions(screen.getByLabelText(/filter by action/i), 'tokenize');
+    expect(screen.getByTestId('policy-column-match-count')).toHaveTextContent(
+      /showing 99 matching columns/i,
+    );
+
+    // All 99 matching columns are still selected; bulk deny removes them in one update.
+    expect(within(bulkBar).getByText(/99 selected/i)).toBeInTheDocument();
+    await user.click(within(bulkBar).getByRole('button', { name: /^deny$/i }));
+    expect(
+      screen.getByRole('heading', { name: /column allow-list \(0 of 1,040 allowed\)/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('disables all bulk mutation controls when canAuthor is false', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'policies');
+
+    await screen.findByText('v3');
+    await screen.findByRole('checkbox', { name: /select column mrn/i });
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    expect(within(bulkBar).getByRole('button', { name: /^allow$/i })).toBeDisabled();
+    expect(within(bulkBar).getByRole('button', { name: /^deny$/i })).toBeDisabled();
+    expect(within(bulkBar).getByLabelText(/bulk classification/i)).toBeDisabled();
+    expect(within(bulkBar).getByLabelText(/bulk action/i)).toBeDisabled();
+    expect(within(bulkBar).getByRole('button', { name: /^apply$/i })).toBeDisabled();
   });
 });

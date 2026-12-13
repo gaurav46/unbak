@@ -42,6 +42,44 @@ const ALL_LABELS: readonly ClassificationLabel[] = [
   'free_text_possible_phi',
 ];
 
+const MIN_SCORE_OPTIONS: readonly { value: number; label: string }[] = [
+  { value: 0, label: 'Any score' },
+  { value: 50, label: '≥ 50%' },
+  { value: 70, label: '≥ 70%' },
+  { value: 80, label: '≥ 80%' },
+  { value: 90, label: '≥ 90%' },
+  { value: 95, label: '≥ 95%' },
+];
+
+interface QueueFilters {
+  statusFilter: StatusFilter;
+  searchText: string;
+  tableFilter: string;
+  labelFilter: '' | ClassificationLabel;
+  minScore: number;
+}
+
+function filterSuggestions(
+  all: readonly ClassificationSuggestion[],
+  filters: QueueFilters,
+): ClassificationSuggestion[] {
+  const term = filters.searchText.trim().toLowerCase();
+  return all.filter((s) => {
+    if (filters.statusFilter !== 'all' && s.status !== filters.statusFilter) return false;
+    if (filters.tableFilter && s.table_ref !== filters.tableFilter) return false;
+    if (filters.labelFilter) {
+      const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
+      if (effectiveLabel !== filters.labelFilter) return false;
+    }
+    if (filters.minScore > 0 && Math.round(s.score * 100) < filters.minScore) return false;
+    if (term) {
+      const qualified = `${s.table_ref}.${s.column_name}`.toLowerCase();
+      if (!qualified.includes(term)) return false;
+    }
+    return true;
+  });
+}
+
 /** Unmasked samples are dropped from the screen after this long, even if the user does nothing. */
 export const UNMASK_VISIBLE_MS = 120_000;
 
@@ -90,6 +128,12 @@ export function ClassificationQueueScreen({
   const review = useReviewClassifications(selection.snapshotId);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+  const [searchText, setSearchText] = useState('');
+  const [tableFilter, setTableFilter] = useState('');
+  const [labelFilter, setLabelFilter] = useState<'' | ClassificationLabel>('');
+  const [minScore, setMinScore] = useState(0);
+  const [bulkOverrideLabel, setBulkOverrideLabel] = useState<ClassificationLabel>('phi.quasi');
+
   const [queueState, setQueueState] = useState<{
     snapshotId: string | null;
     selectedIds: Set<string>;
@@ -102,35 +146,119 @@ export function ClassificationQueueScreen({
     reviewTone: 'success',
   });
 
+  const allSuggestions = useMemo(() => suggestionsQuery.data ?? [], [suggestionsQuery.data]);
+
+  const tableOptions = useMemo(
+    () => [...new Set(allSuggestions.map((s) => s.table_ref))].sort(),
+    [allSuggestions],
+  );
+
+  const suggestions = useMemo(
+    () =>
+      filterSuggestions(allSuggestions, {
+        statusFilter,
+        searchText,
+        tableFilter,
+        labelFilter,
+        minScore,
+      }),
+    [allSuggestions, statusFilter, searchText, tableFilter, labelFilter, minScore],
+  );
+
+  const visibleIdSet = useMemo(() => new Set(suggestions.map((s) => s.id)), [suggestions]);
+
   const isCurrentSnapshot = queueState.snapshotId === selection.snapshotId;
-  const selectedIds = isCurrentSnapshot ? queueState.selectedIds : EMPTY_SELECTED_IDS;
+  const selectedIds = useMemo(() => {
+    if (!isCurrentSnapshot || queueState.selectedIds.size === 0) return EMPTY_SELECTED_IDS;
+    const visibleSelected = new Set<string>();
+    for (const id of queueState.selectedIds) {
+      if (visibleIdSet.has(id)) visibleSelected.add(id);
+    }
+    return visibleSelected;
+  }, [isCurrentSnapshot, queueState.selectedIds, visibleIdSet]);
   const reviewMessage = isCurrentSnapshot ? queueState.reviewMessage : null;
   const reviewTone: LiveStatusTone = isCurrentSnapshot ? queueState.reviewTone : 'success';
 
-  const suggestions = useMemo(() => {
-    const all = suggestionsQuery.data ?? [];
-    return statusFilter === 'all' ? all : all.filter((s) => s.status === statusFilter);
-  }, [suggestionsQuery.data, statusFilter]);
+  const hasActiveFilters =
+    searchText.trim().length > 0 || tableFilter !== '' || labelFilter !== '' || minScore > 0;
 
   const focusHandoff = useFocusHandoff([suggestions]);
   const viewGenRef = useRef(0);
-  const currentViewRef = useRef({ snapshotId: selection.snapshotId, statusFilter });
+  const visibleIdSetRef = useRef(visibleIdSet);
+  const currentViewRef = useRef({
+    snapshotId: selection.snapshotId,
+    statusFilter,
+    searchText,
+    tableFilter,
+    labelFilter,
+    minScore,
+  });
+
+  useEffect(() => {
+    visibleIdSetRef.current = visibleIdSet;
+  }, [visibleIdSet]);
 
   useEffect(() => {
     if (
       currentViewRef.current.snapshotId !== selection.snapshotId ||
-      currentViewRef.current.statusFilter !== statusFilter
+      currentViewRef.current.statusFilter !== statusFilter ||
+      currentViewRef.current.searchText !== searchText ||
+      currentViewRef.current.tableFilter !== tableFilter ||
+      currentViewRef.current.labelFilter !== labelFilter ||
+      currentViewRef.current.minScore !== minScore
     ) {
       viewGenRef.current += 1;
-      currentViewRef.current = { snapshotId: selection.snapshotId, statusFilter };
+      currentViewRef.current = {
+        snapshotId: selection.snapshotId,
+        statusFilter,
+        searchText,
+        tableFilter,
+        labelFilter,
+        minScore,
+      };
     }
-  }, [selection.snapshotId, statusFilter]);
+  }, [selection.snapshotId, statusFilter, searchText, tableFilter, labelFilter, minScore]);
+
+  const applyFilterChange = (nextPatch: Partial<QueueFilters>) => {
+    const nextFilters: QueueFilters = {
+      statusFilter,
+      searchText,
+      tableFilter,
+      labelFilter,
+      minScore,
+      ...nextPatch,
+    };
+    const nextVisible = new Set(filterSuggestions(allSuggestions, nextFilters).map((s) => s.id));
+    viewGenRef.current += 1;
+    currentViewRef.current = {
+      snapshotId: selection.snapshotId,
+      ...nextFilters,
+    };
+    focusHandoff.cancelFocus();
+    setQueueState((prev) => {
+      if (prev.snapshotId !== selection.snapshotId || prev.selectedIds.size === 0) return prev;
+      const pruned = new Set<string>();
+      for (const id of prev.selectedIds) {
+        if (nextVisible.has(id)) pruned.add(id);
+      }
+      if (pruned.size === prev.selectedIds.size) return prev;
+      return { ...prev, selectedIds: pruned };
+    });
+    if (nextPatch.statusFilter !== undefined) setStatusFilter(nextPatch.statusFilter);
+    if (nextPatch.searchText !== undefined) setSearchText(nextPatch.searchText);
+    if (nextPatch.tableFilter !== undefined) setTableFilter(nextPatch.tableFilter);
+    if (nextPatch.labelFilter !== undefined) setLabelFilter(nextPatch.labelFilter);
+    if (nextPatch.minScore !== undefined) setMinScore(nextPatch.minScore);
+  };
 
   const toggleSelect = (id: string) => {
     setQueueState((prev) => {
       const baseIds =
         prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS;
-      const next = new Set(baseIds);
+      const next = new Set<string>();
+      for (const existing of baseIds) {
+        if (visibleIdSet.has(existing)) next.add(existing);
+      }
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return {
@@ -172,7 +300,8 @@ export function ClassificationQueueScreen({
       .map((s) => s.id);
     const remainingIds = [...remainingAfter, ...remainingBefore];
     const leavesFilteredList =
-      statusFilter !== 'all' && statusFilter !== decisionToStatus(decision);
+      (statusFilter !== 'all' && statusFilter !== decisionToStatus(decision)) ||
+      (decision === 'override' && Boolean(labelFilter) && Boolean(label) && label !== labelFilter);
     const startGen = viewGenRef.current;
     const startSnapshotId = selection.snapshotId;
     const startStatusFilter = statusFilter;
@@ -197,16 +326,19 @@ export function ClassificationQueueScreen({
             currentViewRef.current.statusFilter !== startStatusFilter;
 
           if (failures.length > 0) {
+            const failedIds = failures.map((f) => f.suggestionId);
             if (!isStaleSnapshot) {
+              const retainedFailedIds = new Set(
+                isStaleView ? failedIds.filter((id) => visibleIdSetRef.current.has(id)) : failedIds,
+              );
               setQueueState({
                 snapshotId: startSnapshotId,
-                selectedIds: EMPTY_SELECTED_IDS,
+                selectedIds: retainedFailedIds,
                 reviewMessage: `${reviewed} reviewed, ${failures.length} failed: ${errorMessage(failures[0]?.error)}`,
                 reviewTone: 'error',
               });
             }
             if (!isStaleView) {
-              const failedIds = failures.map((f) => f.suggestionId);
               focusHandoff.requestFocus([
                 ...failedIds,
                 ...remainingIds,
@@ -268,7 +400,14 @@ export function ClassificationQueueScreen({
             onChange={(next) => {
               if (next.snapshotId !== selection.snapshotId) {
                 viewGenRef.current += 1;
-                currentViewRef.current = { snapshotId: next.snapshotId, statusFilter };
+                currentViewRef.current = {
+                  snapshotId: next.snapshotId,
+                  statusFilter,
+                  searchText,
+                  tableFilter,
+                  labelFilter,
+                  minScore,
+                };
               }
               focusHandoff.cancelFocus();
               onChangeSelection(next);
@@ -289,14 +428,10 @@ export function ClassificationQueueScreen({
                   aria-pressed={statusFilter === tab}
                   onClick={() => {
                     if (tab !== statusFilter) {
-                      viewGenRef.current += 1;
-                      currentViewRef.current = {
-                        snapshotId: selection.snapshotId,
-                        statusFilter: tab,
-                      };
+                      applyFilterChange({ statusFilter: tab });
+                    } else {
+                      focusHandoff.cancelFocus();
                     }
-                    focusHandoff.cancelFocus();
-                    setStatusFilter(tab);
                   }}
                   className={`rounded-full px-3 py-2 sm:py-1.5 text-xs font-semibold capitalize transition-colors ${
                     statusFilter === tab
@@ -334,7 +469,111 @@ export function ClassificationQueueScreen({
                 <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                 Reject Selected ({selectedIds.size})
               </button>
+              <div className="inline-flex flex-wrap items-center gap-1.5">
+                <label htmlFor="bulk-override-label" className="sr-only">
+                  Bulk override label
+                </label>
+                <Select
+                  id="bulk-override-label"
+                  aria-label="Bulk override label"
+                  disabled={!canReview || selectedIds.size === 0 || review.isPending}
+                  value={bulkOverrideLabel}
+                  onChange={(e) => setBulkOverrideLabel(e.target.value as ClassificationLabel)}
+                  className="rounded-md px-2 py-1 text-xs"
+                >
+                  {ALL_LABELS.map((l) => (
+                    <option key={l} value={l}>
+                      {l}
+                    </option>
+                  ))}
+                </Select>
+                <OutlinedButton
+                  tone="primary"
+                  disabled={!canReview || selectedIds.size === 0 || review.isPending}
+                  onClick={() => runReviews([...selectedIds], 'override', bulkOverrideLabel)}
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+                >
+                  Override Selected ({selectedIds.size})
+                </OutlinedButton>
+              </div>
             </div>
+          </div>
+
+          <div
+            role="region"
+            aria-label="Filter classification suggestions"
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <TextInput
+                type="search"
+                aria-label="Filter suggestions by table or column"
+                value={searchText}
+                onChange={(e) => applyFilterChange({ searchText: e.target.value })}
+                placeholder="Search table or column…"
+                className="min-w-0 w-full sm:w-52 rounded-md px-2.5 py-1 text-xs"
+              />
+              <Select
+                aria-label="Filter by table"
+                value={tableFilter}
+                onChange={(e) => applyFilterChange({ tableFilter: e.target.value })}
+                className="rounded-md px-2 py-1 text-xs"
+              >
+                <option value="">All tables</option>
+                {tableOptions.map((tbl) => (
+                  <option key={tbl} value={tbl}>
+                    {tbl}
+                  </option>
+                ))}
+              </Select>
+              <Select
+                aria-label="Filter by classification label"
+                value={labelFilter}
+                onChange={(e) =>
+                  applyFilterChange({ labelFilter: e.target.value as '' | ClassificationLabel })
+                }
+                className="rounded-md px-2 py-1 text-xs"
+              >
+                <option value="">All labels</option>
+                {ALL_LABELS.map((l) => (
+                  <option key={l} value={l}>
+                    {l}
+                  </option>
+                ))}
+              </Select>
+              <Select
+                aria-label="Minimum confidence score"
+                value={String(minScore)}
+                onChange={(e) => applyFilterChange({ minScore: Number(e.target.value) })}
+                className="rounded-md px-2 py-1 text-xs"
+              >
+                {MIN_SCORE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </Select>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    applyFilterChange({
+                      searchText: '',
+                      tableFilter: '',
+                      labelFilter: '',
+                      minScore: 0,
+                    })
+                  }
+                  className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+            <span className="text-xs text-slate-600" data-testid="classification-match-count">
+              Showing {suggestions.length} of {allSuggestions.length}{' '}
+              {allSuggestions.length === 1 ? 'suggestion' : 'suggestions'}
+            </span>
           </div>
         </div>
 
