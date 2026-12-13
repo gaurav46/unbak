@@ -1560,7 +1560,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Too many concurrent audit verification requests */
+            /** @description Too many concurrent audit verifications; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;
@@ -1634,7 +1634,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Too many concurrent audit verification requests */
+            /** @description Too many concurrent audit verifications; retry shortly */
             429: {
                 headers: {
                     [name: string]: unknown;

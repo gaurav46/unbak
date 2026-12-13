@@ -2864,7 +2864,7 @@
                 }
               }
             },
-            "description": "Too many concurrent audit verification requests"
+            "description": "Too many concurrent audit verifications; retry shortly"
           }
         },
         "security": [
@@ -2950,7 +2950,7 @@
                 }
               }
             },
-            "description": "Too many concurrent audit verification requests"
+            "description": "Too many concurrent audit verifications; retry shortly"
           }
         },
         "security": [

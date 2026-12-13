@@ -443,12 +443,28 @@ impl<'a> LobPageStore<'a> {
     /// # Errors
     /// Returns [`BakError`] on malformed pointers/fragments, missing LOB pages, cycles, bomb cap
     /// violations, or budget exhaustion.
-    #[allow(clippy::too_many_lines)]
     pub fn resolve_complex_column(
         &self,
         raw_pointer: &[u8],
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
+    ) -> BakResult<ReassembledLob> {
+        self.resolve_complex_column_with_reserve(raw_pointer, max_lob_bytes, budget, 0)
+    }
+
+    /// Resolve a complex variable-column pointer where the caller already holds a dedicated
+    /// `BudgetPermit` of `reserved_bytes` from `budget` for single-row LOB reassembly.
+    ///
+    /// The first `reserved_bytes` of the reassembled payload are covered by the caller's held
+    /// permit (avoiding non-blocking `try_acquire` contention on a shared FIFO `ByteBudget`),
+    /// while any bytes beyond `reserved_bytes` are reserved from `budget` before allocation.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn resolve_complex_column_with_reserve(
+        &self,
+        raw_pointer: &[u8],
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        reserved_bytes: usize,
     ) -> BakResult<ReassembledLob> {
         let parsed = parse_complex_pointer(raw_pointer)?;
 
@@ -568,13 +584,18 @@ impl<'a> LobPageStore<'a> {
                     if let Some(b) = budget
                         && !body.is_empty()
                     {
-                        let permit =
-                            b.try_acquire(body.len())?
-                                .ok_or(CoreError::BudgetExceeded {
-                                    requested: body.len(),
-                                    capacity: b.capacity(),
-                                })?;
-                        permits.push(permit);
+                        let prev_uncovered = out.len().saturating_sub(reserved_bytes);
+                        let new_uncovered = new_len.saturating_sub(reserved_bytes);
+                        let need_acquire = new_uncovered.saturating_sub(prev_uncovered);
+                        if need_acquire > 0 {
+                            let permit =
+                                b.try_acquire(need_acquire)?
+                                    .ok_or(CoreError::BudgetExceeded {
+                                        requested: need_acquire,
+                                        capacity: b.capacity(),
+                                    })?;
+                            permits.push(permit);
+                        }
                     }
                     out.extend_from_slice(body);
                 }
@@ -880,5 +901,50 @@ mod tests {
             Err(BakError::DecompressionBomb { .. })
         ));
         assert_eq!(fresh_store.fetch_count(), 0);
+    }
+
+    #[test]
+    fn resolve_complex_column_with_reserve_enforces_byte_budget_for_excess_bytes() {
+        let payload = vec![b'Z'; 1000];
+        let frag = craft_data_fragment(1, &payload);
+        let page = build_lob_page(3, 1, 700, &[frag]);
+        let store = LobPageStore::from_pages(&[&page]).expect("store");
+        let ptr = craft_row_overflow_pointer(
+            u32::try_from(payload.len()).expect("u32"),
+            LobAddress {
+                file_id: 1,
+                page_id: 700,
+                slot: 0,
+            },
+        );
+
+        // 1. Reserve covers 600 bytes; the remaining 400 bytes are acquired from `budget`.
+        let budget = ByteBudget::new(1000).expect("budget");
+        let _reserve = budget.try_acquire(600).expect("try").expect("permit");
+        {
+            let lob = store
+                .resolve_complex_column_with_reserve(
+                    &ptr,
+                    DEFAULT_MAX_LOB_BYTES,
+                    Some(&budget),
+                    600,
+                )
+                .expect("reassemble with reserve + budget excess");
+            assert_eq!(lob.as_bytes(), payload.as_slice());
+            assert_eq!(budget.stats().in_use, 1000);
+        }
+        assert_eq!(budget.stats().in_use, 600);
+
+        // 2. When excess bytes exceed remaining budget capacity, fails with `CoreError::BudgetExceeded`
+        //    (NOT `BakError::DecompressionBomb`).
+        let tight = ByteBudget::new(800).expect("tight budget");
+        let _tight_reserve = tight.try_acquire(600).expect("try").expect("permit");
+        let err = store
+            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, Some(&tight), 600)
+            .expect_err("excess 400 bytes must fail on 200 bytes free");
+        assert!(
+            matches!(err, BakError::Core(CoreError::BudgetExceeded { .. })),
+            "expected BudgetExceeded, got {err:?}"
+        );
     }
 }

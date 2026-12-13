@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   columnSizingFeature,
   flexRender,
@@ -13,7 +13,10 @@ import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
+
+export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
 const CATALOG_TABLE_FEATURES = tableFeatures({
   columnSizingFeature,
@@ -30,10 +33,12 @@ export function CatalogExplorerScreen({
   onChangeSelection,
 }: CatalogExplorerScreenProps) {
   const catalogQuery = useCatalog(selection.snapshotId);
+  const announce = useLiveAnnounce();
 
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [columnFilter, setColumnFilter] = useState('');
   const [unsupportedOnly, setUnsupportedOnly] = useState(false);
+  const hasFilteredRef = useRef(false);
 
   const tables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
   const activeTable: CatalogTable | undefined = useMemo(
@@ -58,6 +63,16 @@ export function CatalogExplorerScreen({
         .some((v) => v.toLowerCase().includes(term));
     });
   }, [activeColumns, columnFilter, unsupportedOnly]);
+
+  useEffect(() => {
+    if (!hasFilteredRef.current) return;
+    const timer = window.setTimeout(() => {
+      announce(
+        `Showing ${formatNumber(filteredColumns.length)} of ${formatNumber(activeColumns.length)} columns`,
+      );
+    }, FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [announce, filteredColumns.length, activeColumns.length, columnFilter, unsupportedOnly]);
 
   const tableColumns = useMemo<ColumnDef<CatalogTableFeatures, CatalogColumn>[]>(
     () => [
@@ -322,7 +337,10 @@ export function CatalogExplorerScreen({
                   type="search"
                   aria-label="Filter columns by name, type, or label"
                   value={columnFilter}
-                  onChange={(e) => setColumnFilter(e.target.value)}
+                  onChange={(e) => {
+                    hasFilteredRef.current = true;
+                    setColumnFilter(e.target.value);
+                  }}
                   placeholder="Filter columns by name, type, label, or docs…"
                   className="w-full rounded-md border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-sm"
                 />
@@ -332,7 +350,10 @@ export function CatalogExplorerScreen({
                 <input
                   type="checkbox"
                   checked={unsupportedOnly}
-                  onChange={(e) => setUnsupportedOnly(e.target.checked)}
+                  onChange={(e) => {
+                    hasFilteredRef.current = true;
+                    setUnsupportedOnly(e.target.checked);
+                  }}
                   className="rounded border-slate-300 text-indigo-600"
                 />
                 Unsupported types only

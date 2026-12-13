@@ -111,7 +111,7 @@ fn op(
     Value::Object(obj)
 }
 
-fn with_too_many_requests(mut operation: Value) -> Value {
+fn with_rate_limit_response(mut operation: Value) -> Value {
     if let Some(responses) = operation
         .get_mut("responses")
         .and_then(Value::as_object_mut)
@@ -119,8 +119,12 @@ fn with_too_many_requests(mut operation: Value) -> Value {
         responses.insert(
             "429".to_owned(),
             json!({
-                "description": "Too many concurrent audit verification requests",
-                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+                "description": "Too many concurrent audit verifications; retry shortly",
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
             }),
         );
     }
@@ -435,7 +439,7 @@ fn build_paths() -> Value {
     add(
         "/api/audit",
         json!({
-            "get": with_too_many_requests(op(
+            "get": with_rate_limit_response(op(
                 "listAudit",
                 "audit",
                 "List hash-chained and ML-DSA-65 signed audit entries (audit:read)",
@@ -465,7 +469,7 @@ fn build_paths() -> Value {
     add(
         "/api/audit/verify",
         json!({
-            "get": with_too_many_requests(op(
+            "get": with_rate_limit_response(op(
                 "verifyAudit",
                 "audit",
                 "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)",

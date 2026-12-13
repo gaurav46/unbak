@@ -119,12 +119,14 @@ cargo build --workspace --locked
 cargo test --workspace --all-features --locked
 ```
 
-### 2. Try the CLI (No Services Required)
+### 2. Try the CLI (Standalone Demo Mode, No Services Required)
+
+Standalone `catalog`, `plan`, and `run` execute local synthetic simulations (no real source files are read and no sink files are written) and require `--demo`. Local utility commands (`verify`, `openapi`, `lake views`) run without `--demo`.
 
 ```bash
 cargo run -p unbak-cli -- --help
-cargo run -p unbak-cli -- plan --table dbo.patients --columns patient_id,status --partitions 4
-cargo run -p unbak-cli -- --json run --workers 2 --partitions 4
+cargo run -p unbak-cli -- plan --demo --table dbo.patients --columns patient_id,status --partitions 4
+cargo run -p unbak-cli -- --json run --demo --workers 2 --partitions 4
 ```
 
 ### 3. Run the Governance Console (Standalone Mock Mode)
