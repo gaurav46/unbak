@@ -438,11 +438,48 @@ fn build_paths() -> Value {
     );
     add(
         "/api/audit",
-        json!({ "get": with_rate_limit_response(op("listAudit", "audit", "List hash-chained and ML-DSA-65 signed audit entries (audit:read)", true, json!([]), None, "200", ref_schema("AuditListResponse"))) }),
+        json!({
+            "get": with_rate_limit_response(op(
+                "listAudit",
+                "audit",
+                "List hash-chained and ML-DSA-65 signed audit entries (audit:read)",
+                true,
+                json!([
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of entries to return (default 100, max 500)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based starting offset into the ordered audit log (default 0)",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("AuditListResponse")
+            ))
+        }),
     );
     add(
         "/api/audit/verify",
-        json!({ "get": with_rate_limit_response(op("verifyAudit", "audit", "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)", true, json!([]), None, "200", ref_schema("AuditVerifyResponse"))) }),
+        json!({
+            "get": with_rate_limit_response(op(
+                "verifyAudit",
+                "audit",
+                "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                ref_schema("AuditVerifyResponse")
+            ))
+        }),
     );
 
     Value::Object(paths)
@@ -1139,7 +1176,8 @@ fn build_schemas() -> Value {
                 "target_mode": ref_schema("TargetMode"),
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
-                "latest_version": { "type": "integer", "minimum": 0 }
+                "latest_version": { "type": "integer", "minimum": 0 },
+                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] }
             }
         }),
     );
@@ -1544,7 +1582,11 @@ fn build_schemas() -> Value {
             "properties": {
                 "chain_valid": { "type": "boolean" },
                 "pqc_verified": { "type": "boolean" },
-                "entries": { "type": "array", "items": ref_schema("AuditEntry") }
+                "entries": { "type": "array", "items": ref_schema("AuditEntry") },
+                "total": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
             }
         }),
     );
@@ -1663,16 +1705,12 @@ mod tests {
         assert!(paths.contains_key("/api/audit"));
         assert!(paths.contains_key("/api/audit/verify"));
         assert!(
-            paths["/api/audit"]["get"]["responses"]
-                .as_object()
-                .expect("/api/audit responses")
-                .contains_key("429")
+            paths["/api/audit"]["get"]["responses"]["429"].is_object(),
+            "/api/audit must document 429 Too Many Requests"
         );
         assert!(
-            paths["/api/audit/verify"]["get"]["responses"]
-                .as_object()
-                .expect("/api/audit/verify responses")
-                .contains_key("429")
+            paths["/api/audit/verify"]["get"]["responses"]["429"].is_object(),
+            "/api/audit/verify must document 429 Too Many Requests"
         );
 
         let login_429 = &paths["/api/auth/login"]["post"]["responses"]["429"];

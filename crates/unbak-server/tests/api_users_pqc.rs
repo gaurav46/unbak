@@ -574,6 +574,8 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
     let audit: AuditListResponse = serde_json::from_value(audit_val).expect("parse audit");
     assert!(audit.chain_valid);
     assert!(audit.pqc_verified);
+    assert_eq!(audit.total, audit.entries.len() as u64);
+    assert!(!audit.has_more);
     assert!(
         audit
             .entries
@@ -586,6 +588,26 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
             .iter()
             .any(|e| e.pqc_key_id.as_deref() == Some("pqc-audit-v2"))
     );
+
+    // Query pagination parameters slice entries while preserving total and chain validity.
+    let (st, page_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=2&offset=1",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page: AuditListResponse = serde_json::from_value(page_val).expect("parse audit page");
+    assert!(page.chain_valid);
+    assert!(page.pqc_verified);
+    assert_eq!(page.total, audit.total);
+    assert_eq!(page.limit, 2);
+    assert_eq!(page.offset, 1);
+    assert_eq!(page.entries.len(), 2);
+    assert_eq!(page.entries[0].seq, 2);
+    assert_eq!(page.entries[1].seq, 3);
 
     let (st, verify_val) = send_json(
         &app,
