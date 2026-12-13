@@ -12,6 +12,7 @@ import type {
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
 
@@ -266,6 +267,7 @@ function SuggestionCard({
   onReview,
 }: SuggestionCardProps) {
   const unmask = useUnmaskSample();
+  const announce = useLiveAnnounce();
   const [overrideLabel, setOverrideLabel] = useState<ClassificationLabel>(sug.suggested_label);
   const [promptOpen, setPromptOpen] = useState(false);
   const [reason, setReason] = useState('');
@@ -273,14 +275,18 @@ function SuggestionCard({
   const [unmasked, setUnmasked] = useState<UnmaskSampleResponse | null>(null);
   const remaskButtonRef = useRef<HTMLButtonElement | null>(null);
 
+  const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
+
   // Re-mask automatically so revealed values never linger on screen.
   useEffect(() => {
     if (!unmasked) return;
-    const timer = window.setTimeout(() => setUnmasked(null), UNMASK_VISIBLE_MS);
+    const timer = window.setTimeout(() => {
+      setUnmasked(null);
+      announce(`Samples for ${qualifiedName} were automatically re-masked.`);
+    }, UNMASK_VISIBLE_MS);
     return () => window.clearTimeout(timer);
-  }, [unmasked]);
+  }, [announce, qualifiedName, unmasked]);
 
-  const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
   const scorePct = Math.round(sug.score * 100);
   const shownSamples = unmasked ? unmasked.unmasked_samples : sug.masked_samples;
 
@@ -294,6 +300,9 @@ function SuggestionCard({
           setUnmasked(response);
           setPromptOpen(false);
           setReason('');
+          announce(
+            `Unmasked samples for ${qualifiedName} (audit entry ${response.audit_entry_id}).`,
+          );
         },
         onError: (err) => setUnmaskError(errorMessage(err, 'Audited unmask failed.')),
       },
@@ -433,7 +442,10 @@ function SuggestionCard({
                     <button
                       ref={remaskButtonRef}
                       type="button"
-                      onClick={() => setUnmasked(null)}
+                      onClick={() => {
+                        setUnmasked(null);
+                        announce(`Re-masked samples for ${qualifiedName}.`);
+                      }}
                       className="inline-flex items-center gap-1.5 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                     >
                       <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />

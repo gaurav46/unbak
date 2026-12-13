@@ -16,6 +16,7 @@ describe('sign-in', () => {
     render(<App />);
 
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(document.title).toBe('Sign in - unbak');
 
     await user.type(screen.getByLabelText(/username/i), 'alex.steward');
     await user.type(screen.getByLabelText(/password/i), 'wrong-password');
@@ -33,6 +34,8 @@ describe('sign-in', () => {
 
     await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(document.title).toBe('Sign in - unbak');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/signed out/i);
   });
 
   it('returns to the login screen when the server rejects the token', async () => {
@@ -43,7 +46,9 @@ describe('sign-in', () => {
     await user.click(screen.getByRole('button', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(/session expired or was revoked/i);
+    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
+      /session expired or was revoked/i,
+    );
   });
 });
 
@@ -53,6 +58,7 @@ describe('navigation and Connections screen', () => {
     renderAppAs('alex.steward');
 
     expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
+    expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
     expect(within(nav).getAllByRole('button')).toHaveLength(7);
 
@@ -62,21 +68,29 @@ describe('navigation and Connections screen', () => {
 
     await user.click(within(nav).getByRole('button', { name: /catalog explorer/i }));
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(document.title).toBe('Catalog Explorer - unbak');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/catalog explorer/i);
 
     await user.click(within(nav).getByRole('button', { name: /classification queue/i }));
     expect(await screen.findByText('dbo.Patients.ssn')).toBeInTheDocument();
+    expect(document.title).toBe('Classification Queue - unbak');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/classification queue/i);
 
     await user.click(within(nav).getByRole('button', { name: /policy editor/i }));
     expect(await screen.findByText(/table allow-list \(deny-by-default\)/i)).toBeInTheDocument();
+    expect(document.title).toBe('Policy Editor - unbak');
 
     await user.click(within(nav).getByRole('button', { name: /approvals/i }));
     expect(await screen.findByText(/four-eyes dual control/i)).toBeInTheDocument();
+    expect(document.title).toBe('Approvals (Four-Eyes) - unbak');
 
     await user.click(within(nav).getByRole('button', { name: /pipelines & runs/i }));
     expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+    expect(document.title).toBe('Pipelines & Runs - unbak');
 
     await user.click(within(nav).getByRole('button', { name: /users & access/i }));
     expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
+    expect(document.title).toBe('Users & Access - unbak');
   });
 
   it('lets an operator register a source connection and a sink', async () => {

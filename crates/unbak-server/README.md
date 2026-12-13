@@ -31,12 +31,22 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     policy version (`author_id != approver_id`), even if a custom role or override grants both
     `policies:author` and `policies:approve`.
 - **Real-time WebSocket event stream (`GET /api/events/ws`, ADR 0013):**
+  - **Handshake `Origin` validation:** before acquiring any concurrency permit, `ws_events_handler`
+    validates present `Origin` headers against `--cors-origin` (`allowed_origins`) and the request
+    `Host` header (normalizing case and default ports, supporting IPv6 and TLS-terminating reverse
+    proxies across `http`/`https`). Disallowed, duplicate, `null`, malformed, or non-HTTP(S)
+    origins are rejected with HTTP `403 Forbidden`; non-browser clients omitting `Origin` remain
+    allowed.
   - **In-band `ML-DSA-65` authentication & pre-auth hardening:** clients authenticate on the first
     WebSocket JSON frame within 5 seconds (`WS_AUTH_TIMEOUT`) inside a non-`Clone` `ZeroizingSecret`
     buffer; bearer tokens never appear in URL query strings. Incoming frames/messages are capped at
-    `16 KiB` (`WS_MAX_MESSAGE_SIZE` / `WS_MAX_FRAME_SIZE`), concurrent connections are bounded per
-    server instance (`DEFAULT_MAX_WS_CONNECTIONS = 1024`, returning HTTP `429`), and invalid,
-    revoked, or timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`).
+    `16 KiB` (`WS_MAX_MESSAGE_SIZE` / `WS_MAX_FRAME_SIZE`). Unauthenticated handshakes draw from an
+    isolated pre-auth pool (`DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS = 64`, returning HTTP `429`) and
+    promote on authentication to the bounded authenticated pool (`DEFAULT_MAX_WS_CONNECTIONS = 1024`)
+    with a per-user cap (`DEFAULT_MAX_WS_CONNECTIONS_PER_USER = 16`). Invalid, revoked, or
+    timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`), while connections
+    exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
+    with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
     never emits sample values or secrets, re-validates tokens on targeted auth mutations,

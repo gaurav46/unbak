@@ -20,17 +20,20 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tower::ServiceExt as _;
 use unbak_server::models::Role;
 use unbak_server::{
     AppState, AuthUser, EventHub, EventSeverity, InMemoryStore, MetadataStore, NewUser,
-    RealtimeEventDraft, RealtimeEventKind, WS_CLOSE_GOING_AWAY, WS_CLOSE_UNAUTHORIZED,
-    WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, build_router, hash_password, secret_string,
+    RealtimeEventDraft, RealtimeEventKind, WS_CLOSE_GOING_AWAY, WS_CLOSE_TRY_AGAIN_LATER,
+    WS_CLOSE_UNAUTHORIZED, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, build_router,
+    hash_password, secret_string,
 };
 use uuid::Uuid;
 
 struct TestServer {
+    addr: std::net::SocketAddr,
     ws_url: String,
     app: axum::Router,
     store: Arc<InMemoryStore>,
@@ -40,7 +43,10 @@ struct TestServer {
     viewer_id: Uuid,
 }
 
-async fn spawn_test_server_with_hub(events: EventHub) -> TestServer {
+async fn spawn_test_server_with_hub_and_origins(
+    events: EventHub,
+    allowed_origins: Vec<String>,
+) -> TestServer {
     let store = Arc::new(InMemoryStore::new());
     let admin = store
         .create_user(NewUser {
@@ -62,7 +68,9 @@ async fn spawn_test_server_with_hub(events: EventHub) -> TestServer {
         .expect("create viewer");
 
     let store_dyn: Arc<dyn MetadataStore> = Arc::clone(&store) as Arc<dyn MetadataStore>;
-    let state = AppState::new(store_dyn).with_events(events.clone());
+    let state = AppState::new(store_dyn)
+        .with_events(events.clone())
+        .with_allowed_origins(allowed_origins);
     let app = build_router(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
@@ -77,6 +85,7 @@ async fn spawn_test_server_with_hub(events: EventHub) -> TestServer {
     });
 
     TestServer {
+        addr,
         ws_url: format!("ws://{addr}/api/events/ws"),
         app,
         store,
@@ -85,6 +94,10 @@ async fn spawn_test_server_with_hub(events: EventHub) -> TestServer {
         admin_id: admin.id,
         viewer_id: viewer.id,
     }
+}
+
+async fn spawn_test_server_with_hub(events: EventHub) -> TestServer {
+    spawn_test_server_with_hub_and_origins(events, Vec::new()).await
 }
 
 async fn spawn_test_server() -> TestServer {
@@ -636,4 +649,203 @@ async fn websocket_closes_cleanly_with_1001_on_graceful_shutdown() {
         WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE),
         other => panic!("expected HTTP 503 upgrade rejection, got {other:?}"),
     }
+}
+
+fn ws_request_with_origin(
+    ws_url: &str,
+    origin: Option<&str>,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+    let mut req = ws_url.into_client_request().expect("ws client request");
+    if let Some(origin_val) = origin {
+        req.headers_mut().insert(
+            header::ORIGIN,
+            axum::http::HeaderValue::from_str(origin_val).expect("origin header"),
+        );
+    }
+    req
+}
+
+#[tokio::test]
+async fn websocket_validates_origin_header_before_upgrade() {
+    let srv = spawn_test_server_with_hub_and_origins(
+        EventHub::new(),
+        vec!["http://127.0.0.1:5173".to_owned()],
+    )
+    .await;
+    let viewer_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+
+    // 1. Disallowed cross-origin Origin must be rejected with HTTP 403 before acquiring any permit.
+    for bad_origin in [
+        "https://untrusted.example",
+        "null",
+        "http://127.0.0.1:9999",
+        "https://untrusted.example/path",
+    ] {
+        let err = connect_async(ws_request_with_origin(&srv.ws_url, Some(bad_origin)))
+            .await
+            .expect_err("disallowed origin must be rejected");
+        match err {
+            WsError::Http(resp) => assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "expected 403 for origin {bad_origin}"
+            ),
+            other => panic!("expected HTTP 403 for origin {bad_origin}, got {other:?}"),
+        }
+    }
+    assert_eq!(srv.events.active_pre_auth_connections(), 0);
+    assert_eq!(srv.events.active_connections(), 0);
+
+    // 2. Same-origin HTTP and HTTPS (reverse-proxy TLS termination) upgrade with HTTP 101.
+    for same_origin in [
+        format!("http://{}", srv.addr),
+        format!("https://{}", srv.addr),
+    ] {
+        let (mut ws, resp) = connect_async(ws_request_with_origin(&srv.ws_url, Some(&same_origin)))
+            .await
+            .expect("same-origin upgrade must succeed");
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        ws.send(Message::Text(auth_frame_json(&viewer_token).into()))
+            .await
+            .expect("send auth");
+        assert!(matches!(
+            read_ws_frame(&mut ws).await,
+            WsServerFrame::Authenticated { user_id, .. } if user_id == srv.viewer_id
+        ));
+        let _ = ws.close(None).await;
+    }
+
+    // 3. Explicit allow-listed Origin (--cors-origin) upgrades with HTTP 101.
+    let (mut allowlisted_ws, resp) = connect_async(ws_request_with_origin(
+        &srv.ws_url,
+        Some("http://127.0.0.1:5173"),
+    ))
+    .await
+    .expect("allow-listed origin upgrade must succeed");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    allowlisted_ws
+        .send(Message::Text(auth_frame_json(&viewer_token).into()))
+        .await
+        .expect("send auth");
+    assert!(matches!(
+        read_ws_frame(&mut allowlisted_ws).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == srv.viewer_id
+    ));
+    let _ = allowlisted_ws.close(None).await;
+
+    // 4. Non-browser client omitting Origin upgrades with HTTP 101.
+    let (mut no_origin_ws, resp) = connect_async(ws_request_with_origin(&srv.ws_url, None))
+        .await
+        .expect("missing origin upgrade must succeed");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+    let _ = no_origin_ws.close(None).await;
+}
+
+#[tokio::test]
+async fn websocket_isolates_pre_auth_slots_from_authenticated_pool_and_enforces_per_user_cap() {
+    let hub = EventHub::new()
+        .with_max_connections(3)
+        .with_max_pre_auth_connections(2)
+        .with_max_connections_per_user(2);
+    let srv = spawn_test_server_with_hub(hub).await;
+    let viewer_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+
+    // Saturate the 2 pre-auth handshake slots with idle unauthenticated connections.
+    let (idle_1, _) = connect_async(&srv.ws_url).await.expect("idle 1");
+    let (mut idle_2, _) = connect_async(&srv.ws_url).await.expect("idle 2");
+    assert_eq!(srv.events.active_pre_auth_connections(), 2);
+    assert_eq!(srv.events.active_connections(), 0);
+
+    // Excess unauthenticated handshake is shed with HTTP 429 without touching authenticated slots.
+    let overflow_err = connect_async(&srv.ws_url)
+        .await
+        .expect_err("3rd pre-auth handshake must hit 429");
+    match overflow_err {
+        WsError::Http(resp) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+        other => panic!("expected HTTP 429 on pre-auth cap, got {other:?}"),
+    }
+    assert_eq!(srv.events.active_connections(), 0);
+
+    // Release one pre-auth slot while keeping `idle_1` open in pre-auth.
+    let _ = idle_2.close(None).await;
+    drop(idle_2);
+    timeout(Duration::from_secs(2), async {
+        while srv.events.active_pre_auth_connections() > 1 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("idle_2 pre-auth permit released");
+
+    // Authenticated connections promote into the isolated 3-slot authenticated pool and release
+    // their pre-auth permit immediately, so all 3 authenticated sockets succeed while `idle_1`
+    // remains unauthenticated.
+    let (mut viewer_ws_1, _) = connect_async(&srv.ws_url).await.expect("viewer 1");
+    viewer_ws_1
+        .send(Message::Text(auth_frame_json(&viewer_token).into()))
+        .await
+        .expect("auth viewer 1");
+    assert!(matches!(
+        read_ws_frame(&mut viewer_ws_1).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    let (mut viewer_ws_2, _) = connect_async(&srv.ws_url).await.expect("viewer 2");
+    viewer_ws_2
+        .send(Message::Text(auth_frame_json(&viewer_token).into()))
+        .await
+        .expect("auth viewer 2");
+    assert!(matches!(
+        read_ws_frame(&mut viewer_ws_2).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    let (mut admin_ws_1, _) = connect_async(&srv.ws_url).await.expect("admin 1");
+    admin_ws_1
+        .send(Message::Text(auth_frame_json(&admin_token).into()))
+        .await
+        .expect("auth admin 1");
+    assert!(matches!(
+        read_ws_frame(&mut admin_ws_1).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    assert_eq!(srv.events.active_pre_auth_connections(), 1);
+    assert_eq!(srv.events.active_connections(), 3);
+    assert_eq!(srv.events.active_connections_for_user(srv.viewer_id), 2);
+    assert_eq!(srv.events.active_connections_for_user(srv.admin_id), 1);
+
+    // Free one global authenticated slot so upgrade succeeds, then verify per-user cap (2) rejects
+    // a 3rd concurrent socket for `ws.viewer` with `too_many_requests` + Close(1013).
+    let _ = admin_ws_1.close(None).await;
+    drop(admin_ws_1);
+    timeout(Duration::from_secs(2), async {
+        while srv.events.active_connections() > 2 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("admin_ws_1 authenticated slot released");
+
+    let (mut viewer_ws_3, _) = connect_async(&srv.ws_url).await.expect("viewer 3 upgrade");
+    viewer_ws_3
+        .send(Message::Text(auth_frame_json(&viewer_token).into()))
+        .await
+        .expect("auth viewer 3");
+    assert!(matches!(
+        read_ws_frame(&mut viewer_ws_3).await,
+        WsServerFrame::Error { ref code, .. } if code == "too_many_requests"
+    ));
+    expect_close_code(&mut viewer_ws_3, WS_CLOSE_TRY_AGAIN_LATER).await;
+
+    assert_eq!(srv.events.active_connections(), 2);
+    assert_eq!(srv.events.active_connections_for_user(srv.viewer_id), 2);
+    assert_eq!(srv.events.active_pre_auth_connections(), 1);
+
+    drop(idle_1);
+    drop(viewer_ws_1);
+    drop(viewer_ws_2);
 }
