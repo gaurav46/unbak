@@ -111,7 +111,7 @@ fn op(
     Value::Object(obj)
 }
 
-fn with_rate_limit_response(mut operation: Value) -> Value {
+fn with_429_response(mut operation: Value, description: &str) -> Value {
     if let Some(responses) = operation
         .get_mut("responses")
         .and_then(Value::as_object_mut)
@@ -119,7 +119,7 @@ fn with_rate_limit_response(mut operation: Value) -> Value {
         responses.insert(
             "429".to_owned(),
             json!({
-                "description": "Too many concurrent audit verifications; retry shortly",
+                "description": description,
                 "content": {
                     "application/json": {
                         "schema": ref_schema("ErrorEnvelope")
@@ -129,6 +129,13 @@ fn with_rate_limit_response(mut operation: Value) -> Value {
         );
     }
     operation
+}
+
+fn with_rate_limit_response(operation: Value) -> Value {
+    with_429_response(
+        operation,
+        "Too many concurrent audit verifications; retry shortly",
+    )
 }
 
 fn path_param(name: &str, schema_type: &str, desc: &str) -> Value {
@@ -290,7 +297,21 @@ fn build_paths() -> Value {
     );
     add(
         "/api/connections/{id}/discover",
-        json!({ "post": op("enqueueDiscoveryJob", "catalog", "Enqueue an asynchronous worker-driven snapshot discovery scan (connections:manage)", true, json!([id_param.clone()]), None, "202", ref_schema("DiscoveryJob")) }),
+        json!({
+            "post": with_429_response(
+                op(
+                    "enqueueDiscoveryJob",
+                    "catalog",
+                    "Enqueue an asynchronous worker-driven snapshot discovery scan (connections:manage)",
+                    true,
+                    json!([id_param.clone()]),
+                    None,
+                    "202",
+                    ref_schema("DiscoveryJob")
+                ),
+                "Discovery job queue capacity reached; try again later"
+            )
+        }),
     );
     add(
         "/api/connections/{id}/discovery-jobs",
@@ -1864,6 +1885,16 @@ mod tests {
         assert!(paths.contains_key("/api/roles/{id}"));
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
+        assert!(paths.contains_key("/api/connections/{id}/discover"));
+        assert!(paths.contains_key("/api/connections/{id}/discovery-jobs"));
+        assert!(paths.contains_key("/api/worker/discovery/lease"));
+        assert!(paths.contains_key("/api/worker/discovery/{job_id}/heartbeat"));
+        assert!(paths.contains_key("/api/worker/discovery/{job_id}/complete"));
+        assert!(paths.contains_key("/api/worker/discovery/{job_id}/fail"));
+        assert!(
+            paths["/api/connections/{id}/discover"]["post"]["responses"]["429"].is_object(),
+            "/api/connections/{{id}}/discover must document 429 Too Many Requests"
+        );
         assert!(paths.contains_key("/api/worker/lease"));
         assert!(paths.contains_key("/api/audit"));
         assert!(paths.contains_key("/api/audit/verify"));

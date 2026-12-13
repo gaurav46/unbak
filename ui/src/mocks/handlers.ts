@@ -1490,6 +1490,8 @@ export const handlers: HttpHandler[] = [
             const existingSuggestions = existingSnap
               ? state.suggestions.filter((s) => s.snapshot_id === existingSnap.id)
               : [];
+            const fallbackTable = tables[0];
+            const fallbackCol = fallbackTable?.columns[1] ?? fallbackTable?.columns[0];
             const newSuggestions =
               existingSuggestions.length > 0
                 ? existingSuggestions.map((s) => ({
@@ -1500,23 +1502,25 @@ export const handlers: HttpHandler[] = [
                     approved_classification: null,
                     masked_samples: [...s.masked_samples],
                   }))
-                : [
-                    {
-                      id: nextMockId(MOCK_ID_KIND.suggestion),
-                      snapshot_id: snapId,
-                      column_id: tables[0]!.columns[1]!.id,
-                      table_ref: `${tables[0]!.schema_name}.${tables[0]!.table_name}`,
-                      column_name: 'contact_email',
-                      suggested_label: 'pii' as const,
-                      detector: 'pii.email',
-                      score: 0.96,
-                      match_rate: 0.98,
-                      evidence_hash: `sha256:mock-${snapId.slice(-8)}`,
-                      masked_samples: ['a***@example.invalid', 'b***@example.invalid'],
-                      status: 'pending' as const,
-                      approved_classification: null,
-                    },
-                  ];
+                : fallbackTable && fallbackCol
+                  ? [
+                      {
+                        id: nextMockId(MOCK_ID_KIND.suggestion),
+                        snapshot_id: snapId,
+                        column_id: fallbackCol.id,
+                        table_ref: `${fallbackTable.schema_name}.${fallbackTable.table_name}`,
+                        column_name: fallbackCol.name,
+                        suggested_label: 'pii' as const,
+                        detector: 'pii.email',
+                        score: 0.96,
+                        match_rate: 0.98,
+                        evidence_hash: `sha256:mock-${snapId.slice(-8)}`,
+                        masked_samples: ['a***@example.invalid', 'b***@example.invalid'],
+                        status: 'pending' as const,
+                        approved_classification: null,
+                      },
+                    ]
+                  : [];
             state.suggestions.push(...newSuggestions);
 
             job.status = 'completed';
