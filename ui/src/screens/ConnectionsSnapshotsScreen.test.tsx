@@ -177,13 +177,15 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     const { unmount } = renderAppAs('riley.operator', 'connections');
-    const alerts = await screen.findAllByRole('alert');
-    expect(alerts.map((a) => a.textContent)).toEqual(
-      expect.arrayContaining([
-        expect.stringContaining('connections query failed'),
-        expect.stringContaining('sinks query failed'),
-      ]),
-    );
+    await waitFor(() => {
+      const alerts = screen.getAllByRole('alert');
+      expect(alerts.map((a) => a.textContent)).toEqual(
+        expect.arrayContaining([
+          expect.stringContaining('connections query failed'),
+          expect.stringContaining('sinks query failed'),
+        ]),
+      );
+    });
     expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(2);
     unmount();
     server.resetHandlers();
@@ -202,5 +204,39 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect.arrayContaining([expect.stringContaining('snapshot discovery failed')]),
     );
     expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Add Source and Add Sink', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+
+    const addSourceBtn = await screen.findByRole('button', { name: /add source/i });
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(addSourceBtn);
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText(/connection name/i)).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn).toHaveFocus();
+
+    await user.click(addSourceBtn);
+    await user.keyboard('{Escape}');
+    expect(addSourceBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSourceBtn).toHaveFocus();
+
+    const addSinkBtn = screen.getByRole('button', { name: /add sink/i });
+    expect(addSinkBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSinkBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(addSinkBtn);
+    expect(addSinkBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText(/sink name/i)).toHaveFocus();
+
+    await user.click(screen.getByRole('button', { name: /^cancel$/i }));
+    expect(addSinkBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(addSinkBtn).toHaveFocus();
   });
 });

@@ -231,4 +231,36 @@ describe('PipelinesRunsScreen', () => {
     expect(await screen.findByText(/canary leak scan/i)).toHaveTextContent(/FAILED/);
     expect(screen.getByText(/key versions:/i)).toHaveTextContent('—');
   });
+
+  it('exposes aria-expanded/aria-controls and restores focus to New Pipeline on Escape and form submit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
+    expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPipelineBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(newPipelineBtn);
+    expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'true');
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    expect(within(form).getByLabelText(/pipeline name/i)).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPipelineBtn).toHaveFocus();
+
+    await user.click(newPipelineBtn);
+    const submitForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(submitForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(submitForm).getByLabelText(/pipeline name/i), 'keyboard-focus-pipe');
+    await user.type(within(submitForm).getByLabelText(/policy version/i), '2');
+    await user.click(within(submitForm).getByRole('button', { name: /create pipeline/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('form', { name: /create pipeline/i })).not.toBeInTheDocument();
+    });
+    expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(newPipelineBtn).toHaveFocus();
+  });
 });
