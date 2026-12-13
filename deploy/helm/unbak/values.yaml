@@ -83,9 +83,11 @@ postgres:
 server:
   replicaCount: 2
 
-  # NOTE: This repository contains no Dockerfile and no .github/workflows/ image
-  # build workflow for ghcr.io/gaurav46/unbak-server:0.1.0. Build the image
-  # externally and override `server.image` (or `global.imageRegistry`).
+  # Built from the in-repo distroless Dockerfile (`--target unbak-server`,
+  # verified in .github/workflows/ci.yml) and published to GHCR on `v*` tags by
+  # .github/workflows/release.yml. Until a v0.1.0 release tag is published,
+  # build locally (`docker build --target unbak-server`), push to your registry,
+  # and override `server.image` (or `global.imageRegistry`).
   image:
     repository: ghcr.io/gaurav46/unbak-server
     pullPolicy: IfNotPresent
@@ -200,9 +202,11 @@ worker:
   # Used only when autoscaling.enabled is false.
   replicaCount: 2
 
-  # NOTE: This repository contains no Dockerfile and no .github/workflows/ image
-  # build workflow for ghcr.io/gaurav46/unbak-worker:0.1.0. Build the image
-  # externally and override `worker.image` (or `global.imageRegistry`).
+  # Built from the in-repo distroless Dockerfile (`--target unbak-worker`,
+  # verified in .github/workflows/ci.yml) and published to GHCR on `v*` tags by
+  # .github/workflows/release.yml. Until a v0.1.0 release tag is published,
+  # build locally (`docker build --target unbak-worker`), push to your registry,
+  # and override `worker.image` (or `global.imageRegistry`).
   image:
     repository: ghcr.io/gaurav46/unbak-worker
     pullPolicy: IfNotPresent

@@ -99,14 +99,14 @@ The production Helm chart lives in [`deploy/helm/unbak/`](helm/unbak/Chart.yaml)
 >   - `unbak-worker` (5 flags in `crates/unbak-worker/src/main.rs`): `--server-url`, `--worker-id`, `--token-file`, `--memory-limit-bytes`, and `--poll-interval-ms`. The Helm chart passes all 5 (`--worker-id=$(UNBAK_WORKER_ID)` and `--poll-interval-ms` from `worker.concurrency.leasePollIntervalSeconds * 1000`).
 > - **Environment variables:** Both binaries read **only `RUST_LOG`** for plain-text `tracing_subscriber::fmt` logging (`crates/unbak-server/src/main.rs`, `crates/unbak-worker/src/main.rs`). Every other environment variable injected by the Helm templates — `DATABASE_URL`, all `UNBAK_*` variables (including `UNBAK_KEK_FILE`, `UNBAK_OIDC_*`, `UNBAK_LOG_FORMAT`, `UNBAK_METRICS_ENABLED`, `UNBAK_SAMPLE_RETENTION_DAYS`, `UNBAK_DB_*`, `UNBAK_ICEBERG_*`, `UNBAK_RUN_MIGRATIONS`, `UNBAK_SCRATCH_DIR`, `UNBAK_OBJECT_STORE_*`), and `OTEL_EXPORTER_OTLP_ENDPOINT` — is ignored today (`UNBAK_WORKER_ID` is only expanded by Kubernetes into `--worker-id=$(UNBAK_WORKER_ID)`). Secret mounts and env wiring remain provisioned and validated at render time so Risk R7 blast-radius separation is enforced ahead of those milestones.
 > - **Shutdown signals:** Both binaries listen only for `SIGINT` (`tokio::signal::ctrl_c()`) and do not handle `SIGTERM`. In Kubernetes, pod termination sends `SIGTERM`, so pods will wait until `terminationGracePeriodSeconds` elapses before `SIGKILL`.
-> - **Container images (not published):** This repository contains **no `Dockerfile`** and **no `.github/workflows/` image build workflow** for the default `ghcr.io/gaurav46/unbak-server:0.1.0` or `ghcr.io/gaurav46/unbak-worker:0.1.0` images (`appVersion: "0.1.0"`). Build container images externally from the workspace crates and override `server.image` and `worker.image` (or `global.imageRegistry`) before installing.
+> - **Container images:** The repository's multi-stage distroless `Dockerfile` provides `unbak-server` and `unbak-worker` targets (validated on PRs by `.github/workflows/ci.yml`), and `.github/workflows/release.yml` publishes multi-arch `ghcr.io/gaurav46/unbak-server:<version>` and `ghcr.io/gaurav46/unbak-worker:<version>` images on `v*` tags (semver stripped of the `v` prefix, matching `appVersion: "0.1.0"`). Until a `v0.1.0` release tag is published, build locally from the repo root with `docker build --target unbak-server` and `docker build --target unbak-worker`, push to your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`) before installing.
 
 ### Prerequisites
 
 - Kubernetes **≥ 1.27** with a CNI that enforces `networking.k8s.io/v1` `NetworkPolicy` (for example Cilium or Calico).
 - **In-cluster transport encryption:** Enforce CNI/service-mesh mTLS (for example Cilium WireGuard/SPIFFE mTLS, Istio, or Linkerd) or terminate TLS directly on `unbak-server` so worker-to-server bearer token traffic and wrapped-secret fetches are always encrypted in transit.
 - Helm **≥ 3.12**.
-- Externally built container images for `unbak-server` and `unbak-worker` pushed to your registry (override `server.image` and `worker.image`; no `ghcr.io/gaurav46/unbak-*` images are published by this repository).
+- Container images for `unbak-server` and `unbak-worker`: published to `ghcr.io/gaurav46/unbak-{server,worker}:<version>` by `.github/workflows/release.yml` on `v*` tags; until a `v0.1.0` release tag is published, build locally via `docker build --target unbak-server` / `docker build --target unbak-worker`, push to your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`).
 - Managed or HA **PostgreSQL 16+** reachable over TLS (`sslmode=verify-full`).
 - An external secret sync controller (External Secrets Operator or Secrets Store CSI Driver) backed by a dedicated KMS/Vault/secret manager separate from Postgres credentials (Risk R7).
 - Optional (*planned*): Prometheus Operator (`monitoring.coreos.com/v1` `ServiceMonitor` CRD) once `/metrics` scraping is implemented in `unbak-server`.
@@ -159,7 +159,8 @@ postgres:
   runMigrationsOnStartup: false
 
 server:
-  # Override with your externally built image (no ghcr.io image is published yet):
+  # Until a v0.1.0 release tag publishes ghcr.io/gaurav46/unbak-server:0.1.0,
+  # build locally (`docker build --target unbak-server`) and push to your registry:
   image:
     repository: registry.example.com/unbak-server
     tag: "0.1.0"
@@ -169,7 +170,8 @@ server:
   corsOrigins: []
 
 worker:
-  # Override with your externally built image (no ghcr.io image is published yet):
+  # Until a v0.1.0 release tag publishes ghcr.io/gaurav46/unbak-worker:0.1.0,
+  # build locally (`docker build --target unbak-worker`) and push to your registry:
   image:
     repository: registry.example.com/unbak-worker
     tag: "0.1.0"

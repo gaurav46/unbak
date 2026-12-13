@@ -20,9 +20,12 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    - Enforce CNI/service-mesh mTLS (Cilium/Istio/Linkerd) or TLS on unbak-server for worker-to-server bearer token traffic.
 
 3. CURRENT RUNTIME LIMITS:
-   - Container images: This repository has no Dockerfile and no CI workflow publishing
-     ghcr.io/gaurav46/unbak-server:{{ .Chart.AppVersion }} or ghcr.io/gaurav46/unbak-worker:{{ .Chart.AppVersion }}.
-     Build container images externally and override `server.image` and `worker.image`.
+   - Container images: Multi-arch ghcr.io/gaurav46/unbak-server:{{ .Chart.AppVersion }} and
+     ghcr.io/gaurav46/unbak-worker:{{ .Chart.AppVersion }} images are built from the in-repo distroless
+     Dockerfile and published on `v*` tags by `.github/workflows/release.yml` (PR build checks run in
+     `.github/workflows/ci.yml`). Until a `v{{ .Chart.AppVersion }}` release tag is published, build
+     locally via `docker build --target unbak-server` / `docker build --target unbak-worker`, push to
+     your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`).
    - Control plane (unbak-server): Initializes InMemoryStore (state is ephemeral and not shared across
      replicas or pod restarts) and serves /healthz, /api/events/ws, and /api/* only.
      Supported CLI flags (6): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
