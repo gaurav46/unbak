@@ -1177,6 +1177,7 @@ export interface components {
             /** Format: uuid */
             id: string;
             latest_version: number;
+            latest_version_state?: components["schemas"]["PolicyVersionState"] | null;
             name: string;
             /** Format: uuid */
             sink_id: string;
