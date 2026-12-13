@@ -32,6 +32,7 @@ import { OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
 import {
@@ -94,7 +95,15 @@ function useCopyFeedback() {
   return { copiedId, copy };
 }
 
-export function PipelinesRunsScreen() {
+export interface PipelinesRunsScreenProps {
+  selectedRunId?: string | null;
+  onSelectRun?: (runId: string | null) => void;
+}
+
+export function PipelinesRunsScreen({
+  selectedRunId: routeRunId = null,
+  onSelectRun,
+}: PipelinesRunsScreenProps = {}) {
   const { hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
   const canCreate = hasPermission('pipelines:manage');
@@ -116,7 +125,7 @@ export function PipelinesRunsScreen() {
   const [pipelineFilter, setPipelineFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
   const [lookupId, setLookupId] = useState('');
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
+  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
 
   const runsQuery = useRuns({
@@ -131,27 +140,37 @@ export function PipelinesRunsScreen() {
     : allFetchedRuns;
 
   const hasActiveFilters = Boolean(pipelineFilter || statusFilter || normalizedSearch);
+  const effectiveSelectedRunId = onSelectRun ? routeRunId : localSelectedRunId;
 
   // Preserve active run selection across filter changes when it still matches; fall back to
   // the newest matching run otherwise. Pinned IDs (explicit Open lookup or newly started runs)
-  // stay selected until the operator clicks another row.
+  // and URL-selected runs stay selected until the operator clicks another row or a filter excludes them.
   const activeRunId =
     pinnedRunId ??
-    (selectedRunId && visibleRuns.some((run) => run.id === selectedRunId)
-      ? selectedRunId
+    (effectiveSelectedRunId &&
+    (!hasActiveFilters || visibleRuns.some((run) => run.id === effectiveSelectedRunId))
+      ? effectiveSelectedRunId
       : (visibleRuns[0]?.id ?? null));
 
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
 
+  const selectRun = (runId: string | null) => {
+    if (onSelectRun) {
+      onSelectRun(runId);
+    } else {
+      setLocalSelectedRunId(runId);
+    }
+  };
+
   const selectRunFromTable = (runId: string) => {
     setPinnedRunId(null);
-    setSelectedRunId(runId);
+    selectRun(runId);
   };
 
   const selectNewRun = (runId: string) => {
     setPinnedRunId(runId);
-    setSelectedRunId(runId);
+    selectRun(runId);
   };
 
   const handleDryRun = (pipeline: Pipeline) => {
@@ -215,9 +234,12 @@ export function PipelinesRunsScreen() {
           </div>
         )}
         {pipelinesQuery.error && (
-          <div role="alert" className="text-sm text-rose-700">
-            {errorMessage(pipelinesQuery.error)}
-          </div>
+          <QueryErrorBanner
+            error={pipelinesQuery.error}
+            title="Unable to load pipelines."
+            onRetry={() => void pipelinesQuery.refetch()}
+            isRetrying={pipelinesQuery.isFetching}
+          />
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -344,8 +366,7 @@ export function PipelinesRunsScreen() {
                 e.preventDefault();
                 const trimmed = lookupId.trim();
                 if (trimmed) {
-                  setPinnedRunId(trimmed);
-                  setSelectedRunId(trimmed);
+                  selectNewRun(trimmed);
                 }
               }}
             >
@@ -373,9 +394,12 @@ export function PipelinesRunsScreen() {
         </div>
 
         {runsQuery.error && (
-          <div role="alert" className="text-sm text-rose-700">
-            {errorMessage(runsQuery.error)}
-          </div>
+          <QueryErrorBanner
+            error={runsQuery.error}
+            title="Unable to load runs."
+            onRetry={() => void runsQuery.refetch()}
+            isRetrying={runsQuery.isFetching}
+          />
         )}
 
         {runsQuery.isLoading ? (
@@ -647,9 +671,13 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
   }
   if (runQuery.error || !run) {
     return (
-      <div role="alert" className="text-sm text-rose-700">
-        {errorMessage(runQuery.error, 'Run not found.')}
-      </div>
+      <QueryErrorBanner
+        error={runQuery.error}
+        title="Unable to load run details."
+        fallback="Run not found."
+        onRetry={() => void runQuery.refetch()}
+        isRetrying={runQuery.isFetching}
+      />
     );
   }
 

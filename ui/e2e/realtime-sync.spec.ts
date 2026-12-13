@@ -21,8 +21,8 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await signIn(stewardPage, 'alex.steward');
     await signIn(approverPage, 'morgan.approver');
 
-    await stewardPage.getByRole('button', { name: /policy editor/i }).click();
-    await approverPage.getByRole('button', { name: /approvals/i }).click();
+    await stewardPage.getByRole('link', { name: /policy editor/i }).click();
+    await approverPage.getByRole('link', { name: /approvals/i }).click();
 
     await expect(
       stewardPage.getByRole('heading', { name: 'Lower-Env Clinical De-ID' }),
@@ -98,8 +98,8 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     ).toBeVisible();
 
     // Both navigate to Pipelines & Runs; Operator starts a run -> Viewer auto-discovers the run live!
-    await operatorPage.getByRole('button', { name: /pipelines & runs/i }).click();
-    await viewerPage.getByRole('button', { name: /pipelines & runs/i }).click();
+    await operatorPage.getByRole('link', { name: /pipelines & runs/i }).click();
+    await viewerPage.getByRole('link', { name: /pipelines & runs/i }).click();
     await expect(viewerPage.getByText(/start a run, or open one by id/i)).toBeVisible();
 
     await operatorPage
@@ -119,8 +119,8 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await signIn(adminPage, 'casey.admin');
     await signIn(viewerPage, 'pat.viewer');
 
-    await adminPage.getByRole('button', { name: /users & access/i }).click();
-    await viewerPage.getByRole('button', { name: /users & access/i }).click();
+    await adminPage.getByRole('link', { name: /users & access/i }).click();
+    await viewerPage.getByRole('link', { name: /users & access/i }).click();
 
     // Viewer starts without audit:read.
     await expect(viewerPage.getByText(/administrator permissions required/i)).toBeVisible();

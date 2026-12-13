@@ -5,6 +5,8 @@
 
 use serde_json::{Value, json};
 
+use crate::models::ClassificationLabel;
+
 /// Build the complete OpenAPI 3.1.0 specification document as a [`serde_json::Value`].
 pub fn build_openapi_spec() -> Value {
     json!({
@@ -190,6 +192,10 @@ fn build_paths() -> Value {
     add(
         "/api/crypto/pqc-keys",
         json!({ "get": op("getPqcKeys", "crypto", "Fetch active and retired NIST PQC public keys (ML-KEM-768 and ML-DSA-65)", false, json!([]), None, "200", ref_schema("PqcPublicKeysResponse")) }),
+    );
+    add(
+        "/api/crypto/pqc-challenge",
+        json!({ "post": op("issuePqcChallenge", "crypto", "Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key", false, json!([]), None, "200", ref_schema("PqcChallengeResponse")) }),
     );
     add(
         "/api/crypto/pqc-keys/rotate",
@@ -662,13 +668,26 @@ fn build_schemas() -> Value {
         "PqcEncryptedEnvelope",
         json!({
             "type": "object",
-            "required": ["key_id", "algorithm", "kem_ciphertext_b64", "nonce_b64", "ciphertext_b64"],
+            "required": ["key_id", "algorithm", "kem_ciphertext_b64", "nonce_b64", "ciphertext_b64", "challenge"],
             "properties": {
                 "key_id": { "type": "string" },
                 "algorithm": { "type": "string" },
                 "kem_ciphertext_b64": { "type": "string" },
                 "nonce_b64": { "type": "string" },
-                "ciphertext_b64": { "type": "string" }
+                "ciphertext_b64": { "type": "string" },
+                "challenge": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PqcChallengeResponse",
+        json!({
+            "type": "object",
+            "required": ["challenge", "key_id", "expires_at"],
+            "properties": {
+                "challenge": { "type": "string" },
+                "key_id": { "type": "string" },
+                "expires_at": { "type": "string", "format": "date-time" }
             }
         }),
     );
@@ -1054,9 +1073,13 @@ fn build_schemas() -> Value {
             }
         }),
     );
+    let classification_labels: Vec<&'static str> = ClassificationLabel::ALL
+        .iter()
+        .map(|label| label.as_str())
+        .collect();
     add(
         "ClassificationLabel",
-        json!({ "type": "string", "enum": ["phi.direct", "phi.quasi", "pii", "secret", "confidential", "public", "free_text_possible_phi"] }),
+        json!({ "type": "string", "enum": classification_labels }),
     );
     add(
         "SuggestionStatus",
@@ -1735,6 +1758,7 @@ mod tests {
         assert!(paths.contains_key("/api/openapi.json"));
         assert!(paths.contains_key("/api/events/ws"));
         assert!(paths.contains_key("/api/crypto/pqc-keys"));
+        assert!(paths.contains_key("/api/crypto/pqc-challenge"));
         assert!(paths.contains_key("/api/crypto/pqc-keys/rotate"));
         assert!(paths.contains_key("/api/permissions"));
         assert!(paths.contains_key("/api/users"));

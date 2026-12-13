@@ -638,6 +638,20 @@ pub struct PqcPublicKeysResponse {
     pub retired_signing_keys: Vec<PqcKeySummary>,
 }
 
+/// Single-use challenge token returned by `POST /api/crypto/pqc-challenge`.
+///
+/// Clients bind `challenge` into the `ML-KEM-768 + AES-256-GCM` AAD and attach it to
+/// `PqcEncryptedEnvelope.challenge` so every credential envelope is single-use and short-lived.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PqcChallengeResponse {
+    /// Single-use random 32-byte base64url-encoded challenge token.
+    pub challenge: String,
+    /// Active `ML-KEM-768` credential key ID this challenge is scoped to.
+    pub key_id: String,
+    /// UTC expiration timestamp after which this challenge is rejected.
+    pub expires_at: Timestamp,
+}
+
 /// Request body for `POST /api/crypto/pqc-keys/rotate` (`keys:manage`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RotatePqcKeysRequest {
@@ -1002,59 +1016,10 @@ pub struct UpsertDocRequest {
 }
 
 /// Sensitivity classification labels defined in `docs/plan/03-governance-deid.md` §3.2.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ClassificationLabel {
-    /// HIPAA Safe Harbor direct identifier.
-    #[serde(rename = "phi.direct")]
-    PhiDirect,
-    /// Quasi-identifier (ZIP, dates, age).
-    #[serde(rename = "phi.quasi")]
-    PhiQuasi,
-    /// General personally identifiable information.
-    #[serde(rename = "pii")]
-    Pii,
-    /// Credential, token, API key, or private key material.
-    #[serde(rename = "secret")]
-    Secret,
-    /// Non-public confidential business field.
-    #[serde(rename = "confidential")]
-    Confidential,
-    /// Public / non-sensitive attribute.
-    #[serde(rename = "public")]
-    Public,
-    /// Free-text column flagged as possibly containing PHI (defaults to drop).
-    #[serde(rename = "free_text_possible_phi")]
-    FreeTextPossiblePhi,
-}
-
-impl ClassificationLabel {
-    /// Canonical wire/database string representation.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PhiDirect => "phi.direct",
-            Self::PhiQuasi => "phi.quasi",
-            Self::Pii => "pii",
-            Self::Secret => "secret",
-            Self::Confidential => "confidential",
-            Self::Public => "public",
-            Self::FreeTextPossiblePhi => "free_text_possible_phi",
-        }
-    }
-
-    /// Parse a canonical wire/database classification label string.
-    pub fn from_wire_str(s: &str) -> Option<Self> {
-        match s {
-            "phi.direct" => Some(Self::PhiDirect),
-            "phi.quasi" => Some(Self::PhiQuasi),
-            "pii" => Some(Self::Pii),
-            "secret" => Some(Self::Secret),
-            "confidential" => Some(Self::Confidential),
-            "public" => Some(Self::Public),
-            "free_text_possible_phi" => Some(Self::FreeTextPossiblePhi),
-            _ => None,
-        }
-    }
-}
+///
+/// Re-exported from [`unbak_core::ClassificationLabel`] so `unbak-classify`, `unbak-policy`, and
+/// `unbak-server` share a single 7-variant taxonomy.
+pub use unbak_core::ClassificationLabel;
 
 /// Review status of a classification suggestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

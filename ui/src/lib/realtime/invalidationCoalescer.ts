@@ -1,0 +1,285 @@
+import type { InvalidateQueryFilters, QueryClient, QueryKey } from '@tanstack/react-query';
+import type { PolicyExport, RealtimeEvent } from '../../api/types';
+
+export type CoalesceLane = 'operational' | 'audit';
+
+export const OPERATIONAL_TRAILING_MS = 200;
+export const OPERATIONAL_MAX_WAIT_MS = 500;
+export const AUDIT_TRAILING_MS = 1_500;
+export const AUDIT_MAX_WAIT_MS = 3_000;
+
+export interface InvalidationTarget {
+  readonly lane: CoalesceLane;
+  readonly dedupeKey: string;
+  readonly filter: InvalidateQueryFilters;
+  readonly immediate?: boolean;
+}
+
+export function serializeInvalidationKey(
+  queryKey: QueryKey,
+  exact = false,
+  filterTag?: string,
+): string {
+  return filterTag !== undefined
+    ? JSON.stringify([queryKey, exact, filterTag])
+    : JSON.stringify([queryKey, exact]);
+}
+
+function opTarget(
+  queryKey: QueryKey,
+  options?: { exact?: boolean; immediate?: boolean },
+): InvalidationTarget {
+  const exact = options?.exact ?? false;
+  const filter: InvalidateQueryFilters = exact ? { queryKey, exact: true } : { queryKey };
+  return {
+    lane: 'operational',
+    dedupeKey: serializeInvalidationKey(queryKey, exact),
+    filter,
+    immediate: options?.immediate,
+  };
+}
+
+function auditTarget(immediate = false): InvalidationTarget {
+  const queryKey = ['audit'] as const;
+  return {
+    lane: 'audit',
+    dedupeKey: serializeInvalidationKey(queryKey, false),
+    filter: { queryKey },
+    immediate,
+  };
+}
+
+/**
+ * Pure event-to-invalidation resolver mapping a server-pushed {@link RealtimeEvent}
+ * to narrowed React Query invalidation targets and coalesce lanes.
+ */
+export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly InvalidationTarget[] {
+  switch (event.kind) {
+    case 'connection_created':
+      return [opTarget(['connections']), auditTarget()];
+    case 'sink_created':
+      return [opTarget(['sinks']), auditTarget()];
+    case 'snapshot_discovered':
+      return [opTarget(['connections']), opTarget(['snapshots']), auditTarget()];
+    case 'catalog_doc_updated':
+      return [
+        {
+          lane: 'operational',
+          dedupeKey: serializeInvalidationKey(['snapshots'], false, 'catalog-only'),
+          filter: {
+            queryKey: ['snapshots'],
+            predicate: (query) =>
+              query.queryKey.length === 3 &&
+              query.queryKey[0] === 'snapshots' &&
+              query.queryKey[2] === 'catalog',
+          },
+        },
+        auditTarget(),
+      ];
+    case 'classification_reviewed':
+      return [opTarget(['snapshots']), auditTarget()];
+    case 'sample_unmasked':
+      return [auditTarget()];
+    case 'policy_created':
+      return [opTarget(['policies'], { exact: true }), auditTarget()];
+    case 'policy_version_created':
+    case 'policy_version_submitted':
+    case 'policy_version_approved':
+    case 'policy_version_rejected': {
+      const targets: InvalidationTarget[] = [opTarget(['policies'], { exact: true })];
+      if (event.parent_id) {
+        const versionKey = ['policies', event.parent_id, 'versions'] as const;
+        targets.push({
+          lane: 'operational',
+          dedupeKey: serializeInvalidationKey(
+            versionKey,
+            false,
+            `policy-version:${event.resource_id}`,
+          ),
+          filter: {
+            queryKey: versionKey,
+            predicate: (query) =>
+              (query.state.data as PolicyExport | undefined)?.version?.id === event.resource_id,
+          },
+        });
+      }
+      targets.push(auditTarget());
+      return targets;
+    }
+    case 'pipeline_created':
+      return [opTarget(['pipelines']), auditTarget()];
+    case 'run_started':
+    case 'run_updated':
+      return [
+        opTarget(['runs', event.resource_id], { exact: true }),
+        opTarget(['runs', 'list']),
+        auditTarget(),
+      ];
+    case 'run_committed':
+    case 'run_aborted':
+      return [
+        opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
+        opTarget(['runs', 'list'], { immediate: true }),
+        auditTarget(true),
+      ];
+    case 'user_created':
+    case 'user_updated':
+    case 'user_deleted':
+    case 'user_password_reset':
+    case 'user_sessions_revoked':
+      return [opTarget(['users']), opTarget(['roles']), auditTarget()];
+    case 'role_created':
+    case 'role_updated':
+    case 'role_deleted':
+      return [opTarget(['roles']), opTarget(['users']), auditTarget()];
+    case 'key_created':
+    case 'key_rotated':
+      return [auditTarget()];
+    case 'pqc_keys_rotated':
+      return [opTarget(['crypto', 'pqc-keys']), auditTarget()];
+  }
+}
+
+interface LaneState {
+  readonly trailingMs: number;
+  readonly maxWaitMs: number;
+  readonly pending: Map<string, InvalidateQueryFilters>;
+  trailingTimer: ReturnType<typeof setTimeout> | null;
+  maxWaitTimer: ReturnType<typeof setTimeout> | null;
+}
+
+export interface InvalidationCoalescerOptions {
+  operationalTrailingMs?: number;
+  operationalMaxWaitMs?: number;
+  auditTrailingMs?: number;
+  auditMaxWaitMs?: number;
+}
+
+/**
+ * Per-tab trailing-edge + bounded max-wait coalescer for React Query cache invalidations.
+ *
+ * Deduplicates queued invalidation targets by serialized `(queryKey, exact, filterTag)` across
+ * separate operational (short window) and audit (longer window) lanes, while allowing terminal
+ * and security events to flush immediately.
+ */
+export class InvalidationCoalescer {
+  private readonly queryClient: QueryClient;
+  private readonly lanes: Record<CoalesceLane, LaneState>;
+
+  constructor(queryClient: QueryClient, options: InvalidationCoalescerOptions = {}) {
+    this.queryClient = queryClient;
+    this.lanes = {
+      operational: {
+        trailingMs: options.operationalTrailingMs ?? OPERATIONAL_TRAILING_MS,
+        maxWaitMs: options.operationalMaxWaitMs ?? OPERATIONAL_MAX_WAIT_MS,
+        pending: new Map(),
+        trailingTimer: null,
+        maxWaitTimer: null,
+      },
+      audit: {
+        trailingMs: options.auditTrailingMs ?? AUDIT_TRAILING_MS,
+        maxWaitMs: options.auditMaxWaitMs ?? AUDIT_MAX_WAIT_MS,
+        pending: new Map(),
+        trailingTimer: null,
+        maxWaitTimer: null,
+      },
+    };
+  }
+
+  /** Schedule or immediately flush a list of resolved invalidation targets. */
+  schedule(targets: readonly InvalidationTarget[]): void {
+    const immediateTargets: InvalidationTarget[] = [];
+    for (const target of targets) {
+      if (target.immediate) {
+        immediateTargets.push(target);
+      } else {
+        this.enqueue(target);
+      }
+    }
+    if (immediateTargets.length > 0) {
+      this.flushImmediate(immediateTargets);
+    }
+  }
+
+  /** Enqueue a single target into its coalesce lane, resetting its trailing timer. */
+  enqueue(target: InvalidationTarget): void {
+    const lane = this.lanes[target.lane];
+    lane.pending.set(target.dedupeKey, target.filter);
+
+    if (lane.trailingTimer !== null) {
+      clearTimeout(lane.trailingTimer);
+    }
+    lane.trailingTimer = setTimeout(() => {
+      this.flushLane(target.lane);
+    }, lane.trailingMs);
+
+    if (lane.maxWaitTimer === null) {
+      lane.maxWaitTimer = setTimeout(() => {
+        this.flushLane(target.lane);
+      }, lane.maxWaitMs);
+    }
+  }
+
+  /**
+   * Immediately invalidate the given targets and drop any pending queued entries they supersede
+   * (including narrower `exact: true` entries for the same `queryKey`).
+   */
+  flushImmediate(targets: readonly InvalidationTarget[]): void {
+    const deduped = new Map<string, InvalidationTarget>();
+    for (const target of targets) {
+      deduped.set(target.dedupeKey, target);
+    }
+
+    for (const target of deduped.values()) {
+      const lane = this.lanes[target.lane];
+      lane.pending.delete(target.dedupeKey);
+      if (target.filter.queryKey && !target.filter.exact && !target.filter.predicate) {
+        lane.pending.delete(serializeInvalidationKey(target.filter.queryKey, true));
+      }
+      if (lane.pending.size === 0) {
+        this.clearLaneTimers(lane);
+      }
+      void this.queryClient.invalidateQueries(target.filter);
+    }
+  }
+
+  /** Clear all pending queues/timers and immediately invalidate every query on `resync`. */
+  flushResync(): void {
+    this.clear();
+    void this.queryClient.invalidateQueries();
+  }
+
+  /** Cancel all pending timers and discard queued invalidations (unmount / sign-out / revocation). */
+  clear(): void {
+    this.clearLane(this.lanes.operational);
+    this.clearLane(this.lanes.audit);
+  }
+
+  private flushLane(laneName: CoalesceLane): void {
+    const lane = this.lanes[laneName];
+    this.clearLaneTimers(lane);
+    if (lane.pending.size === 0) return;
+
+    const filters = [...lane.pending.values()];
+    lane.pending.clear();
+    for (const filter of filters) {
+      void this.queryClient.invalidateQueries(filter);
+    }
+  }
+
+  private clearLane(lane: LaneState): void {
+    this.clearLaneTimers(lane);
+    lane.pending.clear();
+  }
+
+  private clearLaneTimers(lane: LaneState): void {
+    if (lane.trailingTimer !== null) {
+      clearTimeout(lane.trailingTimer);
+      lane.trailingTimer = null;
+    }
+    if (lane.maxWaitTimer !== null) {
+      clearTimeout(lane.maxWaitTimer);
+      lane.maxWaitTimer = null;
+    }
+  }
+}

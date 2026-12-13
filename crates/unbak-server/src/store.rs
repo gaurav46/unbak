@@ -21,10 +21,10 @@ use crate::models::{
     CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
     FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
@@ -368,11 +368,17 @@ pub trait MetadataStore: Send + Sync {
     /// Return active and retired public Post-Quantum Cryptography keys (`ML-KEM-768` + `ML-DSA-65`).
     async fn pqc_public_keys(&self) -> Result<PqcPublicKeysResponse>;
 
-    /// Decapsulate and decrypt a browser-sealed `ML-KEM-768 + AES-256-GCM` credential envelope
-    /// bound to `aad` into a zeroizing secret buffer.
+    /// Issue a short-lived, single-use random challenge token scoped to the active `ML-KEM-768`
+    /// credential key for replay-resistant credential encapsulation.
+    async fn issue_pqc_challenge(&self) -> Result<PqcChallengeResponse>;
+
+    /// Atomically verify and consume `challenge`, reject replayed envelopes, and decapsulate a
+    /// browser-sealed `ML-KEM-768 + AES-256-GCM` credential envelope bound to `aad` into a
+    /// zeroizing secret buffer.
     async fn decrypt_pqc_credential(
         &self,
         aad: &str,
+        challenge: &str,
         envelope: &PqcEncryptedEnvelope,
     ) -> Result<ZeroizingSecret>;
 
@@ -617,7 +623,10 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
         ),
-        _ => false,
+        ClassificationLabel::PhiQuasi
+        | ClassificationLabel::Pii
+        | ClassificationLabel::Confidential
+        | ClassificationLabel::Public => false,
     }
 }
 
@@ -1103,7 +1112,7 @@ fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
 }
 
 fn scrub_unbak_tokens(input: &str) -> String {
-    let prefixes = [crate::auth::TOKEN_PREFIX, crate::auth::PQC_TOKEN_PREFIX];
+    let prefixes = [crate::auth::PQC_TOKEN_PREFIX, "unbak_tok_"];
     let mut out = String::with_capacity(input.len());
     let mut iter = input.char_indices().peekable();
 

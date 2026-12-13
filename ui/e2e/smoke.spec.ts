@@ -32,24 +32,24 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     await expect(page.getByRole('heading', { name: 'Connections & Snapshots' })).toBeVisible();
     await expect(page.getByText('ClinicalDW_diff_20261204.bak')).toBeVisible();
 
-    await page.getByRole('button', { name: /catalog explorer/i }).click();
+    await page.getByRole('link', { name: /catalog explorer/i }).click();
     await page.getByRole('button', { name: /WideClinicalRegistry/ }).click();
     await expect(page.getByText(/showing 1,040 of 1,040 columns/i)).toBeVisible();
 
-    await page.getByRole('button', { name: /classification queue/i }).click();
+    await page.getByRole('link', { name: /classification queue/i }).click();
     const ssn = page.getByRole('article', { name: /dbo\.Patients\.ssn/i });
     await expect(ssn.getByText('***-**-4821')).toBeVisible();
     await expect(ssn.getByRole('button', { name: /unmask \(audited\)/i })).toHaveCount(0);
     await ssn.getByRole('button', { name: /^accept$/i }).click();
     await expect(ssn.getByText('accepted')).toBeVisible();
 
-    await page.getByRole('button', { name: /policy editor/i }).click();
+    await page.getByRole('link', { name: /policy editor/i }).click();
     await expect(page.getByText(/table allow-list \(deny-by-default\)/i)).toBeVisible();
     await signOut(page);
 
     // 2. Approver: four-eyes approval of a peer-authored version.
     await signIn(page, 'morgan.approver');
-    await page.getByRole('button', { name: /approvals/i }).click();
+    await page.getByRole('link', { name: /approvals/i }).click();
     const selfAuthored = page.getByRole('article', {
       name: /approval review for Claims Sandbox Subset version 2/i,
     });
@@ -64,7 +64,7 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
 
     // 3. Operator: dry run, start a run, follow it to commit.
     await signIn(page, 'riley.operator');
-    await page.getByRole('button', { name: /pipelines & runs/i }).click();
+    await page.getByRole('link', { name: /pipelines & runs/i }).click();
     await page
       .getByRole('button', { name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i })
       .click();
@@ -75,7 +75,9 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();
     await expect(page.getByRole('alert')).toContainText(/v2 is retired/i);
     await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
-    await expect(page.getByText('Committed', { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page.locator('article[aria-label^="Run "]').getByText('Committed', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
     await expect(page.getByText(/canary leak scan/i)).toContainText('passed');
 
     // Every request used the server's unversioned API.

@@ -454,4 +454,211 @@ describe('ClassificationQueueScreen', () => {
     expect(document.activeElement).toBe(snapshotSelect);
     expect(screen.getByTestId('classification-status-region')).toBeEmptyDOMElement();
   });
+
+  it('filters by search, table, classification label, and minimum score, and bulk overrides selected suggestions', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 5 of 5 suggestions/i,
+    );
+
+    // Filter by table = dbo.Patients, label = phi.direct, min score = >= 90%.
+    await user.selectOptions(screen.getByLabelText(/filter by table/i), 'dbo.Patients');
+    await user.selectOptions(
+      screen.getByLabelText(/filter by classification label/i),
+      'phi.direct',
+    );
+    await user.selectOptions(screen.getByLabelText(/minimum confidence score/i), '90');
+
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 2 of 5 suggestions/i,
+    );
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+
+    // Search narrows further to ssn.
+    const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
+    await user.type(searchInput, 'ssn');
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 1 of 5 suggestions/i,
+    );
+    await user.clear(searchInput);
+    expect(screen.getAllByRole('article')).toHaveLength(2);
+
+    // Select both matching cards and bulk override to phi.quasi.
+    await user.click(screen.getByRole('button', { name: /toggle select all/i }));
+    await user.selectOptions(screen.getByLabelText(/bulk override label/i), 'phi.quasi');
+    await user.click(screen.getByRole('button', { name: /override selected \(2\)/i }));
+
+    expect(await screen.findByTestId('classification-status-region')).toHaveTextContent(
+      /overridden 2 suggestions to phi\.quasi\./i,
+    );
+
+    // Clear filters and verify both cards are now overridden with recorded label phi.quasi.
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    const ssnCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+    expect(within(ssnCard).getByText('overridden')).toBeInTheDocument();
+    expect(within(firstNameCard).getByText('overridden')).toBeInTheDocument();
+  });
+
+  it('prunes hidden selections when switching status tabs or tightening filters', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const filterGroup = screen.getByRole('group', { name: /filter by status/i });
+    await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
+
+    // Select all 5 pending items.
+    await user.click(screen.getByRole('button', { name: /toggle select all/i }));
+    expect(screen.getByRole('button', { name: /accept selected \(5\)/i })).toBeEnabled();
+
+    // Tighten filter to dbo.FeatureKeys -> only 1 item remains selected.
+    await user.selectOptions(screen.getByLabelText(/filter by table/i), 'dbo.FeatureKeys');
+    expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+
+    // Switch status tab to Accepted -> hidden selections are pruned to 0.
+    await user.click(within(filterGroup).getByRole('button', { name: /^accepted$/i }));
+    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+
+    // Switching back to Pending must not restore previously pruned selections.
+    await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
+    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+  });
+
+  it('retains only failed suggestion IDs in selectedIds and focuses first failed card on partial failure', async () => {
+    const user = userEvent.setup();
+    const reviewedIds: string[] = [];
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, ({ params }) => {
+        const id = String(params.id);
+        reviewedIds.push(id);
+        // Fail only the second suggestion (first_name: mockId(7, 2)).
+        if (id.endsWith('000000000002')) {
+          return HttpResponse.json(
+            { error: { code: 'conflict', message: 'concurrent edit conflict' } },
+            { status: 409 },
+          );
+        }
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000099',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: id,
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000002',
+          version: 1,
+          created_at: '2026-12-06T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    await user.click(screen.getByRole('button', { name: /toggle select all/i }));
+    await user.click(screen.getByRole('button', { name: /accept selected \(5\)/i }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /4 reviewed, 1 failed: concurrent edit conflict/i,
+    );
+
+    // Only the 1 failed suggestion remains selected for immediate retry.
+    expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+    const ssnCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    expect(within(firstNameCard).getByRole('checkbox')).toBeChecked();
+    expect(within(ssnCard).getByRole('checkbox')).not.toBeChecked();
+
+    // Focus moved to the first failed card's heading.
+    expect(document.activeElement).toBe(within(firstNameCard).getByRole('heading', { level: 2 }));
+    expect(reviewedIds).toHaveLength(5);
+  });
+
+  it('disables bulk override controls when canReview is false', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    await user.click(screen.getByRole('button', { name: /toggle select all/i }));
+
+    expect(screen.getByRole('button', { name: /accept selected/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /reject selected/i })).toBeDisabled();
+    expect(screen.getByLabelText(/bulk override label/i)).toBeDisabled();
+    expect(screen.getByRole('button', { name: /override selected/i })).toBeDisabled();
+  });
+
+  it('resets and clamps tableFilter when switching to a snapshot with different tables', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    const tableSelect = screen.getByLabelText<HTMLSelectElement>(/filter by table/i);
+    await user.selectOptions(tableSelect, 'dbo.Patients');
+    expect(tableSelect).toHaveValue('dbo.Patients');
+
+    const snapshotSelect = screen.getByLabelText<HTMLSelectElement>(/^snapshot$/i);
+    const otherSnapshotOption = Array.from(snapshotSelect.options).find(
+      (opt) => opt.value && opt.value !== snapshotSelect.value,
+    );
+    if (!otherSnapshotOption) {
+      throw new Error('Expected at least two snapshots in SnapshotPicker');
+    }
+
+    // Serve a snapshot whose only suggestion belongs to public.claims (not dbo.Patients).
+    server.use(
+      http.get(`${API_BASE}/snapshots/${otherSnapshotOption.value}/classifications`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8007-000000000099',
+            snapshot_id: otherSnapshotOption.value,
+            column_id: '00000000-0000-4000-8006-000000000099',
+            table_ref: 'public.claims',
+            column_name: 'claim_number',
+            suggested_label: 'pii',
+            score: 0.94,
+            detector: 'regex.claim_id',
+            match_rate: 0.98,
+            status: 'pending',
+            masked_samples: ['CLM-****-12'],
+            approved_classification: null,
+          },
+        ]),
+      ),
+    );
+
+    await user.selectOptions(snapshotSelect, otherSnapshotOption.value);
+
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for public\.claims\.claim_number/i,
+      }),
+    ).toBeInTheDocument();
+    expect(tableSelect).toHaveValue('');
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 1 of 1 suggestion/i,
+    );
+  });
 });

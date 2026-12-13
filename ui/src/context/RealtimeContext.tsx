@@ -10,14 +10,21 @@ import {
 } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { getBearerToken } from '../api/client';
-import type { PolicyExport, RealtimeEvent } from '../api/types';
+import type { RealtimeEvent } from '../api/types';
 import { RealtimeClient, type RealtimeClientOptions } from '../lib/realtime/client';
+import {
+  InvalidationCoalescer,
+  resolveRealtimeInvalidations,
+  serializeInvalidationKey,
+} from '../lib/realtime/invalidationCoalescer';
 import type {
   RealtimeConnectionState,
   RealtimeTransportKind,
   WorkerToTabMessage,
 } from '../lib/realtime/types';
 import { useSession } from './SessionContext';
+
+export { resolveRealtimeInvalidations };
 
 const MAX_FEED_ITEMS = 40;
 const MAX_VISIBLE_TOASTS = 4;
@@ -71,82 +78,8 @@ export const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
 /** Invalidate the exact React Query caches affected by a server-pushed {@link RealtimeEvent}. */
 export function applyRealtimeEventToCache(queryClient: QueryClient, event: RealtimeEvent): void {
-  switch (event.kind) {
-    case 'connection_created':
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'sink_created':
-      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'snapshot_discovered':
-      void queryClient.invalidateQueries({ queryKey: ['connections'] });
-      void queryClient.invalidateQueries({ queryKey: ['snapshots'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'catalog_doc_updated':
-    case 'classification_reviewed':
-      void queryClient.invalidateQueries({ queryKey: ['snapshots'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'sample_unmasked':
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'policy_created':
-      void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'policy_version_created':
-    case 'policy_version_submitted':
-    case 'policy_version_approved':
-    case 'policy_version_rejected':
-      void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
-      if (event.parent_id) {
-        void queryClient.invalidateQueries({
-          queryKey: ['policies', event.parent_id, 'versions'],
-          predicate: (query) =>
-            (query.state.data as PolicyExport | undefined)?.version?.id === event.resource_id,
-        });
-      }
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'pipeline_created':
-      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'run_started':
-    case 'run_updated':
-    case 'run_committed':
-    case 'run_aborted':
-      // Prefix-matches both `['runs', 'list', ...]` and `['runs', event.resource_id]`.
-      void queryClient.invalidateQueries({ queryKey: ['runs'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'user_created':
-    case 'user_updated':
-    case 'user_deleted':
-    case 'user_password_reset':
-    case 'user_sessions_revoked':
-      void queryClient.invalidateQueries({ queryKey: ['users'] });
-      void queryClient.invalidateQueries({ queryKey: ['roles'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'role_created':
-    case 'role_updated':
-    case 'role_deleted':
-      void queryClient.invalidateQueries({ queryKey: ['roles'] });
-      void queryClient.invalidateQueries({ queryKey: ['users'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'key_created':
-    case 'key_rotated':
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
-    case 'pqc_keys_rotated':
-      void queryClient.invalidateQueries({ queryKey: ['crypto', 'pqc-keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      break;
+  for (const target of resolveRealtimeInvalidations(event)) {
+    void queryClient.invalidateQueries(target.filter);
   }
 }
 
@@ -173,6 +106,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
   const userId = user?.id ?? null;
 
   const clientRef = useRef<RealtimeClient | null>(null);
+  const coalescerRef = useRef<InvalidationCoalescer | null>(null);
   const userRef = useRef(user);
 
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>('disconnected');
@@ -325,10 +259,12 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     [scheduleToastExpiry],
   );
 
-  // Initialize a single RealtimeClient per provider mount and clean up timers on unmount.
+  // Initialize a single RealtimeClient and InvalidationCoalescer per provider mount and clean up timers on unmount.
   useEffect(() => {
     const client = new RealtimeClient(clientOptions);
+    const coalescer = new InvalidationCoalescer(queryClient);
     clientRef.current = client;
+    coalescerRef.current = coalescer;
 
     const unsubscribe = client.subscribe((msg: WorkerToTabMessage) => {
       switch (msg.type) {
@@ -340,9 +276,8 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           const activeUser = userRef.current;
           if (!activeUser) return;
 
-          // Always synchronize React Query caches so same-user multi-tab sessions and CLI
-          // mutations refresh immediately without double-toasting the active tab's own actions.
-          applyRealtimeEventToCache(queryClient, msg.event);
+          // Coalesce React Query invalidations so bursting events do not trigger refetch storms.
+          coalescer.schedule(resolveRealtimeInvalidations(msg.event));
 
           const isExternalUpdate =
             msg.fromRemoteTab === true || msg.event.actor_id !== activeUser.id;
@@ -372,8 +307,20 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
         case 'profile_updated': {
           applyLiveProfileUpdate(msg.user);
           client.updateUser(msg.user);
-          void queryClient.invalidateQueries({ queryKey: ['users'] });
-          void queryClient.invalidateQueries({ queryKey: ['roles'] });
+          coalescer.flushImmediate([
+            {
+              lane: 'operational',
+              dedupeKey: serializeInvalidationKey(['users'], false),
+              filter: { queryKey: ['users'] },
+              immediate: true,
+            },
+            {
+              lane: 'operational',
+              dedupeKey: serializeInvalidationKey(['roles'], false),
+              filter: { queryKey: ['roles'] },
+              immediate: true,
+            },
+          ]);
           const profileNotice: RealtimeEvent = {
             id: `profile-${Date.now()}-${Math.random().toString(36).slice(2)}`,
             seq: 0,
@@ -403,10 +350,11 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           break;
         }
         case 'session_revoked':
+          coalescer.clear();
           revokeSession(msg.reason);
           break;
         case 'resync':
-          void queryClient.invalidateQueries();
+          coalescer.flushResync();
           break;
       }
     });
@@ -415,6 +363,8 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       unsubscribe();
       client.dispose();
       clientRef.current = null;
+      coalescer.clear();
+      coalescerRef.current = null;
       clearAllToastTimers();
     };
   }, [
@@ -437,6 +387,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
   // Connect or disconnect the SharedWorker WebSocket as the authenticated session changes.
   useEffect(() => {
     clearAllToastTimers();
+    coalescerRef.current?.clear();
     const client = clientRef.current;
     if (!client) return;
     if (!user || !userId) {
@@ -511,4 +462,10 @@ export function useRealtime(): RealtimeContextValue {
     throw new Error('useRealtime must be used inside RealtimeProvider');
   }
   return ctx;
+}
+
+/** Safe connection-state reader that defaults to `'disconnected'` outside `RealtimeProvider`. */
+export function useRealtimeConnectionState(): RealtimeConnectionState {
+  const ctx = useContext(RealtimeContext);
+  return ctx?.connectionState ?? 'disconnected';
 }

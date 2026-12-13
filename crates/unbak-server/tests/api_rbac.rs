@@ -1188,7 +1188,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     for raw_header in [
         "Basic dXNlcjpwYXNz",
         "Bearer ",
-        "Bearer unbak_tok_nonexistent",
+        "Bearer synthetic_nonexistent_token",
     ] {
         let req = Request::builder()
             .method(Method::GET)

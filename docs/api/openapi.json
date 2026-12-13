@@ -1794,9 +1794,32 @@
         ],
         "type": "string"
       },
+      "PqcChallengeResponse": {
+        "properties": {
+          "challenge": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "key_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge",
+          "key_id",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "PqcEncryptedEnvelope": {
         "properties": {
           "algorithm": {
+            "type": "string"
+          },
+          "challenge": {
             "type": "string"
           },
           "ciphertext_b64": {
@@ -1817,7 +1840,8 @@
           "algorithm",
           "kem_ciphertext_b64",
           "nonce_b64",
-          "ciphertext_b64"
+          "ciphertext_b64",
+          "challenge"
         ],
         "type": "object"
       },
@@ -3583,6 +3607,77 @@
         "summary": "List snapshots discovered for a connection",
         "tags": [
           "catalog"
+        ]
+      }
+    },
+    "/api/crypto/pqc-challenge": {
+      "post": {
+        "operationId": "issuePqcChallenge",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PqcChallengeResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key",
+        "tags": [
+          "crypto"
         ]
       }
     },

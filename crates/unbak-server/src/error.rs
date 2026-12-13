@@ -4,8 +4,12 @@
 //! must never embed passwords, bearer tokens, raw row values, or secret plaintext.
 
 use axum::Json;
+use axum::extract::rejection::{JsonRejection, PathRejection, QueryRejection};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
+use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -134,6 +138,131 @@ impl IntoResponse for ServerError {
 
 /// Convenience result alias for `unbak-server`.
 pub type Result<T> = std::result::Result<T, ServerError>;
+
+/// JSON body extractor that converts Axum [`JsonRejection`] failures into structured, value-free
+/// [`ErrorEnvelope`] JSON responses instead of Axum's default `text/plain` rejections.
+///
+/// Never echoes raw request field values, credentials, or internal deserialization traces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> std::result::Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(json_rejection_to_response(rejection)),
+        }
+    }
+}
+
+fn json_rejection_to_response(rejection: JsonRejection) -> Response {
+    match rejection {
+        JsonRejection::JsonDataError(_) => ServerError::Validation(
+            "request body does not match the expected JSON schema".to_owned(),
+        )
+        .into_response(),
+        JsonRejection::JsonSyntaxError(_) => {
+            ServerError::Validation("request body contains malformed JSON".to_owned())
+                .into_response()
+        }
+        JsonRejection::MissingJsonContentType(_) => ServerError::Validation(
+            "request must specify Content-Type: application/json".to_owned(),
+        )
+        .into_response(),
+        JsonRejection::BytesRejection(bytes_rej) => {
+            if bytes_rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                let body = ErrorEnvelope {
+                    error: ErrorBody {
+                        code: "payload_too_large".to_owned(),
+                        message: "request body exceeds maximum allowed size".to_owned(),
+                    },
+                };
+                (StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response()
+            } else {
+                ServerError::Validation("failed to read JSON request body".to_owned())
+                    .into_response()
+            }
+        }
+        _ => ServerError::Validation("invalid JSON request body".to_owned()).into_response(),
+    }
+}
+
+/// Path parameter extractor that converts Axum [`PathRejection`] failures into structured,
+/// value-free [`ErrorEnvelope`] JSON responses instead of Axum's default `text/plain` rejections.
+///
+/// Never echoes raw path segments or internal deserialization traces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiPath<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiPath<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        match Path::<T>::from_request_parts(parts, state).await {
+            Ok(Path(value)) => Ok(Self(value)),
+            Err(rejection) => Err(path_rejection_to_error(rejection)),
+        }
+    }
+}
+
+fn path_rejection_to_error(rejection: PathRejection) -> ServerError {
+    match rejection {
+        PathRejection::FailedToDeserializePathParams(_) => {
+            ServerError::Validation("invalid path parameter format".to_owned())
+        }
+        PathRejection::MissingPathParams(_) => {
+            ServerError::Validation("missing required path parameter".to_owned())
+        }
+        _ => ServerError::Validation("invalid path parameters".to_owned()),
+    }
+}
+
+/// Query string extractor that converts Axum [`QueryRejection`] failures into structured,
+/// value-free [`ErrorEnvelope`] JSON responses instead of Axum's default `text/plain` rejections.
+///
+/// Never echoes raw query parameter values or internal deserialization traces.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApiQuery<T>(pub T);
+
+impl<S, T> FromRequestParts<S> for ApiQuery<T>
+where
+    T: DeserializeOwned + Send,
+    S: Send + Sync,
+{
+    type Rejection = ServerError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        match Query::<T>::from_request_parts(parts, state).await {
+            Ok(Query(value)) => Ok(Self(value)),
+            Err(rejection) => Err(query_rejection_to_error(rejection)),
+        }
+    }
+}
+
+fn query_rejection_to_error(rejection: QueryRejection) -> ServerError {
+    match rejection {
+        QueryRejection::FailedToDeserializeQueryString(_) => {
+            ServerError::Validation("invalid query parameter format".to_owned())
+        }
+        _ => ServerError::Validation("invalid query parameters".to_owned()),
+    }
+}
 
 #[cfg(test)]
 mod tests {

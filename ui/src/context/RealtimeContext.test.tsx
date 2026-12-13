@@ -14,6 +14,7 @@ import {
   applyRealtimeEventToCache,
   RealtimeContext,
   RealtimeProvider,
+  useRealtimeConnectionState,
   type RealtimeContextValue,
 } from './RealtimeContext';
 import { SessionProvider } from './SessionContext';
@@ -148,13 +149,23 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     for (const kind of runKinds) {
       invalidateSpy.mockClear();
       queryClient.setQueryData(['runs', 'run-cache-test-1'], { id: 'run-cache-test-1' });
+      queryClient.setQueryData(['runs', 'list', {}], [{ id: 'run-cache-test-1' }]);
       applyRealtimeEventToCache(
         queryClient,
         remoteEvent({ kind, resource_kind: 'run', resource_id: 'run-cache-test-1' }),
       );
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs'] });
+      if (kind === 'run_started' || kind === 'run_updated') {
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ['runs', 'run-cache-test-1'],
+          exact: true,
+        });
+      } else {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'run-cache-test-1'] });
+      }
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
       expect(queryClient.getQueryState(['runs', 'run-cache-test-1'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
     }
 
     // Verify a live WebSocket event authored by the SAME signed-in user (e.g. another tab or CLI)
@@ -223,6 +234,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     });
 
     invalidateSpy.mockClear();
+    vi.useFakeTimers();
     act(() => {
       liveSocket!.simulateFrame({
         type: 'event',
@@ -234,7 +246,17 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       });
     });
 
+    // Operational invalidations coalesce on the 200 ms trailing window; audit on 1500 ms.
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    act(() => {
+      vi.advanceTimersByTime(1_300);
+    });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
     unmount();
     setBearerToken(null);
@@ -701,5 +723,392 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
         name: /live update: riley\.operator pushed burst toast 5/i,
       }),
     ).not.toBeInTheDocument();
+  });
+
+  it('coalesces 20 rapid classification_reviewed events within 100 ms into one snapshots and one audit invalidation', () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const stewardSession = issueMockSession('alex.steward');
+
+    let liveSocket: {
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+    } | null = null;
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+      };
+      liveSocket = ws;
+      return ws;
+    };
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={stewardSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <div>coalesce-child</div>
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      liveSocket!.simulateOpen();
+      liveSocket!.simulateFrame({
+        type: 'authenticated',
+        user_id: stewardSession.user.id,
+        connection_id: 'conn-bulk-1',
+      });
+    });
+
+    invalidateSpy.mockClear();
+
+    // Fire 20 rapid classification_reviewed events over 95 ms (5 ms apart).
+    for (let i = 0; i < 20; i += 1) {
+      act(() => {
+        liveSocket!.simulateFrame({
+          type: 'event',
+          event: remoteEvent({
+            id: `00000000-0000-4000-8fff-bulk${String(i).padStart(8, '0')}`,
+            seq: 100 + i,
+            kind: 'classification_reviewed',
+            screen: 'classifications',
+            resource_kind: 'classification',
+            resource_id: `suggestion-${i}`,
+          }),
+        });
+        if (i < 19) {
+          vi.advanceTimersByTime(5);
+        }
+      });
+    }
+
+    // Nothing has flushed yet during the 100 ms burst.
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // Advance 200 ms trailing window -> operational ['snapshots'] flushes exactly once.
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    const snapshotCalls = invalidateSpy.mock.calls.filter(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['snapshots']),
+    );
+    const auditCallsBefore = invalidateSpy.mock.calls.filter(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['audit']),
+    );
+    expect(snapshotCalls).toHaveLength(1);
+    expect(auditCallsBefore).toHaveLength(0);
+
+    // Advance remaining 1300 ms to reach 1500 ms audit trailing window -> ['audit'] flushes once.
+    act(() => {
+      vi.advanceTimersByTime(1_300);
+    });
+    const auditCallsAfter = invalidateSpy.mock.calls.filter(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['audit']),
+    );
+    expect(auditCallsAfter).toHaveLength(1);
+    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+
+    unmount();
+    setBearerToken(null);
+  });
+
+  it('coalesces 20 run_updated events with exact run key and flushes run_committed immediately as prefix', () => {
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const operatorSession = issueMockSession('riley.operator');
+    const runId = '00000000-0000-4000-800c-000000000999';
+
+    let liveSocket: {
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+    } | null = null;
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+      };
+      liveSocket = ws;
+      return ws;
+    };
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={operatorSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <div>run-coalesce-child</div>
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      liveSocket!.simulateOpen();
+      liveSocket!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-run-1',
+      });
+    });
+
+    invalidateSpy.mockClear();
+
+    // Fire 20 run_updated events spaced 40 ms apart (800 ms total) -> hits 500 ms maxWait once.
+    for (let i = 0; i < 20; i += 1) {
+      act(() => {
+        liveSocket!.simulateFrame({
+          type: 'event',
+          event: remoteEvent({
+            id: `00000000-0000-4000-8fff-runu${String(i).padStart(8, '0')}`,
+            seq: 200 + i,
+            kind: 'run_updated',
+            screen: 'pipelines',
+            resource_kind: 'run',
+            resource_id: runId,
+          }),
+        });
+        if (i < 19) {
+          vi.advanceTimersByTime(40);
+        }
+      });
+    }
+
+    // Every run_updated flush so far must use exact: true so compliance-report and lineage stay untouched.
+    const exactRunCalls = invalidateSpy.mock.calls.filter(
+      ([arg]) =>
+        JSON.stringify(arg?.queryKey) === JSON.stringify(['runs', runId]) && arg?.exact === true,
+    );
+    expect(exactRunCalls.length).toBeGreaterThanOrEqual(1);
+    expect(exactRunCalls.length).toBeLessThanOrEqual(2);
+
+    const prefixRunCallsBeforeCommit = invalidateSpy.mock.calls.filter(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['runs', runId]) && !arg?.exact,
+    );
+    expect(prefixRunCallsBeforeCommit).toHaveLength(0);
+
+    // Now fire run_committed: must flush prefix { queryKey: ['runs', runId] } immediately (0 ms wait).
+    invalidateSpy.mockClear();
+    act(() => {
+      liveSocket!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          id: '00000000-0000-4000-8fff-runcommitted',
+          seq: 250,
+          kind: 'run_committed',
+          screen: 'pipelines',
+          resource_kind: 'run',
+          resource_id: runId,
+        }),
+      });
+    });
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', runId] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    // Advancing past both coalesce windows must not trigger stale follow-up invalidations.
+    invalidateSpy.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(4_000);
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    unmount();
+    setBearerToken(null);
+  });
+
+  it('invalidates only catalog queries for catalog_doc_updated without invalidating classifications', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const snapshotId = '00000000-0000-4000-8004-000000000001';
+    let catalogFetches = 0;
+    let classificationFetches = 0;
+
+    await queryClient.fetchQuery({
+      queryKey: ['snapshots', snapshotId, 'catalog'],
+      queryFn: () => {
+        catalogFetches += 1;
+        return { tables: [] };
+      },
+    });
+    await queryClient.fetchQuery({
+      queryKey: ['snapshots', snapshotId, 'classifications'],
+      queryFn: () => {
+        classificationFetches += 1;
+        return [];
+      },
+    });
+
+    expect(catalogFetches).toBe(1);
+    expect(classificationFetches).toBe(1);
+
+    applyRealtimeEventToCache(
+      queryClient,
+      remoteEvent({
+        kind: 'catalog_doc_updated',
+        screen: 'catalog',
+        resource_kind: 'snapshot',
+        resource_id: snapshotId,
+      }),
+    );
+
+    const catalogState = queryClient.getQueryState(['snapshots', snapshotId, 'catalog']);
+    const classificationsState = queryClient.getQueryState([
+      'snapshots',
+      snapshotId,
+      'classifications',
+    ]);
+    expect(catalogState?.isInvalidated).toBe(true);
+    expect(classificationsState?.isInvalidated).toBe(false);
+  });
+
+  it('cleans up pending coalescer timers on unmount and defaults useRealtimeConnectionState to disconnected', () => {
+    function ConnectionStateProbe() {
+      const state = useRealtimeConnectionState();
+      return <div data-testid="conn-state">{state}</div>;
+    }
+
+    const { unmount: unmountProbe } = render(<ConnectionStateProbe />);
+    expect(screen.getByTestId('conn-state')).toHaveTextContent('disconnected');
+    unmountProbe();
+
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const stewardSession = issueMockSession('alex.steward');
+
+    let liveSocket: {
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+    } | null = null;
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+      };
+      liveSocket = ws;
+      return ws;
+    };
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={stewardSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <div>cleanup-child</div>
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    act(() => {
+      liveSocket!.simulateOpen();
+      liveSocket!.simulateFrame({
+        type: 'authenticated',
+        user_id: stewardSession.user.id,
+        connection_id: 'conn-cleanup-1',
+      });
+    });
+
+    invalidateSpy.mockClear();
+    act(() => {
+      liveSocket!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({ kind: 'classification_reviewed' }),
+      });
+    });
+
+    // Unmount before timers elapse -> pending invalidations must be discarded.
+    unmount();
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+    setBearerToken(null);
   });
 });
