@@ -209,4 +209,29 @@ describe('InlineConfirmAction', () => {
     await user.click(screen.getByRole('button', { name: /unmount action/i }));
     expect(screen.getByRole('heading', { name: /section heading/i })).not.toHaveFocus();
   });
+
+  it('prevents duplicate confirmations while an async onConfirm is in flight when pending is omitted', async () => {
+    const user = userEvent.setup();
+    let resolveConfirm: (() => void) | null = null;
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveConfirm = resolve;
+        }),
+    );
+    render(<NonUnmountingUncontrolledHarness onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: /reset item/i }));
+    const confirmBtn = screen.getByRole('button', { name: /confirm delete/i });
+    await user.click(confirmBtn);
+
+    expect(confirmBtn).toBeDisabled();
+    await user.click(confirmBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    resolveConfirm!();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /reset item/i })).toBeInTheDocument();
+    });
+  });
 });

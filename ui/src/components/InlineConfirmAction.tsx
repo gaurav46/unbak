@@ -67,6 +67,7 @@ export function InlineConfirmAction({
   cancelClassName = 'min-h-9 rounded-full border border-outline px-2.5 py-1.5 text-xs text-slate-600 hover:bg-slate-50',
 }: InlineConfirmActionProps) {
   const [uncontrolledConfirming, setUncontrolledConfirming] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const isControlled = controlledConfirming !== undefined;
   const confirming = isControlled ? controlledConfirming : uncontrolledConfirming;
 
@@ -86,6 +87,7 @@ export function InlineConfirmAction({
   const wasConfirmingRef = useRef(confirming);
   const dismissedByEscapeRef = useRef(false);
   const confirmedRef = useRef(false);
+  const isSubmittingRef = useRef(false);
   const isMountedRef = useRef(true);
 
   const focusFallback = useCallback(() => {
@@ -171,11 +173,17 @@ export function InlineConfirmAction({
   };
 
   const handleConfirmClick = () => {
+    if (pending || isSubmittingRef.current) {
+      return;
+    }
+    isSubmittingRef.current = true;
+    setIsSubmitting(true);
     confirmedRef.current = true;
     void Promise.resolve()
       .then(() => onConfirm())
       .then(
         () => {
+          isSubmittingRef.current = false;
           if (!isMountedRef.current) {
             if (confirmedRef.current) {
               confirmedRef.current = false;
@@ -183,12 +191,17 @@ export function InlineConfirmAction({
             }
             return;
           }
+          setIsSubmitting(false);
           if (!isControlled) {
             setConfirming(false);
           }
         },
         () => {
+          isSubmittingRef.current = false;
           confirmedRef.current = false;
+          if (isMountedRef.current) {
+            setIsSubmitting(false);
+          }
         },
       );
   };
@@ -220,7 +233,7 @@ export function InlineConfirmAction({
     >
       <button
         type="button"
-        disabled={pending}
+        disabled={pending || isSubmitting}
         onClick={handleConfirmClick}
         className={confirmClassName}
       >

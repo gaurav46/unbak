@@ -313,7 +313,7 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
 
     await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
     await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
-    const userDeletedStatus = await screen.findByRole('status');
+    const userDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
     expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
     expect(userDeletedStatus).toHaveFocus();
     expect(document.activeElement).not.toBe(document.body);
@@ -364,7 +364,7 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
 
     await user.click(within(roleEditor).getByRole('button', { name: /delete role/i }));
     await user.click(within(roleEditor).getByRole('button', { name: /confirm delete/i }));
-    const roleDeletedStatus = await screen.findByRole('status');
+    const roleDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
     expect(roleDeletedStatus).toHaveTextContent(/deleted custom role "keyboard auditor"/i);
     expect(roleDeletedStatus).toHaveFocus();
     expect(document.activeElement).not.toBe(document.body);
