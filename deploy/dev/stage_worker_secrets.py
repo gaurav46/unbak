@@ -67,7 +67,10 @@ def parse_args() -> argparse.Namespace:
         "--attempts",
         type=int,
         default=30,
-        help="login attempts before giving up (1 s apart)",
+        help=(
+            "login attempts before giving up (1 s apart, or Retry-After / "
+            "exponential backoff on HTTP 429)"
+        ),
     )
     return parser.parse_args()
 
