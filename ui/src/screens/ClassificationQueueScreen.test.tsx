@@ -191,6 +191,31 @@ describe('ClassificationQueueScreen', () => {
     );
   });
 
+  it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Unmask (Audited)', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const unmaskBtn = within(card).getByRole('button', { name: /unmask \(audited\)/i });
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(unmaskBtn.getAttribute('aria-controls')).toBeTruthy();
+
+    await user.click(unmaskBtn);
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(card).getByLabelText(/audit justification/i)).toHaveFocus();
+
+    await user.click(within(card).getByRole('button', { name: /^cancel$/i }));
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(unmaskBtn).toHaveFocus();
+
+    await user.click(unmaskBtn);
+    await user.keyboard('{Escape}');
+    expect(unmaskBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(unmaskBtn).toHaveFocus();
+  });
+
   it('announces filtered single reviews and moves focus to the next pending card and then empty-state heading', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'classifications');
