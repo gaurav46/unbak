@@ -43,6 +43,7 @@ pub mod lob;
 pub mod mtf;
 pub mod page;
 pub mod page_compression;
+pub mod reader;
 pub mod record;
 pub mod record_cd;
 pub mod selective;
@@ -89,6 +90,7 @@ pub use page_compression::{
     PageDictionary, ResolvedPageColumn, is_page_compressed, parse_page_data_slot,
     resolve_page_cd_column,
 };
+pub use reader::{BakReadAt, BakReader, SliceReader};
 pub use record::{ParsedRecord, RecordType, VarColumnSlice, parse_record};
 pub use record_cd::{
     CD_FLAG_FORWARDED, CD_FLAG_GHOST, CD_FLAG_HAS_LONG_DATA, CD_FLAG_VERSIONING, CD_TAG_PRIMARY,
@@ -98,7 +100,7 @@ pub use record_cd::{
 pub use selective::{
     AllocationIndex, DecompressedChunkRun, ExtentRange, IamPage, PageId, PageSet, PfsMap, PfsPage,
     SelectiveReadStats, chunks_overlapping_page, decompress_selected_chunks,
-    locate_chunk_via_seek_index, slice_page_from_runs,
+    decompress_selected_chunks_from_reader, locate_chunk_via_seek_index, slice_page_from_runs,
 };
 pub use source::{DEFAULT_STREAM_CHANNEL_CAPACITY, MssqlBakConfig, MssqlBakSource};
 pub use xpress::{
