@@ -51,10 +51,10 @@ use crate::models::{
     UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    MetadataStore, NewClassificationSuggestion, NewUser, has_full_admin_permissions,
-    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
-    validate_username,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
+    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
+    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
+    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -1801,6 +1801,7 @@ impl MetadataStore for InMemoryStore {
                     created_by: actor.id(),
                     created_at: Timestamp::now(),
                     latest_version: 0,
+                    latest_version_state: None,
                 };
                 guard.policies.insert(policy.id, policy.clone());
                 let audit_event = AuditEvent {
@@ -1862,6 +1863,7 @@ impl MetadataStore for InMemoryStore {
                     .checked_add(1)
                     .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
                 policy.latest_version = next_ver;
+                policy.latest_version_state = Some(PolicyVersionState::Draft);
 
                 let pv = PolicyVersion {
                     id: Uuid::new_v4(),
@@ -1920,6 +1922,11 @@ impl MetadataStore for InMemoryStore {
                 pv.state = PolicyVersionState::InReview;
                 pv.submitted_at = Some(Timestamp::now());
                 let updated = pv.clone();
+                if let Some(policy) = guard.policies.get_mut(&policy_id)
+                    && policy.latest_version == version
+                {
+                    policy.latest_version_state = Some(PolicyVersionState::InReview);
+                }
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -2006,6 +2013,15 @@ impl MetadataStore for InMemoryStore {
                 pv.state = PolicyVersionState::Approved;
                 pv.finalized_at = Some(Timestamp::now());
                 let updated = pv.clone();
+                if let Some(latest_ver) = guard.policies.get(&policy_id).map(|p| p.latest_version) {
+                    let latest_state = guard
+                        .policy_versions
+                        .get(&(policy_id, latest_ver))
+                        .map(|v| v.state);
+                    if let Some(policy) = guard.policies.get_mut(&policy_id) {
+                        policy.latest_version_state = latest_state;
+                    }
+                }
 
                 let approval = ApprovalRecord {
                     id: Uuid::new_v4(),
@@ -2076,6 +2092,11 @@ impl MetadataStore for InMemoryStore {
                 pv.state = PolicyVersionState::Rejected;
                 pv.finalized_at = Some(Timestamp::now());
                 let updated = pv.clone();
+                if let Some(policy) = guard.policies.get_mut(&policy_id)
+                    && policy.latest_version == version
+                {
+                    policy.latest_version_state = Some(PolicyVersionState::Rejected);
+                }
 
                 let approval = ApprovalRecord {
                     id: Uuid::new_v4(),
@@ -2950,11 +2971,20 @@ impl MetadataStore for InMemoryStore {
         self.append_audit_event(event).await
     }
 
-    async fn list_audit(&self) -> Result<AuditListResponse> {
-        let (entries, checkpoint, captured_epoch, suffix) = {
+    async fn list_audit(&self, params: AuditListParams) -> Result<AuditListResponse> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
+            .clamp(1, MAX_AUDIT_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+
+        let (entries, total, has_more, checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
             let total = log.entries.len();
-            let entries = log.entries.clone();
+            let start = offset.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let entries = log.entries[start..end].to_vec();
+            let has_more = end < total;
             let checkpoint = if log.checkpoint.verified_len <= total {
                 log.checkpoint.clone()
             } else {
@@ -2966,7 +2996,7 @@ impl MetadataStore for InMemoryStore {
             } else {
                 Vec::new()
             };
-            (entries, checkpoint, captured_epoch, suffix)
+            (entries, total, has_more, checkpoint, captured_epoch, suffix)
         };
 
         let (chain_valid, pqc_verified) = if suffix.is_empty() {
@@ -3035,6 +3065,10 @@ impl MetadataStore for InMemoryStore {
             chain_valid,
             pqc_verified,
             entries,
+            total: u64::try_from(total).unwrap_or(u64::MAX),
+            limit: u64::try_from(limit).unwrap_or(u64::MAX),
+            offset: u64::try_from(offset).unwrap_or(u64::MAX),
+            has_more,
         })
     }
 
@@ -4414,7 +4448,10 @@ mod tests {
             .await
             .expect("conn");
 
-        let before_list = store.list_audit().await.expect("audit");
+        let before_list = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("audit");
         assert!(before_list.chain_valid);
         assert!(before_list.pqc_verified);
         let before_verify = store.verify_audit_log().await.expect("verify");
@@ -4423,7 +4460,10 @@ mod tests {
 
         store.tamper_audit_for_test(0, "tampered.action");
 
-        let after_list = store.list_audit().await.expect("audit");
+        let after_list = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("audit");
         assert!(!after_list.chain_valid);
         assert!(!after_list.pqc_verified);
         let after_verify = store.verify_audit_log().await.expect("verify");
@@ -4476,7 +4516,7 @@ mod tests {
             assert_eq!(verify_report.entries_checked, 20);
 
             let list_report = store
-                .list_audit()
+                .list_audit(AuditListParams::default())
                 .await
                 .expect("list_audit must not lock StoreInner");
             assert!(list_report.chain_valid && list_report.pqc_verified);
@@ -4500,7 +4540,10 @@ mod tests {
                         let r = s.verify_audit_log().await.expect("verify_audit_log");
                         assert!(r.chain_valid && r.pqc_signatures_valid);
                     } else {
-                        let r = s.list_audit().await.expect("list_audit");
+                        let r = s
+                            .list_audit(AuditListParams::default())
+                            .await
+                            .expect("list_audit");
                         assert!(r.chain_valid && r.pqc_verified);
                     }
                 }
@@ -4591,7 +4634,10 @@ mod tests {
         assert_eq!(conns.len(), 1);
         assert_eq!(conns[0].name, "conn-cancelled");
 
-        let audit = store.list_audit().await.expect("list_audit");
+        let audit = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list_audit");
         assert!(audit.chain_valid);
         assert!(audit.pqc_verified);
         assert_eq!(audit.entries.len(), 2);
@@ -4634,7 +4680,7 @@ mod tests {
         assert!(matches!(verify_err, ServerError::TooManyRequests(_)));
 
         let list_err = store
-            .list_audit()
+            .list_audit(AuditListParams::default())
             .await
             .expect_err("saturated cold list_audit must return 429");
         assert!(matches!(list_err, ServerError::TooManyRequests(_)));
@@ -4734,7 +4780,8 @@ mod tests {
         )));
 
         let store_list = store.clone();
-        let list_handle = tokio::spawn(async move { store_list.list_audit().await });
+        let list_handle =
+            tokio::spawn(async move { store_list.list_audit(AuditListParams::default()).await });
 
         tokio::task::spawn_blocking(move || entered.wait())
             .await
@@ -4750,7 +4797,7 @@ mod tests {
             "permit must stay held inside spawn_blocking after list_audit cancellation"
         );
         let err = store
-            .list_audit()
+            .list_audit(AuditListParams::default())
             .await
             .expect_err("concurrent cold list_audit must see 429 while cancelled task runs");
         assert!(matches!(err, ServerError::TooManyRequests(_)));
@@ -4767,7 +4814,10 @@ mod tests {
             .expect("permit released once list_audit blocking task finishes");
         drop(permit);
 
-        let audit = store.list_audit().await.expect("list_audit after release");
+        let audit = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list_audit after release");
         assert!(audit.chain_valid);
         assert!(audit.pqc_verified);
         assert_eq!(audit.entries.len(), 2);
@@ -4794,7 +4844,10 @@ mod tests {
                 .expect("upsert doc");
         }
 
-        let first = store.list_audit().await.expect("first list_audit");
+        let first = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("first list_audit");
         assert!(first.chain_valid);
         assert!(first.pqc_verified);
         assert_eq!(first.entries.len(), 5);
@@ -4810,7 +4863,10 @@ mod tests {
             )
             .await
             .expect("saturate semaphore");
-        let warm = store.list_audit().await.expect("warm list_audit");
+        let warm = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("warm list_audit");
         assert!(warm.chain_valid);
         assert!(warm.pqc_verified);
         assert_eq!(warm.entries.len(), 5);
@@ -4832,7 +4888,10 @@ mod tests {
                 .await
                 .expect("upsert doc");
         }
-        let after_append = store.list_audit().await.expect("after append");
+        let after_append = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("after append");
         assert!(after_append.chain_valid);
         assert!(after_append.pqc_verified);
         assert_eq!(after_append.entries.len(), 8);
@@ -4841,7 +4900,129 @@ mod tests {
         // Tampering an already-checkpointed entry invalidates the checkpoint.
         store.tamper_audit_for_test(0, "tampered.action");
         assert_eq!(store.audit_read().expect("read").checkpoint.verified_len, 0);
-        let tampered = store.list_audit().await.expect("after tamper");
+        let tampered = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("after tamper");
+        assert!(!tampered.chain_valid);
+        assert!(!tampered.pqc_verified);
+    }
+
+    #[tokio::test]
+    async fn list_audit_pagination_clamping_and_incremental_checkpoint() {
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "steward.page", vec![Role::DataSteward]).await;
+
+        for idx in 0..12 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.page_table_{idx}"),
+                        description: format!("Page table {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+
+        let page1 = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(0),
+            })
+            .await
+            .expect("page 1");
+        assert!(page1.chain_valid);
+        assert!(page1.pqc_verified);
+        assert_eq!(page1.total, 12);
+        assert_eq!(page1.limit, 5);
+        assert_eq!(page1.offset, 0);
+        assert!(page1.has_more);
+        assert_eq!(page1.entries.len(), 5);
+        assert_eq!(page1.entries[0].seq, 1);
+        assert_eq!(page1.entries[4].seq, 5);
+
+        let page3 = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(10),
+            })
+            .await
+            .expect("page 3");
+        assert!(page3.chain_valid);
+        assert!(page3.pqc_verified);
+        assert_eq!(page3.total, 12);
+        assert!(!page3.has_more);
+        assert_eq!(page3.entries.len(), 2);
+        assert_eq!(page3.entries[0].seq, 11);
+        assert_eq!(page3.entries[1].seq, 12);
+
+        // Out-of-bounds offset and clamped limit bounds.
+        let clamped_low = store
+            .list_audit(AuditListParams {
+                limit: Some(0),
+                offset: Some(999),
+            })
+            .await
+            .expect("clamped low");
+        assert_eq!(clamped_low.limit, 1);
+        assert!(clamped_low.entries.is_empty());
+        assert!(!clamped_low.has_more);
+
+        let clamped_high = store
+            .list_audit(AuditListParams {
+                limit: Some(MAX_AUDIT_PAGE_LIMIT + 100),
+                offset: Some(0),
+            })
+            .await
+            .expect("clamped high");
+        assert_eq!(
+            clamped_high.limit,
+            u64::try_from(MAX_AUDIT_PAGE_LIMIT).unwrap_or(u64::MAX)
+        );
+        assert_eq!(clamped_high.entries.len(), 12);
+
+        // Appending new entries advances the checkpoint incrementally.
+        for idx in 12..14 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.page_table_{idx}"),
+                        description: format!("Page table {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+        let after_append = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(10),
+            })
+            .await
+            .expect("after append");
+        assert!(after_append.chain_valid);
+        assert!(after_append.pqc_verified);
+        assert_eq!(after_append.total, 14);
+        assert_eq!(after_append.entries.len(), 4);
+
+        // Tampering an already-checkpointed entry invalidates the checkpoint.
+        store.tamper_audit_for_test(0, "tampered.action");
+        let tampered = store
+            .list_audit(AuditListParams {
+                limit: Some(5),
+                offset: Some(0),
+            })
+            .await
+            .expect("after tamper");
         assert!(!tampered.chain_valid);
         assert!(!tampered.pqc_verified);
     }

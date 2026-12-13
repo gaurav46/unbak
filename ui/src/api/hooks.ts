@@ -210,14 +210,29 @@ export interface ApprovalQueueEntry {
   previous: PolicyExport | undefined;
 }
 
+export interface UseApprovalQueueOptions {
+  showAll?: boolean;
+  includePolicyIds?: ReadonlySet<string>;
+}
+
 /**
  * Policy versions for the approvals screen. The server has no approvals list, so the queue is
- * composed from `GET /policies` plus `GET /policies/{id}/export` for each latest version (and
- * the version before it, for the diff).
+ * composed from `GET /policies` plus `GET /policies/{id}/export` for each relevant latest version
+ * (and the version before it, for the diff). By default only `in_review` policies (plus any
+ * explicitly retained `includePolicyIds` or policies whose server omitted or returned `null` for
+ * `latest_version_state`) are fetched.
  */
-export function useApprovalQueue() {
+export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
+  const { showAll = false, includePolicyIds } = options;
   const policiesQuery = usePolicies();
-  const policies = (policiesQuery.data ?? []).filter((p) => p.latest_version > 0);
+  const policies = (policiesQuery.data ?? []).filter(
+    (p) =>
+      p.latest_version > 0 &&
+      (showAll ||
+        p.latest_version_state === 'in_review' ||
+        p.latest_version_state == null ||
+        Boolean(includePolicyIds?.has(p.id))),
+  );
 
   const versionQueries = useQueries({
     queries: policies.flatMap((p) => {
@@ -269,10 +284,14 @@ export function usePolicyDecision() {
         ? apiCall('post', '/policies/{id}/versions/{v}/approve', { path, body })
         : apiCall('post', '/policies/{id}/versions/{v}/reject', { path, body });
     },
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       // Do not return the refetch promise: per-call `onSuccess` must record the decided version
       // before the invalidated queue refetches and filters out non-review cards.
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', variables.policyId, 'versions', variables.version],
+        exact: true,
+      });
     },
   });
 }
@@ -507,11 +526,22 @@ export function useDeleteRole() {
   });
 }
 
-export function useAuditLog(enabled = true) {
+export interface AuditLogPageParams {
+  limit?: number;
+  offset?: number;
+}
+
+export function useAuditLog(enabled = true, params?: AuditLogPageParams) {
+  const limit = params?.limit;
+  const offset = params?.offset;
   return useQuery({
-    queryKey: ['audit'],
+    queryKey: ['audit', { limit, offset }],
     enabled,
-    queryFn: ({ signal }) => apiCall('get', '/audit', { signal }),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/audit', {
+        query: limit !== undefined || offset !== undefined ? { limit, offset } : undefined,
+        signal,
+      }),
   });
 }
 
