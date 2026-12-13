@@ -41,7 +41,7 @@ Real governance teams need:
 
 ### 2. End-to-End NIST Post-Quantum Cryptography (FIPS 203 & FIPS 204)
 
-All post-quantum cryptography uses pure-Rust, `#![forbid(unsafe_code)]`, permissive-licensed RustCrypto crates (`ml-kem` 0.3, `ml-dsa` 0.1, `hkdf` 0.13) on the server (`crates/unbak-keys`, `crates/unbak-server`) and audited zero-dependency `@noble/post-quantum` + WebCrypto in the browser (`ui/src/lib/pqc.ts`).
+All post-quantum cryptography uses pure-Rust, `#![forbid(unsafe_code)]`, permissive-licensed RustCrypto crates (`ml-kem` 0.3, `ml-dsa` 0.1, `hkdf` 0.13) on the server (`crates/unbak-keys`, `crates/unbak-server`) and audited zero-dependency `@noble/post-quantum` + WebCrypto in the browser (`ui/src/lib/pqcCommon.ts`, `pqcKem.ts`, `pqcDsa.ts`, `pqcMock.ts`, `pqcVerify.worker.ts`, and `pqcVerifyClient.ts`).
 
 1. **Application-layer credential encapsulation (`NIST FIPS 203 ML-KEM-768`):**
    - `GET /api/crypto/pqc-keys` publishes the server's active `ML-KEM-768` encapsulation key (1,184 bytes) and `ML-DSA-65` verifying keys (1,952 bytes) with SHA-256 fingerprints.
@@ -52,7 +52,8 @@ All post-quantum cryptography uses pure-Rust, `#![forbid(unsafe_code)]`, permiss
    - Every authenticated request verifies **both** the `ML-DSA-65` signature (against active or retained retired token-signing keys) **and** the SHA-256 token hash in `api_tokens`, guaranteeing immediate server-side revocation.
 3. **Quantum-safe tamper-evident audit log (`SHA-256` chain + `NIST FIPS 204 ML-DSA-65`):**
    - Every audit entry links `prev_hash → entry_hash` via SHA-256 and attaches a detached `ML-DSA-65` signature over `entry_hash` using domain context `unbak:pqc-audit:ml-dsa-65:v1`.
-   - `POST /api/audit/verify` verifies the full SHA-256 chain and all `ML-DSA-65` signatures server-side. The Governance Console additionally performs **independent client-side verification** directly in the browser via `@noble/post-quantum` against the published active and retired `ML-DSA-65` verifying keys.
+   - `GET /api/audit` supports paginated listing (`DEFAULT_AUDIT_PAGE_LIMIT = 100`, `MAX_AUDIT_PAGE_LIMIT = 500`).
+   - `GET /api/audit/verify` verifies the full SHA-256 chain and all `ML-DSA-65` signatures server-side inside `tokio::task::spawn_blocking`, guarded by `audit_verify_semaphore` (returning `TooManyRequests` on permit timeout). The Governance Console additionally performs **independent client-side verification** off the main thread via `ui/src/lib/pqcVerify.worker.ts` and `ui/src/lib/pqcVerifyClient.ts` (with a chunked fallback when Web Workers are unavailable) using `@noble/post-quantum` against the published active and retired `ML-DSA-65` verifying keys.
 4. **Hybrid v2 envelope encryption in `unbak-keys` (`ML-KEM-768 + AES-256-GCM`):**
    - Alongside classical v1 envelopes ([ADR 0008](0008-keys-in-metadata-db.md)), `EnvelopeCipher` supports v2 envelopes (`version = 2`, `algorithm = "ML-KEM-768+AES-256-GCM"`), combining the classical 256-bit KEK with a per-secret `ML-KEM-768` shared secret via `HKDF-SHA256` (`unbak:hybrid-kek:ml-kem-768:v2`). Rotating either KEK or KEM key re-wraps only the DEK (`rewrap_dek_pqc`).
 5. **Key rotation with continuous verifiability:**

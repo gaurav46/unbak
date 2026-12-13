@@ -31,13 +31,11 @@ pub use audit::{
     verify_chain_segment_with_pqc_decoded, verify_chain_with_pqc, verify_chain_with_pqc_decoded,
 };
 pub use auth::{
-    Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, TOKEN_PREFIX,
-    ZeroizingSecret, argon2_max_concurrency, authenticate_bearer_token,
-    default_login_concurrency_limit, dummy_password_hash, dummy_password_hash_async,
-    enforce_four_eyes, generate_bearer_token, hash_bearer_token, hash_password,
-    hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
-    verify_password, verify_password_async, verify_pqc_bearer_token,
-    verify_pqc_bearer_token_decoded,
+    Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, ZeroizingSecret,
+    argon2_max_concurrency, authenticate_bearer_token, default_login_concurrency_limit,
+    dummy_password_hash, dummy_password_hash_async, enforce_four_eyes, hash_bearer_token,
+    hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
+    secret_string, verify_password, verify_password_async, verify_pqc_bearer_token_decoded,
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
