@@ -155,10 +155,39 @@ describe('ClassificationQueueScreen', () => {
       });
     }
     expect(within(card).getByText('900-12-4821')).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /unmasked samples for dbo\.Patients\.ssn/i,
+    );
 
     act(() => {
       vi.advanceTimersByTime(UNMASK_VISIBLE_MS + 100);
     });
     expect(within(card).queryByText('900-12-4821')).not.toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /samples for dbo\.Patients\.ssn were automatically re-masked/i,
+    );
+  });
+
+  it('announces manual sample re-masking via the live announcer', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+    await user.type(within(card).getByLabelText(/audit justification/i), 'Manual remask check');
+    await user.click(within(card).getByRole('button', { name: /confirm audited unmask/i }));
+    expect(await within(card).findByText('900-12-4821')).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /unmasked samples for dbo\.Patients\.ssn/i,
+    );
+
+    await user.click(within(card).getByRole('button', { name: /re-mask samples/i }));
+    expect(within(card).queryByText('900-12-4821')).not.toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /re-masked samples for dbo\.Patients\.ssn/i,
+    );
   });
 });

@@ -168,7 +168,9 @@ describe('PolicyEditorScreen', () => {
       ),
     );
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await screen.findByRole('status')).toHaveTextContent(/saved as draft v4/i);
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/submit temporarily blocked/i);

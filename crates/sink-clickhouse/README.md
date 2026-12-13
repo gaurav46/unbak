@@ -14,8 +14,10 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `FORMAT Native` wire blocks, including LEB128 varints, exact ClickHouse `Decimal32/64/128` byte
   widths, and ClickHouse two-half little-endian `UUID` layout.
 - **Stage-and-Swap Sink (`sink.rs`):** `ClickHouseSink` stages writes into
-  `<db>.__unbak_stage_<run_id>_<table>`, tags every HTTP `FORMAT Native` POST with a deterministic
-  `insert_deduplication_token=<partition_id>-<batch_idx>`, and commits once per run with atomic
+  `<db>.__unbak_stage_<run_id>_<table>`, coalesces multiple encoded `FORMAT Native` blocks into
+  each HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes)` (default
+  `target_insert_bytes = 16 MiB`), tags each flushed payload with a deterministic
+  `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run with atomic
   `EXCHANGE TABLES` followed by staging cleanup.
 
 ## Invariants
@@ -23,17 +25,28 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
 - `#![forbid(unsafe_code)]`; zero `unwrap()`, `expect()`, or `panic!` on library paths; checked
   arithmetic on all wire-size and counter calculations.
 - **Bounded memory:** every encoded Native block pre-computes its exact byte length and reserves
-  permits from `unbak_core::ByteBudget` before allocating, holding the permit across the in-flight
-  HTTP request and releasing on completion or cancellation.
+  permits from `unbak_core::ByteBudget` covering the full allocated `Vec` capacity before appending
+  to the coalesced payload buffer (`payload.capacity() <= permit.bytes() <= budget.capacity()`).
+  When `flush_threshold <= budget.capacity()`, `ClickHouseSink::write` acquires the full flush
+  reservation atomically while holding zero permits (eliminating hold-and-wait deadlocks across
+  concurrent partitions and bounded worker channels), releases any unused headroom above
+  `body.capacity()` before the HTTP POST, and drops the remaining permit before starting the next
+  flush (or on cancellation). When sharing a worker `ByteBudget` with an upstream bounded-channel
+  producer (such as `WorkerRunner`), size
+  `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= worker_byte_budget` (the
+  default `16 MiB + (8 + 1) * 4 MiB = 52 MiB <= 64 MiB` fits with 12 MiB headroom; set
+  `target_insert_bytes = 1` for uncoalesced single-block inserts).
 - **Data safety:** passwords are stored in `Sensitive<Zeroizing<String>>` (redacted and zeroized on
-  drop) and sent via `X-ClickHouse-User` / sensitive `X-ClickHouse-Key` headers with HTTP redirects
-  disabled (`Policy::none()`), never in URLs or logs. HTTP error handling logs only status codes and
-  ClickHouse `X-ClickHouse-Exception-Code` headers — never raw response bodies that could quote row
-  values.
+  drop), validated for HTTP header syntax at sink construction without caching plaintext in
+  unzeroized buffers, attached via transient sensitive `X-ClickHouse-User` / `X-ClickHouse-Key`
+  headers per request with HTTP redirects disabled (`Policy::none()`), and never placed in URLs or
+  logs. HTTP error handling logs only status codes and ClickHouse `X-ClickHouse-Exception-Code`
+  headers — never raw response bodies that could quote row values.
 - **Least privilege:** `ClickHouseConfig` separates `insert_credentials` (used by `write`) from
   `commit_credentials` (used by `prepare`, `commit`, and `abort`).
-- **Idempotent retries:** deterministic dedup tokens (`<partition_id>-<batch_idx>`) paired with
-  `non_replicated_deduplication_window` prevent duplicates on retry.
+- **Idempotent retries:** deterministic flush boundaries and dedup tokens
+  (`<partition_id>-<flush_idx>`) paired with `non_replicated_deduplication_window` prevent
+  duplicates on retry.
 
 ## Owner
 

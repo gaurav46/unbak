@@ -52,11 +52,11 @@ pub struct Cli {
 /// Supported top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Inspect discovered catalog metadata for a source snapshot.
+    /// Inspect a local synthetic demo catalog for a source snapshot (requires `--demo`; no source I/O).
     Catalog(CatalogArgs),
-    /// Compute a deterministic dry-run read plan and partition list.
+    /// Compute a deterministic synthetic dry-run read plan (requires `--demo`; no source I/O).
     Plan(PlanArgs),
-    /// Execute a partitioned pipeline run under a bounded ByteBudget.
+    /// Execute a synthetic local pipeline simulation under a bounded ByteBudget (requires `--demo`; no source I/O or sink writes).
     Run(RunArgs),
     /// Verify hash-chained audit logs or validate policy definitions.
     Verify(VerifyArgs),
@@ -66,24 +66,30 @@ pub enum Command {
     Lake(LakeArgs),
 }
 
-/// Arguments for `unbak catalog`.
+/// Arguments for `unbak catalog` (local synthetic simulation; requires `--demo`).
 #[derive(Debug, Args)]
 pub struct CatalogArgs {
-    /// Source connector kind (for example `"mssql-bak"`).
+    /// Required: run local synthetic simulation (no real source files are read).
+    #[arg(long)]
+    pub demo: bool,
+    /// Source connector kind (`mssql-bak` or `postgres`, not a file path).
     #[arg(long, default_value = "mssql-bak")]
     pub source: String,
-    /// Optional database name label.
+    /// Optional database name label for the synthetic catalog.
     #[arg(long, default_value = "SyntheticClinic")]
     pub database: String,
-    /// Optional snapshot key label.
+    /// Optional snapshot key label for the synthetic catalog.
     #[arg(long, default_value = "snap-local-v1")]
     pub snapshot_id: String,
 }
 
-/// Arguments for `unbak plan`.
+/// Arguments for `unbak plan` (local synthetic simulation; requires `--demo`).
 #[derive(Debug, Args)]
 pub struct PlanArgs {
-    /// Source connector kind.
+    /// Required: run local synthetic simulation (no real source files are read).
+    #[arg(long)]
+    pub demo: bool,
+    /// Source connector kind (`mssql-bak` or `postgres`, not a file path).
     #[arg(long, default_value = "mssql-bak")]
     pub source: String,
     /// Schema-qualified table name (`schema.table`).
@@ -97,10 +103,13 @@ pub struct PlanArgs {
     pub partitions: u64,
 }
 
-/// Arguments for `unbak run`.
+/// Arguments for `unbak run` (local synthetic simulation; requires `--demo`).
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Source connector kind.
+    /// Required: run local synthetic simulation (no real source I/O or sink writes).
+    #[arg(long)]
+    pub demo: bool,
+    /// Source connector kind (`mssql-bak` or `postgres`, not a file path).
     #[arg(long, default_value = "mssql-bak")]
     pub source: String,
     /// Schema-qualified table name (`schema.table`).
@@ -213,8 +222,41 @@ fn parse_table_id(raw: &str) -> anyhow::Result<TableId> {
     }
 }
 
+const SUPPORTED_SOURCE_KINDS: &[&str] = &["mssql-bak", "postgres"];
+
+const SYNTHETIC_BANNER: &str = "[DEMO / SYNTHETIC] Local simulation only — no real source files were read and no sink files were written.";
+
+const SYNTHETIC_PLAN_WARNING: &str = "Running in --demo synthetic mode: no real source files were read and no sink files will be written.";
+
+fn require_demo_mode(command: &str, demo: bool) -> anyhow::Result<()> {
+    if demo {
+        return Ok(());
+    }
+    bail!(
+        "`unbak {command}` currently supports local synthetic demo simulations only and requires `--demo` \
+         (no real source I/O or sink writes are performed). \
+         Re-run with `unbak {command} --demo ...` to try standalone demo mode, or see `docs/DEVELOPMENT.md` \
+         to start the full control-plane stack."
+    );
+}
+
+fn validate_source_kind(source: &str) -> anyhow::Result<()> {
+    if SUPPORTED_SOURCE_KINDS.contains(&source) {
+        return Ok(());
+    }
+    bail!(
+        "unsupported `--source` connector kind `{source}`: expected one of [{}] \
+         (pass a connector kind, not a file path)",
+        SUPPORTED_SOURCE_KINDS.join(", ")
+    );
+}
+
 fn run_catalog(args: CatalogArgs) -> anyhow::Result<CliOutput> {
+    require_demo_mode("catalog", args.demo)?;
+    validate_source_kind(&args.source)?;
     let data = json!({
+        "mode": "synthetic",
+        "synthetic": true,
         "source_kind": args.source,
         "database_name": args.database,
         "snapshot_id": args.snapshot_id,
@@ -231,7 +273,7 @@ fn run_catalog(args: CatalogArgs) -> anyhow::Result<CliOutput> {
         ]
     });
     let human_text = format!(
-        "Catalog {} ({}) snapshot={} tables=1 (dbo.patients: 2 columns)",
+        "{SYNTHETIC_BANNER}\nCatalog {} ({}) snapshot={} tables=1 (dbo.patients: 2 columns)",
         args.database, args.source, args.snapshot_id
     );
     Ok(CliOutput {
@@ -243,6 +285,8 @@ fn run_catalog(args: CatalogArgs) -> anyhow::Result<CliOutput> {
 }
 
 fn run_plan(args: PlanArgs) -> anyhow::Result<CliOutput> {
+    require_demo_mode("plan", args.demo)?;
+    validate_source_kind(&args.source)?;
     if args.partitions == 0 {
         bail!("--partitions must be >= 1");
     }
@@ -265,6 +309,8 @@ fn run_plan(args: PlanArgs) -> anyhow::Result<CliOutput> {
     let estimated_rows = args.partitions.saturating_mul(100);
     let estimated_bytes = estimated_rows.saturating_mul(64);
     let data = json!({
+        "mode": "synthetic",
+        "synthetic": true,
         "source_kind": args.source,
         "table": table.to_string(),
         "columns": projection.columns(),
@@ -273,10 +319,10 @@ fn run_plan(args: PlanArgs) -> anyhow::Result<CliOutput> {
         "estimated_rows": estimated_rows,
         "estimated_bytes": estimated_bytes,
         "partition_ids": partition_ids,
-        "warnings": []
+        "warnings": [SYNTHETIC_PLAN_WARNING]
     });
     let human_text = format!(
-        "Plan table={} mode=selective partitions={} estimated_rows={}",
+        "{SYNTHETIC_BANNER}\nPlan table={} mode=selective partitions={} estimated_rows={}",
         table, args.partitions, estimated_rows
     );
     Ok(CliOutput {
@@ -523,6 +569,8 @@ impl Sink for CliMemorySink {
 }
 
 async fn run_pipeline(args: RunArgs) -> anyhow::Result<CliOutput> {
+    require_demo_mode("run", args.demo)?;
+    validate_source_kind(&args.source)?;
     if args.workers == 0 {
         bail!("--workers must be >= 1");
     }
@@ -563,6 +611,8 @@ async fn run_pipeline(args: RunArgs) -> anyhow::Result<CliOutput> {
     .await?;
 
     let data = json!({
+        "mode": "synthetic",
+        "synthetic": true,
         "status": "committed",
         "commit_id": commit.commit_id,
         "table": table.to_string(),
@@ -573,7 +623,7 @@ async fn run_pipeline(args: RunArgs) -> anyhow::Result<CliOutput> {
         "partition_ids": reports.iter().map(|r| r.write.partition_id.to_hex()).collect::<Vec<_>>()
     });
     let human_text = format!(
-        "Committed {} ({} partitions, {} rows, {} workers)",
+        "{SYNTHETIC_BANNER}\nCommitted {} ({} partitions, {} rows, {} workers)",
         commit.commit_id, commit.partitions_committed, commit.total_rows, args.workers
     );
     Ok(CliOutput {
@@ -707,6 +757,25 @@ fn run_lake_views(args: LakeViewsArgs) -> anyhow::Result<CliOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_demo_mode_and_validate_source_kind_fail_closed() {
+        assert!(require_demo_mode("catalog", true).is_ok());
+        let err = require_demo_mode("catalog", false)
+            .expect_err("missing --demo must fail")
+            .to_string();
+        assert!(err.contains("--demo"));
+        assert!(err.contains("docs/DEVELOPMENT.md"));
+
+        assert!(validate_source_kind("mssql-bak").is_ok());
+        assert!(validate_source_kind("postgres").is_ok());
+        let src_err = validate_source_kind("/nonexistent/prod.bak")
+            .expect_err("file path must fail source validation")
+            .to_string();
+        assert!(src_err.contains("/nonexistent/prod.bak"));
+        assert!(src_err.contains("mssql-bak"));
+        assert!(src_err.contains("postgres"));
+    }
 
     #[test]
     fn parse_table_id_handles_qualified_bare_and_invalid_inputs() {
