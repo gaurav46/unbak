@@ -91,7 +91,7 @@ export function Tabs<T extends string>({
               className={`min-h-11 sm:min-h-9 rounded-full px-4 py-1.5 text-sm font-semibold transition-colors ${
                 selected
                   ? 'bg-indigo-600 text-white'
-                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
+                  : 'bg-white border border-outline text-slate-700 hover:bg-slate-50'
               }`}
             >
               {tab.label}
