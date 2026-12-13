@@ -2114,3 +2114,127 @@ async fn default_config_smaller_shared_budget_mpsc_channel_does_not_deadlock() {
         "4 MiB shared-budget output must be byte-identical to 32 MiB output (ADR 0010)"
     );
 }
+
+#[tokio::test]
+async fn default_config_smaller_shared_budget_slow_producer_larger_batch1_does_not_deadlock() {
+    use std::time::Duration;
+
+    // Regression test for slow/yielding upstream producer when `desired_upfront > budget_capacity`:
+    // batch 0 is small and drains completely so the mpsc channel is empty (`available == capacity`)
+    // when `PartitionParquetWriter` opens the active file, and then batch 1 is substantially
+    // larger than batch 0. The writer must leave sufficient headroom in `ByteBudget` so the slow
+    // producer can acquire batch 1's permit instead of deadlocking against `batches.next().await`.
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "default_cfg_slow_prod");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+    let part = make_synthetic_partition(&table, 0);
+
+    let batch0 = synthetic_rolling_batch(&schema, 0, 16, 32);
+    let batch1 = synthetic_rolling_batch(&schema, 16, 1024, 256);
+    let batch2 = synthetic_rolling_batch(&schema, 1040, 512, 256);
+    assert!(
+        batch1.get_array_memory_size() > batch0.get_array_memory_size() * 10,
+        "batch 1 must be substantially larger than batch 0"
+    );
+    let batches = vec![batch0, batch1, batch2];
+
+    let run_once = |budget_bytes: usize, dir_label: &'static str| {
+        let batches_owned = batches.clone();
+        let target_ref = &target;
+        let part_ref = &part;
+        async move {
+            let warehouse = TempWarehouse::new(dir_label);
+            let catalog = Arc::new(InMemorySqlCatalog::new("slow_mpsc_lake").expect("catalog"));
+            let sink = IcebergSink::new(
+                IcebergConfig::new(warehouse.path(), "dbo"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+            )
+            .expect("sink");
+
+            let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new("default-cfg-slow-prod"),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let stage = sink
+                .prepare(&ctx, target_ref, WriteMode::Raw)
+                .await
+                .expect("prepare");
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<unbak_core::Result<BudgetedBatch>>(8);
+            let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+            let sink_fut = sink.write(&ctx, &stage, part_ref, sink_stream);
+
+            let producer_budget = Arc::clone(&budget);
+            let producer_cancel = ctx.cancel().clone();
+            let batch0_reserve = batches_owned[0].get_array_memory_size()
+                + sink_iceberg::PARQUET_WRITER_OVERHEAD_BYTES;
+            let producer_fut = async move {
+                for (idx, batch) in batches_owned.into_iter().enumerate() {
+                    if idx == 1 {
+                        // Deterministically wait until the sink has drained batch 0 from the
+                        // channel and opened `ActiveParquetFile` while the channel is empty
+                        // (`in_use >= batch0_reserve`), then assert substantial headroom
+                        // (`>= budget_bytes / 8`) remains free for larger subsequent batches.
+                        for _ in 0..500 {
+                            if producer_budget.stats().in_use > batch0_reserve {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                        assert!(
+                            producer_budget.stats().in_use > batch0_reserve,
+                            "expected sink to acquire writer headroom after batch 0 (in_use={})",
+                            producer_budget.stats().in_use
+                        );
+                        if budget_bytes < sink_iceberg::DEFAULT_MAX_ROW_GROUP_BYTES {
+                            assert!(
+                                producer_budget.available() >= budget_bytes / 8,
+                                "fallback reservation must leave >= budget/8 free for slow producer (avail={})",
+                                producer_budget.available()
+                            );
+                        }
+                    }
+                    let batch_bytes = batch.get_array_memory_size().max(1);
+                    let permit = producer_budget
+                        .acquire_cancellable(batch_bytes, &producer_cancel)
+                        .await?;
+                    tx.send(Ok(BudgetedBatch {
+                        batch,
+                        _permit: permit,
+                    }))
+                    .await
+                    .map_err(|_| Error::transient("mpsc_producer", "channel closed"))?;
+                }
+                drop(tx);
+                Ok::<(), Error>(())
+            };
+
+            let (producer_res, sink_res) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(producer_fut, sink_fut)
+            })
+            .await
+            .expect("slow producer with larger batch 1 on 4 MiB shared budget must not deadlock");
+            producer_res.expect("producer succeeds");
+            let write = sink_res.expect("sink write succeeds");
+
+            assert_eq!(budget.stats().in_use, 0);
+            assert!(budget.stats().peak_in_use <= budget_bytes);
+            assert_eq!(write.rows_written, 16 + 1024 + 512);
+            assert_eq!(write.artifact_ids.len(), 1);
+            std::fs::read(&write.artifact_ids[0]).expect("read parquet")
+        }
+    };
+
+    let small_budget_bytes = run_once(4 * 1024 * 1024, "slow-prod-4mib").await;
+    let large_budget_bytes = run_once(32 * 1024 * 1024, "slow-prod-32mib").await;
+    assert_eq!(
+        small_budget_bytes, large_budget_bytes,
+        "4 MiB slow-producer output must be byte-identical to 32 MiB output (ADR 0010)"
+    );
+}

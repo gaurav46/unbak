@@ -691,26 +691,24 @@ impl PartitionParquetWriter {
                     .await?
             } else {
                 // When `effective_max_row_group_bytes + reserve_bytes > budget_capacity`, never
-                // block waiting for 100% of `budget_capacity`, which would deadlock an upstream
-                // bounded-channel producer already holding queued permits in the shared budget.
-                // Acquire `reserve_bytes` at 0 held bytes, then speculatively claim available
-                // headroom non-blockingly before initializing `ArrowWriter`.
+                // consume 100% of `budget_capacity` on `self.active`: an upstream bounded-channel
+                // producer (for example `WorkerRunner` doing source I/O or transforms between
+                // batch 0 and batch 1) would deadlock waiting on `ByteBudget` while `IcebergSink`
+                // waits on `batches.next().await`. Acquire `reserve_bytes` at 0 held bytes, then
+                // speculatively claim available headroom while keeping at least
+                // `max(reserve_bytes, budget_capacity / 8)` free for upstream producers and
+                // larger subsequent batches.
                 let mut permit = ctx
                     .budget()
                     .acquire_cancellable(reserve_bytes, ctx.cancel())
                     .await?;
-                let max_extra = budget_capacity.saturating_sub(reserve_bytes);
-                let avail = ctx.budget().available();
-                let target_extra = if avail >= max_extra {
-                    max_extra
-                } else {
-                    avail.saturating_sub(reserve_bytes).max(avail / 2)
-                };
+                let producer_floor = reserve_bytes.max(budget_capacity / 8);
+                let target_extra = ctx.budget().available().saturating_sub(producer_floor);
                 if target_extra > 0 {
                     if let Some(extra) = ctx.budget().try_acquire(target_extra)? {
                         permit.merge(extra)?;
                     } else {
-                        let fallback = ctx.budget().available() / 2;
+                        let fallback = ctx.budget().available().saturating_sub(producer_floor) / 2;
                         if fallback > 0
                             && let Some(extra) = ctx.budget().try_acquire(fallback)?
                         {
