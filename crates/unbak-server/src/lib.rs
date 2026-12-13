@@ -36,10 +36,11 @@ pub use auth::{
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
-    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity,
+    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
+    DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity,
     RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY,
-    WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
-    WsClientFrame, WsServerFrame, can_receive_event,
+    WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE,
+    WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use store::{
