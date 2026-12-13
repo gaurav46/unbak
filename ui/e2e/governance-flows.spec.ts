@@ -265,7 +265,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await form
       .getByRole('combobox', { name: 'Policy', exact: true })
       .selectOption({ label: 'Claims Sandbox Subset' });
-    await form.getByLabel(/policy version/i).fill('1');
+    await expect(form.getByLabel(/policy version/i)).toHaveValue('1');
     await form.getByRole('button', { name: /create pipeline/i }).click();
     await expect(page.getByRole('heading', { name: 'qa-claims-iceberg' })).toBeVisible();
 
@@ -275,10 +275,10 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(abortInput).toBeVisible();
     await abortInput.fill('Maintenance window started.');
     await page.getByRole('button', { name: /abort run/i }).click();
-    await expect(page.getByText('Aborted', { exact: true })).toBeVisible();
+    const runArticle = page.locator('article[aria-label^="Run "]');
+    await expect(runArticle.getByText('Aborted', { exact: true })).toBeVisible();
 
     // Capture the run ID and re-open it using the lookup form.
-    const runArticle = page.locator('article[aria-label^="Run "]');
     const runLabel = await runArticle.getAttribute('aria-label');
     const runId = (runLabel ?? '').replace(/^Run /, '');
     expect(runId.length).toBeGreaterThan(0);

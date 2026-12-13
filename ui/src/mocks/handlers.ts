@@ -29,6 +29,7 @@ import type {
   LoginRequest,
   Permission,
   PermissionOverride,
+  PolicyVersionState,
   PqcEncryptedEnvelope,
   RealtimeEvent,
   RealtimeEventKind,
@@ -38,6 +39,7 @@ import type {
   RotatePqcKeysRequest,
   Run,
   RunPartition,
+  RunStatus,
   StartRunRequest,
   UnmaskSampleRequest,
   UpdateRoleRequest,
@@ -1624,6 +1626,25 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('get', '/policies/{id}/versions', ({ params, url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = findPolicy(params.id ?? '');
+    const rawState = url.searchParams.get('state');
+    const validStates: readonly PolicyVersionState[] = [
+      'draft',
+      'in_review',
+      'approved',
+      'retired',
+      'rejected',
+    ];
+    if (rawState !== null && !validStates.includes(rawState as PolicyVersionState)) {
+      throw validation(`invalid policy version state \`${rawState}\``);
+    }
+    const filterState = rawState as PolicyVersionState | null;
+    return state.policyVersions
+      .filter((pv) => pv.policy_id === policy.id && (!filterState || pv.state === filterState))
+      .sort((a, b) => b.version - a.version);
+  }),
   route(
     'post',
     '/policies/{id}/versions',
@@ -1832,6 +1853,46 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('get', '/runs', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipelineId = url.searchParams.get('pipeline_id');
+    if (pipelineId !== null && !UUID_RE.test(pipelineId)) {
+      throw validation('invalid pipeline_id query parameter');
+    }
+    const rawStatus = url.searchParams.get('status');
+    const validStatuses: readonly RunStatus[] = [
+      'planned',
+      'running',
+      'committing',
+      'committed',
+      'failed',
+      'aborted',
+    ];
+    if (rawStatus !== null && !validStatuses.includes(rawStatus as RunStatus)) {
+      throw validation(`invalid run status \`${rawStatus}\``);
+    }
+    const filterStatus = rawStatus as RunStatus | null;
+    const rawLimit = url.searchParams.get('limit');
+    const rawOffset = url.searchParams.get('offset');
+    const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 50;
+    const effectiveLimit = Number.isFinite(parsedLimit)
+      ? Math.min(200, Math.max(1, parsedLimit))
+      : 50;
+    const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
+    const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
+
+    const matching = state.runs
+      .filter(
+        (r) =>
+          (!pipelineId || r.pipeline_id === pipelineId) &&
+          (!filterStatus || r.status === filterStatus),
+      )
+      .sort((a, b) => b.started_at.localeCompare(a.started_at) || b.id.localeCompare(a.id));
+
+    const start = Math.min(effectiveOffset, matching.length);
+    const end = Math.min(start + effectiveLimit, matching.length);
+    return matching.slice(start, end);
+  }),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     return findRun(params.id ?? '');

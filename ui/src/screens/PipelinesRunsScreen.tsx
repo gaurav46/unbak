@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from 'react';
 import { Activity, FileCheck, KeyRound, Play, Plus, ScanSearch, ShieldCheck } from 'lucide-react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { errorMessage } from '../api/client';
 import {
   isRunActive,
@@ -11,37 +10,31 @@ import {
   useDryRunPipeline,
   usePipelines,
   usePolicies,
+  usePolicyVersions,
   useRun,
   useRunLineage,
+  useRuns,
   useSinks,
   useStartRun,
 } from '../api/hooks';
-import type { DryRunResponse, Pipeline, TargetMode } from '../api/types';
+import type { DryRunResponse, Pipeline, RunStatus, TargetMode } from '../api/types';
 import { OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
-import { SESSION_RUNS_KEY } from '../context/RealtimeContext';
 import { useSession } from '../context/SessionContext';
-import { formatBytes, formatNumber, formatShortHash } from '../lib/format';
+import { formatBytes, formatNumber, formatShortHash, formatTimestamp } from '../lib/format';
 
-function useSessionRunIds() {
-  const queryClient = useQueryClient();
-  const query = useQuery({
-    queryKey: SESSION_RUNS_KEY,
-    queryFn: () => [] as string[],
-    initialData: [] as string[],
-    staleTime: Infinity,
-    gcTime: Infinity,
-  });
-  const add = (runId: string) =>
-    queryClient.setQueryData<string[]>(SESSION_RUNS_KEY, (prev = []) =>
-      prev.includes(runId) ? prev : [runId, ...prev],
-    );
-  return { runIds: query.data, add };
-}
+const RUN_STATUS_OPTIONS: readonly { value: RunStatus; label: string }[] = [
+  { value: 'planned', label: 'Planned' },
+  { value: 'running', label: 'Running' },
+  { value: 'committing', label: 'Committing' },
+  { value: 'committed', label: 'Committed' },
+  { value: 'failed', label: 'Failed' },
+  { value: 'aborted', label: 'Aborted' },
+];
 
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
@@ -59,18 +52,26 @@ export function PipelinesRunsScreen({
   const canStart = hasPermission('runs:execute');
 
   const pipelinesQuery = usePipelines();
+  const pipelines = pipelinesQuery.data ?? [];
   const policies = usePolicies().data ?? [];
   const sinks = useSinks().data ?? [];
   const connections = useConnections().data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
-  const { runIds, add } = useSessionRunIds();
 
   const [showCreate, setShowCreate] = useState(false);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(runIds[0] ?? null);
+  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const [lookupId, setLookupId] = useState('');
+  const [pipelineFilter, setPipelineFilter] = useState('');
+  const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
+
+  const runsQuery = useRuns({
+    pipelineId: pipelineFilter || undefined,
+    status: statusFilter || undefined,
+  });
+  const runs = runsQuery.data ?? [];
 
   const selectRun = (runId: string | null) => {
     if (onSelectRun) {
@@ -80,8 +81,8 @@ export function PipelinesRunsScreen({
     }
   };
 
-  // Prefer the URL-selected run (when controlled), otherwise local selection, then latest session run.
-  const activeRunId = (onSelectRun ? routeRunId : localSelectedRunId) ?? runIds[0] ?? null;
+  // Prefer the URL-selected run (when controlled), otherwise explicit local selection, then newest persisted run.
+  const activeRunId = (onSelectRun ? routeRunId : localSelectedRunId) ?? runs[0]?.id ?? null;
 
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
@@ -100,7 +101,6 @@ export function PipelinesRunsScreen({
       { pipelineId: pipeline.id, body: {} },
       {
         onSuccess: (run) => {
-          add(run.id);
           selectRun(run.id);
         },
         onError: (err) => setActionError(errorMessage(err)),
@@ -157,7 +157,7 @@ export function PipelinesRunsScreen({
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {(pipelinesQuery.data ?? []).map((pipe) => (
+          {pipelines.map((pipe) => (
             <div
               key={pipe.id}
               className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
@@ -209,7 +209,7 @@ export function PipelinesRunsScreen({
           className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 sm:p-5 space-y-2"
         >
           <h3 className="text-sm font-semibold text-indigo-950">
-            Dry-run plan · {nameOf(pipelinesQuery.data ?? [], plan.pipeline_id)}
+            Dry-run plan · {nameOf(pipelines, plan.pipeline_id)}
           </h3>
           <div className="text-xs text-slate-700 flex flex-wrap gap-x-5 gap-y-1">
             <span>
@@ -236,11 +236,39 @@ export function PipelinesRunsScreen({
         </section>
       )}
 
-      <section aria-labelledby="runs-heading" className="space-y-3">
+      <section aria-labelledby="runs-heading" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 id="runs-heading" className="text-base font-semibold text-slate-900">
-            Runs
-          </h2>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h2 id="runs-heading" className="text-base font-semibold text-slate-900 mr-1">
+              Runs
+            </h2>
+            <Select
+              aria-label="Filter by pipeline"
+              value={pipelineFilter}
+              onChange={(e) => setPipelineFilter(e.target.value)}
+              className="rounded-full py-1 pl-3 pr-7 text-xs font-medium"
+            >
+              <option value="">All pipelines</option>
+              {pipelines.map((pipe) => (
+                <option key={pipe.id} value={pipe.id}>
+                  {pipe.name}
+                </option>
+              ))}
+            </Select>
+            <Select
+              aria-label="Filter by status"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as RunStatus | '')}
+              className="rounded-full py-1 pl-3 pr-7 text-xs font-medium"
+            >
+              <option value="">All statuses</option>
+              {RUN_STATUS_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </Select>
+          </div>
           <form
             className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
             onSubmit={(e: FormEvent<HTMLFormElement>) => {
@@ -255,39 +283,122 @@ export function PipelinesRunsScreen({
               id="run-lookup"
               value={lookupId}
               onChange={(e) => setLookupId(e.target.value)}
-              className="min-w-0 flex-1 sm:w-72 sm:flex-none rounded-md px-2.5 py-1.5 sm:py-1 font-mono text-xs"
+              className="min-w-0 flex-1 sm:w-56 sm:flex-none rounded-full px-3 py-1.5 sm:py-1 font-mono text-xs"
             />
             <OutlinedButton
               type="submit"
-              className="rounded-full px-3 py-1.5 sm:py-1 text-xs font-semibold shrink-0"
+              className="rounded-full px-3.5 py-1.5 sm:py-1 text-xs font-semibold shrink-0"
             >
               Open
             </OutlinedButton>
           </form>
         </div>
 
-        {runIds.length > 0 && (
-          <div className="flex flex-wrap gap-2" role="group" aria-label="Runs started this session">
-            {runIds.map((id) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={activeRunId === id}
-                onClick={() => selectRun(id)}
-                className={`rounded-md px-2.5 py-1 font-mono text-xs ${
-                  activeRunId === id
-                    ? 'bg-indigo-100 text-indigo-900'
-                    : 'bg-slate-100 text-slate-700'
-                }`}
-              >
-                run …{id.slice(-8)}
-              </button>
-            ))}
-          </div>
+        {runsQuery.error && (
+          <QueryErrorBanner
+            error={runsQuery.error}
+            title="Unable to load recent runs."
+            onRetry={() => void runsQuery.refetch()}
+            isRetrying={runsQuery.isFetching}
+          />
         )}
 
+        <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">
+          <div className="px-4 sm:px-5 py-3 border-b border-slate-100">
+            <h3 className="text-sm font-semibold text-slate-900">Recent Runs</h3>
+          </div>
+          {runsQuery.isLoading ? (
+            <div className="px-4 sm:px-5 py-4">
+              <LoadingStatus as="p" className="text-xs text-slate-500">
+                Loading recent runs…
+              </LoadingStatus>
+            </div>
+          ) : runs.length === 0 ? (
+            <p className="px-4 sm:px-5 py-4 text-xs text-slate-500">
+              {pipelineFilter || statusFilter
+                ? 'No runs match the selected filters.'
+                : 'Start a run, or open one by ID, to see its progress and compliance report.'}
+            </p>
+          ) : (
+            <div className="overflow-x-auto" role="region" aria-label="Recent runs">
+              <table className="min-w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                    <th scope="col" className="py-2.5 px-4 sm:px-5">
+                      Pipeline
+                    </th>
+                    <th scope="col" className="py-2.5 px-4">
+                      Status
+                    </th>
+                    <th scope="col" className="py-2.5 px-4">
+                      Started
+                    </th>
+                    <th scope="col" className="py-2.5 px-4">
+                      Partitions
+                    </th>
+                    <th scope="col" className="py-2.5 px-4">
+                      Rows out
+                    </th>
+                    <th scope="col" className="py-2.5 px-4 sm:px-5">
+                      Run ID
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 text-xs tabular-nums">
+                  {runs.map((run) => {
+                    const isSelected = activeRunId === run.id;
+                    const done = run.partitions.filter((p) => p.status === 'completed').length;
+                    const total = run.partitions.length;
+                    const pipelineName = nameOf(pipelines, run.pipeline_id);
+                    const shortId = `run-${run.id.slice(-8)}`;
+                    return (
+                      <tr
+                        key={run.id}
+                        className={isSelected ? 'bg-indigo-50' : 'hover:bg-slate-50'}
+                      >
+                        <td className="py-3 px-4 sm:px-5">
+                          <button
+                            type="button"
+                            aria-pressed={isSelected}
+                            onClick={() => selectRun(run.id)}
+                            className="text-left font-medium text-slate-900 hover:text-indigo-700 hover:underline"
+                          >
+                            {pipelineName}
+                          </button>
+                        </td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <RunStatusBadge status={run.status} />
+                        </td>
+                        <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
+                          {formatTimestamp(run.started_at)}
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                          {done} / {total}
+                        </td>
+                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
+                          {formatNumber(run.rows_out)}
+                        </td>
+                        <td className="py-3 px-4 sm:px-5 font-mono text-slate-700 whitespace-nowrap">
+                          <button
+                            type="button"
+                            onClick={() => selectRun(run.id)}
+                            aria-label={`Select run ${shortId}`}
+                            className="font-mono text-slate-700 hover:text-indigo-700 hover:underline"
+                          >
+                            {shortId}
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
         {activeRunId ? (
-          <RunDetail runId={activeRunId} />
+          <RunDetail runId={activeRunId} pipelines={pipelines} />
         ) : (
           <p className="text-sm text-slate-500">
             Start a run, or open one by ID, to see its progress and compliance report.
@@ -303,22 +414,33 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   const create = useCreatePipeline();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState('');
-  const [version, setVersion] = useState('');
+  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [error, setError] = useState<string | null>(null);
 
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
+  const approvedVersionsQuery = usePolicyVersions(policy?.id ?? null, 'approved');
+  const approvedVersions = approvedVersionsQuery.data ?? [];
+  const effectiveVersion =
+    selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
+      ? selectedVersion
+      : (approvedVersions[0]?.version ?? null);
+  const hasNoApprovedVersions =
+    Boolean(policy) &&
+    !approvedVersionsQuery.isLoading &&
+    !approvedVersionsQuery.error &&
+    approvedVersions.length === 0;
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!policy) return;
+    if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
       {
         name: name.trim(),
         policy_id: policy.id,
-        policy_version: Number(version) || policy.latest_version,
+        policy_version: effectiveVersion,
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
         target_mode: targetMode || policy.target_mode,
@@ -347,7 +469,11 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         <span className="font-medium text-slate-700">Policy</span>
         <Select
           value={policy?.id ?? ''}
-          onChange={(e) => setPolicyId(e.target.value)}
+          onChange={(e) => {
+            setPolicyId(e.target.value);
+            setSelectedVersion(null);
+            setError(null);
+          }}
           className="mt-1 w-full rounded-md px-2 py-1"
         >
           {policies.map((p) => (
@@ -358,15 +484,28 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         </Select>
       </label>
       <label className="block">
-        <span className="font-medium text-slate-700">Policy version (must be approved)</span>
-        <TextInput
-          type="number"
-          min={1}
-          value={version}
-          placeholder={policy ? String(policy.latest_version) : ''}
-          onChange={(e) => setVersion(e.target.value)}
+        <span className="font-medium text-slate-700">Policy version (approved)</span>
+        <Select
+          value={effectiveVersion !== null ? String(effectiveVersion) : ''}
+          disabled={approvedVersionsQuery.isLoading || approvedVersions.length === 0}
+          onChange={(e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            setSelectedVersion(Number.isFinite(parsed) ? parsed : null);
+          }}
           className="mt-1 w-full rounded-md px-2 py-1"
-        />
+        >
+          {approvedVersionsQuery.isLoading ? (
+            <option value="">Loading approved versions…</option>
+          ) : approvedVersions.length === 0 ? (
+            <option value="">No approved versions</option>
+          ) : (
+            approvedVersions.map((pv) => (
+              <option key={pv.id} value={String(pv.version)}>
+                v{pv.version} (Approved)
+              </option>
+            ))
+          )}
+        </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Target mode</span>
@@ -389,6 +528,17 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           className="mt-1 w-full rounded-md px-2 py-1 font-mono"
         />
       </label>
+      {hasNoApprovedVersions && (
+        <p role="status" className="sm:col-span-2 text-amber-900 font-medium">
+          An approved policy version is required before creating a pipeline. Submit and approve a
+          version for this policy first.
+        </p>
+      )}
+      {approvedVersionsQuery.error && (
+        <div role="alert" className="sm:col-span-2 text-rose-700">
+          Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
+        </div>
+      )}
       <p className="sm:col-span-2 text-slate-500">
         The source connection and sink come from the selected policy.
       </p>
@@ -400,7 +550,12 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
       <div className="sm:col-span-2">
         <button
           type="submit"
-          disabled={create.isPending || !policy}
+          disabled={
+            create.isPending ||
+            !policy ||
+            approvedVersionsQuery.isLoading ||
+            effectiveVersion === null
+          }
           className="rounded-full bg-indigo-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50"
         >
           Create Pipeline
@@ -410,7 +565,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   );
 }
 
-function RunDetail({ runId }: { runId: string }) {
+function RunDetail({ runId, pipelines }: { runId: string; pipelines: readonly Pipeline[] }) {
   const { hasPermission } = useSession();
   const canAbort = hasPermission('runs:execute');
   const runQuery = useRun(runId);
@@ -445,6 +600,8 @@ function RunDetail({ runId }: { runId: string }) {
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
+  const pipelineName =
+    pipelines.find((p) => p.id === run.pipeline_id)?.name ?? run.pipeline_id.slice(-8);
 
   return (
     <div className="space-y-4">
@@ -455,9 +612,10 @@ function RunDetail({ runId }: { runId: string }) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <Activity className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-            <span className="font-mono text-sm font-semibold break-all sm:break-normal">
-              {run.id}
-            </span>
+            <h3 className="text-sm font-bold text-slate-900">
+              {pipelineName} ·{' '}
+              <span className="font-mono font-semibold break-all sm:break-normal">{run.id}</span>
+            </h3>
             <RunStatusBadge status={run.status} />
           </div>
           <span className="text-xs text-slate-600">

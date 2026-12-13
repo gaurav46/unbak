@@ -53,10 +53,11 @@ use crate::models::{
     UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
+    has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
+    render_duckdb_views_sql, validate_object_store_url, validate_policy_definition_with_catalog,
+    validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -2413,6 +2414,28 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn list_policy_versions(
+        &self,
+        policy_id: Uuid,
+        state: Option<PolicyVersionState>,
+    ) -> Result<Vec<PolicyVersion>> {
+        let guard = self.read()?;
+        if !guard.policies.contains_key(&policy_id) {
+            return Err(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            });
+        }
+        let mut versions: Vec<PolicyVersion> = guard
+            .policy_versions
+            .iter()
+            .filter(|((pid, _), pv)| *pid == policy_id && state.is_none_or(|s| pv.state == s))
+            .map(|(_, pv)| pv.clone())
+            .collect();
+        versions.sort_by_key(|a| std::cmp::Reverse(a.version));
+        Ok(versions)
+    }
+
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport> {
         let guard = self.read()?;
         let policy = guard
@@ -2745,6 +2768,43 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
+            .clamp(1, MAX_RUNS_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+
+        let guard = self.read()?;
+        let mut matching: Vec<&Run> = guard
+            .runs
+            .values()
+            .filter(|run| {
+                params.pipeline_id.is_none_or(|pid| run.pipeline_id == pid)
+                    && params.status.is_none_or(|st| run.status == st)
+            })
+            .collect();
+        matching.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let total = matching.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+
+        let runs = matching[start..end]
+            .iter()
+            .map(|run| {
+                let mut cloned = (*run).clone();
+                cloned.partitions = guard.run_partitions_for(run.id);
+                cloned
+            })
+            .collect();
+        Ok(runs)
     }
 
     async fn get_run(&self, run_id: Uuid) -> Result<Run> {

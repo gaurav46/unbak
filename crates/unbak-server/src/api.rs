@@ -37,14 +37,15 @@ use crate::models::{
     DeleteUserResponse, DocEntry, DryRunResponse, FailPartitionRequest, HealthResponse,
     HeartbeatRequest, LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest,
     LoginResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
+    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::store::{AuditListParams, MetadataStore, validate_password_strength};
+use crate::store::{AuditListParams, MetadataStore, RunListParams, validate_password_strength};
 
 const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
@@ -258,7 +259,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}/versions", post(create_policy_version))
+        .route(
+            "/api/policies/{id}/versions",
+            get(list_policy_versions).post(create_policy_version),
+        )
         .route(
             "/api/policies/{id}/versions/{v}/submit",
             post(submit_policy_version),
@@ -275,6 +279,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
+        .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
         .route("/api/runs/{id}/abort", post(abort_run))
@@ -908,6 +913,26 @@ async fn create_policy(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+#[derive(Debug, Deserialize)]
+struct ListPolicyVersionsQuery {
+    state: Option<PolicyVersionState>,
+}
+
+async fn list_policy_versions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListPolicyVersionsQuery>,
+) -> Result<Json<Vec<PolicyVersion>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_policy_versions(policy_id, query.state)
+            .await?,
+    ))
+}
+
 async fn create_policy_version(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1102,6 +1127,33 @@ async fn start_run(
         EventSeverity::Info,
     );
     Ok((StatusCode::CREATED, Json(run)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListRunsQuery {
+    pipeline_id: Option<Uuid>,
+    status: Option<RunStatus>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_runs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ListRunsQuery>,
+) -> Result<Json<Vec<Run>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_runs(RunListParams {
+                pipeline_id: query.pipeline_id,
+                status: query.status,
+                limit: query.limit,
+                offset: query.offset,
+            })
+            .await?,
+    ))
 }
 
 async fn get_run(

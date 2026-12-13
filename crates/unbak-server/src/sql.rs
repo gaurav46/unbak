@@ -220,6 +220,39 @@ RETURNING id, run_id, policy_version_id,
           source_table, source_column, rule, dest_table, dest_column, created_at;
 "#;
 
+/// List pipeline runs sorted newest-first with optional pipeline, status, and pagination filters.
+///
+/// Parameters:
+/// - `$1`: optional `pipeline_id` (`UUID`, nullable)
+/// - `$2`: optional `status` (`TEXT`, nullable)
+/// - `$3`: `limit` (`BIGINT`, clamped to `1..=200`)
+/// - `$4`: `offset` (`BIGINT`, `>= 0`)
+pub const LIST_RUNS_SQL: &str = r#"
+SELECT id, pipeline_id, snapshot_id, policy_version_id, status, read_mode,
+       stage_id, commit_id, key_versions, rows_in, rows_out, bytes_written,
+       triggered_by, started_at, finished_at
+FROM runs
+WHERE ($1::uuid IS NULL OR pipeline_id = $1)
+  AND ($2::text IS NULL OR status = $2)
+ORDER BY started_at DESC, id DESC
+LIMIT $3
+OFFSET $4;
+"#;
+
+/// List policy versions for a policy sorted by version descending, optionally filtered by state.
+///
+/// Parameters:
+/// - `$1`: `policy_id` (`UUID`)
+/// - `$2`: optional `state` (`TEXT`, nullable)
+pub const LIST_POLICY_VERSIONS_SQL: &str = r#"
+SELECT id, policy_id, version, state, author_id, definition, definition_hash,
+       created_at, submitted_at, finalized_at
+FROM policy_versions
+WHERE policy_id = $1
+  AND ($2::text IS NULL OR state = $2)
+ORDER BY version DESC;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +366,13 @@ mod tests {
             "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
         ));
         assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+
+        // Global run history & policy versions listing queries.
+        assert!(LIST_RUNS_SQL.contains("FROM runs"));
+        assert!(LIST_RUNS_SQL.contains("ORDER BY started_at DESC, id DESC"));
+        assert!(LIST_RUNS_SQL.contains("LIMIT $3"));
+        assert!(LIST_RUNS_SQL.contains("OFFSET $4"));
+        assert!(LIST_POLICY_VERSIONS_SQL.contains("FROM policy_versions"));
+        assert!(LIST_POLICY_VERSIONS_SQL.contains("ORDER BY version DESC"));
     }
 }

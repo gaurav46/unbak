@@ -21,11 +21,12 @@ use crate::models::{
     CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
     FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -63,6 +64,25 @@ pub struct AuditListParams {
     /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT`).
     pub limit: Option<usize>,
     /// Zero-based starting offset into the ordered audit log.
+    pub offset: Option<usize>,
+}
+
+/// Default number of runs returned by `GET /api/runs` when `limit` is omitted.
+pub const DEFAULT_RUNS_PAGE_LIMIT: usize = 50;
+
+/// Maximum number of runs returned by a single `GET /api/runs` page request.
+pub const MAX_RUNS_PAGE_LIMIT: usize = 200;
+
+/// Filtering and pagination parameters for [`MetadataStore::list_runs`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunListParams {
+    /// Optional pipeline ID filter.
+    pub pipeline_id: Option<Uuid>,
+    /// Optional execution status filter.
+    pub status: Option<RunStatus>,
+    /// Maximum number of runs to return (clamped to `1..=MAX_RUNS_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based starting offset into the newest-first run list.
     pub offset: Option<usize>,
 }
 
@@ -220,6 +240,13 @@ pub trait MetadataStore: Send + Sync {
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
 
+    /// List versions of a policy sorted by version descending, optionally filtered by lifecycle state.
+    async fn list_policy_versions(
+        &self,
+        policy_id: Uuid,
+        state: Option<PolicyVersionState>,
+    ) -> Result<Vec<PolicyVersion>>;
+
     /// Create a new draft policy version and append an audit entry.
     async fn create_policy_version(
         &self,
@@ -278,6 +305,10 @@ pub trait MetadataStore: Send + Sync {
         pipeline_id: Uuid,
         req: StartRunRequest,
     ) -> Result<Run>;
+
+    /// List pipeline runs sorted by `started_at` descending with optional pipeline, status,
+    /// and pagination filters.
+    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>>;
 
     /// Fetch a run with its current partition states.
     async fn get_run(&self, run_id: Uuid) -> Result<Run>;

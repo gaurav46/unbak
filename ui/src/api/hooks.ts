@@ -13,6 +13,7 @@ import type {
   Policy,
   PolicyDefinition,
   PolicyExport,
+  PolicyVersionState,
   ResetPasswordRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
@@ -198,6 +199,20 @@ function policyExportQuery(policyId: string, version: number) {
   };
 }
 
+/** List immutable versions of a policy sorted descending, optionally filtered by state. */
+export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
+    enabled: Boolean(policyId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/versions', {
+        path: { id: policyId ?? '' },
+        query: state ? { state } : undefined,
+        signal,
+      }),
+  });
+}
+
 /** A policy version with its policy and recorded approvals (`GET /policies/{id}/export`). */
 export function usePolicyVersion(policyId: string | null, version: number | null) {
   return useQuery({
@@ -362,7 +377,50 @@ export function useStartRun() {
   return useMutation({
     mutationFn: ({ pipelineId, body }: { pipelineId: string; body: StartRunRequest }) =>
       apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
-    onSuccess: (run) => queryClient.setQueryData(['runs', run.id], run),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ['runs', 'list'] });
+    },
+  });
+}
+
+export interface RunListFilters {
+  pipelineId?: string;
+  status?: RunStatus;
+  limit?: number;
+  offset?: number;
+}
+
+/** List persisted pipeline runs sorted newest-first with optional pipeline/status filters. */
+export function useRuns(filters: RunListFilters = {}) {
+  const connectionState = useRealtimeConnectionState();
+  const { pipelineId, status, limit, offset } = filters;
+  return useQuery({
+    queryKey: [
+      'runs',
+      'list',
+      {
+        pipelineId: pipelineId ?? null,
+        status: status ?? null,
+        limit: limit ?? null,
+        offset: offset ?? null,
+      },
+    ],
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs', {
+        query: {
+          pipeline_id: pipelineId,
+          status,
+          limit,
+          offset,
+        },
+        signal,
+      }),
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) =>
+            query.state.data?.some((run) => isRunActive(run)) ? runPollIntervalMs : false,
   });
 }
 
@@ -403,7 +461,10 @@ export function useAbortRun() {
   return useMutation({
     mutationFn: ({ runId, body }: { runId: string; body: AbortRunRequest }) =>
       apiCall('post', '/runs/{id}/abort', { path: { id: runId }, body }),
-    onSuccess: (run) => queryClient.setQueryData(['runs', run.id], run),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void queryClient.invalidateQueries({ queryKey: ['runs', 'list'] });
+    },
   });
 }
 

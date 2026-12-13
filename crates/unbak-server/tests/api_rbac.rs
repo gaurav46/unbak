@@ -2872,3 +2872,448 @@ async fn policy_list_exposes_latest_version_state_across_lifecycle() {
     assert_eq!(listed["latest_version"], 2);
     assert_eq!(listed["latest_version_state"], "rejected");
 }
+
+#[tokio::test]
+async fn list_policy_versions_filters_by_state_and_sorts_descending() {
+    let h = setup_harness().await;
+
+    // Unauthenticated call is rejected.
+    let missing_id = Uuid::new_v4();
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{missing_id}/versions"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Unknown policy returns 404.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{missing_id}/versions"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Create connection, sink, and policy.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "pv-list-conn", "kind": "postgres" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "pv-list-sink", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "pv-list-policy",
+            "description": "Policy for version listing",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    let valid_def = json!({
+        "definition": {
+            "tables": [{
+                "schema_name": "dbo",
+                "table_name": "claims",
+                "columns": [{
+                    "column": "claim_id",
+                    "classification": "public",
+                    "action": "keep"
+                }]
+            }]
+        }
+    });
+
+    // v1: draft -> submit -> approve (will become retired once v2 is approved)
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // v2: draft -> submit -> approve
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/2/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/2/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved v2" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // v3: draft -> submit (in_review)
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/3/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Unfiltered list returns v3, v2, v1 in descending version order (CatalogRead allowed for Viewer).
+    let (st, all_versions) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let versions = all_versions.as_array().expect("versions array");
+    assert_eq!(versions.len(), 3);
+    assert_eq!(versions[0]["version"], 3);
+    assert_eq!(versions[0]["state"], "in_review");
+    assert_eq!(versions[1]["version"], 2);
+    assert_eq!(versions[1]["state"], "approved");
+    assert_eq!(versions[2]["version"], 1);
+    assert_eq!(versions[2]["state"], "retired");
+
+    // Filtered by state=approved returns only v2.
+    let (st, approved) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions?state=approved"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let approved_arr = approved.as_array().expect("approved array");
+    assert_eq!(approved_arr.len(), 1);
+    assert_eq!(approved_arr[0]["version"], 2);
+    assert_eq!(approved_arr[0]["state"], "approved");
+}
+
+#[tokio::test]
+async fn list_runs_supports_filters_sorting_and_pagination_with_catalog_read() {
+    let h = setup_harness().await;
+
+    // Unauthenticated call is rejected.
+    let (st, _) = send_json(&h.app, Method::GET, "/api/runs", None, None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Create connection, sink, approved policy, and two pipelines.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "runs-list-conn", "kind": "postgres" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "runs-list-sink", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "runs-list-policy",
+            "description": "Policy for runs listing",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "events",
+                    "columns": [{
+                        "column": "event_id",
+                        "classification": "public",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, p1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "runs-pipe-alpha",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p1_id: Uuid = serde_json::from_value(p1["id"].clone()).expect("p1 id");
+
+    let (st, p2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "runs-pipe-beta",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p2_id: Uuid = serde_json::from_value(p2["id"].clone()).expect("p2 id");
+
+    // Start 3 runs: r1 on p1 (aborted), r2 on p2 (planned), r3 on p1 (planned).
+    let (st, r1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{p1_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let r1_id: Uuid = serde_json::from_value(r1["id"].clone()).expect("r1 id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{r1_id}/abort"),
+        Some(&h.operator_tok),
+        Some(json!({ "reason": "operator cancelled" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, r2) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{p2_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let r2_id: Uuid = serde_json::from_value(r2["id"].clone()).expect("r2 id");
+
+    let (st, r3) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{p1_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let r3_id: Uuid = serde_json::from_value(r3["id"].clone()).expect("r3 id");
+
+    // Viewer (CatalogRead) can list all 3 runs, newest first, with partitions hydrated.
+    let (st, all_runs) =
+        send_json(&h.app, Method::GET, "/api/runs", Some(&h.viewer_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let runs = all_runs.as_array().expect("runs array");
+    assert_eq!(runs.len(), 3);
+    assert_eq!(runs[0]["partitions"].as_array().map(Vec::len), Some(2));
+    assert!(
+        runs[0]["started_at"].as_str().unwrap() >= runs[1]["started_at"].as_str().unwrap()
+            && runs[1]["started_at"].as_str().unwrap() >= runs[2]["started_at"].as_str().unwrap()
+    );
+
+    // Filter by pipeline_id.
+    let (st, p1_runs) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?pipeline_id={p1_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p1_arr = p1_runs.as_array().expect("p1 runs");
+    assert_eq!(p1_arr.len(), 2);
+    assert!(p1_arr.iter().all(|r| r["pipeline_id"] == p1_id.to_string()));
+
+    // Filter by status=aborted.
+    let (st, aborted_runs) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?status=aborted",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let aborted_arr = aborted_runs.as_array().expect("aborted runs");
+    assert_eq!(aborted_arr.len(), 1);
+    assert_eq!(aborted_arr[0]["id"], r1_id.to_string());
+
+    // Combined filter: pipeline_id=p2 & status=planned.
+    let (st, p2_planned) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?pipeline_id={p2_id}&status=planned"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let p2_arr = p2_planned.as_array().expect("p2 planned");
+    assert_eq!(p2_arr.len(), 1);
+    assert_eq!(p2_arr[0]["id"], r2_id.to_string());
+
+    // Pagination: limit=1&offset=1 returns the second newest run; limit=2 returns 2 runs.
+    let (st, page) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=2&offset=0",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let page_arr = page.as_array().expect("paged runs");
+    assert_eq!(page_arr.len(), 2);
+    let (st, offset_page) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/runs?limit=1&offset=1",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let offset_arr = offset_page.as_array().expect("offset runs");
+    assert_eq!(offset_arr.len(), 1);
+    assert_eq!(offset_arr[0]["id"], page_arr[1]["id"]);
+    assert!(runs.iter().any(|r| r["id"] == r3_id.to_string()));
+}

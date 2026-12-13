@@ -322,7 +322,28 @@ fn build_paths() -> Value {
     );
     add(
         "/api/policies/{id}/versions",
-        json!({ "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (DataSteward/Admin)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion")) }),
+        json!({
+            "get": op(
+                "listPolicyVersions",
+                "policies",
+                "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "state",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional lifecycle state filter",
+                        "schema": ref_schema("PolicyVersionState")
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("PolicyVersion") })
+            ),
+            "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (DataSteward/Admin)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion"))
+        }),
     );
     add(
         "/api/policies/{id}/versions/{v}/submit",
@@ -374,6 +395,50 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
+    );
+    add(
+        "/api/runs",
+        json!({
+            "get": op(
+                "listRuns",
+                "runs",
+                "List pipeline runs sorted newest-first with optional pipeline, status, and pagination filters",
+                true,
+                json!([
+                    {
+                        "name": "pipeline_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Filter runs by pipeline UUID",
+                        "schema": { "type": "string", "format": "uuid" }
+                    },
+                    {
+                        "name": "status",
+                        "in": "query",
+                        "required": false,
+                        "description": "Filter runs by execution status",
+                        "schema": ref_schema("RunStatus")
+                    },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of runs to return (default 50, max 200)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 200 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based offset into the newest-first run list",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("Run") })
+            )
+        }),
     );
     add(
         "/api/runs/{id}",

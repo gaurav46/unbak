@@ -4,7 +4,15 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
-import { PIPELINE_CLINICAL, POLICY_CLINICAL } from '../mocks/data';
+import {
+  PIPELINE_CLAIMS,
+  PIPELINE_CLINICAL,
+  POLICY_CLINICAL,
+  POLICY_PROD,
+  RUN_CLAIMS_LATEST,
+  RUN_CLINICAL_ACTIVE,
+  RUN_CLINICAL_FAILED,
+} from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -12,11 +20,62 @@ describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
   afterEach(() => setRunPollIntervalMs(2000));
 
-  it('creates a new pipeline and surfaces validation error for unapproved policy versions', async () => {
+  it('loads persisted recent runs sorted newest first, selects rows, and filters by pipeline and status', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
 
-    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    const runsRegion = await screen.findByRole('region', { name: /recent runs/i });
+    const rows = within(runsRegion).getAllByRole('row');
+    // 1 header row + 4 seeded runs
+    expect(rows).toHaveLength(5);
+    expect(rows[1]).toHaveTextContent('claims-to-iceberg-lake');
+    expect(rows[1]).toHaveTextContent('Committed');
+    expect(rows[1]).toHaveTextContent('148,200');
+    expect(rows[2]).toHaveTextContent('clinical-lowerenv-to-clickhouse');
+    expect(rows[2]).toHaveTextContent('Running');
+
+    // Newest committed run is selected by default and renders its detail + compliance report.
+    expect(await screen.findByRole('article', { name: `Run ${RUN_CLAIMS_LATEST}` })).toBeVisible();
+    expect(await screen.findByRole('heading', { name: /compliance report/i })).toBeVisible();
+
+    // Clicking another row switches RunDetail to that run.
+    await user.click(
+      within(runsRegion).getByRole('button', {
+        name: new RegExp(`select run run-${RUN_CLINICAL_FAILED.slice(-8)}`, 'i'),
+      }),
+    );
+    expect(
+      await screen.findByRole('article', { name: `Run ${RUN_CLINICAL_FAILED}` }),
+    ).toBeVisible();
+
+    // Filter by pipeline -> only clinical-lowerenv-to-clickhouse runs remain (2 runs + header).
+    await user.selectOptions(screen.getByLabelText(/filter by pipeline/i), PIPELINE_CLINICAL);
+    await waitFor(() => {
+      expect(within(runsRegion).getAllByRole('row')).toHaveLength(3);
+    });
+    expect(within(runsRegion).queryByText('claims-to-iceberg-lake')).not.toBeInTheDocument();
+
+    // Combine with status=running -> only 1 run remains.
+    await user.selectOptions(screen.getByLabelText(/filter by status/i), 'running');
+    await waitFor(() => {
+      expect(within(runsRegion).getAllByRole('row')).toHaveLength(2);
+    });
+    expect(
+      within(runsRegion).getByRole('button', {
+        name: new RegExp(`select run run-${RUN_CLINICAL_ACTIVE.slice(-8)}`, 'i'),
+      }),
+    ).toBeVisible();
+
+    // Filter combination with zero matches displays empty filter message.
+    await user.selectOptions(screen.getByLabelText(/filter by pipeline/i), PIPELINE_CLAIMS);
+    expect(await screen.findByText(/no runs match the selected filters/i)).toBeVisible();
+  });
+
+  it('preselects the highest approved policy version and blocks submission when no approved version exists', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
 
     const form = screen.getByRole('form', { name: /create pipeline/i });
@@ -24,19 +83,30 @@ describe('PipelinesRunsScreen', () => {
 
     await user.type(within(form).getByLabelText(/pipeline name/i), 'nightly-clinical-lake');
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    // Default version is latest_version (3, which is in_review -> rejected by server).
-    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
-    expect(await within(form).findByRole('alert')).toHaveTextContent(
-      /must reference an approved policy version/i,
-    );
 
-    // Pick approved version 2, override target mode and schedule cron.
-    await user.type(within(form).getByLabelText(/policy version/i), '2');
+    // Lower-Env Clinical De-ID has v3 in_review and v2 approved -> dropdown preselects v2.
+    const versionSelect = within(form).getByLabelText(/policy version/i);
+    await waitFor(() => expect(versionSelect).toHaveValue('2'));
+    expect(within(form).getByRole('option', { name: /v2 \(approved\)/i })).toBeInTheDocument();
+    expect(within(form).queryByRole('option', { name: /v3/i })).not.toBeInTheDocument();
+
+    // Switching to Analytics Prod Export (draft v1 only, 0 approved) disables submit with inline text.
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_PROD);
+    expect(
+      await within(form).findByText(/an approved policy version is required/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and submit succeeds without typing version.
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(versionSelect).toHaveValue('2'));
     await user.selectOptions(within(form).getByLabelText(/target mode/i), 'lake');
     await user.type(within(form).getByLabelText(/schedule/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
 
-    expect(await screen.findByText('nightly-clinical-lake')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'nightly-clinical-lake' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
   });
 
@@ -105,7 +175,7 @@ describe('PipelinesRunsScreen', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent(/pipelines backend offline/i);
   });
 
-  it('aborts an active run, surfaces abort errors, and opens runs by ID or session history', async () => {
+  it('aborts an active run, surfaces abort errors, and opens runs by ID or recent runs table', async () => {
     const user = userEvent.setup();
     // Keep polling slow so the run stays active while we test abort error and abort success.
     setRunPollIntervalMs(60_000);
@@ -136,15 +206,19 @@ describe('PipelinesRunsScreen', () => {
     // Now allow the real mock abort handler to run.
     server.resetHandlers();
     await user.click(abortButton);
-    await waitFor(() => expect(screen.getByText('Aborted')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getAllByText('Aborted').length).toBeGreaterThanOrEqual(1));
 
-    // Start a second run so we have two session run buttons and can switch between them.
+    // Start a second run so it appears in the Recent Runs table and we can switch back to an earlier run.
     await user.click(screen.getByRole('button', { name: /start run claims-to-iceberg-lake/i }));
-    const sessionRuns = await screen.findByRole('group', { name: /runs started this session/i });
-    const runButtons = within(sessionRuns).getAllByRole('button');
-    expect(runButtons).toHaveLength(2);
-    await user.click(runButtons[1]!);
-    expect(runButtons[1]).toHaveAttribute('aria-pressed', 'true');
+    const runsRegion = await screen.findByRole('region', { name: /recent runs/i });
+    await waitFor(() => {
+      // 1 header + 4 seeded + 2 started
+      expect(within(runsRegion).getAllByRole('row')).toHaveLength(7);
+    });
+    const runRowButtons = within(runsRegion).getAllByRole('button', { pressed: false });
+    expect(runRowButtons.length).toBeGreaterThanOrEqual(1);
+    await user.click(runRowButtons[0]!);
+    expect(runRowButtons[0]).toHaveAttribute('aria-pressed', 'true');
 
     // Look up a nonexistent run by ID to cover run-not-found alert.
     await user.type(
@@ -222,7 +296,7 @@ describe('PipelinesRunsScreen', () => {
     );
 
     renderAppAs('riley.operator', 'pipelines');
-    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     await user.type(screen.getByLabelText(/open run by id/i), syntheticRunId);
     await user.click(screen.getByRole('button', { name: /^open$/i }));
 
@@ -236,7 +310,7 @@ describe('PipelinesRunsScreen', () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
 
-    await screen.findByText('clinical-lowerenv-to-clickhouse');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newPipelineBtn.getAttribute('aria-controls')).toBeTruthy();
@@ -253,8 +327,10 @@ describe('PipelinesRunsScreen', () => {
     await user.click(newPipelineBtn);
     const submitForm = screen.getByRole('form', { name: /create pipeline/i });
     await within(submitForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await waitFor(() =>
+      expect(within(submitForm).getByLabelText(/policy version/i)).toHaveValue('2'),
+    );
     await user.type(within(submitForm).getByLabelText(/pipeline name/i), 'keyboard-focus-pipe');
-    await user.type(within(submitForm).getByLabelText(/policy version/i), '2');
     await user.click(within(submitForm).getByRole('button', { name: /create pipeline/i }));
 
     await waitFor(() => {
