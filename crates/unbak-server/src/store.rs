@@ -15,11 +15,13 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
     PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
@@ -175,6 +177,48 @@ pub trait MetadataStore: Send + Sync {
 
     /// List snapshots discovered for a connection.
     async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
+
+    /// Enqueue an asynchronous snapshot discovery job for `connection_id` and append an audit entry.
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob>;
+
+    /// List snapshot discovery jobs for `connection_id` ordered newest-first.
+    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>>;
+
+    /// Atomically lease the next pending or expired-lease discovery job for a worker.
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Renew an active discovery job lease owned by a worker.
+    async fn heartbeat_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: HeartbeatDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<DiscoveryJob>;
+
+    /// Complete a leased discovery job by registering its snapshot, catalog tables, and masked
+    /// classification suggestions, and appending an audit entry.
+    async fn complete_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse>;
+
+    /// Mark a leased discovery job failed with a sanitized error message and append an audit entry.
+    async fn fail_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob>;
 
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
@@ -973,6 +1017,349 @@ pub fn reject_credential_keys_in_config(config: &serde_json::Value) -> Result<()
     walk(config, "")
 }
 
+/// Maximum character length persisted for operator-visible error detail strings (such as
+/// `DiscoveryJob.error_detail` and `RunPartition.error_detail`).
+pub const MAX_ERROR_DETAIL_CHARS: usize = 512;
+
+/// Placeholder substituted for scrubbed secrets, credentials, and tokens in error details.
+const REDACTED_ERROR_PLACEHOLDER: &str = "<redacted>";
+
+/// Legacy opaque bearer token prefix scrubbed from error details even after `#118` removed
+/// legacy opaque bearer issuance.
+const LEGACY_TOKEN_PREFIX: &str = "unbak_tok_";
+
+/// Sanitize and length-bound an operator-visible error detail string before persistence
+/// (`docs/CODING_GUIDELINES.md` §1).
+///
+/// The sanitizer:
+/// - normalizes `\r`, `\n`, and `\t` to single spaces and strips all other control characters;
+/// - redacts URI userinfo (`scheme://user:pass@host` → `scheme://<redacted>@host`);
+/// - redacts `unbak_tok_...` and `unbak_pqt_...` bearer tokens;
+/// - redacts `Bearer <token>` and `Basic <token>` authorization values;
+/// - redacts values of key-value pairs whose normalized key matches
+///   `FORBIDDEN_CONFIG_CREDENTIAL_TOKENS` (supporting `=` and `:` delimiters and quoted values);
+/// - caps the output at [`MAX_ERROR_DETAIL_CHARS`] Unicode scalar values.
+#[must_use]
+pub fn sanitize_error_detail(raw: &str) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_userinfo(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
+}
+
+fn strip_control_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t' | ' ') {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_control() {
+            // Drop all other control characters (NUL, ESC, C0/C1 controls, DEL).
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_uri_scheme_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')
+}
+
+fn is_authority_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '\\' | '"' | '\'' | ')' | ']' | '}' | '>' | ',' | ';'
+        )
+}
+
+fn scrub_uri_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while let Some(rel) = input[cursor..].find("://") {
+        let sep_idx = cursor + rel;
+        let prefix = &input[cursor..sep_idx];
+        let scheme_start_rel = prefix
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !c.is_ascii() || !is_uri_scheme_char(c as u8))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        let scheme = &prefix[scheme_start_rel..];
+        let valid_scheme = !scheme.is_empty()
+            && scheme
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic);
+
+        let after_sep = sep_idx + 3;
+        if !valid_scheme {
+            out.push_str(&input[cursor..after_sep]);
+            cursor = after_sep;
+            continue;
+        }
+
+        let rest = &input[after_sep..];
+        let auth_len = rest.find(is_authority_delimiter).unwrap_or(rest.len());
+        let authority = &rest[..auth_len];
+
+        if let Some(at_rel) = authority.rfind('@') {
+            out.push_str(&input[cursor..after_sep]);
+            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            out.push_str(&authority[at_rel..]);
+            cursor = after_sep + auth_len;
+        } else {
+            out.push_str(&input[cursor..after_sep + auth_len]);
+            cursor = after_sep + auth_len;
+        }
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn is_token_delimiter(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '>' | '&')
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..needle.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn scrub_unbak_tokens(input: &str) -> String {
+    let prefixes = [LEGACY_TOKEN_PREFIX, crate::auth::PQC_TOKEN_PREFIX];
+    let mut out = String::with_capacity(input.len());
+    let mut iter = input.char_indices().peekable();
+
+    while let Some((idx, ch)) = iter.next() {
+        let rest = &input[idx..];
+        if prefixes
+            .iter()
+            .any(|p| starts_with_ignore_ascii_case(rest, p))
+        {
+            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            while let Some(&(_, next_ch)) = iter.peek() {
+                if is_token_delimiter(next_ch) {
+                    break;
+                }
+                iter.next();
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn scrub_auth_schemes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let at_boundary = input[..cursor]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !is_word_char(prev));
+
+        let matched_scheme = if at_boundary {
+            ["bearer", "basic"]
+                .into_iter()
+                .find(|scheme| starts_with_ignore_ascii_case(rest, scheme))
+        } else {
+            None
+        };
+
+        if let Some(scheme) = matched_scheme {
+            let after_scheme = &rest[scheme.len()..];
+            let mut sep_len = 0;
+            let mut saw_sep = false;
+            for ch in after_scheme.chars() {
+                if ch == ' ' || (!saw_sep && matches!(ch, ':' | '=')) {
+                    sep_len += ch.len_utf8();
+                    saw_sep = true;
+                } else {
+                    break;
+                }
+            }
+            if saw_sep {
+                let value_rest = &after_scheme[sep_len..];
+                let val_len = value_rest
+                    .find(is_token_delimiter)
+                    .unwrap_or(value_rest.len());
+                if val_len > 0 {
+                    out.push_str(&rest[..scheme.len() + sep_len]);
+                    out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                    cursor += scheme.len() + sep_len + val_len;
+                    continue;
+                }
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn is_ident_key_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+fn consume_quoted_value(s: &str, quote: char) -> usize {
+    let mut escaped = false;
+    let mut iter = s.char_indices();
+    let _ = iter.next();
+    for (idx, ch) in iter {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == quote {
+            return idx + ch.len_utf8();
+        }
+    }
+    s.len()
+}
+
+fn scrub_credential_kv_pairs(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        let rest = &input[cursor..];
+        let at_boundary = input[..cursor]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !is_ident_key_char(prev));
+
+        if at_boundary {
+            let opening_quote = rest.chars().next().filter(|&c| c == '"' || c == '\'');
+            let key_offset = opening_quote.map_or(0, char::len_utf8);
+            let key_slice = &rest[key_offset..];
+            let key_len = key_slice
+                .find(|c: char| !is_ident_key_char(c))
+                .unwrap_or(key_slice.len());
+
+            if key_len > 0 {
+                let key = &key_slice[..key_len];
+                let after_key = &key_slice[key_len..];
+                let closing_quote_len = match opening_quote {
+                    Some(q) if after_key.starts_with(q) => q.len_utf8(),
+                    Some(_) => 0,
+                    None => 0,
+                };
+                let quote_matched = opening_quote.is_none() || closing_quote_len > 0;
+
+                if quote_matched {
+                    let normalized = key.to_ascii_lowercase().replace('-', "_");
+                    let is_forbidden = FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
+                        .iter()
+                        .any(|tok| normalized.contains(tok));
+
+                    if is_forbidden {
+                        let after_key_token = &after_key[closing_quote_len..];
+                        let pre_delim_ws = after_key_token
+                            .find(|c: char| c != ' ')
+                            .unwrap_or(after_key_token.len());
+                        let at_delim = &after_key_token[pre_delim_ws..];
+
+                        if let Some(delim) =
+                            at_delim.chars().next().filter(|&c| c == '=' || c == ':')
+                        {
+                            let after_delim = &at_delim[delim.len_utf8()..];
+                            let post_delim_ws = after_delim
+                                .find(|c: char| c != ' ')
+                                .unwrap_or(after_delim.len());
+                            let val_rest = &after_delim[post_delim_ws..];
+                            let header_len = key_offset
+                                + key_len
+                                + closing_quote_len
+                                + pre_delim_ws
+                                + delim.len_utf8()
+                                + post_delim_ws;
+
+                            if let Some(val_quote) =
+                                val_rest.chars().next().filter(|&c| c == '"' || c == '\'')
+                            {
+                                let val_len = consume_quoted_value(val_rest, val_quote);
+                                out.push_str(&rest[..header_len]);
+                                out.push(val_quote);
+                                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                                out.push(val_quote);
+                                cursor += header_len + val_len;
+                                continue;
+                            }
+
+                            let val_len =
+                                val_rest.find(is_token_delimiter).unwrap_or(val_rest.len());
+                            if val_len > 0 {
+                                out.push_str(&rest[..header_len]);
+                                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                                cursor += header_len + val_len;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            cursor += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn truncate_error_detail(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut chars = s.char_indices();
+    if chars.clone().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let cut_byte = chars
+        .nth(max_chars - 1)
+        .map_or(s.len(), |(byte_idx, _)| byte_idx);
+    let mut out = String::with_capacity(cut_byte + '…'.len_utf8());
+    out.push_str(&s[..cut_byte]);
+    out.push('…');
+    out
+}
+
 /// Compute a deterministic SHA-256 hex digest of a [`PolicyDefinition`].
 pub fn hash_policy_definition(definition: &PolicyDefinition) -> Result<String> {
     let bytes = serde_json::to_vec(definition).map_err(|e| {
@@ -1457,5 +1844,59 @@ mod tests {
                 "error must not leak secret value: {msg}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_error_detail_scrubs_credentials_tokens_control_chars_and_bounds_length() {
+        assert_eq!(
+            sanitize_error_detail("sink write timeout after 30s on stage_9f4a21c8"),
+            "sink write timeout after 30s on stage_9f4a21c8"
+        );
+        assert_eq!(
+            sanitize_error_detail("  line1\r\n\tline2\x00\x1b[31m  "),
+            "line1 line2[31m"
+        );
+        let uri_sanitized = sanitize_error_detail(
+            "connect failed — postgres://svc_user:canary_p@ss@db.example.invalid:5432/app",
+        );
+        assert!(uri_sanitized.contains("postgres://<redacted>@db.example.invalid:5432/app"));
+        assert!(!uri_sanitized.contains("svc_user"));
+        assert!(!uri_sanitized.contains("canary_p@ss"));
+
+        let auth_sanitized = sanitize_error_detail(
+            "upstream 401 Authorization: Bearer synthetic_jwt_canary_123; Basic dXNlcjpwYXNz; tok=unbak_tok_deadbeef0123; pqc=unbak_pqt_payload.signature_xyz",
+        );
+        for canary in [
+            "synthetic_jwt_canary_123",
+            "dXNlcjpwYXNz",
+            "unbak_tok_deadbeef0123",
+            "unbak_pqt_payload.signature_xyz",
+        ] {
+            assert!(
+                !auth_sanitized.contains(canary),
+                "must redact `{canary}` in `{auth_sanitized}`"
+            );
+        }
+        assert!(auth_sanitized.contains("Bearer <redacted>"));
+        assert!(auth_sanitized.contains("Basic <redacted>"));
+
+        let kv_sanitized = sanitize_error_detail(
+            r#"config error password=canary_pw_a api-key: "canary_key_b" sas_token=canary_sas_c connection_string="Server=db.example.invalid;Password=canary_pw_d""#,
+        );
+        for canary in ["canary_pw_a", "canary_key_b", "canary_sas_c", "canary_pw_d"] {
+            assert!(
+                !kv_sanitized.contains(canary),
+                "must redact `{canary}` in `{kv_sanitized}`"
+            );
+        }
+        assert!(kv_sanitized.contains("password=<redacted>"));
+        assert!(kv_sanitized.contains(r#"api-key: "<redacted>""#));
+        assert!(kv_sanitized.contains("sas_token=<redacted>"));
+        assert!(kv_sanitized.contains(r#"connection_string="<redacted>""#));
+
+        let oversized = "é".repeat(MAX_ERROR_DETAIL_CHARS + 50);
+        let bounded = sanitize_error_detail(&oversized);
+        assert_eq!(bounded.chars().count(), MAX_ERROR_DETAIL_CHARS);
+        assert!(bounded.ends_with('…'));
     }
 }

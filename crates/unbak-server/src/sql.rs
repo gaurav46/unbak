@@ -36,6 +36,13 @@ pub const MIGRATION_0004_UP: &str =
 pub const MIGRATION_0004_DOWN: &str =
     include_str!("../../../migrations/0004_lineage_edges_unique_index.down.sql");
 
+/// Embedded SQL for `migrations/0005_discovery_jobs.up.sql`.
+pub const MIGRATION_0005_UP: &str = include_str!("../../../migrations/0005_discovery_jobs.up.sql");
+
+/// Embedded SQL for `migrations/0005_discovery_jobs.down.sql`.
+pub const MIGRATION_0005_DOWN: &str =
+    include_str!("../../../migrations/0005_discovery_jobs.down.sql");
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -220,6 +227,91 @@ RETURNING id, run_id, policy_version_id,
           source_table, source_column, rule, dest_table, dest_column, created_at;
 "#;
 
+/// Atomically lease the next pending or expired-lease snapshot discovery job using
+/// `FOR UPDATE SKIP LOCKED`.
+///
+/// Parameters:
+/// - `$1`: `worker_id` (`TEXT`)
+/// - `$2`: `lease_ttl_secs` (`BIGINT`)
+pub const LEASE_NEXT_DISCOVERY_JOB_SQL: &str = r#"
+WITH candidate AS (
+    SELECT id
+    FROM discovery_jobs
+    WHERE status = 'pending'
+       OR (status = 'leased' AND lease_expires_at <= now())
+    ORDER BY created_at ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+UPDATE discovery_jobs dj
+SET status = 'leased',
+    lease_owner = $1,
+    lease_expires_at = now() + make_interval(secs => $2),
+    started_at = COALESCE(dj.started_at, now())
+FROM candidate
+WHERE dj.id = candidate.id
+RETURNING dj.*;
+"#;
+
+/// Renew the lease for an active snapshot discovery job owned by a worker.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `lease_ttl_secs` (`BIGINT`)
+pub const HEARTBEAT_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET lease_expires_at = now() + make_interval(secs => $3)
+WHERE id = $1
+  AND status = 'leased'
+  AND lease_owner = $2
+RETURNING *;
+"#;
+
+/// Idempotently complete a leased snapshot discovery job within the same transaction that
+/// registers the discovered `source_snapshots`, `catalog_*`, and `classification_suggestions` rows.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `snapshot_id` (`UUID`)
+/// - `$4`: `tables_discovered` (`INTEGER`)
+/// - `$5`: `suggestions_registered` (`INTEGER`)
+pub const COMPLETE_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET status = 'completed',
+    lease_expires_at = NULL,
+    snapshot_id = $3,
+    tables_discovered = $4,
+    suggestions_registered = $5,
+    error_detail = NULL,
+    finished_at = COALESCE(finished_at, now())
+WHERE id = $1
+  AND (
+      (status = 'leased' AND lease_owner = $2)
+      OR (status = 'completed' AND lease_owner = $2 AND snapshot_id = $3)
+  )
+RETURNING *;
+"#;
+
+/// Mark a leased snapshot discovery job failed with a sanitized, value-free error diagnostic.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `error_detail` (`TEXT`)
+pub const FAIL_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET status = 'failed',
+    lease_expires_at = NULL,
+    error_detail = $3,
+    finished_at = now()
+WHERE id = $1
+  AND status = 'leased'
+  AND lease_owner = $2
+RETURNING *;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +425,15 @@ mod tests {
             "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
         ));
         assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+
+        // Migration 0005: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
+        assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));
+        assert!(MIGRATION_0005_UP.contains("ux_discovery_jobs_active_connection"));
+        assert!(MIGRATION_0005_UP.contains("idx_discovery_jobs_leaseable"));
+        assert!(MIGRATION_0005_DOWN.contains("DROP TABLE IF EXISTS discovery_jobs;"));
+        assert!(LEASE_NEXT_DISCOVERY_JOB_SQL.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(HEARTBEAT_DISCOVERY_JOB_SQL.contains("lease_expires_at"));
+        assert!(COMPLETE_DISCOVERY_JOB_SQL.contains("status = 'completed'"));
+        assert!(FAIL_DISCOVERY_JOB_SQL.contains("status = 'failed'"));
     }
 }

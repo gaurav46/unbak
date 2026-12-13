@@ -72,6 +72,39 @@ export function useSnapshots(connectionId: string | null) {
   });
 }
 
+/** Discovery jobs for a source connection; polls while any job is pending or leased by a worker. */
+export function useDiscoveryJobs(connectionId: string | null) {
+  return useQuery({
+    queryKey: ['connections', connectionId, 'discovery-jobs'],
+    enabled: Boolean(connectionId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/connections/{id}/discovery-jobs', {
+        path: { id: connectionId ?? '' },
+        signal,
+      }),
+    refetchInterval: (query) => {
+      const jobs = query.state.data;
+      const hasActive = jobs?.some((j) => j.status === 'pending' || j.status === 'leased');
+      return hasActive ? 1500 : false;
+    },
+  });
+}
+
+/** Enqueue an asynchronous snapshot discovery job (`POST /connections/{id}/discover`, HTTP 202). */
+export function useTriggerDiscovery(connectionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiCall('post', '/connections/{id}/discover', {
+        path: { id: connectionId },
+      }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({
+        queryKey: ['connections', connectionId, 'discovery-jobs'],
+      }),
+  });
+}
+
 /** The most recently discovered snapshot, used where the UI needs "the current" catalog. */
 export function latestSnapshot(snapshots: readonly SourceSnapshot[] | undefined) {
   if (!snapshots || snapshots.length === 0) return undefined;

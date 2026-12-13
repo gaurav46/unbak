@@ -17,3 +17,11 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   byte-identical sink output to a single worker, sorted deterministically by [`unbak_core::PartitionId`].
 - **Value-free diagnostics:** logs, errors, checkpoints, and lineage reports record table/column/partition
   identifiers and counts — never row values or key bytes.
+- **Asynchronous snapshot discovery loop:** [`WorkerRunner::run_lease_loop_with_discovery`] polls
+  both discovery jobs (`POST /api/worker/discovery/lease`) and run partitions with bounded backoff
+  on transient control-plane HTTP errors. During discovery, `unbak-worker` reads local sources
+  (`source-mssql-bak`), samples rows under [`unbak_core::ByteBudget`] permits, runs
+  `unbak-classify` + `SampleMasker`, periodically renews leases via
+  `POST /api/worker/discovery/{job_id}/heartbeat`, releases leases cleanly on graceful shutdown
+  without marking jobs failed, and posts only catalog metadata and masked sample previews back to
+  `unbak-server`.

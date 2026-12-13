@@ -31,17 +31,19 @@ use crate::events::{
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
-    CompletePartitionRequest, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteRoleResponse,
-    DeleteUserResponse, DocEntry, DryRunResponse, FailPartitionRequest, HealthResponse,
-    HeartbeatRequest, LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest,
-    LoginResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
+    DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
+    LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
+    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::store::{AuditListParams, MetadataStore, validate_password_strength};
@@ -246,6 +248,14 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/sinks", get(list_sinks).post(create_sink))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
+        .route(
+            "/api/connections/{id}/discover",
+            post(enqueue_discovery_job),
+        )
+        .route(
+            "/api/connections/{id}/discovery-jobs",
+            get(list_discovery_jobs),
+        )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/catalog/docs", put(upsert_doc))
         .route(
@@ -293,6 +303,19 @@ pub fn build_router(mut state: AppState) -> Router {
             post(complete_partition),
         )
         .route("/api/worker/partitions/{id}/fail", post(fail_partition))
+        .route("/api/worker/discovery/lease", post(lease_discovery_job))
+        .route(
+            "/api/worker/discovery/{job_id}/heartbeat",
+            post(heartbeat_discovery_job),
+        )
+        .route(
+            "/api/worker/discovery/{job_id}/complete",
+            post(complete_discovery_job),
+        )
+        .route(
+            "/api/worker/discovery/{job_id}/fail",
+            post(fail_discovery_job),
+        )
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
@@ -770,6 +793,28 @@ async fn list_snapshots(
 ) -> Result<Json<Vec<SourceSnapshot>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_snapshots(connection_id).await?))
+}
+
+async fn enqueue_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<(StatusCode, Json<DiscoveryJob>)> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let job = state
+        .store
+        .enqueue_discovery_job(&user, connection_id)
+        .await?;
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+async fn list_discovery_jobs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<Vec<DiscoveryJob>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_discovery_jobs(connection_id).await?))
 }
 
 async fn get_catalog(
@@ -1282,6 +1327,75 @@ async fn fail_partition(
         EventSeverity::Warning,
     );
     Ok(Json(partition))
+}
+
+async fn lease_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<LeaseDiscoveryJobRequest>,
+) -> Result<Json<LeaseDiscoveryJobResponse>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let lease = state
+        .store
+        .lease_next_discovery_job(req, Timestamp::now())
+        .await?;
+    Ok(Json(LeaseDiscoveryJobResponse { lease }))
+}
+
+async fn heartbeat_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<HeartbeatDiscoveryJobRequest>,
+) -> Result<Json<DiscoveryJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    Ok(Json(
+        state
+            .store
+            .heartbeat_discovery_job(job_id, req, Timestamp::now())
+            .await?,
+    ))
+}
+
+async fn complete_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<CompleteDiscoveryJobRequest>,
+) -> Result<Json<CompleteDiscoveryJobResponse>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let completed = state
+        .store
+        .complete_discovery_job(&user, job_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SnapshotDiscovered,
+        "snapshot",
+        completed.snapshot.id.to_string(),
+        Some(completed.snapshot.connection_id.to_string()),
+        format!(
+            "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
+            completed.snapshot.snapshot_key,
+            completed.job.tables_discovered,
+            completed.job.suggestions_registered,
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok(Json(completed))
+}
+
+async fn fail_discovery_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(job_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<FailDiscoveryJobRequest>,
+) -> Result<Json<DiscoveryJob>> {
+    user.require_permission(Permission::RunsExecute)?;
+    let job = state.store.fail_discovery_job(&user, job_id, req).await?;
+    Ok(Json(job))
 }
 
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {

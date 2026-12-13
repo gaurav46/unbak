@@ -31,7 +31,7 @@ export type Operation<R extends ApiRoute, M extends MethodOf<R>> = NonNullable<P
 
 type JsonContent<T> = T extends { content: { 'application/json': infer Body } } ? Body : never;
 
-type SuccessStatus = 200 | 201;
+type SuccessStatus = 200 | 201 | 202;
 
 export type SuccessBody<Op> = Op extends { responses: infer Responses }
   ? JsonContent<Responses[Extract<keyof Responses, SuccessStatus>]>
