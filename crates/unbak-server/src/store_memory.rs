@@ -39,23 +39,27 @@ use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
     AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
-    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
-    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
+    DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
+    has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, validate_object_store_url,
     validate_policy_definition_with_catalog, validate_role_slug, validate_username,
 };
 
@@ -63,6 +67,14 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+/// Documented cap on concurrently active (`pending` or `leased`) snapshot discovery jobs.
+pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
+
+/// Documented cap on total snapshot discovery jobs retained in memory (oldest terminal jobs are
+/// evicted once reached).
+pub const MAX_DISCOVERY_JOBS: usize = 1_024;
+
 const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
 const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
 const MAX_PENDING_PQC_CHALLENGES: usize = 4096;
@@ -75,6 +87,15 @@ const MAX_PQC_NONCE_B64_LEN: usize = 64;
 const AUDIT_QUEUE_CAPACITY: usize = 1024;
 const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
 const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn sanitize_discovery_error_detail(raw: &str) -> String {
+    let sanitized = sanitize_error_detail(raw);
+    if sanitized.is_empty() {
+        "source discovery failed".to_owned()
+    } else {
+        sanitized
+    }
+}
 
 struct StoredUser {
     id: Uuid,
@@ -498,6 +519,7 @@ struct StoreInner {
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
+    discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
@@ -565,6 +587,7 @@ impl StoreInner {
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            discovery_jobs: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
@@ -1706,6 +1729,453 @@ impl MetadataStore for InMemoryStore {
             .collect())
     }
 
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let connection_name = guard
+                .connections
+                .get(&connection_id)
+                .map(|c| c.name.clone())
+                .ok_or(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                })?;
+
+            // Deduplicate active scans per connection (matches `ux_discovery_jobs_active_connection`).
+            let has_active_for_conn = guard.discovery_jobs.values().any(|j| {
+                j.connection_id == connection_id
+                    && matches!(
+                        j.status,
+                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                    )
+            });
+            if has_active_for_conn {
+                return Err(ServerError::Conflict(
+                    "a discovery scan is already pending or in progress for this connection"
+                        .to_owned(),
+                ));
+            }
+
+            // Enforce documented active-queue cap (`docs/CODING_GUIDELINES.md` §2).
+            let active_count = guard
+                .discovery_jobs
+                .values()
+                .filter(|j| {
+                    matches!(
+                        j.status,
+                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                    )
+                })
+                .count();
+            if active_count >= MAX_ACTIVE_DISCOVERY_JOBS {
+                return Err(ServerError::TooManyRequests(
+                    "discovery job queue capacity reached; try again later".to_owned(),
+                ));
+            }
+
+            // Enforce documented retained-job cap by evicting the oldest terminal jobs first.
+            while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+                let oldest_terminal_id = guard
+                    .discovery_jobs
+                    .values()
+                    .filter(|j| {
+                        matches!(
+                            j.status,
+                            DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed
+                        )
+                    })
+                    .min_by(|a, b| {
+                        a.created_at
+                            .cmp(&b.created_at)
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
+                    .map(|j| j.id);
+                let Some(evict_id) = oldest_terminal_id else {
+                    return Err(ServerError::TooManyRequests(
+                        "discovery job queue capacity reached; try again later".to_owned(),
+                    ));
+                };
+                guard.discovery_jobs.remove(&evict_id);
+            }
+
+            let job = DiscoveryJob {
+                id: Uuid::new_v4(),
+                connection_id,
+                status: DiscoveryJobStatus::Pending,
+                requested_by: Some(actor.id()),
+                lease_owner: None,
+                lease_expires_at: None,
+                snapshot_id: None,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: None,
+                created_at: Timestamp::now(),
+                started_at: None,
+                finished_at: None,
+            };
+            guard.discovery_jobs.insert(job.id, job.clone());
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.enqueue".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "connection_name": connection_name,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
+    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>> {
+        let guard = self.read()?;
+        if !guard.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        let mut jobs: Vec<DiscoveryJob> = guard
+            .discovery_jobs
+            .values()
+            .filter(|j| j.connection_id == connection_id)
+            .cloned()
+            .collect();
+        jobs.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(jobs)
+    }
+
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let mut guard = self.write()?;
+
+        let mut candidates: Vec<(Timestamp, Uuid)> = guard
+            .discovery_jobs
+            .values()
+            .filter(|j| {
+                j.status == DiscoveryJobStatus::Pending
+                    || (j.status == DiscoveryJobStatus::Leased
+                        && j.lease_expires_at.is_some_and(|exp| exp <= now))
+            })
+            .map(|j| (j.created_at, j.id))
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let Some((_, job_id)) = candidates.first().copied() else {
+            return Ok(None);
+        };
+
+        let (connection_id, job) = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            job.status = DiscoveryJobStatus::Leased;
+            job.lease_owner = Some(req.worker_id);
+            job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+            if job.started_at.is_none() {
+                job.started_at = Some(now);
+            }
+            (job.connection_id, job.clone())
+        };
+
+        let connection =
+            guard
+                .connections
+                .get(&connection_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                })?;
+
+        Ok(Some(LeasedDiscoveryJob { job, connection }))
+    }
+
+    async fn heartbeat_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: HeartbeatDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let mut guard = self.write()?;
+        let job = guard
+            .discovery_jobs
+            .get_mut(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
+        if job.status != DiscoveryJobStatus::Leased
+            || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+        {
+            return Err(ServerError::Conflict(
+                "discovery job lease is no longer owned by this worker".to_owned(),
+            ));
+        }
+        job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+        Ok(job.clone())
+    }
+
+    async fn complete_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse> {
+        if req.worker_id.trim().is_empty() || req.snapshot_key.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id and snapshot_key must be non-empty".to_owned(),
+            ));
+        }
+
+        // Perform lease verification, idempotency check, snapshot + suggestion registration, job
+        // completion, and audit enqueue atomically under a single write lock so a losing worker in
+        // a lease-expiry race can never persist orphaned snapshots or suggestions.
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let connection_id = {
+                let job = guard
+                    .discovery_jobs
+                    .get(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+
+                // Support idempotent completion retries from the same worker for the same snapshot key.
+                if job.status == DiscoveryJobStatus::Completed
+                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                    && let Some(existing_snap_id) = job.snapshot_id
+                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                    && existing_snap.snapshot_key == req.snapshot_key
+                {
+                    return Ok(CompleteDiscoveryJobResponse {
+                        job: job.clone(),
+                        snapshot: existing_snap.clone(),
+                    });
+                }
+
+                if job.status != DiscoveryJobStatus::Leased
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.connection_id
+            };
+
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+
+            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
+            if guard
+                .snapshots
+                .values()
+                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "snapshot `{}` is already registered for connection `{connection_id}`",
+                    req.snapshot_key
+                )));
+            }
+
+            let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
+            for table in &req.tables {
+                let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+                for col in &table.columns {
+                    column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
+                }
+            }
+            let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
+
+            let now = Timestamp::now();
+            let mut snap_hasher = Sha256::new();
+            snap_hasher.update(connection_id.as_bytes());
+            snap_hasher.update(req.snapshot_key.as_bytes());
+            let content_hash = hex::encode(snap_hasher.finalize());
+
+            let snapshot = SourceSnapshot {
+                id: Uuid::new_v4(),
+                connection_id,
+                snapshot_key: req.snapshot_key,
+                database_name: req.database_name,
+                backup_lsn: req.backup_lsn,
+                content_hash: Some(content_hash),
+                discovered_at: now,
+            };
+            guard.snapshots.insert(snapshot.id, snapshot.clone());
+            guard.catalog_tables.insert(snapshot.id, req.tables);
+
+            let mut suggestions_registered = 0u32;
+            for reported in req.suggestions {
+                let Some(&column_id) =
+                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
+                else {
+                    continue;
+                };
+                let suggestion_id = Uuid::new_v4();
+                let mut hasher = Sha256::new();
+                hasher.update(snapshot.id.as_bytes());
+                hasher.update(column_id.as_bytes());
+                hasher.update(reported.detector.as_bytes());
+                hasher.update(reported.suggested_label.as_str().as_bytes());
+                let evidence_hash = hex::encode(hasher.finalize());
+
+                let record = ClassificationSuggestion {
+                    id: suggestion_id,
+                    snapshot_id: snapshot.id,
+                    column_id,
+                    table_ref: reported.table_ref,
+                    column_name: reported.column_name,
+                    suggested_label: reported.suggested_label,
+                    detector: reported.detector,
+                    score: reported.score.clamp(0.0, 1.0),
+                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
+                    evidence_hash,
+                    masked_samples: reported.masked_samples,
+                    status: SuggestionStatus::Pending,
+                    approved_classification: None,
+                };
+                guard.suggestions.insert(suggestion_id, record);
+                guard
+                    .unmasked_samples
+                    .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
+                suggestions_registered = suggestions_registered.saturating_add(1);
+            }
+
+            let job = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                job.status = DiscoveryJobStatus::Completed;
+                job.lease_expires_at = None;
+                job.snapshot_id = Some(snapshot.id);
+                job.tables_discovered = tables_discovered;
+                job.suggestions_registered = suggestions_registered;
+                job.error_detail = None;
+                job.finished_at = Some(now);
+                job.clone()
+            };
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.complete".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "snapshot_id": snapshot.id,
+                    "snapshot_key": snapshot.snapshot_key,
+                    "worker_id": req.worker_id,
+                    "tables_discovered": tables_discovered,
+                    "suggestions_registered": suggestions_registered,
+                }),
+            });
+
+            (CompleteDiscoveryJobResponse { job, snapshot }, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(response)
+    }
+
+    async fn fail_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized = sanitize_discovery_error_detail(&req.error_detail);
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let (connection_id, job) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                if job.status != DiscoveryJobStatus::Leased
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.status = DiscoveryJobStatus::Failed;
+                job.lease_expires_at = None;
+                job.error_detail = Some(sanitized.clone());
+                job.finished_at = Some(Timestamp::now());
+                (job.connection_id, job.clone())
+            };
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.fail".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "worker_id": req.worker_id,
+                    "error_detail": sanitized,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse> {
         let guard = self.read()?;
         let snapshot = guard
@@ -2747,6 +3217,39 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
+            .clamp(1, MAX_RUNS_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let guard = self.read()?;
+        let mut runs: Vec<Run> = guard
+            .runs
+            .values()
+            .filter(|run| {
+                params
+                    .pipeline_id
+                    .is_none_or(|pipeline_id| run.pipeline_id == pipeline_id)
+            })
+            .filter(|run| params.status.is_none_or(|status| run.status == status))
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let total = runs.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let mut page = runs[start..end].to_vec();
+        for run in &mut page {
+            run.partitions = guard.run_partitions_for(run.id);
+        }
+        Ok(page)
+    }
+
     async fn get_run(&self, run_id: Uuid) -> Result<Run> {
         let guard = self.read()?;
         let mut run = guard
@@ -3309,7 +3812,7 @@ impl MetadataStore for InMemoryStore {
             part.lease_owner = None;
             part.lease_expires_at = None;
             part.error_kind = Some(req.error_kind);
-            part.error_detail = Some(req.error_detail);
+            part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             (
                 part.run_id,
                 part.partition_id.clone(),

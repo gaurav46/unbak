@@ -275,10 +275,10 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(abortInput).toBeVisible();
     await abortInput.fill('Maintenance window started.');
     await page.getByRole('button', { name: /abort run/i }).click();
-    await expect(page.getByText('Aborted', { exact: true })).toBeVisible();
+    const runArticle = page.locator('article[aria-label^="Run "]');
+    await expect(runArticle.getByText('Aborted', { exact: true })).toBeVisible();
 
     // Capture the run ID and re-open it using the lookup form.
-    const runArticle = page.locator('article[aria-label^="Run "]');
     const runLabel = await runArticle.getAttribute('aria-label');
     const runId = (runLabel ?? '').replace(/^Run /, '');
     expect(runId.length).toBeGreaterThan(0);

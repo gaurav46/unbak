@@ -124,5 +124,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
+  - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
+    optional `pipeline_id` and `status` filters and clamped pagination (`limit` default `50` / max
+    `500`, `offset` default `0`).
+  - `RunPartition.error_detail` is sanitized and bounded on persistence via
+    [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
+    `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
+    capping length to `MAX_ERROR_DETAIL_CHARS` = `512`).
+- **Worker-driven asynchronous snapshot discovery queue:** `unbak-server` stays completely
+  decoupled from source I/O crates (`source-mssql-bak`, `source-postgres`). Operators enqueue scans
+  via `POST /api/connections/{id}/discover` (`connections:manage`, HTTP `202`) and monitor progress
+  via `GET /api/connections/{id}/discovery-jobs` (`catalog:read`). Workers coordinate via
+  `POST /api/worker/discovery/lease`, `POST /api/worker/discovery/{job_id}/heartbeat`,
+  `POST /api/worker/discovery/{job_id}/complete`, and `POST /api/worker/discovery/{job_id}/fail`
+  (`runs:execute`). Active-job deduplication prevents concurrent scans for the same connection,
+  queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
+  completion atomically verifies lease ownership and persists the snapshot, catalog, masked-only
+  suggestions, and audit event (with idempotent retries), and error details are sanitized and
+  bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
+  control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
+  and credential key-value pairs).
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

@@ -2880,6 +2880,7 @@ dependencies = [
  "arrow-schema",
  "arrow-select",
  "async-trait",
+ "axum",
  "clap",
  "futures",
  "reqwest",
