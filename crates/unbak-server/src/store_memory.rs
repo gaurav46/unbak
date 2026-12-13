@@ -42,15 +42,17 @@ use crate::models::{
     CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
     CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
-    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DocEntry,
+    DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
+    LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
+    PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
+    PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest,
+    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
@@ -1422,6 +1424,18 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.connections.values().cloned().collect())
     }
 
+    async fn get_connection(&self, connection_id: Uuid) -> Result<Connection> {
+        let guard = self.read()?;
+        guard
+            .connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            })
+    }
+
     async fn create_connection(
         &self,
         actor: &AuthUser,
@@ -1441,6 +1455,13 @@ impl MetadataStore for InMemoryStore {
                     return Err(ServerError::Conflict(format!(
                         "connection `{}` already exists",
                         req.name
+                    )));
+                }
+                if let Some(secret_id) = req.secret_id
+                    && !guard.secrets.contains_key(&secret_id)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "secret_id `{secret_id}` does not reference an existing key in Keys"
                     )));
                 }
                 let conn = Connection {
@@ -1470,9 +1491,169 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn update_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+        req: UpdateConnectionRequest,
+    ) -> Result<Connection> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "connection name must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref kind) = req.kind
+            && kind.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "connection kind must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref config) = req.config {
+            reject_credential_keys_in_config(config)?;
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard
+                    .connections
+                    .get(&connection_id)
+                    .cloned()
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    })?;
+                let next_name = req.name.unwrap_or_else(|| existing.name.clone());
+                let next_kind = req.kind.unwrap_or_else(|| existing.kind.clone());
+                let next_config = req.config.unwrap_or_else(|| existing.config.clone());
+                let next_secret_id = match req.secret_id {
+                    Some(opt) => opt,
+                    None => existing.secret_id,
+                };
+                if guard
+                    .connections
+                    .values()
+                    .any(|c| c.id != connection_id && c.name == next_name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{next_name}` already exists"
+                    )));
+                }
+                if let Some(secret_id) = next_secret_id
+                    && !guard.secrets.contains_key(&secret_id)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "secret_id `{secret_id}` does not reference an existing key in Keys"
+                    )));
+                }
+                let updated = Connection {
+                    id: existing.id,
+                    name: next_name,
+                    kind: next_kind,
+                    config: next_config,
+                    secret_id: next_secret_id,
+                    created_by: existing.created_by,
+                    created_at: existing.created_at,
+                };
+                guard.connections.insert(connection_id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "connection.update".to_owned(),
+                    resource_kind: "connection".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({"name": updated.name, "kind": updated.kind}),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn delete_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DeleteConnectionResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard
+                    .connections
+                    .get(&connection_id)
+                    .cloned()
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    })?;
+                let snapshot_refs = guard
+                    .snapshots
+                    .values()
+                    .filter(|s| s.connection_id == connection_id)
+                    .count();
+                if snapshot_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` is referenced by {} snapshot(s) and cannot be deleted",
+                        existing.name, snapshot_refs
+                    )));
+                }
+                let pipeline_refs = guard
+                    .pipelines
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .count();
+                if pipeline_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` is referenced by {} pipeline(s) and cannot be deleted",
+                        existing.name, pipeline_refs
+                    )));
+                }
+                guard.connections.remove(&connection_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "connection.delete".to_owned(),
+                    resource_kind: "connection".to_owned(),
+                    resource_id: connection_id.to_string(),
+                    metadata: json!({"name": existing.name, "kind": existing.kind}),
+                };
+                (
+                    DeleteConnectionResponse {
+                        connection_id,
+                        deleted: true,
+                    },
+                    audit_event,
+                )
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
     async fn list_sinks(&self) -> Result<Vec<SinkRecord>> {
         let guard = self.read()?;
         Ok(guard.sinks.values().cloned().collect())
+    }
+
+    async fn get_sink(&self, sink_id: Uuid) -> Result<SinkRecord> {
+        let guard = self.read()?;
+        guard
+            .sinks
+            .get(&sink_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            })
     }
 
     async fn create_sink(&self, actor: &AuthUser, req: CreateSinkRequest) -> Result<SinkRecord> {
@@ -1493,6 +1674,13 @@ impl MetadataStore for InMemoryStore {
                     return Err(ServerError::Conflict(format!(
                         "sink `{}` already exists",
                         req.name
+                    )));
+                }
+                if let Some(secret_id) = req.secret_id
+                    && !guard.secrets.contains_key(&secret_id)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "secret_id `{secret_id}` does not reference an existing key in Keys"
                     )));
                 }
                 let sink = SinkRecord {
@@ -1516,6 +1704,145 @@ impl MetadataStore for InMemoryStore {
                 };
                 (sink, audit_event)
             };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn update_sink(
+        &self,
+        actor: &AuthUser,
+        sink_id: Uuid,
+        req: UpdateSinkRequest,
+    ) -> Result<SinkRecord> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "sink name must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref kind) = req.kind
+            && kind.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "sink kind must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref config) = req.config {
+            reject_credential_keys_in_config(config)?;
+        }
+        if let Some(Some(ref url)) = req.object_store_url {
+            validate_object_store_url(url)?;
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) =
+                {
+                    let existing = guard.sinks.get(&sink_id).cloned().ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "sink",
+                            id: sink_id.to_string(),
+                        }
+                    })?;
+                    let next_name = req.name.unwrap_or_else(|| existing.name.clone());
+                    let next_kind = req.kind.unwrap_or_else(|| existing.kind.clone());
+                    let next_object_store_url = match req.object_store_url {
+                        Some(opt) => opt,
+                        None => existing.object_store_url.clone(),
+                    };
+                    let next_config = req.config.unwrap_or_else(|| existing.config.clone());
+                    let next_secret_id = match req.secret_id {
+                        Some(opt) => opt,
+                        None => existing.secret_id,
+                    };
+                    if guard
+                        .sinks
+                        .values()
+                        .any(|s| s.id != sink_id && s.name == next_name)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "sink `{next_name}` already exists"
+                        )));
+                    }
+                    if let Some(secret_id) = next_secret_id
+                        && !guard.secrets.contains_key(&secret_id)
+                    {
+                        return Err(ServerError::Validation(format!(
+                            "secret_id `{secret_id}` does not reference an existing key in Keys"
+                        )));
+                    }
+                    let updated = SinkRecord {
+                        id: existing.id,
+                        name: next_name,
+                        kind: next_kind,
+                        object_store_url: next_object_store_url,
+                        config: next_config,
+                        secret_id: next_secret_id,
+                        created_by: existing.created_by,
+                        created_at: existing.created_at,
+                    };
+                    guard.sinks.insert(sink_id, updated.clone());
+                    let audit_event = AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "sink.update".to_owned(),
+                        resource_kind: "sink".to_owned(),
+                        resource_id: updated.id.to_string(),
+                        metadata: json!({"name": updated.name, "kind": updated.kind}),
+                    };
+                    (updated, audit_event)
+                };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) =
+                {
+                    let existing = guard.sinks.get(&sink_id).cloned().ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "sink",
+                            id: sink_id.to_string(),
+                        }
+                    })?;
+                    let pipeline_refs = guard
+                        .pipelines
+                        .values()
+                        .filter(|p| p.sink_id == sink_id)
+                        .count();
+                    if pipeline_refs > 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "sink `{}` is referenced by {} pipeline(s) and cannot be deleted",
+                            existing.name, pipeline_refs
+                        )));
+                    }
+                    guard.sinks.remove(&sink_id);
+                    let audit_event = AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "sink.delete".to_owned(),
+                        resource_kind: "sink".to_owned(),
+                        resource_id: sink_id.to_string(),
+                        metadata: json!({"name": existing.name, "kind": existing.kind}),
+                    };
+                    (
+                        DeleteSinkResponse {
+                            sink_id,
+                            deleted: true,
+                        },
+                        audit_event,
+                    )
+                };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
         };

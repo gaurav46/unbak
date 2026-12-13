@@ -7,16 +7,11 @@
             "type": "string"
           }
         },
-        "required": [
-          "reason"
-        ],
+        "required": ["reason"],
         "type": "object"
       },
       "ApprovalDecision": {
-        "enum": [
-          "approved",
-          "rejected"
-        ],
+        "enum": ["approved", "rejected"],
         "type": "string"
       },
       "ApprovalDecisionRequest": {
@@ -52,14 +47,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "policy_version_id",
-          "approver_id",
-          "decision",
-          "comment",
-          "created_at"
-        ],
+        "required": ["id", "policy_version_id", "approver_id", "decision", "comment", "created_at"],
         "type": "object"
       },
       "AuditEntry": {
@@ -69,10 +57,7 @@
           },
           "actor_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "actor_role": {
             "type": "string"
@@ -90,22 +75,13 @@
             "type": "string"
           },
           "pqc_algorithm": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pqc_key_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pqc_signature_b64": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "prev_hash": {
             "type": "string"
@@ -165,11 +141,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "chain_valid",
-          "pqc_verified",
-          "entries"
-        ],
+        "required": ["chain_valid", "pqc_verified", "entries"],
         "type": "object"
       },
       "AuditVerifyResponse": {
@@ -185,10 +157,7 @@
             "type": "integer"
           },
           "error": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pqc_signatures_valid": {
             "type": "boolean"
@@ -210,16 +179,10 @@
       "CatalogColumnDto": {
         "properties": {
           "classification_label": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "description": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -245,10 +208,7 @@
             "type": "integer"
           },
           "unsupported_reason": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "required": [
@@ -307,10 +267,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "snapshot",
-          "tables"
-        ],
+        "required": ["snapshot", "tables"],
         "type": "object"
       },
       "CatalogTableDto": {
@@ -322,22 +279,13 @@
             "type": "array"
           },
           "description": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "estimated_bytes": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "estimated_rows": {
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "foreign_keys": {
             "items": {
@@ -362,14 +310,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "schema_name",
-          "table_name",
-          "primary_key",
-          "columns",
-          "foreign_keys"
-        ],
+        "required": ["id", "schema_name", "table_name", "primary_key", "columns", "foreign_keys"],
         "type": "object"
       },
       "ClassificationLabel": {
@@ -402,10 +343,7 @@
             "$ref": "#/components/schemas/ClassificationLabel"
           },
           "rationale": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "reviewed_by": {
             "format": "uuid",
@@ -413,24 +351,14 @@
           },
           "suggestion_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "version": {
             "minimum": 1,
             "type": "integer"
           }
         },
-        "required": [
-          "id",
-          "column_id",
-          "label",
-          "version",
-          "reviewed_by",
-          "created_at"
-        ],
+        "required": ["id", "column_id", "label", "version", "reviewed_by", "created_at"],
         "type": "object"
       },
       "ClassificationSuggestion": {
@@ -469,10 +397,7 @@
             "type": "array"
           },
           "match_rate": {
-            "type": [
-              "number",
-              "null"
-            ]
+            "type": ["number", "null"]
           },
           "score": {
             "type": "number"
@@ -533,10 +458,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "commit_id",
-          "leak_scan_passed"
-        ],
+        "required": ["commit_id", "leak_scan_passed"],
         "type": "object"
       },
       "CompletePartitionRequest": {
@@ -554,10 +476,7 @@
             "$ref": "#/components/schemas/PartitionWriteManifest"
           }
         },
-        "required": [
-          "worker_id",
-          "write_manifest"
-        ],
+        "required": ["worker_id", "write_manifest"],
         "type": "object"
       },
       "ComplianceColumnSummary": {
@@ -575,12 +494,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "table",
-          "column",
-          "classification",
-          "rule"
-        ],
+        "required": ["table", "column", "classification", "rule"],
         "type": "object"
       },
       "ComplianceReport": {
@@ -675,10 +589,7 @@
           },
           "created_by": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -692,19 +603,32 @@
           },
           "secret_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "id",
-          "name",
-          "kind",
-          "config",
-          "created_at"
-        ],
+        "required": ["id", "name", "kind", "config", "created_at"],
+        "type": "object"
+      },
+      "ConnectionTestResponse": {
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProbeStepStatus"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/components/schemas/ProbeStepResult"
+            },
+            "type": "array"
+          },
+          "total_latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": ["ok", "status", "total_latency_ms", "steps"],
         "type": "object"
       },
       "CreateConnectionRequest": {
@@ -718,16 +642,10 @@
           },
           "secret_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "name",
-          "kind"
-        ],
+        "required": ["name", "kind"],
         "type": "object"
       },
       "CreatePipelineRequest": {
@@ -748,10 +666,7 @@
             "type": "integer"
           },
           "schedule_cron": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "sink_id": {
             "format": "uuid",
@@ -794,13 +709,7 @@
             "$ref": "#/components/schemas/TargetMode"
           }
         },
-        "required": [
-          "name",
-          "connection_id",
-          "sink_id",
-          "environment",
-          "target_mode"
-        ],
+        "required": ["name", "connection_id", "sink_id", "environment", "target_mode"],
         "type": "object"
       },
       "CreatePolicyVersionRequest": {
@@ -809,9 +718,7 @@
             "$ref": "#/components/schemas/PolicyDefinition"
           }
         },
-        "required": [
-          "definition"
-        ],
+        "required": ["definition"],
         "type": "object"
       },
       "CreateRoleRequest": {
@@ -832,20 +739,13 @@
             "type": "array"
           }
         },
-        "required": [
-          "name",
-          "display_name",
-          "permissions"
-        ],
+        "required": ["name", "display_name", "permissions"],
         "type": "object"
       },
       "CreateSecretRequest": {
         "properties": {
           "ciphertext_hex": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "kek_id": {
             "type": "string"
@@ -857,17 +757,10 @@
             "type": "string"
           },
           "wrapped_dek_hex": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "name",
-          "purpose",
-          "kek_id"
-        ],
+        "required": ["name", "purpose", "kek_id"],
         "type": "object"
       },
       "CreateSinkRequest": {
@@ -880,23 +773,14 @@
             "type": "string"
           },
           "object_store_url": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "secret_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "name",
-          "kind"
-        ],
+        "required": ["name", "kind"],
         "type": "object"
       },
       "CreateUserRequest": {
@@ -906,10 +790,7 @@
           },
           "password": {
             "format": "password",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "permission_overrides": {
             "items": {
@@ -937,11 +818,20 @@
             "type": "string"
           }
         },
-        "required": [
-          "username",
-          "display_name",
-          "roles"
-        ],
+        "required": ["username", "display_name", "roles"],
+        "type": "object"
+      },
+      "DeleteConnectionResponse": {
+        "properties": {
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "deleted": {
+            "type": "boolean"
+          }
+        },
+        "required": ["connection_id", "deleted"],
         "type": "object"
       },
       "DeleteRoleResponse": {
@@ -954,10 +844,20 @@
             "type": "string"
           }
         },
-        "required": [
-          "role_id",
-          "deleted"
-        ],
+        "required": ["role_id", "deleted"],
+        "type": "object"
+      },
+      "DeleteSinkResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": ["sink_id", "deleted"],
         "type": "object"
       },
       "DeleteUserResponse": {
@@ -970,10 +870,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "user_id",
-          "deleted"
-        ],
+        "required": ["user_id", "deleted"],
         "type": "object"
       },
       "DocEntry": {
@@ -992,10 +889,7 @@
             "type": "string"
           },
           "owner": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "tags": {
             "items": {
@@ -1009,28 +903,14 @@
           },
           "updated_by": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "id",
-          "object_kind",
-          "object_ref",
-          "description",
-          "tags",
-          "updated_at"
-        ],
+        "required": ["id", "object_kind", "object_ref", "description", "tags", "updated_at"],
         "type": "object"
       },
       "DocObjectKind": {
-        "enum": [
-          "table",
-          "column",
-          "glossary"
-        ],
+        "enum": ["table", "column", "glossary"],
         "type": "string"
       },
       "DryRunResponse": {
@@ -1087,10 +967,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "code",
-          "message"
-        ],
+        "required": ["code", "message"],
         "type": "object"
       },
       "ErrorEnvelope": {
@@ -1099,17 +976,11 @@
             "$ref": "#/components/schemas/ErrorBody"
           }
         },
-        "required": [
-          "error"
-        ],
+        "required": ["error"],
         "type": "object"
       },
       "EventSeverity": {
-        "enum": [
-          "info",
-          "success",
-          "warning"
-        ],
+        "enum": ["info", "success", "warning"],
         "type": "string"
       },
       "FailPartitionRequest": {
@@ -1127,12 +998,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "worker_id",
-          "error_kind",
-          "error_detail",
-          "retryable"
-        ],
+        "required": ["worker_id", "error_kind", "error_detail", "retryable"],
         "type": "object"
       },
       "HealthResponse": {
@@ -1144,10 +1010,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "status",
-          "version"
-        ],
+        "required": ["status", "version"],
         "type": "object"
       },
       "HeartbeatRequest": {
@@ -1156,18 +1019,13 @@
           "lease_ttl_secs": {
             "maximum": 3600,
             "minimum": 5,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "worker_id": {
             "type": "string"
           }
         },
-        "required": [
-          "worker_id"
-        ],
+        "required": ["worker_id"],
         "type": "object"
       },
       "LeasePartitionRequest": {
@@ -1175,25 +1033,17 @@
           "lease_ttl_secs": {
             "maximum": 3600,
             "minimum": 5,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "run_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "worker_id": {
             "type": "string"
           }
         },
-        "required": [
-          "worker_id"
-        ],
+        "required": ["worker_id"],
         "type": "object"
       },
       "LeasePartitionResponse": {
@@ -1209,9 +1059,7 @@
             ]
           }
         },
-        "required": [
-          "partition"
-        ],
+        "required": ["partition"],
         "type": "object"
       },
       "LineageEdge": {
@@ -1265,10 +1113,7 @@
         "properties": {
           "password": {
             "format": "password",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pqc_encrypted_password": {
             "oneOf": [
@@ -1284,9 +1129,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "username"
-        ],
+        "required": ["username"],
         "type": "object"
       },
       "LoginResponse": {
@@ -1322,12 +1165,7 @@
         "type": "object"
       },
       "PartitionStatus": {
-        "enum": [
-          "pending",
-          "leased",
-          "completed",
-          "failed"
-        ],
+        "enum": ["pending", "leased", "completed", "failed"],
         "type": "string"
       },
       "PartitionWriteManifest": {
@@ -1354,13 +1192,7 @@
             "type": "integer"
           }
         },
-        "required": [
-          "partition_id",
-          "rows_in",
-          "rows_out",
-          "bytes_written",
-          "artifact_ids"
-        ],
+        "required": ["partition_id", "rows_in", "rows_out", "bytes_written", "artifact_ids"],
         "type": "object"
       },
       "Permission": {
@@ -1385,10 +1217,7 @@
         "type": "string"
       },
       "PermissionEffect": {
-        "enum": [
-          "grant",
-          "deny"
-        ],
+        "enum": ["grant", "deny"],
         "type": "string"
       },
       "PermissionInfo": {
@@ -1409,13 +1238,7 @@
             "$ref": "#/components/schemas/Permission"
           }
         },
-        "required": [
-          "permission",
-          "category",
-          "label",
-          "description",
-          "high_risk"
-        ],
+        "required": ["permission", "category", "label", "description", "high_risk"],
         "type": "object"
       },
       "PermissionOverride": {
@@ -1430,11 +1253,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "permission",
-          "effect",
-          "reason"
-        ],
+        "required": ["permission", "effect", "reason"],
         "type": "object"
       },
       "Pipeline": {
@@ -1467,10 +1286,7 @@
             "type": "integer"
           },
           "schedule_cron": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "sink_id": {
             "format": "uuid",
@@ -1494,11 +1310,7 @@
         "type": "object"
       },
       "PlannedReadMode": {
-        "enum": [
-          "streaming",
-          "selective",
-          "columnstore"
-        ],
+        "enum": ["streaming", "selective", "columnstore"],
         "type": "string"
       },
       "Policy": {
@@ -1583,22 +1395,13 @@
             "type": "string"
           },
           "entity_type": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "key_name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "column",
-          "action"
-        ],
+        "required": ["column", "action"],
         "type": "object"
       },
       "PolicyDecisionResponse": {
@@ -1610,10 +1413,7 @@
             "$ref": "#/components/schemas/PolicyVersion"
           }
         },
-        "required": [
-          "policy_version",
-          "approval"
-        ],
+        "required": ["policy_version", "approval"],
         "type": "object"
       },
       "PolicyDefinition": {
@@ -1625,16 +1425,11 @@
             "type": "array"
           }
         },
-        "required": [
-          "tables"
-        ],
+        "required": ["tables"],
         "type": "object"
       },
       "PolicyEnvironment": {
-        "enum": [
-          "prod-analytics",
-          "lower-env"
-        ],
+        "enum": ["prod-analytics", "lower-env"],
         "type": "string"
       },
       "PolicyExport": {
@@ -1655,12 +1450,7 @@
             "$ref": "#/components/schemas/PolicyVersion"
           }
         },
-        "required": [
-          "export_version",
-          "policy",
-          "version",
-          "approvals"
-        ],
+        "required": ["export_version", "policy", "version", "approvals"],
         "type": "object"
       },
       "PolicyRowRule": {
@@ -1672,16 +1462,10 @@
             "type": "object"
           },
           "exclude_when": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "when": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -1695,16 +1479,10 @@
             "type": "array"
           },
           "entity_key_column": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "entity_type": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "rows": {
             "items": {
@@ -1719,11 +1497,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "schema_name",
-          "table_name",
-          "columns"
-        ],
+        "required": ["schema_name", "table_name", "columns"],
         "type": "object"
       },
       "PolicyVersion": {
@@ -1744,10 +1518,7 @@
           },
           "finalized_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -1762,10 +1533,7 @@
           },
           "submitted_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "version": {
             "minimum": 1,
@@ -1785,13 +1553,7 @@
         "type": "object"
       },
       "PolicyVersionState": {
-        "enum": [
-          "draft",
-          "in_review",
-          "approved",
-          "retired",
-          "rejected"
-        ],
+        "enum": ["draft", "in_review", "approved", "retired", "rejected"],
         "type": "string"
       },
       "PqcChallengeResponse": {
@@ -1807,11 +1569,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "challenge",
-          "key_id",
-          "expires_at"
-        ],
+        "required": ["challenge", "key_id", "expires_at"],
         "type": "object"
       },
       "PqcEncryptedEnvelope": {
@@ -1846,12 +1604,7 @@
         "type": "object"
       },
       "PqcKeyPurpose": {
-        "enum": [
-          "credential_kem",
-          "audit_signing",
-          "token_signing",
-          "hybrid_kek"
-        ],
+        "enum": ["credential_kem", "audit_signing", "token_signing", "hybrid_kek"],
         "type": "string"
       },
       "PqcKeySummary": {
@@ -1880,10 +1633,7 @@
           },
           "rotated_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "standard": {
             "type": "string"
@@ -1919,22 +1669,40 @@
             "$ref": "#/components/schemas/PqcKeySummary"
           }
         },
-        "required": [
-          "credential_kem",
-          "audit_signing",
-          "token_signing",
-          "retired_signing_keys"
-        ],
+        "required": ["credential_kem", "audit_signing", "token_signing", "retired_signing_keys"],
         "type": "object"
+      },
+      "ProbeStepResult": {
+        "properties": {
+          "hint": {
+            "type": ["string", "null"]
+          },
+          "latency_ms": {
+            "minimum": 0,
+            "type": ["integer", "null"]
+          },
+          "message": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ProbeStepStatus"
+          }
+        },
+        "required": ["name", "status", "message"],
+        "type": "object"
+      },
+      "ProbeStepStatus": {
+        "enum": ["pass", "warning", "fatal"],
+        "type": "string"
       },
       "RealtimeEvent": {
         "properties": {
           "actor_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "actor_role": {
             "type": "string"
@@ -1947,10 +1715,7 @@
               "format": "uuid",
               "type": "string"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": ["array", "null"]
           },
           "id": {
             "format": "uuid",
@@ -1964,10 +1729,7 @@
             "type": "string"
           },
           "parent_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "resource_id": {
             "type": "string"
@@ -2008,7 +1770,11 @@
       "RealtimeEventKind": {
         "enum": [
           "connection_created",
+          "connection_updated",
+          "connection_deleted",
           "sink_created",
+          "sink_updated",
+          "sink_deleted",
           "snapshot_discovered",
           "catalog_doc_updated",
           "classification_reviewed",
@@ -2055,23 +1821,14 @@
             "type": "string"
           }
         },
-        "required": [
-          "source_table",
-          "source_column",
-          "rule",
-          "dest_table",
-          "dest_column"
-        ],
+        "required": ["source_table", "source_column", "rule", "dest_table", "dest_column"],
         "type": "object"
       },
       "ResetPasswordRequest": {
         "properties": {
           "password": {
             "format": "password",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "pqc_encrypted_password": {
             "oneOf": [
@@ -2102,23 +1859,14 @@
             ]
           },
           "rationale": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "decision"
-        ],
+        "required": ["decision"],
         "type": "object"
       },
       "ReviewDecision": {
-        "enum": [
-          "accept",
-          "reject",
-          "override"
-        ],
+        "enum": ["accept", "reject", "override"],
         "type": "string"
       },
       "RevokeSessionsResponse": {
@@ -2132,20 +1880,11 @@
             "type": "string"
           }
         },
-        "required": [
-          "user_id",
-          "revoked_count"
-        ],
+        "required": ["user_id", "revoked_count"],
         "type": "object"
       },
       "Role": {
-        "enum": [
-          "viewer",
-          "data_steward",
-          "approver",
-          "operator",
-          "admin"
-        ],
+        "enum": ["viewer", "data_steward", "approver", "operator", "admin"],
         "type": "string"
       },
       "RoleRecord": {
@@ -2210,9 +1949,7 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "reason"
-        ],
+        "required": ["reason"],
         "type": "object"
       },
       "RotateSecretRequest": {
@@ -2224,10 +1961,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "kek_id",
-          "reason"
-        ],
+        "required": ["kek_id", "reason"],
         "type": "object"
       },
       "Run": {
@@ -2237,17 +1971,11 @@
             "type": "integer"
           },
           "commit_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "finished_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -2286,16 +2014,10 @@
           },
           "snapshot_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "stage_id": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "started_at": {
             "format": "date-time",
@@ -2333,16 +2055,10 @@
           },
           "checkpoint": {},
           "error_detail": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "error_kind": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -2350,16 +2066,10 @@
           },
           "lease_expires_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "lease_owner": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "max_attempts": {
             "minimum": 1,
@@ -2407,14 +2117,7 @@
         "type": "object"
       },
       "RunStatus": {
-        "enum": [
-          "planned",
-          "running",
-          "committing",
-          "committed",
-          "failed",
-          "aborted"
-        ],
+        "enum": ["planned", "running", "committing", "committed", "failed", "aborted"],
         "type": "string"
       },
       "SecretRef": {
@@ -2428,10 +2131,7 @@
           },
           "created_by": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -2448,25 +2148,14 @@
           },
           "rotated_at": {
             "format": "date-time",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "version": {
             "minimum": 1,
             "type": "integer"
           }
         },
-        "required": [
-          "id",
-          "name",
-          "purpose",
-          "kek_id",
-          "algorithm",
-          "version",
-          "created_at"
-        ],
+        "required": ["id", "name", "purpose", "kek_id", "algorithm", "version", "created_at"],
         "type": "object"
       },
       "SinkRecord": {
@@ -2478,10 +2167,7 @@
           },
           "created_by": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "id": {
             "format": "uuid",
@@ -2494,51 +2180,30 @@
             "type": "string"
           },
           "object_store_url": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "secret_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
-        "required": [
-          "id",
-          "name",
-          "kind",
-          "config",
-          "created_at"
-        ],
+        "required": ["id", "name", "kind", "config", "created_at"],
         "type": "object"
       },
       "SourceSnapshot": {
         "properties": {
           "backup_lsn": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "connection_id": {
             "format": "uuid",
             "type": "string"
           },
           "content_hash": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "database_name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "discovered_at": {
             "format": "date-time",
@@ -2552,12 +2217,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "id",
-          "connection_id",
-          "snapshot_key",
-          "discovered_at"
-        ],
+        "required": ["id", "connection_id", "snapshot_key", "discovered_at"],
         "type": "object"
       },
       "StartRunRequest": {
@@ -2565,36 +2225,59 @@
           "partition_count": {
             "maximum": 1024,
             "minimum": 1,
-            "type": [
-              "integer",
-              "null"
-            ]
+            "type": ["integer", "null"]
           },
           "snapshot_id": {
             "format": "uuid",
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           }
         },
         "type": "object"
       },
       "SuggestionStatus": {
-        "enum": [
-          "pending",
-          "accepted",
-          "rejected",
-          "overridden"
-        ],
+        "enum": ["pending", "accepted", "rejected", "overridden"],
         "type": "string"
       },
       "TargetMode": {
-        "enum": [
-          "raw",
-          "lake"
-        ],
+        "enum": ["raw", "lake"],
         "type": "string"
+      },
+      "TestConnectionRequest": {
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": ["string", "null"]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["kind"],
+        "type": "object"
+      },
+      "TestSinkRequest": {
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": ["string", "null"]
+          },
+          "object_store_url": {
+            "type": ["string", "null"]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["kind"],
+        "type": "object"
       },
       "UnmaskSampleRequest": {
         "properties": {
@@ -2602,9 +2285,7 @@
             "type": "string"
           }
         },
-        "required": [
-          "reason"
-        ],
+        "required": ["reason"],
         "type": "object"
       },
       "UnmaskSampleResponse": {
@@ -2628,36 +2309,57 @@
             "type": "array"
           }
         },
-        "required": [
-          "sample_id",
-          "audit_entry_id",
-          "unmasked_samples",
-          "accessed_at"
-        ],
+        "required": ["sample_id", "audit_entry_id", "unmasked_samples", "accessed_at"],
+        "type": "object"
+      },
+      "UpdateConnectionRequest": {
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": ["string", "null"]
+          },
+          "name": {
+            "type": ["string", "null"]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": ["string", "null"]
+          }
+        },
         "type": "object"
       },
       "UpdateRoleRequest": {
         "properties": {
           "description": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "display_name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "permissions": {
             "items": {
               "$ref": "#/components/schemas/Permission"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": ["array", "null"]
+          }
+        },
+        "type": "object"
+      },
+      "UpdateSinkRequest": {
+        "properties": {
+          "config": {},
+          "kind": {
+            "type": ["string", "null"]
+          },
+          "name": {
+            "type": ["string", "null"]
+          },
+          "object_store_url": {
+            "type": ["string", "null"]
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": ["string", "null"]
           }
         },
         "type": "object"
@@ -2665,34 +2367,22 @@
       "UpdateUserRequest": {
         "properties": {
           "active": {
-            "type": [
-              "boolean",
-              "null"
-            ]
+            "type": ["boolean", "null"]
           },
           "display_name": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "permission_overrides": {
             "items": {
               "$ref": "#/components/schemas/PermissionOverride"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": ["array", "null"]
           },
           "roles": {
             "items": {
               "type": "string"
             },
-            "type": [
-              "array",
-              "null"
-            ]
+            "type": ["array", "null"]
           }
         },
         "type": "object"
@@ -2709,10 +2399,7 @@
             "type": "string"
           },
           "owner": {
-            "type": [
-              "string",
-              "null"
-            ]
+            "type": ["string", "null"]
           },
           "tags": {
             "items": {
@@ -2721,11 +2408,7 @@
             "type": "array"
           }
         },
-        "required": [
-          "object_kind",
-          "object_ref",
-          "description"
-        ],
+        "required": ["object_kind", "object_ref", "description"],
         "type": "object"
       },
       "UserProfile": {
@@ -2907,9 +2590,7 @@
           }
         ],
         "summary": "List hash-chained and ML-DSA-65 signed audit entries (audit:read)",
-        "tags": [
-          "audit"
-        ]
+        "tags": ["audit"]
       }
     },
     "/api/audit/verify": {
@@ -2993,9 +2674,7 @@
           }
         ],
         "summary": "Verify SHA-256 hash chain and ML-DSA-65 signatures across the entire audit log (audit:read)",
-        "tags": [
-          "audit"
-        ]
+        "tags": ["audit"]
       }
     },
     "/api/auth/login": {
@@ -3093,9 +2772,7 @@
           }
         },
         "summary": "Authenticate with local username and ML-KEM-768 encapsulated password (Argon2id + ML-DSA-65 bearer token)",
-        "tags": [
-          "auth"
-        ]
+        "tags": ["auth"]
       }
     },
     "/api/auth/me": {
@@ -3169,9 +2846,7 @@
           }
         ],
         "summary": "Return current authenticated user profile, assigned roles, and effective permissions",
-        "tags": [
-          "auth"
-        ]
+        "tags": ["auth"]
       }
     },
     "/api/catalog/docs": {
@@ -3255,9 +2930,7 @@
           }
         ],
         "summary": "Create or update data dictionary documentation (DataSteward/Admin)",
-        "tags": [
-          "catalog"
-        ]
+        "tags": ["catalog"]
       }
     },
     "/api/classifications/{id}/review": {
@@ -3352,9 +3025,7 @@
           }
         ],
         "summary": "Accept, reject, or override a classification suggestion (DataSteward/Approver/Admin)",
-        "tags": [
-          "classification"
-        ]
+        "tags": ["classification"]
       }
     },
     "/api/connections": {
@@ -3431,9 +3102,7 @@
           }
         ],
         "summary": "List configured source connections",
-        "tags": [
-          "connections"
-        ]
+        "tags": ["connections"]
       },
       "post": {
         "operationId": "createConnection",
@@ -3515,9 +3184,269 @@
           }
         ],
         "summary": "Create a source connection (Operator/Admin)",
-        "tags": [
-          "connections"
-        ]
+        "tags": ["connections"]
+      }
+    },
+    "/api/connections/test": {
+      "post": {
+        "operationId": "testConnectionDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTestResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run a bounded synchronous test probe for a draft source connection (connections:manage)",
+        "tags": ["connections"]
+      }
+    },
+    "/api/connections/{id}": {
+      "delete": {
+        "operationId": "deleteConnection",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteConnectionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete an unused source connection (connections:manage; 409 Conflict if referenced)",
+        "tags": ["connections"]
+      },
+      "patch": {
+        "operationId": "updateConnection",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateConnectionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Connection"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update a source connection (connections:manage)",
+        "tags": ["connections"]
       }
     },
     "/api/connections/{id}/snapshots": {
@@ -3605,9 +3534,92 @@
           }
         ],
         "summary": "List snapshots discovered for a connection",
-        "tags": [
-          "catalog"
-        ]
+        "tags": ["catalog"]
+      }
+    },
+    "/api/connections/{id}/test": {
+      "post": {
+        "operationId": "testConnection",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTestResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run a bounded synchronous test probe for a registered source connection (connections:manage)",
+        "tags": ["connections"]
       }
     },
     "/api/crypto/pqc-challenge": {
@@ -3676,9 +3688,7 @@
           }
         },
         "summary": "Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key",
-        "tags": [
-          "crypto"
-        ]
+        "tags": ["crypto"]
       }
     },
     "/api/crypto/pqc-keys": {
@@ -3747,9 +3757,7 @@
           }
         },
         "summary": "Fetch active and retired NIST PQC public keys (ML-KEM-768 and ML-DSA-65)",
-        "tags": [
-          "crypto"
-        ]
+        "tags": ["crypto"]
       }
     },
     "/api/crypto/pqc-keys/rotate": {
@@ -3833,9 +3841,7 @@
           }
         ],
         "summary": "Rotate active ML-KEM-768 and/or ML-DSA-65 keypairs (keys:manage)",
-        "tags": [
-          "crypto"
-        ]
+        "tags": ["crypto"]
       }
     },
     "/api/events/ws": {
@@ -3874,9 +3880,7 @@
           }
         },
         "summary": "Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL)",
-        "tags": [
-          "realtime"
-        ]
+        "tags": ["realtime"]
       }
     },
     "/api/keys": {
@@ -3953,9 +3957,7 @@
           }
         ],
         "summary": "List envelope-encrypted secret references (Admin/Approver; never plaintext)",
-        "tags": [
-          "keys"
-        ]
+        "tags": ["keys"]
       },
       "post": {
         "operationId": "createKey",
@@ -4037,9 +4039,7 @@
           }
         ],
         "summary": "Create or register an envelope-encrypted secret (Admin)",
-        "tags": [
-          "keys"
-        ]
+        "tags": ["keys"]
       }
     },
     "/api/keys/{id}/rotate": {
@@ -4134,9 +4134,7 @@
           }
         ],
         "summary": "Rotate an envelope-encrypted secret version/KEK (Admin)",
-        "tags": [
-          "keys"
-        ]
+        "tags": ["keys"]
       }
     },
     "/api/lake/{sink}/duckdb.sql": {
@@ -4191,9 +4189,7 @@
           }
         ],
         "summary": "Generate DuckDB SQL view definitions over Iceberg metadata files",
-        "tags": [
-          "lake"
-        ]
+        "tags": ["lake"]
       }
     },
     "/api/openapi.json": {
@@ -4262,9 +4258,7 @@
           }
         },
         "summary": "Serve OpenAPI 3.1.0 specification",
-        "tags": [
-          "system"
-        ]
+        "tags": ["system"]
       }
     },
     "/api/permissions": {
@@ -4341,9 +4335,7 @@
           }
         ],
         "summary": "List all granular control-plane permissions with metadata and risk classification",
-        "tags": [
-          "rbac"
-        ]
+        "tags": ["rbac"]
       }
     },
     "/api/pipelines": {
@@ -4420,9 +4412,7 @@
           }
         ],
         "summary": "List configured pipelines",
-        "tags": [
-          "pipelines"
-        ]
+        "tags": ["pipelines"]
       },
       "post": {
         "operationId": "createPipeline",
@@ -4504,9 +4494,7 @@
           }
         ],
         "summary": "Create a pipeline referencing an approved policy version (Operator/Admin)",
-        "tags": [
-          "pipelines"
-        ]
+        "tags": ["pipelines"]
       }
     },
     "/api/pipelines/{id}/dry-run": {
@@ -4591,9 +4579,7 @@
           }
         ],
         "summary": "Compute deterministic read plan and cost estimates (DataSteward/Operator/Admin)",
-        "tags": [
-          "pipelines"
-        ]
+        "tags": ["pipelines"]
       }
     },
     "/api/pipelines/{id}/runs": {
@@ -4688,9 +4674,7 @@
           }
         ],
         "summary": "Start a pipeline run and emit deterministic partitions (Operator/Admin)",
-        "tags": [
-          "runs"
-        ]
+        "tags": ["runs"]
       }
     },
     "/api/policies": {
@@ -4767,9 +4751,7 @@
           }
         ],
         "summary": "List governance policies",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       },
       "post": {
         "operationId": "createPolicy",
@@ -4851,9 +4833,7 @@
           }
         ],
         "summary": "Create a governance policy (DataSteward/Admin)",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       }
     },
     "/api/policies/{id}/export": {
@@ -4948,9 +4928,7 @@
           }
         ],
         "summary": "Export policy and version metadata for backup or environment promotion",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       }
     },
     "/api/policies/{id}/versions": {
@@ -5045,9 +5023,7 @@
           }
         ],
         "summary": "Draft a new immutable policy version (DataSteward/Admin)",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       }
     },
     "/api/policies/{id}/versions/{v}/approve": {
@@ -5151,9 +5127,7 @@
           }
         ],
         "summary": "Approve a submitted policy version (Approver-only, enforces four-eyes)",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       }
     },
     "/api/policies/{id}/versions/{v}/reject": {
@@ -5257,9 +5231,7 @@
           }
         ],
         "summary": "Reject a submitted policy version (Approver-only)",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       }
     },
     "/api/policies/{id}/versions/{v}/submit": {
@@ -5353,9 +5325,7 @@
           }
         ],
         "summary": "Submit a draft policy version for four-eyes review (DataSteward/Admin)",
-        "tags": [
-          "policies"
-        ]
+        "tags": ["policies"]
       }
     },
     "/api/roles": {
@@ -5432,9 +5402,7 @@
           }
         ],
         "summary": "List built-in and custom roles with granular permission matrices (users:manage or roles:manage)",
-        "tags": [
-          "roles"
-        ]
+        "tags": ["roles"]
       },
       "post": {
         "operationId": "createRole",
@@ -5516,9 +5484,7 @@
           }
         ],
         "summary": "Create a custom RBAC role with granular permissions (roles:manage)",
-        "tags": [
-          "roles"
-        ]
+        "tags": ["roles"]
       }
     },
     "/api/roles/{id}": {
@@ -5603,9 +5569,7 @@
           }
         ],
         "summary": "Delete an unassigned custom role (roles:manage)",
-        "tags": [
-          "roles"
-        ]
+        "tags": ["roles"]
       },
       "patch": {
         "operationId": "updateRole",
@@ -5698,9 +5662,7 @@
           }
         ],
         "summary": "Update a role's metadata or permission matrix (roles:manage)",
-        "tags": [
-          "roles"
-        ]
+        "tags": ["roles"]
       }
     },
     "/api/runs/{id}": {
@@ -5785,9 +5747,7 @@
           }
         ],
         "summary": "Get run status and partition progress",
-        "tags": [
-          "runs"
-        ]
+        "tags": ["runs"]
       }
     },
     "/api/runs/{id}/abort": {
@@ -5882,9 +5842,7 @@
           }
         ],
         "summary": "Abort an uncommitted run (Operator/Admin)",
-        "tags": [
-          "runs"
-        ]
+        "tags": ["runs"]
       }
     },
     "/api/runs/{id}/commit": {
@@ -5979,9 +5937,7 @@
           }
         ],
         "summary": "Commit a completed run and generate immutable compliance report (Operator/Admin)",
-        "tags": [
-          "runs"
-        ]
+        "tags": ["runs"]
       }
     },
     "/api/runs/{id}/compliance-report": {
@@ -6066,9 +6022,7 @@
           }
         ],
         "summary": "Get the immutable compliance report for a committed run",
-        "tags": [
-          "runs"
-        ]
+        "tags": ["runs"]
       }
     },
     "/api/runs/{id}/lineage": {
@@ -6156,9 +6110,7 @@
           }
         ],
         "summary": "Get column lineage edges recorded for a run",
-        "tags": [
-          "runs"
-        ]
+        "tags": ["runs"]
       }
     },
     "/api/samples/{id}/unmask": {
@@ -6253,9 +6205,7 @@
           }
         ],
         "summary": "Unmask sample values (Approver-only, mandatory reason, audited)",
-        "tags": [
-          "classification"
-        ]
+        "tags": ["classification"]
       }
     },
     "/api/sinks": {
@@ -6332,9 +6282,7 @@
           }
         ],
         "summary": "List configured target sinks",
-        "tags": [
-          "sinks"
-        ]
+        "tags": ["sinks"]
       },
       "post": {
         "operationId": "createSink",
@@ -6416,9 +6364,354 @@
           }
         ],
         "summary": "Create a target sink (Operator/Admin)",
-        "tags": [
-          "sinks"
-        ]
+        "tags": ["sinks"]
+      }
+    },
+    "/api/sinks/test": {
+      "post": {
+        "operationId": "testSinkDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestSinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTestResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run a bounded synchronous test probe for a draft target sink (connections:manage)",
+        "tags": ["sinks"]
+      }
+    },
+    "/api/sinks/{id}": {
+      "delete": {
+        "operationId": "deleteSink",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteSinkResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete an unused target sink (connections:manage; 409 Conflict if referenced)",
+        "tags": ["sinks"]
+      },
+      "patch": {
+        "operationId": "updateSink",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSinkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SinkRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update a target sink (connections:manage)",
+        "tags": ["sinks"]
+      }
+    },
+    "/api/sinks/{id}/test": {
+      "post": {
+        "operationId": "testSink",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionTestResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run a bounded synchronous test probe for a registered target sink (connections:manage)",
+        "tags": ["sinks"]
       }
     },
     "/api/snapshots/{id}/catalog": {
@@ -6503,9 +6796,7 @@
           }
         ],
         "summary": "Get tables, columns, FKs, docs, and approved classifications for a snapshot",
-        "tags": [
-          "catalog"
-        ]
+        "tags": ["catalog"]
       }
     },
     "/api/snapshots/{id}/classifications": {
@@ -6593,9 +6884,7 @@
           }
         ],
         "summary": "List classification suggestions (masked samples omitted for Viewer)",
-        "tags": [
-          "classification"
-        ]
+        "tags": ["classification"]
       }
     },
     "/api/users": {
@@ -6672,9 +6961,7 @@
           }
         ],
         "summary": "List all user accounts, roles, effective permissions, overrides, and session counts (users:manage)",
-        "tags": [
-          "users"
-        ]
+        "tags": ["users"]
       },
       "post": {
         "operationId": "createUser",
@@ -6756,9 +7043,7 @@
           }
         ],
         "summary": "Create a new local user with ML-KEM-768 protected password (users:manage)",
-        "tags": [
-          "users"
-        ]
+        "tags": ["users"]
       }
     },
     "/api/users/{id}": {
@@ -6843,9 +7128,7 @@
           }
         ],
         "summary": "Delete a user account (users:manage; self and last-admin deletion blocked)",
-        "tags": [
-          "users"
-        ]
+        "tags": ["users"]
       },
       "patch": {
         "operationId": "updateUser",
@@ -6938,9 +7221,7 @@
           }
         ],
         "summary": "Update user profile, active status, assigned roles, or permission overrides (users:manage)",
-        "tags": [
-          "users"
-        ]
+        "tags": ["users"]
       }
     },
     "/api/users/{id}/reset-password": {
@@ -7035,9 +7316,7 @@
           }
         ],
         "summary": "Reset a user's password via ML-KEM-768 and immediately revoke active sessions (users:manage)",
-        "tags": [
-          "users"
-        ]
+        "tags": ["users"]
       }
     },
     "/api/users/{id}/revoke-sessions": {
@@ -7122,9 +7401,7 @@
           }
         ],
         "summary": "Immediately revoke all active bearer tokens for a user (users:manage)",
-        "tags": [
-          "users"
-        ]
+        "tags": ["users"]
       }
     },
     "/api/worker/lease": {
@@ -7208,9 +7485,7 @@
           }
         ],
         "summary": "Lease the next available partition via SKIP LOCKED semantics (Operator/Admin)",
-        "tags": [
-          "worker"
-        ]
+        "tags": ["worker"]
       }
     },
     "/api/worker/partitions/{id}/complete": {
@@ -7305,9 +7580,7 @@
           }
         ],
         "summary": "Idempotently complete a leased partition with write manifest and lineage (Operator/Admin)",
-        "tags": [
-          "worker"
-        ]
+        "tags": ["worker"]
       }
     },
     "/api/worker/partitions/{id}/fail": {
@@ -7402,9 +7675,7 @@
           }
         ],
         "summary": "Report a partition failure for retry or termination (Operator/Admin)",
-        "tags": [
-          "worker"
-        ]
+        "tags": ["worker"]
       }
     },
     "/api/worker/partitions/{id}/heartbeat": {
@@ -7499,9 +7770,7 @@
           }
         ],
         "summary": "Extend a partition lease and persist value-free checkpoint (Operator/Admin)",
-        "tags": [
-          "worker"
-        ]
+        "tags": ["worker"]
       }
     },
     "/healthz": {
@@ -7570,9 +7839,7 @@
           }
         },
         "summary": "Service health check",
-        "tags": [
-          "system"
-        ]
+        "tags": ["system"]
       }
     }
   }

@@ -283,10 +283,48 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/connections/test",
+        json!({
+            "post": op("testConnectionDraft", "connections", "Run a bounded synchronous test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse"))
+        }),
+    );
+    add(
+        "/api/connections/{id}",
+        json!({
+            "patch": op("updateConnection", "connections", "Update a source connection (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateConnectionRequest")), "200", ref_schema("Connection")),
+            "delete": op("deleteConnection", "connections", "Delete an unused source connection (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteConnectionResponse"))
+        }),
+    );
+    add(
+        "/api/connections/{id}/test",
+        json!({
+            "post": op("testConnection", "connections", "Run a bounded synchronous test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse"))
+        }),
+    );
+    add(
         "/api/sinks",
         json!({
             "get": op("listSinks", "sinks", "List configured target sinks", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("SinkRecord") })),
             "post": op("createSink", "sinks", "Create a target sink (Operator/Admin)", true, json!([]), Some(req_body("CreateSinkRequest")), "201", ref_schema("SinkRecord"))
+        }),
+    );
+    add(
+        "/api/sinks/test",
+        json!({
+            "post": op("testSinkDraft", "sinks", "Run a bounded synchronous test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse"))
+        }),
+    );
+    add(
+        "/api/sinks/{id}",
+        json!({
+            "patch": op("updateSink", "sinks", "Update a target sink (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSinkRequest")), "200", ref_schema("SinkRecord")),
+            "delete": op("deleteSink", "sinks", "Delete an unused target sink (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSinkResponse"))
+        }),
+    );
+    add(
+        "/api/sinks/{id}/test",
+        json!({
+            "post": op("testSink", "sinks", "Run a bounded synchronous test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse"))
         }),
     );
     add(
@@ -886,6 +924,29 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "UpdateConnectionRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kind": { "type": ["string", "null"] },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "DeleteConnectionResponse",
+        json!({
+            "type": "object",
+            "required": ["connection_id", "deleted"],
+            "properties": {
+                "connection_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "SinkRecord",
         json!({
             "type": "object",
@@ -913,6 +974,91 @@ fn build_schemas() -> Value {
                 "object_store_url": { "type": ["string", "null"] },
                 "config": {},
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "UpdateSinkRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kind": { "type": ["string", "null"] },
+                "object_store_url": { "type": ["string", "null"] },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "DeleteSinkResponse",
+        json!({
+            "type": "object",
+            "required": ["sink_id", "deleted"],
+            "properties": {
+                "sink_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "TestConnectionRequest",
+        json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kind": { "type": "string" },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "TestSinkRequest",
+        json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "kind": { "type": "string" },
+                "object_store_url": { "type": ["string", "null"] },
+                "config": {},
+                "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "ProbeStepStatus",
+        json!({
+            "type": "string",
+            "enum": ["pass", "warning", "fatal"]
+        }),
+    );
+    add(
+        "ProbeStepResult",
+        json!({
+            "type": "object",
+            "required": ["name", "status", "message"],
+            "properties": {
+                "name": { "type": "string" },
+                "status": ref_schema("ProbeStepStatus"),
+                "message": { "type": "string" },
+                "hint": { "type": ["string", "null"] },
+                "latency_ms": { "type": ["integer", "null"], "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "ConnectionTestResponse",
+        json!({
+            "type": "object",
+            "required": ["ok", "status", "total_latency_ms", "steps"],
+            "properties": {
+                "ok": { "type": "boolean" },
+                "status": ref_schema("ProbeStepStatus"),
+                "total_latency_ms": { "type": "integer", "minimum": 0 },
+                "steps": { "type": "array", "items": ref_schema("ProbeStepResult") }
             }
         }),
     );
@@ -1619,7 +1765,11 @@ fn build_schemas() -> Value {
             "type": "string",
             "enum": [
                 "connection_created",
+                "connection_updated",
+                "connection_deleted",
                 "sink_created",
+                "sink_updated",
+                "sink_deleted",
                 "snapshot_discovered",
                 "catalog_doc_updated",
                 "classification_reviewed",

@@ -31,19 +31,22 @@ use crate::events::{
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
-    CompletePartitionRequest, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteRoleResponse,
+    CompletePartitionRequest, ComplianceReport, Connection, ConnectionTestResponse,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateUserRequest, DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse,
     DeleteUserResponse, DocEntry, DryRunResponse, FailPartitionRequest, HealthResponse,
     HeartbeatRequest, LeasePartitionRequest, LeasePartitionResponse, LineageEdge, LoginRequest,
     LoginResponse, Permission, PermissionInfo, Pipeline, Policy, PolicyDecisionResponse,
     PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
     ResetPasswordRequest, ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
+use crate::probes::{probe_connection, probe_sink};
 use crate::store::{AuditListParams, MetadataStore, validate_password_strength};
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -244,7 +247,16 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/connections",
             get(list_connections).post(create_connection),
         )
+        .route("/api/connections/test", post(test_connection_draft))
+        .route(
+            "/api/connections/{id}",
+            patch(update_connection).delete(delete_connection),
+        )
+        .route("/api/connections/{id}/test", post(test_connection_by_id))
         .route("/api/sinks", get(list_sinks).post(create_sink))
+        .route("/api/sinks/test", post(test_sink_draft))
+        .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
+        .route("/api/sinks/{id}/test", post(test_sink_by_id))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/catalog/docs", put(upsert_doc))
@@ -731,6 +743,80 @@ async fn create_connection(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn update_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateConnectionRequest>,
+) -> Result<Json<Connection>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let updated = state
+        .store
+        .update_connection(&user, connection_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ConnectionUpdated,
+        "connection",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated source connection \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteConnectionResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let deleted = state.store.delete_connection(&user, connection_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ConnectionDeleted,
+        "connection",
+        connection_id.to_string(),
+        None,
+        format!("{} deleted a source connection", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn test_connection_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestConnectionRequest>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    Ok(Json(probe_connection(state.store.as_ref(), &req).await))
+}
+
+async fn test_connection_by_id(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let conn = state.store.get_connection(connection_id).await?;
+    let req = TestConnectionRequest {
+        name: Some(conn.name),
+        kind: conn.kind,
+        config: conn.config,
+        secret_id: conn.secret_id,
+    };
+    Ok(Json(probe_connection(state.store.as_ref(), &req).await))
+}
+
 async fn list_sinks(
     user: AuthUser,
     State(state): State<AppState>,
@@ -761,6 +847,78 @@ async fn create_sink(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateSinkRequest>,
+) -> Result<Json<SinkRecord>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let updated = state.store.update_sink(&user, sink_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SinkUpdated,
+        "sink",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated target sink \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteSinkResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let deleted = state.store.delete_sink(&user, sink_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SinkDeleted,
+        "sink",
+        sink_id.to_string(),
+        None,
+        format!("{} deleted a target sink", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn test_sink_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestSinkRequest>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    Ok(Json(probe_sink(state.store.as_ref(), &req).await))
+}
+
+async fn test_sink_by_id(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let sink = state.store.get_sink(sink_id).await?;
+    let req = TestSinkRequest {
+        name: Some(sink.name),
+        kind: sink.kind,
+        object_store_url: sink.object_store_url,
+        config: sink.config,
+        secret_id: sink.secret_id,
+    };
+    Ok(Json(probe_sink(state.store.as_ref(), &req).await))
 }
 
 async fn list_snapshots(

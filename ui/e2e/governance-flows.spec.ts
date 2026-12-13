@@ -90,20 +90,20 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     ).toBeDisabled();
   });
 
-  test('Operator registers source/sink with JSON validation and jumps from snapshot to catalog', async ({
+  test('Operator registers source/sink with structured validation and jumps from snapshot to catalog', async ({
     page,
   }) => {
     await signIn(page, 'riley.operator');
 
-    // Register source connection with invalid JSON first, then valid JSON.
+    // Register source connection with invalid Backup URI first, then valid Backup URI.
     await page.getByRole('button', { name: /add source/i }).click();
     const connForm = page.getByRole('form', { name: /register source connection/i });
     await connForm.getByLabel(/connection name/i).fill('gcs-synthetic-archive');
-    await connForm.getByLabel(/config \(json/i).fill('{ invalid json');
+    await connForm.getByLabel(/backup uri/i).fill('http://invalid-scheme');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
-    await expect(connForm.getByRole('alert')).toContainText(/valid json/i);
+    await expect(connForm.getByRole('alert')).toContainText(/backup uri must start with/i);
 
-    await connForm.getByLabel(/config \(json/i).fill('{"uri": "gs://synthetic-backups/clinical/"}');
+    await connForm.getByLabel(/backup uri/i).fill('gs://synthetic-backups/clinical/');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
     await expect(page.getByText('gcs-synthetic-archive').first()).toBeVisible();
 
@@ -113,7 +113,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await sinkForm.getByLabel(/sink name/i).fill('iceberg-qa-lake');
     await sinkForm.getByLabel(/sink engine/i).selectOption('iceberg');
     await sinkForm.getByLabel(/object store url/i).fill('s3://synthetic-qa/iceberg/');
-    await sinkForm.getByLabel(/sink config/i).fill('{"namespace": "qa_lake"}');
+    await sinkForm.getByLabel(/namespace/i).fill('qa_lake');
     await sinkForm.getByRole('button', { name: /save sink/i }).click();
     await expect(page.getByText('iceberg-qa-lake')).toBeVisible();
 

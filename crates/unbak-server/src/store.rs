@@ -18,13 +18,14 @@ use crate::models::{
     ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
     ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
-    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DocEntry, DryRunResponse, FailPartitionRequest, HeartbeatRequest,
+    LeasePartitionRequest, LineageEdge, Permission, PermissionOverride, Pipeline, Policy,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
@@ -136,6 +137,9 @@ pub trait MetadataStore: Send + Sync {
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
 
+    /// Fetch a single source connection by ID.
+    async fn get_connection(&self, connection_id: Uuid) -> Result<Connection>;
+
     /// Create a new source connection and append an audit entry.
     async fn create_connection(
         &self,
@@ -143,11 +147,44 @@ pub trait MetadataStore: Send + Sync {
         req: CreateConnectionRequest,
     ) -> Result<Connection>;
 
+    /// Update an existing source connection and append an audit entry.
+    async fn update_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+        req: UpdateConnectionRequest,
+    ) -> Result<Connection>;
+
+    /// Delete an unused source connection and append an audit entry.
+    ///
+    /// Returns [`ServerError::Conflict`] if referenced by snapshots or pipelines.
+    async fn delete_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DeleteConnectionResponse>;
+
     /// List all registered sinks.
     async fn list_sinks(&self) -> Result<Vec<SinkRecord>>;
 
+    /// Fetch a single target sink by ID.
+    async fn get_sink(&self, sink_id: Uuid) -> Result<SinkRecord>;
+
     /// Create a new sink and append an audit entry.
     async fn create_sink(&self, actor: &AuthUser, req: CreateSinkRequest) -> Result<SinkRecord>;
+
+    /// Update an existing target sink and append an audit entry.
+    async fn update_sink(
+        &self,
+        actor: &AuthUser,
+        sink_id: Uuid,
+        req: UpdateSinkRequest,
+    ) -> Result<SinkRecord>;
+
+    /// Delete an unused target sink and append an audit entry.
+    ///
+    /// Returns [`ServerError::Conflict`] if referenced by pipelines.
+    async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
 
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;

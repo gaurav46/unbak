@@ -25,6 +25,7 @@ import type {
   PqcPublicKeysResponse,
   RoleRecord,
   Run,
+  SecretRef,
   SinkRecord,
   SourceSnapshot,
   UserProfile,
@@ -66,6 +67,7 @@ const ID = {
   audit: 16,
   classification: 17,
   role: 18,
+  secret: 19,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -595,6 +597,7 @@ const STEWARD = mockUserByUsername('alex.steward').id;
 const MORGAN = mockUserByUsername('morgan.approver').id;
 const JORDAN = mockUserByUsername('jordan.approver').id;
 const OPERATOR = mockUserByUsername('riley.operator').id;
+const ADMIN = mockUserByUsername('casey.admin').id;
 
 // ---------------------------------------------------------------------------------------------
 // Connections, sinks, snapshots
@@ -604,9 +607,50 @@ export const CONN_CLINICAL = mockId(ID.connection, 1);
 export const CONN_CLAIMS = mockId(ID.connection, 2);
 export const SINK_CLICKHOUSE = mockId(ID.sink, 1);
 export const SINK_ICEBERG = mockId(ID.sink, 2);
+export const SECRET_CLINICAL_S3 = mockId(ID.secret, 1);
+export const SECRET_PG_CLAIMS = mockId(ID.secret, 2);
+export const SECRET_CLICKHOUSE_INGEST = mockId(ID.secret, 3);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
 export const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
 export const SNAP_CLAIMS = mockId(ID.snapshot, 3);
+
+function initialSecrets(): SecretRef[] {
+  return [
+    {
+      id: SECRET_CLINICAL_S3,
+      name: 'clinical-s3-ro-key',
+      purpose: 'connector_credentials',
+      version: 4,
+      algorithm: 'AES-256-GCM',
+      kek_id: 'kek-local-v1',
+      created_by: ADMIN,
+      created_at: '2026-10-15T09:00:00Z',
+      rotated_at: '2026-11-28T14:00:00Z',
+    },
+    {
+      id: SECRET_PG_CLAIMS,
+      name: 'pg-claims-ro-key',
+      purpose: 'connector_credentials',
+      version: 2,
+      algorithm: 'AES-256-GCM',
+      kek_id: 'kek-local-v1',
+      created_by: ADMIN,
+      created_at: '2026-10-20T09:00:00Z',
+      rotated_at: '2026-11-15T11:30:00Z',
+    },
+    {
+      id: SECRET_CLICKHOUSE_INGEST,
+      name: 'clickhouse-ingest-key',
+      purpose: 'connector_credentials',
+      version: 1,
+      algorithm: 'AES-256-GCM',
+      kek_id: 'kek-local-v1',
+      created_by: ADMIN,
+      created_at: '2026-11-01T09:00:00Z',
+      rotated_at: null,
+    },
+  ];
+}
 
 function initialConnections(): Connection[] {
   return [
@@ -943,6 +987,7 @@ export interface MockState {
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
+  secrets: SecretRef[];
   connections: Connection[];
   sinks: SinkRecord[];
   snapshots: SourceSnapshot[];
@@ -1393,6 +1438,7 @@ export function createInitialMockState(): MockState {
     pqc: null,
     pqcInit: null,
     auditEntries: [],
+    secrets: initialSecrets(),
     connections: initialConnections(),
     sinks: initialSinks(),
     snapshots,

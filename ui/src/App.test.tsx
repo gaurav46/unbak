@@ -161,10 +161,7 @@ describe('navigation and Connections screen', () => {
     await user.click(screen.getByRole('button', { name: /add source/i }));
     await user.type(screen.getByLabelText(/connection name/i), 'clinical-gcs-east');
     await user.selectOptions(screen.getByLabelText(/source kind/i), 'mssql-bak');
-    const config = screen.getByLabelText(/config \(json, no secrets\)/i);
-    await user.clear(config);
-    await user.click(config);
-    await user.paste('{"uri": "gs://synthetic-clinical/bak/"}');
+    await user.type(screen.getByLabelText(/backup uri/i), 'gs://synthetic-clinical/bak/');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 
     expect(await findConnection('clinical-gcs-east')).toBeInTheDocument();
@@ -174,24 +171,23 @@ describe('navigation and Connections screen', () => {
     await user.type(screen.getByLabelText(/sink name/i), 'iceberg-qa-lake');
     await user.selectOptions(screen.getByLabelText(/sink engine/i), 'iceberg');
     await user.type(screen.getByLabelText(/object store url/i), 's3://synthetic-qa/iceberg/');
+    await user.type(screen.getByLabelText(/namespace/i), 'qa_lake');
     await user.click(screen.getByRole('button', { name: /save sink/i }));
 
     expect(await screen.findByText('iceberg-qa-lake')).toBeInTheDocument();
   });
 
-  it('rejects malformed connection config before calling the server', async () => {
+  it('rejects invalid connection config before calling the server', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator');
     await findConnection('clinical-backups-s3');
 
     await user.click(screen.getByRole('button', { name: /add source/i }));
     await user.type(screen.getByLabelText(/connection name/i), 'broken');
-    const config = screen.getByLabelText(/config \(json, no secrets\)/i);
-    await user.clear(config);
-    await user.type(config, 'not json');
+    await user.type(screen.getByLabelText(/backup uri/i), 'http://not-a-storage-uri');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/not valid json/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/backup uri must start with/i);
   });
 
   it('disables registration for roles the server would refuse', async () => {

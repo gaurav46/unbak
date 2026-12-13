@@ -18,6 +18,7 @@ import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   ComplianceReport,
+  ConnectionTestResponse,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -30,6 +31,7 @@ import type {
   Permission,
   PermissionOverride,
   PqcEncryptedEnvelope,
+  ProbeStepResult,
   RealtimeEvent,
   RealtimeEventKind,
   ResetPasswordRequest,
@@ -39,8 +41,12 @@ import type {
   Run,
   RunPartition,
   StartRunRequest,
+  TestConnectionRequest,
+  TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateConnectionRequest,
   UpdateRoleRequest,
+  UpdateSinkRequest,
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
@@ -87,6 +93,7 @@ interface MockStateSyncSnapshot {
   pqc: MockPqcKeyRuntime | null;
   auditEntries: MockState['auditEntries'];
   auditCount: number;
+  secrets: MockState['secrets'];
   connections: MockState['connections'];
   sinks: MockState['sinks'];
   snapshots: MockState['snapshots'];
@@ -122,6 +129,7 @@ function serializeStateSync(): MockStateSyncSnapshot {
       : null,
     auditEntries: state.auditEntries.map((e) => ({ ...e })),
     auditCount: state.auditCount,
+    secrets: state.secrets.map((s) => ({ ...s })),
     connections: state.connections.map((c) => ({ ...c })),
     sinks: state.sinks.map((s) => ({ ...s })),
     snapshots: state.snapshots.map((s) => ({ ...s })),
@@ -158,6 +166,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   state.auditEntries = snap.auditEntries;
   state.auditCount = snap.auditCount;
+  if (Array.isArray(snap.secrets)) {
+    state.secrets = snap.secrets;
+  }
   state.connections = snap.connections;
   state.sinks = snap.sinks;
   state.snapshots = snap.snapshots;
@@ -181,7 +192,11 @@ subscribeMockStateSync(applyStateSync);
 
 const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   connection_created: 'connections',
+  connection_updated: 'connections',
+  connection_deleted: 'connections',
   sink_created: 'connections',
+  sink_updated: 'connections',
+  sink_deleted: 'connections',
   snapshot_discovered: 'connections',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
@@ -574,6 +589,338 @@ async function jsonBody<T>(request: Request): Promise<T> {
   } catch {
     throw validation('request body contains malformed JSON');
   }
+}
+
+const FORBIDDEN_CREDENTIAL_KEYS = new Set([
+  'password',
+  'secret',
+  'token',
+  'api_key',
+  'access_key',
+  'secret_access_key',
+  'private_key',
+  'connection_string',
+]);
+
+function findForbiddenCredentialKey(value: unknown, path = ''): string | null {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const next = path ? `${path}.${k}` : k;
+      if (FORBIDDEN_CREDENTIAL_KEYS.has(k.toLowerCase())) {
+        return next;
+      }
+      const nested = findForbiddenCredentialKey(v, next);
+      if (nested) return nested;
+    }
+  } else if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      const nested = findForbiddenCredentialKey(value[i], `${path}[${i}]`);
+      if (nested) return nested;
+    }
+  }
+  return null;
+}
+
+function assertNoInlineCredentials(config: unknown): void {
+  const forbidden = findForbiddenCredentialKey(config);
+  if (forbidden) {
+    throw validation(
+      `config must not contain inline credential field \`${forbidden}\`; store credentials in Keys and reference via secret_id`,
+    );
+  }
+}
+
+function probeSecretStep(secretId: string | null): ProbeStepResult {
+  if (!secretId) {
+    return {
+      name: 'Secret reference',
+      status: 'pass',
+      message: 'Using ambient runtime credentials (no Secret Key attached)',
+      hint: null,
+      latency_ms: 1,
+    };
+  }
+  if (!UUID_RE.test(secretId)) {
+    return {
+      name: 'Secret reference',
+      status: 'fatal',
+      message: 'Secret ID is not a valid UUID',
+      hint: 'Select an existing key from the Secret Key dropdown or provide a valid key UUID.',
+      latency_ms: 1,
+    };
+  }
+  const found = state.secrets.find((s) => s.id === secretId);
+  if (!found) {
+    return {
+      name: 'Secret reference',
+      status: 'fatal',
+      message: `Secret key ${secretId} was not found in the key store`,
+      hint: 'Create the secret key first or select an existing key.',
+      latency_ms: 2,
+    };
+  }
+  return {
+    name: 'Secret reference',
+    status: 'pass',
+    message: `Resolved secret key ${found.name} (v${found.version})`,
+    hint: null,
+    latency_ms: 2,
+  };
+}
+
+function finalizeMockProbe(steps: ProbeStepResult[]): ConnectionTestResponse {
+  const hasFatal = steps.some((s) => s.status === 'fatal');
+  const hasWarning = steps.some((s) => s.status === 'warning');
+  const status = hasFatal ? 'fatal' : hasWarning ? 'warning' : 'pass';
+  const total_latency_ms = steps.reduce((sum, s) => sum + (s.latency_ms ?? 0), 0);
+  return { ok: !hasFatal, status, total_latency_ms, steps };
+}
+
+function runMockConnectionProbe(
+  kind: string,
+  config: unknown,
+  secretId: string | null,
+): ConnectionTestResponse {
+  const steps: ProbeStepResult[] = [];
+  const cfg =
+    config && typeof config === 'object' && !Array.isArray(config)
+      ? (config as Record<string, unknown>)
+      : {};
+  const forbidden = findForbiddenCredentialKey(cfg);
+
+  if (forbidden) {
+    steps.push({
+      name: 'Configuration valid',
+      status: 'fatal',
+      message: `Inline credential key \`${forbidden}\` is not allowed in config`,
+      hint: 'Remove inline secrets and attach a Secret Key reference instead.',
+      latency_ms: 1,
+    });
+  } else if (kind === 'mssql-bak') {
+    const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
+    if (!uri) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'Backup URI (`uri`) is required for mssql-bak sources',
+        hint: 'Provide an s3://, gs://, az://, abfss://, or file:// backup URI.',
+        latency_ms: 1,
+      });
+    } else if (!/^(s3|gs|az|abfss|file):\/\//.test(uri)) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'Backup URI must use s3://, gs://, az://, abfss://, or file://',
+        hint: 'Update the Backup URI scheme and retry.',
+        latency_ms: 1,
+      });
+    } else {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'pass',
+        message: 'Required SQL Server backup (.bak) fields verified',
+        hint: null,
+        latency_ms: 1,
+      });
+    }
+  } else if (kind === 'postgres') {
+    const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
+    const database = typeof cfg.database === 'string' ? cfg.database.trim() : '';
+    const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
+    if (!host || !database) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'PostgreSQL sources require both `host` and `database`',
+        hint: 'Fill in the Host and Database fields.',
+        latency_ms: 1,
+      });
+    } else if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'PostgreSQL `port` must be an integer between 1 and 65535',
+        hint: 'Use 5432 or your custom PostgreSQL port.',
+        latency_ms: 1,
+      });
+    } else {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'pass',
+        message: 'Required PostgreSQL fields verified',
+        hint: null,
+        latency_ms: 1,
+      });
+    }
+  } else {
+    steps.push({
+      name: 'Configuration valid',
+      status: 'fatal',
+      message: `Unsupported source kind \`${kind}\``,
+      hint: 'Choose mssql-bak or postgres.',
+      latency_ms: 1,
+    });
+  }
+
+  steps.push(probeSecretStep(secretId));
+
+  if (steps[0]?.status === 'pass') {
+    if (kind === 'postgres') {
+      const host = typeof cfg.host === 'string' ? cfg.host.trim() : '';
+      const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
+      if (host.includes('unreachable')) {
+        steps.push({
+          name: 'Network reachability',
+          status: 'fatal',
+          message: `TCP handshake to ${host}:${port} timed out after 3000 ms`,
+          hint: 'Verify firewall rules, security groups, and that the host is listening.',
+          latency_ms: 3000,
+        });
+      } else {
+        steps.push({
+          name: 'Network reachability',
+          status: 'pass',
+          message: `TCP handshake to ${host}:${port} succeeded in 42 ms`,
+          hint: null,
+          latency_ms: 42,
+        });
+      }
+    } else if (kind === 'mssql-bak') {
+      const uri = typeof cfg.uri === 'string' ? cfg.uri.trim() : '';
+      steps.push({
+        name: 'Storage reachability',
+        status: 'pass',
+        message: `Verified storage endpoint for ${uri}`,
+        hint: null,
+        latency_ms: 18,
+      });
+    }
+  }
+
+  return finalizeMockProbe(steps);
+}
+
+function runMockSinkProbe(
+  kind: string,
+  config: unknown,
+  objectStoreUrl: string | null,
+  secretId: string | null,
+): ConnectionTestResponse {
+  const steps: ProbeStepResult[] = [];
+  const cfg =
+    config && typeof config === 'object' && !Array.isArray(config)
+      ? (config as Record<string, unknown>)
+      : {};
+  const forbidden = findForbiddenCredentialKey(cfg);
+
+  if (forbidden) {
+    steps.push({
+      name: 'Configuration valid',
+      status: 'fatal',
+      message: `Inline credential key \`${forbidden}\` is not allowed in config`,
+      hint: 'Remove inline secrets and attach a Secret Key reference instead.',
+      latency_ms: 1,
+    });
+  } else if (kind === 'clickhouse') {
+    const endpoint = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
+    const database = typeof cfg.database === 'string' ? cfg.database.trim() : '';
+    if (!endpoint || !database) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'ClickHouse sinks require both `endpoint` and `database`',
+        hint: 'Provide an http(s):// ClickHouse endpoint and target database.',
+        latency_ms: 1,
+      });
+    } else if (!/^https?:\/\//.test(endpoint)) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'ClickHouse `endpoint` must start with http:// or https://',
+        hint: 'Example: http://clickhouse.synthetic.example:8123',
+        latency_ms: 1,
+      });
+    } else {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'pass',
+        message: 'Required ClickHouse fields verified',
+        hint: null,
+        latency_ms: 1,
+      });
+    }
+  } else if (kind === 'iceberg') {
+    const url = (objectStoreUrl ?? '').trim();
+    const namespace = typeof cfg.namespace === 'string' ? cfg.namespace.trim() : '';
+    if (!url || !namespace) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'Iceberg sinks require both `object_store_url` and `namespace`',
+        hint: 'Provide a warehouse URL (s3://, gs://, az://, abfss://, or file://) and namespace.',
+        latency_ms: 1,
+      });
+    } else if (!/^(s3|gs|az|abfss|file):\/\//.test(url)) {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'fatal',
+        message: 'Object store URL must use s3://, gs://, az://, abfss://, or file://',
+        hint: 'Update the Object Store URL scheme and retry.',
+        latency_ms: 1,
+      });
+    } else {
+      steps.push({
+        name: 'Configuration valid',
+        status: 'pass',
+        message: 'Required Apache Iceberg fields verified',
+        hint: null,
+        latency_ms: 1,
+      });
+    }
+  } else {
+    steps.push({
+      name: 'Configuration valid',
+      status: 'fatal',
+      message: `Unsupported sink engine \`${kind}\``,
+      hint: 'Choose clickhouse or iceberg.',
+      latency_ms: 1,
+    });
+  }
+
+  steps.push(probeSecretStep(secretId));
+
+  if (steps[0]?.status === 'pass') {
+    if (kind === 'clickhouse') {
+      const endpoint = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
+      if (endpoint.includes('unreachable')) {
+        steps.push({
+          name: 'Network reachability',
+          status: 'fatal',
+          message: `TCP handshake to ${endpoint} timed out after 3000 ms`,
+          hint: 'Check network reachability and ClickHouse HTTP port.',
+          latency_ms: 3000,
+        });
+      } else {
+        steps.push({
+          name: 'Network reachability',
+          status: 'pass',
+          message: `TCP handshake to ${endpoint} succeeded in 36 ms`,
+          hint: null,
+          latency_ms: 36,
+        });
+      }
+    } else if (kind === 'iceberg') {
+      steps.push({
+        name: 'Storage reachability',
+        status: 'pass',
+        message: `Verified warehouse location ${objectStoreUrl}`,
+        hint: null,
+        latency_ms: 21,
+      });
+    }
+  }
+
+  return finalizeMockProbe(steps);
 }
 
 function findPolicy(id: string) {
@@ -1417,6 +1764,12 @@ export const handlers: HttpHandler[] = [
     return verifyMockAuditEntries();
   }),
 
+  // --- keys -----------------------------------------------------------------------------------
+  route('get', '/keys', ({ caller }) => {
+    requirePermission(caller, 'keys:read');
+    return state.secrets;
+  }),
+
   // --- connections, sinks, snapshots, catalog -------------------------------------------------
   route('get', '/connections', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -1431,10 +1784,22 @@ export const handlers: HttpHandler[] = [
       if (!body.name?.trim() || !body.kind?.trim()) {
         throw validation('connection name and kind must be non-empty');
       }
+      assertNoInlineCredentials(body.config);
+      if (state.connections.some((c) => c.name === body.name.trim())) {
+        throw conflict(`connection \`${body.name.trim()}\` already exists`);
+      }
+      if (body.secret_id) {
+        if (!UUID_RE.test(body.secret_id)) {
+          throw validation('secret_id must be a valid UUID');
+        }
+        if (!state.secrets.some((s) => s.id === body.secret_id)) {
+          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
+        }
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
-        name: body.name,
-        kind: body.kind,
+        name: body.name.trim(),
+        kind: body.kind.trim(),
         config: body.config ?? {},
         secret_id: body.secret_id ?? null,
         created_by: caller.id,
@@ -1452,6 +1817,107 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('patch', '/connections/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const existing = state.connections.find((c) => c.id === id);
+    if (!existing) throw notFound('connection', id);
+    const body = await jsonBody<UpdateConnectionRequest>(request);
+    if (body.name !== undefined && body.name !== null) {
+      const trimmed = body.name.trim();
+      if (!trimmed) throw validation('connection name must be non-empty');
+      if (state.connections.some((c) => c.id !== id && c.name === trimmed)) {
+        throw conflict(`connection \`${trimmed}\` already exists`);
+      }
+      existing.name = trimmed;
+    }
+    if (body.kind !== undefined && body.kind !== null) {
+      const trimmed = body.kind.trim();
+      if (!trimmed) throw validation('connection kind must be non-empty');
+      existing.kind = trimmed;
+    }
+    if (body.config !== undefined) {
+      assertNoInlineCredentials(body.config);
+      existing.config = body.config ?? {};
+    }
+    if ('secret_id' in body) {
+      if (body.secret_id) {
+        if (!UUID_RE.test(body.secret_id)) {
+          throw validation('secret_id must be a valid UUID');
+        }
+        if (!state.secrets.some((s) => s.id === body.secret_id)) {
+          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
+        }
+        existing.secret_id = body.secret_id;
+      } else {
+        existing.secret_id = null;
+      }
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'connection.update',
+      resource_kind: 'connection',
+      resource_id: existing.id,
+      metadata: { name: existing.name, kind: existing.kind },
+    });
+    emitMockEvent(caller, {
+      kind: 'connection_updated',
+      resourceKind: 'connection',
+      resourceId: existing.id,
+      summary: `${caller.username} updated source connection "${existing.name}"`,
+      severity: 'info',
+    });
+    return { ...existing };
+  }),
+  route('delete', '/connections/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const idx = state.connections.findIndex((c) => c.id === id);
+    if (idx === -1) throw notFound('connection', id);
+    const conn = state.connections[idx]!;
+    const snapCount = state.snapshots.filter((s) => s.connection_id === id).length;
+    if (snapCount > 0) {
+      throw conflict(
+        `connection \`${conn.name}\` cannot be deleted while ${snapCount} snapshot(s) reference it`,
+      );
+    }
+    const pipeCount = state.pipelines.filter((p) => p.connection_id === id).length;
+    if (pipeCount > 0) {
+      throw conflict(
+        `connection \`${conn.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
+      );
+    }
+    state.connections.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'connection.delete',
+      resource_kind: 'connection',
+      resource_id: conn.id,
+      metadata: { name: conn.name, kind: conn.kind },
+    });
+    emitMockEvent(caller, {
+      kind: 'connection_deleted',
+      resourceKind: 'connection',
+      resourceId: conn.id,
+      summary: `${caller.username} deleted source connection "${conn.name}"`,
+      severity: 'warning',
+    });
+    return { connection_id: conn.id, deleted: true };
+  }),
+  route('post', '/connections/test', async ({ request, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const body = await jsonBody<TestConnectionRequest>(request);
+    return runMockConnectionProbe(body.kind, body.config, body.secret_id ?? null);
+  }),
+  route('post', '/connections/{id}/test', ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const conn = state.connections.find((c) => c.id === id);
+    if (!conn) throw notFound('connection', id);
+    return runMockConnectionProbe(conn.kind, conn.config, conn.secret_id ?? null);
+  }),
   route('get', '/sinks', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
     return state.sinks;
@@ -1465,13 +1931,25 @@ export const handlers: HttpHandler[] = [
       if (!body.name?.trim() || !body.kind?.trim()) {
         throw validation('sink name and kind must be non-empty');
       }
+      assertNoInlineCredentials(body.config);
+      if (state.sinks.some((s) => s.name === body.name.trim())) {
+        throw conflict(`sink \`${body.name.trim()}\` already exists`);
+      }
       if (body.object_store_url && !/^(s3|gs|az|abfss|file):\/\//.test(body.object_store_url)) {
         throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
       }
+      if (body.secret_id) {
+        if (!UUID_RE.test(body.secret_id)) {
+          throw validation('secret_id must be a valid UUID');
+        }
+        if (!state.secrets.some((s) => s.id === body.secret_id)) {
+          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
+        }
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.sink),
-        name: body.name,
-        kind: body.kind,
+        name: body.name.trim(),
+        kind: body.kind.trim(),
         config: body.config ?? {},
         object_store_url: body.object_store_url ?? null,
         secret_id: body.secret_id ?? null,
@@ -1490,6 +1968,121 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('patch', '/sinks/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const existing = state.sinks.find((s) => s.id === id);
+    if (!existing) throw notFound('sink', id);
+    const body = await jsonBody<UpdateSinkRequest>(request);
+    if (body.name !== undefined && body.name !== null) {
+      const trimmed = body.name.trim();
+      if (!trimmed) throw validation('sink name must be non-empty');
+      if (state.sinks.some((s) => s.id !== id && s.name === trimmed)) {
+        throw conflict(`sink \`${trimmed}\` already exists`);
+      }
+      existing.name = trimmed;
+    }
+    if (body.kind !== undefined && body.kind !== null) {
+      const trimmed = body.kind.trim();
+      if (!trimmed) throw validation('sink kind must be non-empty');
+      existing.kind = trimmed;
+    }
+    if (body.config !== undefined) {
+      assertNoInlineCredentials(body.config);
+      existing.config = body.config ?? {};
+    }
+    if ('object_store_url' in body) {
+      if (body.object_store_url) {
+        if (!/^(s3|gs|az|abfss|file):\/\//.test(body.object_store_url)) {
+          throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
+        }
+        existing.object_store_url = body.object_store_url;
+      } else {
+        existing.object_store_url = null;
+      }
+    }
+    if ('secret_id' in body) {
+      if (body.secret_id) {
+        if (!UUID_RE.test(body.secret_id)) {
+          throw validation('secret_id must be a valid UUID');
+        }
+        if (!state.secrets.some((s) => s.id === body.secret_id)) {
+          throw validation(`secret_id \`${body.secret_id}\` does not reference an existing key`);
+        }
+        existing.secret_id = body.secret_id;
+      } else {
+        existing.secret_id = null;
+      }
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'sink.update',
+      resource_kind: 'sink',
+      resource_id: existing.id,
+      metadata: { name: existing.name, kind: existing.kind },
+    });
+    emitMockEvent(caller, {
+      kind: 'sink_updated',
+      resourceKind: 'sink',
+      resourceId: existing.id,
+      summary: `${caller.username} updated target sink "${existing.name}"`,
+      severity: 'info',
+    });
+    return { ...existing };
+  }),
+  route('delete', '/sinks/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const idx = state.sinks.findIndex((s) => s.id === id);
+    if (idx === -1) throw notFound('sink', id);
+    const sink = state.sinks[idx]!;
+    const pipeCount = state.pipelines.filter((p) => p.sink_id === id).length;
+    if (pipeCount > 0) {
+      throw conflict(
+        `sink \`${sink.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
+      );
+    }
+    state.sinks.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'sink.delete',
+      resource_kind: 'sink',
+      resource_id: sink.id,
+      metadata: { name: sink.name, kind: sink.kind },
+    });
+    emitMockEvent(caller, {
+      kind: 'sink_deleted',
+      resourceKind: 'sink',
+      resourceId: sink.id,
+      summary: `${caller.username} deleted target sink "${sink.name}"`,
+      severity: 'warning',
+    });
+    return { sink_id: sink.id, deleted: true };
+  }),
+  route('post', '/sinks/test', async ({ request, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const body = await jsonBody<TestSinkRequest>(request);
+    return runMockSinkProbe(
+      body.kind,
+      body.config,
+      body.object_store_url ?? null,
+      body.secret_id ?? null,
+    );
+  }),
+  route('post', '/sinks/{id}/test', ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const id = params.id ?? '';
+    const sink = state.sinks.find((s) => s.id === id);
+    if (!sink) throw notFound('sink', id);
+    return runMockSinkProbe(
+      sink.kind,
+      sink.config,
+      sink.object_store_url ?? null,
+      sink.secret_id ?? null,
+    );
+  }),
   route('get', '/connections/{id}/snapshots', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';

@@ -17,6 +17,7 @@ pub mod error;
 pub mod events;
 pub mod models;
 pub mod openapi;
+pub mod probes;
 pub mod sql;
 pub mod store;
 pub mod store_memory;

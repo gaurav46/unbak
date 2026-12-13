@@ -20,14 +20,26 @@ import type {
   RunStatus,
   SourceSnapshot,
   StartRunRequest,
+  TestConnectionRequest,
+  TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateConnectionRequest,
   UpdateRoleRequest,
+  UpdateSinkRequest,
   UpdateUserRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
-// Connections, sinks and snapshots
+// Connections, sinks, keys and snapshots
 // ---------------------------------------------------------------------------------------------
+
+export function useKeys(enabled = true) {
+  return useQuery({
+    queryKey: ['keys'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/keys', { signal }),
+  });
+}
 
 export function useConnections() {
   return useQuery({
@@ -44,6 +56,35 @@ export function useCreateConnection() {
   });
 }
 
+export function useUpdateConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateConnectionRequest }) =>
+      apiCall('patch', '/connections/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+  });
+}
+
+export function useDeleteConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/connections/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+  });
+}
+
+export function useTestConnection() {
+  return useMutation({
+    mutationFn: (body: TestConnectionRequest) => apiCall('post', '/connections/test', { body }),
+  });
+}
+
+export function useTestConnectionById() {
+  return useMutation({
+    mutationFn: (id: string) => apiCall('post', '/connections/{id}/test', { path: { id } }),
+  });
+}
+
 export function useSinks() {
   return useQuery({
     queryKey: ['sinks'],
@@ -56,6 +97,35 @@ export function useCreateSink() {
   return useMutation({
     mutationFn: (body: CreateSinkRequest) => apiCall('post', '/sinks', { body }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+export function useUpdateSink() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateSinkRequest }) =>
+      apiCall('patch', '/sinks/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+export function useDeleteSink() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/sinks/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+export function useTestSink() {
+  return useMutation({
+    mutationFn: (body: TestSinkRequest) => apiCall('post', '/sinks/test', { body }),
+  });
+}
+
+export function useTestSinkById() {
+  return useMutation({
+    mutationFn: (id: string) => apiCall('post', '/sinks/{id}/test', { path: { id } }),
   });
 }
 

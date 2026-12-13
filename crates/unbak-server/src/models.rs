@@ -824,6 +824,18 @@ pub struct Connection {
     pub created_at: Timestamp,
 }
 
+/// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`
+/// (`Some(None)`), and explicit values (`Some(Some(v))`).
+fn deserialize_double_option<'de, T, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
 /// Request body for `POST /api/connections`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateConnectionRequest {
@@ -836,6 +848,36 @@ pub struct CreateConnectionRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+}
+
+/// Request body for `PATCH /api/connections/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateConnectionRequest {
+    /// Optional updated connection name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated source connector kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional replacement non-secret JSON configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    /// Optional updated secret reference ID (`null` clears the reference; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub secret_id: Option<Option<Uuid>>,
+}
+
+/// Response returned by `DELETE /api/connections/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteConnectionResponse {
+    /// Deleted connection ID.
+    pub connection_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
 }
 
 /// Registered target sink (for example `"clickhouse"` or `"iceberg"`).
@@ -873,6 +915,117 @@ pub struct CreateSinkRequest {
     pub config: serde_json::Value,
     /// Optional encrypted secret reference ID.
     pub secret_id: Option<Uuid>,
+}
+
+/// Request body for `PATCH /api/sinks/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateSinkRequest {
+    /// Optional updated sink name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated sink connector kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional updated object-store URL (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub object_store_url: Option<Option<String>>,
+    /// Optional replacement non-secret JSON configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    /// Optional updated secret reference ID (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub secret_id: Option<Option<Uuid>>,
+}
+
+/// Response returned by `DELETE /api/sinks/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteSinkResponse {
+    /// Deleted sink ID.
+    pub sink_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+}
+
+/// Request body for `POST /api/connections/test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestConnectionRequest {
+    /// Optional connection display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Source connector kind (`"mssql-bak"`, `"postgres"`).
+    pub kind: String,
+    /// Non-secret connector configuration JSON.
+    #[serde(default)]
+    pub config: serde_json::Value,
+    /// Optional encrypted secret reference ID.
+    pub secret_id: Option<Uuid>,
+}
+
+/// Request body for `POST /api/sinks/test`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestSinkRequest {
+    /// Optional sink display name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Sink connector kind (`"clickhouse"`, `"iceberg"`).
+    pub kind: String,
+    /// Optional object-store base URL for lake sinks.
+    pub object_store_url: Option<String>,
+    /// Non-secret sink configuration JSON.
+    #[serde(default)]
+    pub config: serde_json::Value,
+    /// Optional encrypted secret reference ID.
+    pub secret_id: Option<Uuid>,
+}
+
+/// Outcome severity for a single synchronous connection/sink probe step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStepStatus {
+    /// Check succeeded with no issues.
+    Pass,
+    /// Check completed with a non-blocking advisory warning.
+    Warning,
+    /// Check failed and blocks a healthy connection.
+    Fatal,
+}
+
+/// Result of a single step within a synchronous connection or sink test probe.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProbeStepResult {
+    /// Short step label (for example `"Configuration valid"` or `"Network reachable"`).
+    pub name: String,
+    /// Outcome status (`pass`, `warning`, or `fatal`).
+    pub status: ProbeStepStatus,
+    /// Human-readable, value-free summary of what was checked.
+    pub message: String,
+    /// Optional actionable resolution hint for `warning` or `fatal` steps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    /// Optional step latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+/// Aggregated response returned by synchronous connection and sink test endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionTestResponse {
+    /// `true` when no probe step reported `fatal` (all steps `pass` or `warning`).
+    pub ok: bool,
+    /// Overall worst status across `steps` (`fatal` > `warning` > `pass`).
+    pub status: ProbeStepStatus,
+    /// Total elapsed wall-clock latency in milliseconds.
+    pub total_latency_ms: u64,
+    /// Ordered step-by-step probe results.
+    pub steps: Vec<ProbeStepResult>,
 }
 
 /// Discovered source snapshot (backup set / LSN point-in-time).
