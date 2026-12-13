@@ -1,4 +1,4 @@
-import { screen, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
@@ -75,6 +75,90 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     await user.click(within(sinkForm).getByRole('button', { name: /^cancel$/i }));
     expect(screen.queryByRole('form', { name: /register target sink/i })).not.toBeInTheDocument();
+  });
+
+  it('submits optional secret_id on Add Sink form, clears on success, and renders it in Target Sinks', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+
+    // Submit with a Secret ID -> persisted by MSW, rendered in Target Sinks, and cleared on reopen.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const sinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    await user.type(within(sinkForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
+    await user.type(
+      within(sinkForm).getByLabelText(/secret id/i),
+      '  7f3c9a12-4b8e-4d21-9c0a-2e6f8b1d3a45  ',
+    );
+    await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
+
+    expect(
+      await within(sinksSection).findByText('7f3c9a12-4b8e-4d21-9c0a-2e6f8b1d3a45'),
+    ).toBeInTheDocument();
+    expect(
+      within(sinksSection).queryByRole('form', { name: /register target sink/i }),
+    ).not.toBeInTheDocument();
+
+    // Reopen form and verify the Secret ID input was cleared.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const reopenedForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    expect(within(reopenedForm).getByLabelText(/secret id/i)).toHaveValue('');
+
+    // Verify exact request payloads: trimmed secret_id when provided, null when blank.
+    const submittedPayloads: Array<{ name: string; secret_id?: string | null }> = [];
+    server.use(
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        const body = (await request.json()) as {
+          name: string;
+          kind: string;
+          config?: unknown;
+          object_store_url?: string | null;
+          secret_id?: string | null;
+        };
+        submittedPayloads.push({ name: body.name, secret_id: body.secret_id });
+        return HttpResponse.json(
+          {
+            id: `sink-test-${submittedPayloads.length}`,
+            name: body.name,
+            kind: body.kind,
+            config: body.config ?? {},
+            object_store_url: body.object_store_url ?? null,
+            secret_id: body.secret_id ?? null,
+            created_by: 'u-operator',
+            created_at: new Date().toISOString(),
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // Blank secret_id submits null.
+    await user.type(within(reopenedForm).getByLabelText(/sink name/i), 'unauth-sink');
+    await user.click(within(reopenedForm).getByRole('button', { name: /save sink/i }));
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('form', { name: /register target sink/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Whitespace-padded secret_id submits trimmed string.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const thirdForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    await user.type(within(thirdForm).getByLabelText(/sink name/i), 'trimmed-secret-sink');
+    await user.type(within(thirdForm).getByLabelText(/secret id/i), '  sec-sink-42  ');
+    await user.click(within(thirdForm).getByRole('button', { name: /save sink/i }));
+    await waitFor(() => {
+      expect(
+        within(sinksSection).queryByRole('form', { name: /register target sink/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    expect(submittedPayloads).toEqual([
+      { name: 'unauth-sink', secret_id: null },
+      { name: 'trimmed-secret-sink', secret_id: 'sec-sink-42' },
+    ]);
   });
 
   it('shows alerts when connections, sinks, or snapshots queries fail', async () => {
