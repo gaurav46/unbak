@@ -13,6 +13,7 @@ import {
   type Operation,
   type SuccessBody,
 } from '../api/client';
+import { getRunPollIntervalMs } from '../api/hooks';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
@@ -247,7 +248,59 @@ function emitMockEvent(
   });
 }
 
+const mockRunTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearMockRunTimer(runId: string): void {
+  const timer = mockRunTimers.get(runId);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    mockRunTimers.delete(runId);
+  }
+}
+
+function clearAllMockRunTimers(): void {
+  for (const timer of mockRunTimers.values()) {
+    clearTimeout(timer);
+  }
+  mockRunTimers.clear();
+}
+
+function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
+  clearMockRunTimer(runId);
+  const delayMs = Math.max(1, getRunPollIntervalMs());
+  const timer = setTimeout(() => {
+    mockRunTimers.delete(runId);
+    const run = state.runs.find((r) => r.id === runId);
+    if (!run || run.status === 'committed' || run.status === 'aborted') {
+      return;
+    }
+    const transition = advanceRun(run);
+    if (transition === 'committed') {
+      emitMockEvent(caller, {
+        kind: 'run_committed',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: run.pipeline_id,
+        summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
+        severity: 'success',
+      });
+    } else if (transition === 'progressed') {
+      emitMockEvent(caller, {
+        kind: 'run_updated',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: run.pipeline_id,
+        summary: `Run ${run.id.slice(-8)} progressed (${run.rows_out.toLocaleString()} rows)`,
+        severity: 'info',
+      });
+      scheduleMockRunProgress(runId, caller);
+    }
+  }, delayMs);
+  mockRunTimers.set(runId, timer);
+}
+
 export function resetMockState(): void {
+  clearAllMockRunTimers();
   state = createInitialMockState();
   mockEventSeq = 0;
 }
@@ -1767,25 +1820,14 @@ export const handlers: HttpHandler[] = [
         summary: `${caller.username} started run ${run.id.slice(-8)} on ${pipeline.name}`,
         severity: 'info',
       });
+      scheduleMockRunProgress(run.id, caller);
       return run;
     },
     { status: 201 },
   ),
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
-    const run = findRun(params.id ?? '');
-    const transition = advanceRun(run);
-    if (transition === 'committed') {
-      emitMockEvent(caller, {
-        kind: 'run_committed',
-        resourceKind: 'run',
-        resourceId: run.id,
-        parentId: run.pipeline_id,
-        summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
-        severity: 'success',
-      });
-    }
-    return run;
+    return findRun(params.id ?? '');
   }),
   route('post', '/runs/{id}/abort', async ({ request, params, caller }) => {
     requirePermission(caller, 'runs:execute');
@@ -1795,6 +1837,7 @@ export const handlers: HttpHandler[] = [
     if (run.status === 'committed' || run.status === 'aborted') {
       throw conflict(`run cannot be aborted from status ${run.status}`);
     }
+    clearMockRunTimer(run.id);
     run.status = 'aborted';
     run.finished_at = new Date().toISOString();
     emitMockEvent(caller, {
