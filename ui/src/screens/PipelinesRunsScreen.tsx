@@ -18,14 +18,9 @@ import {
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, TargetMode } from '../api/types';
 import { RunStatusBadge } from '../components/StatusBadge';
+import { SESSION_RUNS_KEY } from '../context/RealtimeContext';
 import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber, formatShortHash } from '../lib/format';
-
-/**
- * The server has no "list runs" endpoint, so the screen remembers the runs started in this
- * session (in the query cache, which is cleared on sign-out) and can open any run by id.
- */
-const SESSION_RUNS_KEY = ['session-runs'] as const;
 
 function useSessionRunIds() {
   const queryClient = useQueryClient();
@@ -63,6 +58,9 @@ export function PipelinesRunsScreen() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [selectedRunId, setSelectedRunId] = useState<string | null>(runIds[0] ?? null);
   const [lookupId, setLookupId] = useState('');
+
+  // Auto-select the first run discovered in this session (including live remote run_started events).
+  const activeRunId = selectedRunId ?? runIds[0] ?? null;
 
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
@@ -240,10 +238,10 @@ export function PipelinesRunsScreen() {
               <button
                 key={id}
                 type="button"
-                aria-pressed={selectedRunId === id}
+                aria-pressed={activeRunId === id}
                 onClick={() => setSelectedRunId(id)}
                 className={`rounded-md px-2.5 py-1 font-mono text-xs ${
-                  selectedRunId === id
+                  activeRunId === id
                     ? 'bg-indigo-100 text-indigo-900'
                     : 'bg-slate-100 text-slate-700'
                 }`}
@@ -254,8 +252,8 @@ export function PipelinesRunsScreen() {
           </div>
         )}
 
-        {selectedRunId ? (
-          <RunDetail runId={selectedRunId} />
+        {activeRunId ? (
+          <RunDetail runId={activeRunId} />
         ) : (
           <p className="text-sm text-slate-500">
             Start a run, or open one by ID, to see its progress and compliance report.
