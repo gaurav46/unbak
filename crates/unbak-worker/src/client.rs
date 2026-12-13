@@ -262,7 +262,7 @@ mod tests {
     use super::*;
 
     fn dummy_token() -> Sensitive<Zeroizing<String>> {
-        Sensitive::new(Zeroizing::new("unbak_tok_synthetic_test".to_owned()))
+        Sensitive::new(Zeroizing::new("synthetic_worker_test_token".to_owned()))
     }
 
     fn sample_partition(row_id: Uuid) -> RunPartition {
@@ -441,7 +441,7 @@ mod tests {
         let reqs = recorded.lock().expect("lock");
         assert_eq!(reqs.len(), 5);
         assert!(reqs[0].contains("POST /api/worker/lease "));
-        assert!(reqs[0].contains("unbak_tok_synthetic_test"));
+        assert!(reqs[0].contains("synthetic_worker_test_token"));
         assert!(reqs[2].contains(&format!("/api/worker/partitions/{row_id}/heartbeat")));
         assert!(reqs[3].contains(&format!("/api/worker/partitions/{row_id}/complete")));
         assert!(reqs[4].contains(&format!("/api/worker/partitions/{row_id}/fail")));
@@ -516,7 +516,7 @@ mod tests {
                 ref detail,
             } if detail == "connection failed"
         ));
-        assert!(!conn_err.to_string().contains("unbak_tok_synthetic_test"));
+        assert!(!conn_err.to_string().contains("synthetic_worker_test_token"));
     }
 
     #[tokio::test]
