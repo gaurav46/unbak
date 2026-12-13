@@ -69,25 +69,6 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
   return 'primary';
 }
 
-const TABLE_STATUS_CLASSES: Record<RunStatus, string> = {
-  planned: 'bg-slate-100 text-slate-700',
-  running: 'bg-indigo-100 text-indigo-900',
-  committing: 'bg-indigo-100 text-indigo-900',
-  committed: 'bg-emerald-100 text-emerald-900',
-  failed: 'bg-rose-100 text-rose-900',
-  aborted: 'bg-amber-100 text-amber-900',
-};
-
-function RunTableStatusPill({ status }: { status: RunStatus }) {
-  return (
-    <span
-      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ${TABLE_STATUS_CLASSES[status]}`}
-    >
-      {status}
-    </span>
-  );
-}
-
 function useCopyFeedback() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -469,7 +450,7 @@ export function PipelinesRunsScreen() {
                         {nameOf(pipelines, run.pipeline_id)}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
-                        <RunTableStatusPill status={run.status} />
+                        <RunStatusBadge status={run.status} />
                       </td>
                       <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
                         {completedParts} / {totalParts}
@@ -499,6 +480,7 @@ export function PipelinesRunsScreen() {
 
         {activeRunId && (
           <RunDetail
+            key={activeRunId}
             runId={activeRunId}
             canExecute={canStart}
             onRunStarted={selectNewRun}
@@ -813,7 +795,7 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
                       className={
                         p.error_detail
                           ? 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
-                          : 'px-3 py-2 text-slate-400'
+                          : 'px-3 py-2 text-slate-500'
                       }
                     >
                       {p.error_detail ?? '—'}

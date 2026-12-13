@@ -47,9 +47,6 @@ function writePersistToastsPreference(persist: boolean): void {
   }
 }
 
-/** Shared React Query key holding live run IDs observed in this session (used by `PipelinesRunsScreen`). */
-export const SESSION_RUNS_KEY = ['session-runs'] as const;
-
 export interface LiveNotificationItem {
   readonly event: RealtimeEvent;
   readonly read: boolean;
@@ -122,11 +119,8 @@ export function applyRealtimeEventToCache(queryClient: QueryClient, event: Realt
     case 'run_updated':
     case 'run_committed':
     case 'run_aborted':
-      queryClient.setQueryData<string[]>(SESSION_RUNS_KEY, (prev = []) =>
-        prev.includes(event.resource_id) ? prev : [event.resource_id, ...prev],
-      );
+      // Prefix-matches both `['runs', 'list', ...]` and `['runs', event.resource_id]`.
       void queryClient.invalidateQueries({ queryKey: ['runs'] });
-      void queryClient.invalidateQueries({ queryKey: ['runs', event.resource_id] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       break;
     case 'user_created':

@@ -3184,4 +3184,81 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(orig_failed["status"].as_str(), Some("failed"));
+
+    // Failing a partition with embedded credentials, tokens, control characters, and an oversized
+    // detail string must persist a sanitized, length-bounded error_detail in GET /api/runs.
+    let (st, leased_rerun) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-2", "run_id": rerun_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rerun_part_id = leased_rerun["partition"]["id"]
+        .as_str()
+        .expect("rerun partition id");
+
+    let hostile_detail = format!(
+        "sink error\r\n\x00postgres://svc_acct:canary_uri_pw@db.example.invalid:5432/app Authorization: Bearer canary_bearer_tok unbak_pqt_canary_sig.part password=canary_kv_pw api_key=\"canary_api_key\" {}",
+        "x".repeat(600)
+    );
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{rerun_part_id}/fail"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "worker_id": "worker-2",
+            "retryable": false,
+            "error_kind": "transient",
+            "error_detail": hostile_detail
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, runs_after_hostile) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs?pipeline_id={pipe_b_id}&status=failed"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let rerun_entry = runs_after_hostile
+        .as_array()
+        .expect("failed runs array")
+        .iter()
+        .find(|r| r["id"].as_str() == Some(rerun_id))
+        .expect("rerun present in GET /api/runs");
+    let sanitized_detail = rerun_entry["partitions"][0]["error_detail"]
+        .as_str()
+        .expect("sanitized error_detail");
+    assert!(
+        sanitized_detail.chars().count() <= unbak_server::MAX_ERROR_DETAIL_CHARS,
+        "error_detail must be bounded to MAX_ERROR_DETAIL_CHARS"
+    );
+    assert!(
+        !sanitized_detail.chars().any(char::is_control),
+        "error_detail must not contain control characters"
+    );
+    for canary in [
+        "svc_acct",
+        "canary_uri_pw",
+        "canary_bearer_tok",
+        "unbak_pqt_canary_sig",
+        "canary_kv_pw",
+        "canary_api_key",
+    ] {
+        assert!(
+            !sanitized_detail.contains(canary),
+            "GET /api/runs must redact `{canary}` from error_detail: {sanitized_detail}"
+        );
+    }
+    assert!(sanitized_detail.contains("postgres://<redacted>@db.example.invalid:5432/app"));
+    assert!(sanitized_detail.contains("Bearer <redacted>"));
+    assert!(sanitized_detail.contains("password=<redacted>"));
 }

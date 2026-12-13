@@ -147,13 +147,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ];
     for (const kind of runKinds) {
       invalidateSpy.mockClear();
+      queryClient.setQueryData(['runs', 'run-cache-test-1'], { id: 'run-cache-test-1' });
       applyRealtimeEventToCache(
         queryClient,
         remoteEvent({ kind, resource_kind: 'run', resource_id: 'run-cache-test-1' }),
       );
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs'] });
-      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'run-cache-test-1'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+      expect(queryClient.getQueryState(['runs', 'run-cache-test-1'])?.isInvalidated).toBe(true);
     }
 
     // Verify a live WebSocket event authored by the SAME signed-in user (e.g. another tab or CLI)

@@ -138,7 +138,11 @@ describe('PipelinesRunsScreen', () => {
     // Now allow the real mock abort handler to run.
     server.resetHandlers();
     await user.click(abortButton);
-    await waitFor(() => expect(screen.getByText('Aborted')).toBeInTheDocument());
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole('article', { name: /^Run / })).getByText('Aborted'),
+      ).toBeInTheDocument(),
+    );
 
     // Start a second run so we have two rows in the run history table and can switch between them.
     await user.click(screen.getByRole('button', { name: /start run claims-to-iceberg-lake/i }));
@@ -495,5 +499,86 @@ describe('PipelinesRunsScreen', () => {
     expect(within(detail).getByText('failed (data)')).toBeInTheDocument();
     expect(within(detail).getByText('unsupported column type on dbo.Patients')).toBeInTheDocument();
     expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toBeDisabled();
+  });
+
+  it('resets local RunDetail form and alert state when switching selected runs', async () => {
+    const user = userEvent.setup();
+    setRunPollIntervalMs(60_000);
+    const failedRunId = '9f4a21c8-0000-4000-800c-000000000301';
+    const runningRunId = '8c1e04b2-0000-4000-800c-000000000302';
+    const otherRunningRunId = '7a0d93e1-0000-4000-800c-000000000303';
+
+    const makeRun = (id: string, status: 'failed' | 'running', startedAt: string) => ({
+      id,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status,
+      read_mode: 'selective',
+      partitions: [],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: startedAt,
+      finished_at: status === 'failed' ? startedAt : null,
+      commit_id: null,
+      stage_id: `stage_${id.slice(0, 8)}`,
+    });
+
+    const runs = [
+      makeRun(failedRunId, 'failed', '2026-12-13T14:03:00Z'),
+      makeRun(runningRunId, 'running', '2026-12-13T14:02:00Z'),
+      makeRun(otherRunningRunId, 'running', '2026-12-13T14:01:00Z'),
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runs)),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const found = runs.find((r) => r.id === params.id);
+        return found ? HttpResponse.json(found) : undefined;
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'rerun blocked by quota' } },
+          { status: 409 },
+        ),
+      ),
+      http.post(`${API_BASE}/runs/:id/abort`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'abort denied for test' } },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Trigger rerunError on the initially selected failed run.
+    const failedDetail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    await user.click(within(failedDetail).getByRole('button', { name: /re-run pipeline/i }));
+    expect(await within(failedDetail).findByRole('alert')).toHaveTextContent(
+      /rerun blocked by quota/i,
+    );
+
+    // Switch to the first running run: rerunError must be cleared.
+    const runsTable = screen.getByRole('table', { name: /run history/i });
+    await user.click(within(runsTable).getByRole('button', { name: 'run-8c1e04b2' }));
+    const runningDetail = await screen.findByRole('article', { name: `Run ${runningRunId}` });
+    expect(within(runningDetail).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Type an abort reason and trigger abortError on the first running run.
+    await user.type(within(runningDetail).getByLabelText(/abort reason/i), 'Planned cutover');
+    await user.click(within(runningDetail).getByRole('button', { name: /^abort run$/i }));
+    expect(await within(runningDetail).findByRole('alert')).toHaveTextContent(
+      /abort denied for test/i,
+    );
+
+    // Switch to the second running run: abortReason and abortError must both reset cleanly.
+    await user.click(within(runsTable).getByRole('button', { name: 'run-7a0d93e1' }));
+    const otherDetail = await screen.findByRole('article', { name: `Run ${otherRunningRunId}` });
+    expect(within(otherDetail).getByLabelText(/abort reason/i)).toHaveValue('');
+    expect(within(otherDetail).queryByRole('alert')).not.toBeInTheDocument();
   });
 });

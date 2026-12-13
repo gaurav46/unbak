@@ -2989,7 +2989,7 @@ impl MetadataStore for InMemoryStore {
             part.lease_owner = None;
             part.lease_expires_at = None;
             part.error_kind = Some(req.error_kind);
-            part.error_detail = Some(req.error_detail);
+            part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             (part.run_id, !can_retry, part.clone())
         };
 
