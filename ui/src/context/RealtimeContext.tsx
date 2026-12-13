@@ -22,6 +22,30 @@ import { useSession } from './SessionContext';
 const MAX_FEED_ITEMS = 40;
 const MAX_VISIBLE_TOASTS = 4;
 const TOAST_TTL_MS = 6_500;
+const PERSIST_TOASTS_STORAGE_KEY = 'unbak.realtime.persistToasts';
+
+interface ToastTimerEntry {
+  timerId: ReturnType<typeof setTimeout> | null;
+  startedAt: number | null;
+  remainingMs: number;
+  paused: boolean;
+}
+
+function readPersistToastsPreference(): boolean {
+  try {
+    return window.localStorage.getItem(PERSIST_TOASTS_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function writePersistToastsPreference(persist: boolean): void {
+  try {
+    window.localStorage.setItem(PERSIST_TOASTS_STORAGE_KEY, String(persist));
+  } catch {
+    // Ignore storage failures in private browsing or restricted environments.
+  }
+}
 
 /** Shared React Query key holding live run IDs observed in this session (used by `PipelinesRunsScreen`). */
 export const SESSION_RUNS_KEY = ['session-runs'] as const;
@@ -31,18 +55,22 @@ export interface LiveNotificationItem {
   readonly read: boolean;
 }
 
-interface RealtimeContextValue {
+export interface RealtimeContextValue {
   connectionState: RealtimeConnectionState;
   transportKind: RealtimeTransportKind;
   feed: readonly LiveNotificationItem[];
   toasts: readonly RealtimeEvent[];
   unreadCount: number;
+  persistToasts: boolean;
   markAllRead: () => void;
   dismissToast: (eventId: string) => void;
+  pauseToast: (eventId: string) => void;
+  resumeToast: (eventId: string) => void;
+  setPersistToasts: (persist: boolean) => void;
   clearFeed: () => void;
 }
 
-const RealtimeContext = createContext<RealtimeContextValue | null>(null);
+export const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
 /** Invalidate the exact React Query caches affected by a server-pushed {@link RealtimeEvent}. */
 export function applyRealtimeEventToCache(queryClient: QueryClient, event: RealtimeEvent): void {
@@ -151,12 +179,45 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     feed: LiveNotificationItem[];
     toasts: RealtimeEvent[];
   }>({ ownerId: null, feed: [], toasts: [] });
-  const toastTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const [persistToasts, setPersistToastsState] = useState<boolean>(readPersistToastsPreference);
+  const persistToastsRef = useRef(persistToasts);
+  const toastTimersRef = useRef<Map<string, ToastTimerEntry>>(new Map());
+
+  const clearAllToastTimers = useCallback(() => {
+    for (const entry of toastTimersRef.current.values()) {
+      if (entry.timerId !== null) {
+        clearTimeout(entry.timerId);
+      }
+    }
+    toastTimersRef.current.clear();
+  }, []);
+
+  const scheduleToastExpiry = useCallback((eventId: string, entry: ToastTimerEntry) => {
+    if (entry.timerId !== null) {
+      clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+    if (persistToastsRef.current || entry.paused) {
+      entry.startedAt = null;
+      return;
+    }
+    const delay = Math.max(0, entry.remainingMs);
+    entry.startedAt = Date.now();
+    entry.timerId = setTimeout(() => {
+      toastTimersRef.current.delete(eventId);
+      setSessionFeed((prev) => ({
+        ...prev,
+        toasts: prev.toasts.filter((item) => item.id !== eventId),
+      }));
+    }, delay);
+  }, []);
 
   const dismissToast = useCallback((eventId: string) => {
-    const timer = toastTimersRef.current.get(eventId);
-    if (timer !== undefined) {
-      clearTimeout(timer);
+    const entry = toastTimersRef.current.get(eventId);
+    if (entry) {
+      if (entry.timerId !== null) {
+        clearTimeout(entry.timerId);
+      }
       toastTimersRef.current.delete(eventId);
     }
     setSessionFeed((prev) => ({
@@ -165,36 +226,104 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     }));
   }, []);
 
-  const pushToast = useCallback((ownerId: string, event: RealtimeEvent) => {
-    setSessionFeed((prev) => {
-      const baseToasts = prev.ownerId === ownerId ? prev.toasts : [];
-      const baseFeed = prev.ownerId === ownerId ? prev.feed : [];
-      if (baseToasts.some((item) => item.id === event.id)) {
-        return prev.ownerId === ownerId ? prev : { ownerId, feed: baseFeed, toasts: baseToasts };
-      }
-      return {
-        ownerId,
-        feed: baseFeed,
-        toasts: [event, ...baseToasts].slice(0, MAX_VISIBLE_TOASTS),
-      };
-    });
-    const existing = toastTimersRef.current.get(event.id);
-    if (existing !== undefined) clearTimeout(existing);
-    const timer = setTimeout(() => {
-      toastTimersRef.current.delete(event.id);
-      setSessionFeed((prev) => ({
-        ...prev,
-        toasts: prev.toasts.filter((item) => item.id !== event.id),
-      }));
-    }, TOAST_TTL_MS);
-    toastTimersRef.current.set(event.id, timer);
+  const pauseToast = useCallback((eventId: string) => {
+    const entry = toastTimersRef.current.get(eventId);
+    if (!entry) return;
+    if (entry.timerId !== null) {
+      clearTimeout(entry.timerId);
+      entry.timerId = null;
+    }
+    if (entry.startedAt !== null) {
+      entry.remainingMs = Math.max(0, entry.remainingMs - (Date.now() - entry.startedAt));
+      entry.startedAt = null;
+    }
+    entry.paused = true;
   }, []);
+
+  const resumeToast = useCallback(
+    (eventId: string) => {
+      const entry = toastTimersRef.current.get(eventId);
+      if (!entry) return;
+      entry.paused = false;
+      if (persistToastsRef.current || entry.timerId !== null) return;
+      scheduleToastExpiry(eventId, entry);
+    },
+    [scheduleToastExpiry],
+  );
+
+  const setPersistToasts = useCallback(
+    (persist: boolean) => {
+      persistToastsRef.current = persist;
+      setPersistToastsState(persist);
+      writePersistToastsPreference(persist);
+
+      if (persist) {
+        for (const entry of toastTimersRef.current.values()) {
+          if (entry.timerId !== null) {
+            clearTimeout(entry.timerId);
+            entry.timerId = null;
+          }
+          if (entry.startedAt !== null) {
+            entry.remainingMs = Math.max(0, entry.remainingMs - (Date.now() - entry.startedAt));
+            entry.startedAt = null;
+          }
+        }
+      } else {
+        for (const [eventId, entry] of toastTimersRef.current.entries()) {
+          if (!entry.paused && entry.timerId === null) {
+            scheduleToastExpiry(eventId, entry);
+          }
+        }
+      }
+    },
+    [scheduleToastExpiry],
+  );
+
+  const pushToast = useCallback(
+    (ownerId: string, event: RealtimeEvent) => {
+      if (toastTimersRef.current.has(event.id)) {
+        return;
+      }
+
+      setSessionFeed((prev) => {
+        const baseToasts = prev.ownerId === ownerId ? prev.toasts : [];
+        const baseFeed = prev.ownerId === ownerId ? prev.feed : [];
+        if (baseToasts.some((item) => item.id === event.id)) {
+          return prev.ownerId === ownerId ? prev : { ownerId, feed: baseFeed, toasts: baseToasts };
+        }
+        return {
+          ownerId,
+          feed: baseFeed,
+          toasts: [event, ...baseToasts].slice(0, MAX_VISIBLE_TOASTS),
+        };
+      });
+
+      const entry: ToastTimerEntry = {
+        timerId: null,
+        startedAt: null,
+        remainingMs: TOAST_TTL_MS,
+        paused: false,
+      };
+      toastTimersRef.current.set(event.id, entry);
+      scheduleToastExpiry(event.id, entry);
+
+      while (toastTimersRef.current.size > MAX_VISIBLE_TOASTS) {
+        const oldestKey = toastTimersRef.current.keys().next().value;
+        if (oldestKey === undefined) break;
+        const evicted = toastTimersRef.current.get(oldestKey);
+        if (evicted && evicted.timerId !== null) {
+          clearTimeout(evicted.timerId);
+        }
+        toastTimersRef.current.delete(oldestKey);
+      }
+    },
+    [scheduleToastExpiry],
+  );
 
   // Initialize a single RealtimeClient per provider mount and clean up timers on unmount.
   useEffect(() => {
     const client = new RealtimeClient(clientOptions);
     clientRef.current = client;
-    const timers = toastTimersRef.current;
 
     const unsubscribe = client.subscribe((msg: WorkerToTabMessage) => {
       switch (msg.type) {
@@ -281,10 +410,16 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       unsubscribe();
       client.dispose();
       clientRef.current = null;
-      for (const timer of timers.values()) clearTimeout(timer);
-      timers.clear();
+      clearAllToastTimers();
     };
-  }, [applyLiveProfileUpdate, clientOptions, pushToast, queryClient, revokeSession]);
+  }, [
+    applyLiveProfileUpdate,
+    clearAllToastTimers,
+    clientOptions,
+    pushToast,
+    queryClient,
+    revokeSession,
+  ]);
 
   // Keep userRef and the client's cached user profile aligned across live profile updates.
   useEffect(() => {
@@ -296,6 +431,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
 
   // Connect or disconnect the SharedWorker WebSocket as the authenticated session changes.
   useEffect(() => {
+    clearAllToastTimers();
     const client = clientRef.current;
     if (!client) return;
     if (!user || !userId) {
@@ -308,7 +444,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       return;
     }
     client.connect(token, user);
-  }, [userId]); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally keyed on userId so live profile updates reuse the open socket
+  }, [userId, clearAllToastTimers]); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally keyed on userId so live profile updates reuse the open socket
 
   const feed = userId && sessionFeed.ownerId === userId ? sessionFeed.feed : EMPTY_FEED;
   const toasts = userId && sessionFeed.ownerId === userId ? sessionFeed.toasts : EMPTY_TOASTS;
@@ -336,8 +472,12 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       feed,
       toasts,
       unreadCount,
+      persistToasts,
       markAllRead,
       dismissToast,
+      pauseToast,
+      resumeToast,
+      setPersistToasts,
       clearFeed,
     }),
     [
@@ -347,8 +487,12 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       feed,
       toasts,
       unreadCount,
+      persistToasts,
       markAllRead,
       dismissToast,
+      pauseToast,
+      resumeToast,
+      setPersistToasts,
       clearFeed,
     ],
   );
