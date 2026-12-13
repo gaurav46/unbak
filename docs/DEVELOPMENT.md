@@ -199,8 +199,10 @@ By default the dev server uses **MSW mocks**, so no backend is needed:
 npm run dev
 ```
 
-Open <http://localhost:5173>. To use a running `unbak-server` instead, turn the mocks off. Vite
-proxies `/api` to `VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
+Open <http://localhost:5173> (open a second tab signed in as another mock persona to watch live
+cross-tab sync & notifications over `BroadcastChannel`). To use a running `unbak-server` instead,
+turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
+`VITE_API_PROXY_TARGET` (default `http://localhost:8080`):
 
 ```bash
 VITE_USE_MOCKS=false VITE_API_PROXY_TARGET=http://127.0.0.1:8080 npm run dev

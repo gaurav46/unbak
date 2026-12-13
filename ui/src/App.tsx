@@ -4,6 +4,7 @@ import { AppShell, type ScreenId } from './components/AppShell';
 import type { SnapshotSelection } from './components/SnapshotPicker';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
+import { RealtimeProvider } from './context/RealtimeContext';
 import { LoginScreen } from './screens/LoginScreen';
 
 const ApprovalsScreen = lazy(() =>
@@ -68,7 +69,9 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
     <ThemeProvider>
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={initialSession}>
-          <AuthenticatedApp initialScreen={initialScreen} />
+          <RealtimeProvider>
+            <AuthenticatedApp initialScreen={initialScreen} />
+          </RealtimeProvider>
         </SessionProvider>
       </QueryClientProvider>
     </ThemeProvider>
