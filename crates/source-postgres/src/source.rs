@@ -14,6 +14,7 @@
 //! executing `CopyRequest::query().sql()` over `COPY ... TO STDOUT (FORMAT binary)`.
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::builder::BooleanBuilder;
@@ -21,23 +22,37 @@ use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array, Recor
 use arrow_schema::DataType;
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
-use futures::stream;
+use futures::{Stream, StreamExt, stream};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 use unbak_core::{
-    BudgetPermit, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec, Projection, ReadMode,
-    ReadPlan, Result as CoreResult, SampleRequest, Selection, SendableBatchStream, Source,
-    SourceCaps, TableId, TableMeta,
+    BudgetPermit, ByteBudget, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec,
+    Projection, ReadMode, ReadPlan, Result as CoreResult, SampleRequest, Selection,
+    SendableBatchStream, Source, SourceCaps, TableId, TableMeta,
 };
 use unbak_types::LogicalType;
 
 use crate::copy_binary::{
     CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, PGCOPY_HEADER_LEN,
-    PGCOPY_SIGNATURE, decode_copy_binary, decode_copy_binary_budgeted, encode_copy_binary,
+    PGCOPY_SIGNATURE, PgCopyStreamDecoder, decode_copy_binary, encode_copy_binary,
+    encode_copy_binary_header, encode_copy_binary_trailer, encode_copy_binary_tuples,
 };
 use crate::error::{PgResult, PgSourceError};
 use crate::query::{CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query};
 
 /// Default target number of deterministic key-range partitions per table.
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
+
+/// Default wire chunk size (`64 KiB`) emitted by chunked `PGCOPY` backend streams.
+pub const DEFAULT_COPY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Default bounded channel capacity between the incremental `PGCOPY` decoder task and the
+/// consumer `SendableBatchStream`.
+pub const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;
+
+/// Boxed, `Send` stream of raw `PGCOPY` binary wire chunks returned by
+/// [`PostgresBackend::copy_to_stdout_stream`].
+pub type PgCopyByteStream = Pin<Box<dyn Stream<Item = PgResult<Vec<u8>>> + Send>>;
 
 /// Configuration parameters for [`PostgresSource`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +63,9 @@ pub struct PostgresConfig {
     pub max_field_bytes: usize,
     /// Target number of deterministic key-range partitions planned for tables with an integer key.
     pub target_partitions: usize,
+    /// Bounded in-flight Arrow `RecordBatch` channel depth between the incremental decoder task
+    /// and the consumer stream.
+    pub channel_capacity: usize,
     /// Optional override for the integer partition key column name (defaults to single-column
     /// integer primary key when present).
     pub partition_key_override: Option<String>,
@@ -59,6 +77,7 @@ impl Default for PostgresConfig {
             target_batch_bytes: DEFAULT_TARGET_BATCH_BYTES,
             max_field_bytes: MAX_FIELD_BYTES,
             target_partitions: DEFAULT_TARGET_PARTITIONS,
+            channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
             partition_key_override: None,
         }
     }
@@ -118,6 +137,26 @@ pub trait PostgresBackend: Send + Sync {
     /// Execute `request.query.sql()` (`COPY (SELECT ...) TO STDOUT (FORMAT binary)`) and return
     /// the raw `PGCOPY` binary stream bytes.
     async fn copy_to_stdout(&self, ctx: &Ctx, request: CopyRequest) -> PgResult<Vec<u8>>;
+
+    /// Execute `request.query.sql()` (`COPY (SELECT ...) TO STDOUT (FORMAT binary)`) and return
+    /// a bounded chunk stream of raw `PGCOPY` binary wire bytes.
+    ///
+    /// Live driver implementations should override this method to yield wire chunks directly as
+    /// they arrive from PostgreSQL without buffering the full partition. The default
+    /// implementation delegates to [`Self::copy_to_stdout`] and chunks the resulting buffer into
+    /// [`DEFAULT_COPY_CHUNK_BYTES`] slices.
+    async fn copy_to_stdout_stream(
+        &self,
+        ctx: &Ctx,
+        request: CopyRequest,
+    ) -> PgResult<PgCopyByteStream> {
+        let wire = self.copy_to_stdout(ctx, request).await?;
+        Ok(chunk_vec_stream(
+            wire,
+            DEFAULT_COPY_CHUNK_BYTES,
+            ctx.cancel().clone(),
+        ))
+    }
 }
 
 /// PostgreSQL connector implementing [`unbak_core::Source`] (`kind() == "postgres"`).
@@ -192,13 +231,13 @@ impl PostgresSource {
         Ok(None)
     }
 
-    async fn execute_copy(
+    async fn stream_copy(
         &self,
         ctx: &Ctx,
         selection: &Selection,
         spec: Option<&PartitionSpec>,
         limit: Option<usize>,
-    ) -> CoreResult<(Vec<RecordBatch>, BudgetPermit)> {
+    ) -> CoreResult<SendableBatchStream> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
@@ -243,38 +282,49 @@ impl PostgresSource {
             limit,
         };
 
-        let wire_bytes = self
+        let wire_stream = self
             .backend
-            .copy_to_stdout(ctx, copy_req)
+            .copy_to_stdout_stream(ctx, copy_req)
             .await
             .map_err(CoreError::from)?;
 
+        let channel_cap = self.config.channel_capacity.max(1);
+        let effective_batch_bytes = compute_effective_batch_bytes(
+            self.config.target_batch_bytes,
+            ctx.budget(),
+            channel_cap,
+        );
         let cfg = CopyBinaryConfig {
-            target_batch_bytes: self.config.target_batch_bytes,
+            target_batch_bytes: effective_batch_bytes,
             max_field_bytes: self.config.max_field_bytes,
             max_rows: limit,
-            max_decoded_bytes: Some(ctx.budget().capacity()),
+            max_decoded_bytes: None,
         };
-        let (batches, out_permit) = decode_copy_binary_budgeted(
-            Arc::from(wire_bytes),
-            projected_schema,
-            cfg,
-            ctx.budget(),
-            ctx.cancel(),
-        )
-        .await
-        .map_err(CoreError::from)?;
+        let decoder = PgCopyStreamDecoder::new(&projected_schema, cfg).map_err(CoreError::from)?;
 
-        let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        tracing::debug!(
-            table = %table_meta.id,
-            projected_columns = selection.projection.len(),
-            rows = total_rows,
-            batches = batches.len(),
-            "decoded PostgreSQL COPY binary partition"
-        );
+        let (tx, rx) = mpsc::channel::<CoreResult<(RecordBatch, BudgetPermit)>>(channel_cap);
+        let budget = Arc::clone(ctx.budget());
+        let cancel = ctx.cancel().clone();
+        let table_id = table_meta.id.clone();
+        let projected_cols = selection.projection.len();
 
-        Ok((batches, out_permit))
+        let task_guard = AbortOnDrop(tokio::spawn(async move {
+            let res = run_pgcopy_stream_decoder(
+                wire_stream,
+                decoder,
+                &budget,
+                &cancel,
+                &tx,
+                &table_id,
+                projected_cols,
+            )
+            .await;
+            if let Err(err) = res {
+                let _ = send_cancellable(&tx, &cancel, Err(err)).await;
+            }
+        }));
+
+        Ok(channel_batch_stream(rx, ctx.cancel().clone(), task_guard))
     }
 }
 
@@ -310,10 +360,7 @@ impl Source for PostgresSource {
 
     async fn sample(&self, ctx: &Ctx, req: SampleRequest) -> CoreResult<SendableBatchStream> {
         let sel = Selection::new(req.table, req.projection);
-        let (batches, permit) = self
-            .execute_copy(ctx, &sel, None, Some(req.max_rows))
-            .await?;
-        Ok(budgeted_batch_stream(batches, permit))
+        self.stream_copy(ctx, &sel, None, Some(req.max_rows)).await
     }
 
     async fn plan(&self, ctx: &Ctx, sel: &Selection) -> CoreResult<ReadPlan> {
@@ -401,10 +448,8 @@ impl Source for PostgresSource {
     }
 
     async fn read(&self, ctx: &Ctx, part: &Partition) -> CoreResult<SendableBatchStream> {
-        let (batches, permit) = self
-            .execute_copy(ctx, &part.selection, Some(&part.spec), None)
-            .await?;
-        Ok(budgeted_batch_stream(batches, permit))
+        self.stream_copy(ctx, &part.selection, Some(&part.spec), None)
+            .await
     }
 }
 
@@ -524,16 +569,296 @@ fn resolve_key_range(
     }
 }
 
-fn budgeted_batch_stream(batches: Vec<RecordBatch>, permit: BudgetPermit) -> SendableBatchStream {
-    let s = stream::unfold(
-        (batches.into_iter(), Some(permit)),
-        |(mut iter, mut held_permit)| async move {
-            if let Some(batch) = iter.next() {
-                Some((Ok(batch), (iter, held_permit)))
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Tracks active decoder working-set [`BudgetPermit`]s so carry-buffer and column-builder memory
+/// remain budgeted across `.await` points while never awaiting a second permit whose combined sum
+/// with held permits exceeds `ByteBudget::capacity()`.
+struct WorkingPermitSet {
+    permits: Vec<BudgetPermit>,
+    total_bytes: usize,
+}
+
+impl WorkingPermitSet {
+    fn new() -> Self {
+        Self {
+            permits: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.permits.clear();
+        self.total_bytes = 0;
+    }
+
+    fn shrink_to(&mut self, target_bytes: usize, budget: &ByteBudget) {
+        if target_bytes == 0 {
+            self.clear();
+            return;
+        }
+        while let Some(last) = self.permits.last() {
+            if self.total_bytes.saturating_sub(last.bytes()) >= target_bytes {
+                self.total_bytes = self.total_bytes.saturating_sub(last.bytes());
+                let _ = self.permits.pop();
             } else {
-                drop(held_permit.take());
-                None
+                break;
             }
+        }
+        if self.total_bytes > target_bytes
+            && let Ok(Some(smaller)) = budget.try_acquire(target_bytes)
+        {
+            self.permits.clear();
+            self.permits.push(smaller);
+            self.total_bytes = target_bytes;
+        }
+    }
+
+    async fn ensure_at_least(
+        &mut self,
+        needed_bytes: usize,
+        budget: &ByteBudget,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if needed_bytes <= self.total_bytes {
+            return Ok(());
+        }
+        let capacity = budget.capacity();
+        if needed_bytes > capacity {
+            return Err(CoreError::BudgetExceeded {
+                requested: needed_bytes,
+                capacity,
+            });
+        }
+        let delta = needed_bytes - self.total_bytes;
+        let permit = budget.acquire_cancellable(delta, cancel).await?;
+        self.total_bytes = needed_bytes;
+        self.permits.push(permit);
+        Ok(())
+    }
+
+    async fn acquire_additional(
+        &self,
+        additional_bytes: usize,
+        budget: &ByteBudget,
+        cancel: &CancellationToken,
+    ) -> CoreResult<BudgetPermit> {
+        let capacity = budget.capacity();
+        let combined =
+            self.total_bytes
+                .checked_add(additional_bytes)
+                .ok_or(CoreError::BudgetExceeded {
+                    requested: usize::MAX,
+                    capacity,
+                })?;
+        if combined > capacity {
+            return Err(CoreError::BudgetExceeded {
+                requested: combined,
+                capacity,
+            });
+        }
+        budget.acquire_cancellable(additional_bytes, cancel).await
+    }
+}
+
+fn compute_effective_batch_bytes(
+    target_batch_bytes: usize,
+    budget: &ByteBudget,
+    channel_cap: usize,
+) -> usize {
+    // Reserve headroom for `channel_cap` queued batches + 1 batch held by `channel_batch_stream` +
+    // 1 batch acquired by `WorkerRunner` + 1 active decoder working set + 1 batch in handoff.
+    let slots = channel_cap.saturating_add(4).max(1);
+    let per_slot = (budget.capacity() / slots).max(1);
+    target_batch_bytes.min(per_slot).max(1)
+}
+
+enum SendOutcome {
+    Sent,
+    Closed,
+    Cancelled,
+}
+
+async fn send_cancellable<T>(
+    tx: &mpsc::Sender<T>,
+    cancel: &CancellationToken,
+    item: T,
+) -> SendOutcome {
+    if cancel.is_cancelled() {
+        return SendOutcome::Cancelled;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => SendOutcome::Cancelled,
+        res = tx.send(item) => {
+            if res.is_ok() {
+                SendOutcome::Sent
+            } else {
+                SendOutcome::Closed
+            }
+        }
+    }
+}
+
+async fn run_pgcopy_stream_decoder(
+    mut wire_stream: PgCopyByteStream,
+    mut decoder: PgCopyStreamDecoder,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+    table_id: &TableId,
+    projected_cols: usize,
+) -> CoreResult<()> {
+    let mut working = WorkingPermitSet::new();
+    let mut ready_batches = Vec::new();
+    let mut batches_sent = 0usize;
+
+    while !decoder.is_stopped_at_max_rows() {
+        let next_chunk = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(CoreError::Cancelled),
+            item = wire_stream.next() => item,
+        };
+        let Some(chunk_res) = next_chunk else {
+            break;
+        };
+        let chunk = chunk_res.map_err(CoreError::from)?;
+        if chunk.is_empty() {
+            continue;
+        }
+
+        let chunk_permit = working
+            .acquire_additional(chunk.len(), budget, cancel)
+            .await?;
+        let push_res = decoder.push_chunk(&chunk, &mut ready_batches);
+        drop(chunk);
+        drop(chunk_permit);
+        push_res.map_err(CoreError::from)?;
+
+        let live_after = decoder.live_working_bytes();
+        working.shrink_to(live_after, budget);
+
+        for batch in ready_batches.drain(..) {
+            let batch_bytes = batch.get_array_memory_size().max(1);
+            let batch_permit = working
+                .acquire_additional(batch_bytes, budget, cancel)
+                .await?;
+            match send_cancellable(tx, cancel, Ok((batch, batch_permit))).await {
+                SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
+                SendOutcome::Closed => return Ok(()),
+                SendOutcome::Cancelled => return Err(CoreError::Cancelled),
+            }
+        }
+
+        working.ensure_at_least(live_after, budget, cancel).await?;
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CoreError::Cancelled);
+    }
+
+    let final_batch = decoder.finish().map_err(CoreError::from)?;
+    working.clear();
+
+    if let Some(batch) = final_batch {
+        let batch_bytes = batch.get_array_memory_size().max(1);
+        let batch_permit = budget.acquire_cancellable(batch_bytes, cancel).await?;
+        match send_cancellable(tx, cancel, Ok((batch, batch_permit))).await {
+            SendOutcome::Sent => batches_sent = batches_sent.saturating_add(1),
+            SendOutcome::Closed => return Ok(()),
+            SendOutcome::Cancelled => return Err(CoreError::Cancelled),
+        }
+    }
+
+    tracing::debug!(
+        table = %table_id,
+        projected_columns = projected_cols,
+        rows = decoder.total_rows(),
+        batches = batches_sent,
+        "streamed PostgreSQL COPY binary partition"
+    );
+    Ok(())
+}
+
+/// Stream decoded [`RecordBatch`] values from a bounded `tokio::sync::mpsc` channel while holding
+/// each batch's [`BudgetPermit`] until the consumer advances to the next batch (or drops the
+/// stream), providing end-to-end backpressure and flat worker memory.
+fn channel_batch_stream(
+    rx: mpsc::Receiver<CoreResult<(RecordBatch, BudgetPermit)>>,
+    cancel: CancellationToken,
+    task_guard: AbortOnDrop,
+) -> SendableBatchStream {
+    let s = stream::unfold(
+        (rx, None::<BudgetPermit>, cancel, Some(task_guard), false),
+        |(mut rx, prev_permit, cancel, mut task_guard, terminated)| async move {
+            // Release the previous batch's ByteBudget permit before awaiting the next batch.
+            drop(prev_permit);
+            if terminated {
+                return None;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    drop(task_guard.take());
+                    rx.close();
+                    while rx.try_recv().is_ok() {}
+                    Some((Err(CoreError::Cancelled), (rx, None, cancel, None, true)))
+                }
+                item = rx.recv() => match item {
+                    Some(Ok((batch, permit))) => {
+                        Some((Ok(batch), (rx, Some(permit), cancel, task_guard, false)))
+                    }
+                    Some(Err(err)) => {
+                        drop(task_guard.take());
+                        Some((Err(err), (rx, None, cancel, None, true)))
+                    }
+                    None => {
+                        drop(task_guard.take());
+                        None
+                    }
+                }
+            }
+        },
+    );
+    Box::pin(s)
+}
+
+fn chunk_vec_stream(
+    bytes: Vec<u8>,
+    chunk_bytes: usize,
+    cancel: CancellationToken,
+) -> PgCopyByteStream {
+    let arc: Arc<[u8]> = Arc::from(bytes);
+    chunk_arc_stream(arc, chunk_bytes, cancel)
+}
+
+fn chunk_arc_stream(
+    bytes: Arc<[u8]>,
+    chunk_bytes: usize,
+    cancel: CancellationToken,
+) -> PgCopyByteStream {
+    let step = chunk_bytes.max(1);
+    let s = stream::unfold(
+        (bytes, 0usize, step, cancel),
+        |(buf, pos, step, cancel)| async move {
+            if cancel.is_cancelled() {
+                return Some((
+                    Err(PgSourceError::Core(CoreError::Cancelled)),
+                    (buf, pos, step, cancel),
+                ));
+            }
+            if pos >= buf.len() {
+                return None;
+            }
+            let end = pos.saturating_add(step).min(buf.len());
+            let chunk = buf.get(pos..end).unwrap_or_default().to_vec();
+            Some((Ok(chunk), (buf, end, step, cancel)))
         },
     );
     Box::pin(s)
@@ -549,22 +874,42 @@ struct InMemoryPgTable {
 /// binary bytes.
 ///
 /// Simulates a live PostgreSQL server's `COPY (SELECT <projected> FROM <table> WHERE <range> AND
-/// <predicate>) TO STDOUT (FORMAT binary)` execution: on every [`PostgresBackend::copy_to_stdout`]
-/// call, it filters and projects strictly according to the request and returns genuine `PGCOPY`
-/// binary wire bytes containing only the projected columns and matching rows.
-#[derive(Debug, Default)]
+/// <predicate>) TO STDOUT (FORMAT binary)` execution: on every
+/// [`PostgresBackend::copy_to_stdout_stream`] call, it filters, projects, and emits bounded chunks
+/// of genuine `PGCOPY` binary wire bytes containing only the projected columns and matching rows.
+#[derive(Debug)]
 pub struct InMemoryPostgresBackend {
     database_name: Option<String>,
     snapshot_id: Option<String>,
+    chunk_bytes: usize,
     tables: BTreeMap<TableId, InMemoryPgTable>,
     executed_queries: Mutex<Vec<String>>,
 }
 
+impl Default for InMemoryPostgresBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InMemoryPostgresBackend {
-    /// Construct an empty in-memory PostgreSQL backend.
+    /// Construct an empty in-memory PostgreSQL backend with [`DEFAULT_COPY_CHUNK_BYTES`] chunks.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            database_name: None,
+            snapshot_id: None,
+            chunk_bytes: DEFAULT_COPY_CHUNK_BYTES,
+            tables: BTreeMap::new(),
+            executed_queries: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Override the wire chunk size emitted by [`PostgresBackend::copy_to_stdout_stream`].
+    #[must_use]
+    pub fn with_chunk_bytes(mut self, chunk_bytes: usize) -> Self {
+        self.chunk_bytes = chunk_bytes.max(1);
+        self
     }
 
     /// Set the reported database name in discovered [`Catalog`] metadata.
@@ -686,6 +1031,19 @@ impl PostgresBackend for InMemoryPostgresBackend {
     }
 
     async fn copy_to_stdout(&self, ctx: &Ctx, request: CopyRequest) -> PgResult<Vec<u8>> {
+        let mut stream = self.copy_to_stdout_stream(ctx, request).await?;
+        let mut out = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            out.extend_from_slice(&chunk?);
+        }
+        Ok(out)
+    }
+
+    async fn copy_to_stdout_stream(
+        &self,
+        ctx: &Ctx,
+        request: CopyRequest,
+    ) -> PgResult<PgCopyByteStream> {
         if ctx.is_cancelled() {
             return Err(PgSourceError::Core(CoreError::Cancelled));
         }
@@ -703,13 +1061,6 @@ impl PostgresBackend for InMemoryPostgresBackend {
             })?;
 
         let full_schema = entry.meta.to_arrow_schema()?;
-        let raw_batches = decode_copy_binary(
-            &entry.pgcopy_bytes,
-            &full_schema,
-            CopyBinaryConfig::default(),
-            ctx.cancel(),
-        )?;
-
         let projected_schema = entry.meta.projected_arrow_schema(&request.projection)?;
         let proj_indices: Vec<usize> = request
             .projection
@@ -725,51 +1076,205 @@ impl PostgresBackend for InMemoryPostgresBackend {
             })
             .collect::<PgResult<Vec<_>>>()?;
 
-        let mut out_batches = Vec::new();
-        let mut remaining = request.limit;
+        let is_identity_projection = proj_indices.len() == full_schema.fields().len()
+            && proj_indices.iter().enumerate().all(|(i, &idx)| i == idx);
 
-        for batch in raw_batches {
-            if ctx.is_cancelled() {
-                return Err(PgSourceError::Core(CoreError::Cancelled));
+        if request.key_range.is_none()
+            && request.parsed_predicate.is_none()
+            && request.limit.is_none()
+            && is_identity_projection
+        {
+            return Ok(chunk_arc_stream(
+                Arc::clone(&entry.pgcopy_bytes),
+                self.chunk_bytes,
+                ctx.cancel().clone(),
+            ));
+        }
+
+        let raw_bytes = Arc::clone(&entry.pgcopy_bytes);
+        let chunk_bytes = self.chunk_bytes.max(1);
+        let cancel = ctx.cancel().clone();
+        let (tx, rx) = mpsc::channel::<PgResult<Vec<u8>>>(DEFAULT_STREAM_CHANNEL_CAPACITY);
+
+        let task_guard = AbortOnDrop(tokio::spawn(async move {
+            let res = stream_filtered_in_memory_pgcopy(
+                raw_bytes,
+                full_schema,
+                projected_schema,
+                proj_indices,
+                request,
+                chunk_bytes,
+                &cancel,
+                &tx,
+            )
+            .await;
+            if let Err(err) = res {
+                let _ = send_cancellable(&tx, &cancel, Err(err)).await;
+            }
+        }));
+
+        let s = stream::unfold((rx, Some(task_guard)), |(mut rx, mut guard)| async move {
+            if let Some(item) = rx.recv().await {
+                Some((item, (rx, guard)))
+            } else {
+                drop(guard.take());
+                None
+            }
+        });
+        Ok(Box::pin(s))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_filtered_in_memory_pgcopy(
+    raw_bytes: Arc<[u8]>,
+    full_schema: arrow_schema::SchemaRef,
+    projected_schema: arrow_schema::SchemaRef,
+    proj_indices: Vec<usize>,
+    request: CopyRequest,
+    chunk_bytes: usize,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<PgResult<Vec<u8>>>,
+) -> PgResult<()> {
+    let mut decoder = PgCopyStreamDecoder::new(
+        &full_schema,
+        CopyBinaryConfig {
+            target_batch_bytes: chunk_bytes.max(64 * 1024),
+            ..CopyBinaryConfig::default()
+        },
+    )?;
+
+    let mut out_buf = Vec::with_capacity(chunk_bytes.min(256 * 1024));
+    encode_copy_binary_header(&mut out_buf);
+
+    let mut remaining = request.limit;
+    let mut decoded_batches = Vec::new();
+    let mut pos = 0usize;
+
+    while pos < raw_bytes.len() && remaining != Some(0) {
+        if cancel.is_cancelled() {
+            return Err(PgSourceError::Core(CoreError::Cancelled));
+        }
+        let end = pos.saturating_add(chunk_bytes).min(raw_bytes.len());
+        let slice = raw_bytes.get(pos..end).unwrap_or_default();
+        pos = end;
+
+        decoder.push_chunk(slice, &mut decoded_batches)?;
+        for batch in decoded_batches.drain(..) {
+            if !emit_filtered_batch(
+                &batch,
+                &projected_schema,
+                &proj_indices,
+                &request,
+                &mut remaining,
+                &mut out_buf,
+                chunk_bytes,
+                cancel,
+                tx,
+            )
+            .await?
+            {
+                return Ok(());
             }
             if remaining == Some(0) {
                 break;
             }
-
-            let filtered = apply_filters(
-                &batch,
-                request.key_range.as_ref(),
-                request.parsed_predicate.as_ref(),
-                &request.table,
-            )?;
-            if filtered.num_rows() == 0 {
-                continue;
-            }
-
-            let limited = match remaining {
-                Some(rem) if filtered.num_rows() > rem => {
-                    remaining = Some(0);
-                    filtered.slice(0, rem)
-                }
-                Some(rem) => {
-                    remaining = Some(rem - filtered.num_rows());
-                    filtered
-                }
-                None => filtered,
-            };
-
-            let projected_cols = proj_indices
-                .iter()
-                .map(|&idx| Arc::clone(limited.column(idx)))
-                .collect::<Vec<_>>();
-            let projected_batch =
-                RecordBatch::try_new(Arc::clone(&projected_schema), projected_cols)
-                    .map_err(|e| PgSourceError::Core(CoreError::arrow("project_batch", &e)))?;
-            out_batches.push(projected_batch);
         }
-
-        encode_copy_binary(&out_batches)
     }
+
+    if remaining != Some(0)
+        && let Some(batch) = decoder.finish()?
+        && !emit_filtered_batch(
+            &batch,
+            &projected_schema,
+            &proj_indices,
+            &request,
+            &mut remaining,
+            &mut out_buf,
+            chunk_bytes,
+            cancel,
+            tx,
+        )
+        .await?
+    {
+        return Ok(());
+    }
+
+    encode_copy_binary_trailer(&mut out_buf);
+    let _ = flush_wire_chunks(&mut out_buf, chunk_bytes, true, cancel, tx).await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_filtered_batch(
+    batch: &RecordBatch,
+    projected_schema: &arrow_schema::SchemaRef,
+    proj_indices: &[usize],
+    request: &CopyRequest,
+    remaining: &mut Option<usize>,
+    out_buf: &mut Vec<u8>,
+    chunk_bytes: usize,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<PgResult<Vec<u8>>>,
+) -> PgResult<bool> {
+    if cancel.is_cancelled() {
+        return Err(PgSourceError::Core(CoreError::Cancelled));
+    }
+    if *remaining == Some(0) {
+        return Ok(true);
+    }
+
+    let filtered = apply_filters(
+        batch,
+        request.key_range.as_ref(),
+        request.parsed_predicate.as_ref(),
+        &request.table,
+    )?;
+    if filtered.num_rows() == 0 {
+        return Ok(true);
+    }
+
+    let limited = match *remaining {
+        Some(rem) if filtered.num_rows() > rem => {
+            *remaining = Some(0);
+            filtered.slice(0, rem)
+        }
+        Some(rem) => {
+            *remaining = Some(rem - filtered.num_rows());
+            filtered
+        }
+        None => filtered,
+    };
+
+    let projected_cols = proj_indices
+        .iter()
+        .map(|&idx| Arc::clone(limited.column(idx)))
+        .collect::<Vec<_>>();
+    let projected_batch = RecordBatch::try_new(Arc::clone(projected_schema), projected_cols)
+        .map_err(|e| PgSourceError::Core(CoreError::arrow("project_batch", &e)))?;
+
+    encode_copy_binary_tuples(&projected_batch, out_buf)?;
+    flush_wire_chunks(out_buf, chunk_bytes, false, cancel, tx).await
+}
+
+async fn flush_wire_chunks(
+    out_buf: &mut Vec<u8>,
+    chunk_bytes: usize,
+    flush_all: bool,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<PgResult<Vec<u8>>>,
+) -> PgResult<bool> {
+    let step = chunk_bytes.max(1);
+    while out_buf.len() >= step || (flush_all && !out_buf.is_empty()) {
+        let take = out_buf.len().min(step);
+        let chunk: Vec<u8> = out_buf.drain(..take).collect();
+        match send_cancellable(tx, cancel, Ok(chunk)).await {
+            SendOutcome::Sent => {}
+            SendOutcome::Closed => return Ok(false),
+            SendOutcome::Cancelled => return Err(PgSourceError::Core(CoreError::Cancelled)),
+        }
+    }
+    Ok(true)
 }
 
 fn update_integer_bounds(
@@ -1049,48 +1554,199 @@ mod tests {
         assert_eq!(rows, 10);
         assert_eq!(tight_ctx.budget().stats().in_use, 0);
 
-        // 2. Budget strictly smaller than `wire_len`: must fail fast with BudgetExceeded, not hang.
-        let too_small_wire_ctx = Ctx::new(
-            RunId::new("too-small-wire"),
-            Arc::new(ByteBudget::new(wire_len.saturating_sub(1).max(1)).expect("tiny budget")),
+        // 2. Budget strictly smaller than a single Arrow batch (16 bytes): must fail fast with
+        //    BudgetExceeded via the stream, never hang, and leave zero permits in use.
+        let tiny_ctx = Ctx::new(
+            RunId::new("too-small-single-batch"),
+            Arc::new(ByteBudget::new(16).expect("tiny budget")),
             CancellationToken::new(),
         );
-        let err = tokio::time::timeout(
-            Duration::from_secs(5),
-            source.read(&too_small_wire_ctx, &plan.partitions[0]),
-        )
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = source.read(&tiny_ctx, &plan.partitions[0]).await?;
+            let _batches: Vec<RecordBatch> = stream.try_collect().await?;
+            Ok::<(), CoreError>(())
+        })
         .await
-        .expect("oversized wire must not deadlock")
-        .err()
-        .expect("oversized wire must fail");
+        .expect("oversized batch must not deadlock")
+        .expect_err("oversized batch must fail");
         assert!(
             matches!(err, CoreError::BudgetExceeded { .. }),
-            "expected BudgetExceeded for wire > capacity, got {err:?}"
+            "expected BudgetExceeded for single batch > capacity, got {err:?}"
         );
-        assert_eq!(too_small_wire_ctx.budget().stats().in_use, 0);
+        assert_eq!(tiny_ctx.budget().stats().in_use, 0);
+    }
 
-        // 3. Budget >= wire_len but smaller than decoded Arrow memory: must fail fast with
-        //    BudgetExceeded inside decode_copy_binary, not hang.
-        if decoded_mem > wire_len {
-            let too_small_out_ctx = Ctx::new(
-                RunId::new("too-small-out"),
-                Arc::new(ByteBudget::new(wire_len).expect("wire-only budget")),
-                CancellationToken::new(),
-            );
-            let err = tokio::time::timeout(
-                Duration::from_secs(5),
-                source.read(&too_small_out_ctx, &plan.partitions[0]),
-            )
+    #[tokio::test]
+    async fn streaming_read_succeeds_when_partition_exceeds_byte_budget() {
+        use std::time::Duration;
+
+        let (meta, _) = sample_table_and_batch();
+        let large_ids: Vec<i32> = (1..=200).collect();
+        let large_labels: Vec<String> = large_ids
+            .iter()
+            .map(|i| format!("synthetic-payload-row-{i:04}-padding-0123456789abcdef"))
+            .collect();
+        let large_batch = RecordBatch::try_new(
+            meta.to_arrow_schema().expect("schema"),
+            vec![
+                Arc::new(Int32Array::from(large_ids)),
+                Arc::new(StringArray::from(large_labels)),
+            ],
+        )
+        .expect("large batch");
+        let large_wire = encode_copy_binary(std::slice::from_ref(&large_batch)).expect("encode");
+        let large_wire_len = large_wire.len();
+        let sub_wire_cap = large_wire_len / 2;
+        assert!(sub_wire_cap < large_wire_len);
+
+        let mut small_chunk_backend = InMemoryPostgresBackend::new().with_chunk_bytes(256);
+        small_chunk_backend
+            .add_table_pgcopy(meta.clone(), large_wire)
+            .expect("add pgcopy");
+        let stream_source =
+            PostgresSource::new(Arc::new(small_chunk_backend)).with_config(PostgresConfig {
+                target_partitions: 1,
+                target_batch_bytes: 512,
+                channel_capacity: 1,
+                ..PostgresConfig::default()
+            });
+        let sub_wire_ctx = Ctx::new(
+            RunId::new("stream-under-wire-len"),
+            Arc::new(ByteBudget::new(sub_wire_cap).expect("sub-wire budget")),
+            CancellationToken::new(),
+        );
+        let sel = Selection::new(
+            meta.id.clone(),
+            Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("proj"),
+        );
+        let large_plan = stream_source
+            .plan(&sub_wire_ctx, &sel)
             .await
-            .expect("oversized decoded output must not deadlock")
-            .err()
-            .expect("oversized decoded output must fail");
-            assert!(
-                matches!(err, CoreError::BudgetExceeded { .. }),
-                "expected BudgetExceeded for decoded > capacity, got {err:?}"
-            );
-            assert_eq!(too_small_out_ctx.budget().stats().in_use, 0);
+            .expect("large plan");
+        let streamed_rows = tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = stream_source
+                .read(&sub_wire_ctx, &large_plan.partitions[0])
+                .await?;
+            let batches: Vec<RecordBatch> = stream.try_collect().await?;
+            Ok::<usize, CoreError>(batches.iter().map(RecordBatch::num_rows).sum())
+        })
+        .await
+        .expect("streaming read must not deadlock")
+        .expect("streaming read must succeed even when wire_len > budget");
+        assert_eq!(streamed_rows, 200);
+        assert_eq!(sub_wire_ctx.budget().stats().in_use, 0);
+        assert!(sub_wire_ctx.budget().stats().peak_in_use <= sub_wire_cap);
+    }
+
+    struct GatedChunkBackend {
+        meta: TableMeta,
+        chunks: Vec<Vec<u8>>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl PostgresBackend for GatedChunkBackend {
+        async fn discover(&self, _ctx: &Ctx) -> PgResult<Catalog> {
+            Ok(Catalog {
+                source_kind: "postgres".to_owned(),
+                database_name: Some("gated".to_owned()),
+                snapshot_id: None,
+                tables: vec![self.meta.clone()],
+            })
         }
+
+        async fn key_bounds(
+            &self,
+            _ctx: &Ctx,
+            _table: &TableId,
+            _key_column: &str,
+        ) -> PgResult<Option<KeyBounds>> {
+            Ok(None)
+        }
+
+        async fn copy_to_stdout(&self, _ctx: &Ctx, _request: CopyRequest) -> PgResult<Vec<u8>> {
+            Ok(self.chunks.concat())
+        }
+
+        async fn copy_to_stdout_stream(
+            &self,
+            _ctx: &Ctx,
+            _request: CopyRequest,
+        ) -> PgResult<PgCopyByteStream> {
+            let chunks = self.chunks.clone();
+            let gate = Arc::clone(&self.gate);
+            let s = stream::unfold(
+                (chunks.into_iter(), 0usize, gate),
+                |(mut iter, idx, gate)| async move {
+                    let chunk = iter.next()?;
+                    if idx >= 1 {
+                        gate.notified().await;
+                    }
+                    Some((Ok(chunk), (iter, idx + 1, gate)))
+                },
+            );
+            Ok(Box::pin(s))
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_stream_cancellation_returns_cancelled_and_releases_all_permits() {
+        let (meta, batch) = sample_table_and_batch();
+        let wire = encode_copy_binary(std::slice::from_ref(&batch)).expect("encode");
+        let mid = wire.len() / 2;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let backend = Arc::new(GatedChunkBackend {
+            meta: meta.clone(),
+            chunks: vec![wire[..mid].to_vec(), wire[mid..].to_vec()],
+            gate,
+        });
+        let source = PostgresSource::new(backend).with_config(PostgresConfig {
+            target_batch_bytes: 16,
+            channel_capacity: 1,
+            ..PostgresConfig::default()
+        });
+
+        let cancel = CancellationToken::new();
+        let ctx = Ctx::new(
+            RunId::new("mid-stream-cancel"),
+            Arc::new(ByteBudget::new(1024 * 1024).expect("budget")),
+            cancel.clone(),
+        );
+        let sel = Selection::new(
+            meta.id.clone(),
+            Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("proj"),
+        );
+        let plan = source.plan(&ctx, &sel).await.expect("plan");
+
+        let mut stream = source
+            .read(&ctx, &plan.partitions[0])
+            .await
+            .expect("read stream");
+
+        // Receive at least one decoded batch from the first chunk.
+        let first = stream
+            .next()
+            .await
+            .expect("first item")
+            .expect("first batch ok");
+        assert!(first.num_rows() > 0);
+
+        // Trigger cancellation while the backend is blocked on the gate before the second chunk.
+        cancel.cancel();
+
+        let mut saw_cancelled = false;
+        while let Some(item) = stream.next().await {
+            if let Err(CoreError::Cancelled) = item {
+                saw_cancelled = true;
+                break;
+            }
+        }
+        assert!(saw_cancelled, "expected CoreError::Cancelled mid-stream");
+        drop(stream);
+
+        // Yield once so aborted producer task finishes dropping any stack locals.
+        tokio::task::yield_now().await;
+        assert_eq!(ctx.budget().stats().in_use, 0);
     }
 
     #[tokio::test]
