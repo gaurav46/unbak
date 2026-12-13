@@ -170,8 +170,9 @@ Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
 `--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
 account), and `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
-separation of duties). Passing only one flag from either pair returns a CLI argument error. Logging
-is controlled by `RUST_LOG`.
+separation of duties). Passing only one flag from either pair returns a CLI argument error.
+Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
+Logging is controlled by `RUST_LOG`.
 
 ### 5.3 A worker
 
