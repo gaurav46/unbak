@@ -651,6 +651,135 @@ async fn websocket_closes_cleanly_with_1001_on_graceful_shutdown() {
     }
 }
 
+#[tokio::test]
+async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
+    use jiff::{SignedDuration, Timestamp};
+
+    // Part A: With default cooldown, repeated Pings skip redundant ML-DSA-65 verification
+    // while still catching immediate session revocation via authenticate_token.
+    let inner = Arc::new(InMemoryStore::new());
+    let admin = inner
+        .create_user(NewUser {
+            username: "ws.ping.admin".to_owned(),
+            display_name: "WS Ping Admin".to_owned(),
+            password_hash: hash_password(&secret_string("admin-pass-123")).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let viewer = inner
+        .create_user(NewUser {
+            username: "ws.ping.viewer".to_owned(),
+            display_name: "WS Ping Viewer".to_owned(),
+            password_hash: hash_password(&secret_string("viewer-pass-123")).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create viewer");
+
+    let token = inner
+        .mint_pqc_session_token(
+            viewer.id,
+            "ws-ping-test",
+            Timestamp::now() + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect("mint token");
+
+    let store: Arc<dyn MetadataStore> = inner.clone();
+    let events = EventHub::new().with_ping_pqc_cooldown(Duration::from_secs(60));
+    let app = build_router(AppState::new(store).with_events(events));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/events/ws"))
+        .await
+        .expect("connect");
+    ws.send(Message::Text(
+        auth_frame_json(token.expose_secret().as_str()).into(),
+    ))
+    .await
+    .expect("send auth");
+    assert!(matches!(
+        read_ws_frame(&mut ws).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == viewer.id
+    ));
+    assert_eq!(inner.pqc_verify_count(), 1);
+
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
+    for _ in 0..5 {
+        ws.send(Message::Text(ping_json.clone().into()))
+            .await
+            .expect("send ping");
+        assert!(matches!(read_ws_frame(&mut ws).await, WsServerFrame::Pong));
+    }
+    // Cooldown prevented 5 redundant ML-DSA-65 verifications.
+    assert_eq!(inner.pqc_verify_count(), 1);
+
+    // Revoking the session is still enforced immediately on the very next Ping.
+    let admin_actor = AuthUser { profile: admin };
+    inner
+        .revoke_user_sessions(&admin_actor, viewer.id)
+        .await
+        .expect("revoke viewer");
+    ws.send(Message::Text(ping_json.clone().into()))
+        .await
+        .expect("send post-revoke ping");
+    assert!(matches!(
+        read_ws_frame(&mut ws).await,
+        WsServerFrame::SessionRevoked { .. }
+    ));
+    expect_close_code(&mut ws, WS_CLOSE_UNAUTHORIZED).await;
+    assert_eq!(inner.pqc_verify_count(), 1);
+
+    // Part B: With zero cooldown, each Ping re-runs full PQC signature verification.
+    let token_2 = inner
+        .mint_pqc_session_token(
+            viewer.id,
+            "ws-ping-zero-cooldown",
+            Timestamp::now() + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect("mint token 2");
+    let baseline = inner.pqc_verify_count();
+    let store_zero: Arc<dyn MetadataStore> = inner.clone();
+    let zero_hub = EventHub::new().with_ping_pqc_cooldown(Duration::ZERO);
+    let app_zero = build_router(AppState::new(store_zero).with_events(zero_hub));
+    let listener_2 = TcpListener::bind("127.0.0.1:0").await.expect("bind 2");
+    let addr_2 = listener_2.local_addr().expect("local addr 2");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener_2, app_zero).await;
+    });
+
+    let (mut ws_2, _) = connect_async(format!("ws://{addr_2}/api/events/ws"))
+        .await
+        .expect("connect 2");
+    ws_2.send(Message::Text(
+        auth_frame_json(token_2.expose_secret().as_str()).into(),
+    ))
+    .await
+    .expect("send auth 2");
+    assert!(matches!(
+        read_ws_frame(&mut ws_2).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+    assert_eq!(inner.pqc_verify_count() - baseline, 1);
+
+    for _ in 0..2 {
+        ws_2.send(Message::Text(ping_json.clone().into()))
+            .await
+            .expect("send ping 2");
+        assert!(matches!(
+            read_ws_frame(&mut ws_2).await,
+            WsServerFrame::Pong
+        ));
+    }
+    assert_eq!(inner.pqc_verify_count() - baseline, 3);
+}
+
 fn ws_request_with_origin(
     ws_url: &str,
     origin: Option<&str>,

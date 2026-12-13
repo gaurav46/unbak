@@ -158,4 +158,36 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       /session expired or was revoked/i,
     );
   });
+
+  test('Live Activity dialog manages focus, exposes role="group" sync pill, and persists Keep toasts open', async ({
+    page,
+  }) => {
+    await signIn(page, 'alex.steward');
+
+    await expect(page.getByRole('group', { name: /live sync status: connected/i })).toBeVisible();
+
+    const bell = page.getByRole('button', { name: /^live notifications$/i });
+    await bell.click();
+
+    const dialog = page.getByRole('dialog', { name: /live activity notifications/i });
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toBeFocused();
+
+    const keepOpenToggle = dialog.getByRole('button', { name: /keep toasts open/i });
+    await expect(keepOpenToggle).toHaveAttribute('aria-pressed', 'false');
+    await keepOpenToggle.click();
+    await expect(keepOpenToggle).toHaveAttribute('aria-pressed', 'true');
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(bell).toBeFocused();
+
+    // Reload and sign in again to verify the Keep toasts open preference persisted in localStorage.
+    await signIn(page, 'alex.steward');
+    await page.getByRole('button', { name: /^live notifications$/i }).click();
+    await expect(page.getByRole('button', { name: /keep toasts open/i })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
 });
