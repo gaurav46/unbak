@@ -3,7 +3,8 @@
 Core runtime contracts for unbak: versioned plugin traits (`Source`, `Sink`, `Transform`,
 `KeyProvider`, plus re-exported `TypeMapper`), bounded FIFO-fair memory accounting (`ByteBudget`),
 redacting sensitive-value wrappers (`Sensitive<T>` / `SecretBytes`), deterministic partition
-identity (`PartitionId`), and `ConnectorRegistry`.
+identity (`PartitionId`), canonical `ClassificationLabel` (with optional `serde` feature), and
+`ConnectorRegistry`.
 
 ## Invariants
 
@@ -20,6 +21,10 @@ identity (`PartitionId`), and `ConnectorRegistry`.
 - **Deterministic partitioning (ADR 0010):** `PartitionId` is a canonical length-prefixed SHA-256
   digest over data-only fields (`source_kind`, `Selection`, `PartitionSpec`), never wall-clock time
   or run/worker identifiers.
+- **Canonical classification labels:** `ClassificationLabel` is the single source of truth for
+  sensitivity labels and wire strings across `unbak-classify`, `unbak-policy`, and `unbak-server`.
+  `serde` derives are gated behind the opt-in `serde` Cargo feature (`default = []`) so minimal
+  connectors keep their dependency tree.
 
 ## Owner
 
