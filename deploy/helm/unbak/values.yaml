@@ -83,10 +83,13 @@ postgres:
 server:
   replicaCount: 2
 
+  # NOTE: This repository contains no Dockerfile and no .github/workflows/ image
+  # build workflow for ghcr.io/gaurav46/unbak-server:0.1.0. Build the image
+  # externally and override `server.image` (or `global.imageRegistry`).
   image:
     repository: ghcr.io/gaurav46/unbak-server
     pullPolicy: IfNotPresent
-    # Overrides the image tag whose default is the chart appVersion.
+    # Overrides the image tag whose default is the chart appVersion (0.1.0).
     tag: ""
 
   serviceAccount:
@@ -109,12 +112,18 @@ server:
     annotations: {}
 
   # Logging & governance defaults.
+  # Exported as RUST_LOG (active: read by unbak-server for plain-text tracing).
   logLevel: "info"
+  # Reserved / not yet wired: exported as UNBAK_LOG_FORMAT, which unbak-server
+  # currently ignores (only plain-text tracing_subscriber::fmt logs are emitted).
   logFormat: "json"
-  # Maximum days masked classification samples are retained (07-security.md).
+  # Reserved / not yet wired: exported as UNBAK_SAMPLE_RETENTION_DAYS, currently
+  # ignored by unbak-server (07-security.md target: 7 days).
   sampleRetentionDays: 7
 
-  # Prometheus metrics exposed on /metrics on the server HTTP port.
+  # Reserved / not yet wired: unbak-server currently serves /healthz,
+  # /api/events/ws, and /api/* only (no /metrics route exists yet, and
+  # UNBAK_METRICS_ENABLED is ignored).
   metrics:
     enabled: true
     path: "/metrics"
@@ -181,17 +190,23 @@ server:
 # ------------------------------------------------------------------------------
 # Sandboxed Worker Pool: unbak-worker (ADR 0010 & Goal G3/G4)
 # ------------------------------------------------------------------------------
-# Workers lease partitions via unbak-server, stream range reads from object
-# storage, decode/de-identify under a strict ByteBudget, and write directly to
-# ClickHouse or Iceberg. Workers expose NO inbound Service or network ports.
+# Current runtime note: unbak-worker currently runs a no-op lease handler
+# returning rows_in: 0, rows_out: 0, bytes_written: 0, and
+# artifact_ids: ["noop-<id>"] (crates/unbak-worker/src/main.rs).
+# Planned target behavior: lease partitions via unbak-server, stream range reads
+# from object storage, decode/de-identify under a strict ByteBudget, and write
+# directly to ClickHouse or Iceberg. Workers expose NO inbound Service or ports.
 worker:
   # Used only when autoscaling.enabled is false.
   replicaCount: 2
 
+  # NOTE: This repository contains no Dockerfile and no .github/workflows/ image
+  # build workflow for ghcr.io/gaurav46/unbak-worker:0.1.0. Build the image
+  # externally and override `worker.image` (or `global.imageRegistry`).
   image:
     repository: ghcr.io/gaurav46/unbak-worker
     pullPolicy: IfNotPresent
-    # Overrides the image tag whose default is the chart appVersion.
+    # Overrides the image tag whose default is the chart appVersion (0.1.0).
     tag: ""
 
   serviceAccount:
@@ -256,7 +271,10 @@ worker:
     heartbeatIntervalSeconds: 15
     maxConcurrentPartitions: 1
 
-  # Grace period for in-flight partition checkpoints and clean lease release.
+  # Target grace period for in-flight partition checkpoints and clean lease release.
+  # Current runtime note: unbak-worker handles only SIGINT (tokio::signal::ctrl_c())
+  # and ignores Kubernetes SIGTERM, so graceful shutdown on pod termination is not
+  # yet wired and pods wait the full terminationGracePeriodSeconds before SIGKILL.
   terminationGracePeriodSeconds: 120
 
   # Bounded ephemeral scratch directory for encrypted LOB spill files (deleted on exit).
@@ -268,7 +286,10 @@ worker:
     # Leave empty for node ephemeral storage, or set "Memory" for tmpfs.
     medium: ""
 
+  # Exported as RUST_LOG (active: read by unbak-worker for plain-text tracing).
   logLevel: "info"
+  # Reserved / not yet wired: exported as UNBAK_LOG_FORMAT, which unbak-worker
+  # currently ignores (only plain-text tracing_subscriber::fmt logs are emitted).
   logFormat: "json"
 
   podAnnotations: {}
@@ -479,10 +500,13 @@ networkPolicy:
     extraEgress: []
 
 # ------------------------------------------------------------------------------
-# Observability: Prometheus ServiceMonitor & OpenTelemetry Tracing
+# Observability: Prometheus ServiceMonitor & OpenTelemetry Tracing (Planned)
 # ------------------------------------------------------------------------------
+# Reserved / not yet wired: unbak-server does not yet expose /metrics
+# (servicemonitor.yaml scrapes will return 404 until /metrics is implemented).
 serviceMonitor:
-  # Enable only when the Prometheus Operator CRD (monitoring.coreos.com/v1) is installed.
+  # Enable only after /metrics is implemented in unbak-server and the Prometheus
+  # Operator CRD (monitoring.coreos.com/v1) is installed.
   enabled: false
   # Optional namespace override for the ServiceMonitor resource.
   namespace: ""
@@ -494,5 +518,7 @@ serviceMonitor:
   metricRelabelings: []
 
 tracing:
-  # Optional OpenTelemetry OTLP collector endpoint (e.g. http://otel-collector.monitoring:4317).
+  # Reserved / not yet wired: exported as OTEL_EXPORTER_OTLP_ENDPOINT into server
+  # and worker pods, but currently ignored by both binaries (e.g.
+  # http://otel-collector.monitoring:4317 once OTLP export is implemented).
   otlpEndpoint: ""

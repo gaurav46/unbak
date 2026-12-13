@@ -20,18 +20,34 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    - Enforce CNI/service-mesh mTLS (Cilium/Istio/Linkerd) or TLS on unbak-server for worker-to-server bearer token traffic.
 
 3. CURRENT RUNTIME LIMITS:
-   - unbak-server currently initializes InMemoryStore (state is ephemeral and not shared across replicas or pod restarts)
-     and ignores DATABASE_URL, UNBAK_KEK_FILE, and UNBAK_OIDC_* until the Postgres persistence and OIDC milestones ship.
-   - unbak-server currently accepts --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}) and optional repeatable --cors-origin flags.
+   - Container images: This repository has no Dockerfile and no CI workflow publishing
+     ghcr.io/gaurav46/unbak-server:{{ .Chart.AppVersion }} or ghcr.io/gaurav46/unbak-worker:{{ .Chart.AppVersion }}.
+     Build container images externally and override `server.image` and `worker.image`.
+   - Control plane (unbak-server): Initializes InMemoryStore (state is ephemeral and not shared across
+     replicas or pod restarts) and serves /healthz, /api/events/ws, and /api/* only.
+     Supported CLI flags (6): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
+     optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
+     --bootstrap-admin-password-file, --bootstrap-approver-user, and --bootstrap-approver-password-file
+     (bootstrap flags are not passed by this chart).
+   - Worker pool (unbak-worker): Currently runs a no-op lease loop returning rows_in=0, rows_out=0,
+     bytes_written=0, and artifact_ids=["noop-<id>"].
+   - Environment variables: Both binaries read ONLY RUST_LOG (plain-text logs) and ignore every other
+     injected variable (DATABASE_URL, UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only
+     substituted by Kubernetes into --worker-id).
+   - Shutdown signals: Neither binary handles SIGTERM (both listen only for SIGINT via ctrl_c()).
+     Kubernetes pod termination sends SIGTERM and will wait until terminationGracePeriodSeconds before SIGKILL.
+   - Planned (not yet implemented): /metrics endpoint and ServiceMonitor scraping, OTLP tracing export,
+     JSON log formatting (UNBAK_LOG_FORMAT), React UI asset serving, and the server DEK re-wrap job.
 
 4. CRITICAL SECURITY REMINDERS (ADR 0008 & Risk R7):
-   - KEK Secret "{{ .Values.kek.existingSecretName }}" is mounted read-only at {{ clean .Values.kek.mountPath }} (UNBAK_KEK_FILE).
+   - KEK Secret "{{ .Values.kek.existingSecretName }}" is mounted read-only at {{ clean .Values.kek.mountPath }} (UNBAK_KEK_FILE; ignored by current binaries until persistence/worker wiring ships).
    - BLAST-RADIUS SEPARATION (Risk R7): Ensure "{{ .Values.kek.existingSecretName }}" is synced from
      an isolated secret store with narrow RBAC and is NEVER backed up alongside the Postgres metadata DB.
    - KEK BACKUP PROCEDURE (ADR 0008): Losing the KEK permanently renders every envelope-encrypted secret
      in Postgres unrecoverable (including tokenization keys and cross-run join continuity). Maintain an
      encrypted offline backup of the KEK keyring in a separate break-glass vault and test recovery in staging.
-   - KEK ROTATION: Add a new key id to the JSON keyring, update active_kek_id, and run the DEK re-wrap job
+   - KEK ROTATION (planned — DEK re-wrap job not yet implemented in unbak-server): Once wired, add a new
+     key id to the JSON keyring, update active_kek_id, and run the DEK re-wrap job
      (EnvelopeCipher::rewrap_dek) before retiring the old key id.
 {{- if .Values.networkPolicy.enabled }}
 
