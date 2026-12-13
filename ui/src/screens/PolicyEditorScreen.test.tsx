@@ -216,6 +216,30 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByText(/select a table\./i)).toBeInTheDocument();
   });
 
+  it('populates a tokenization key dropdown from /keys for users with keys:read and links to Keys & Secrets', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'policies');
+
+    await screen.findByText('v3');
+    const keySelect = await screen.findByLabelText(/key name for mrn/i);
+    expect(keySelect.tagName).toBe('SELECT');
+    await within(keySelect).findByRole('option', { name: /patient-token-key \(v1\)/i });
+    await within(keySelect).findByRole('option', { name: /member-token-key \(v2\)/i });
+
+    await user.selectOptions(keySelect, 'member-token-key');
+    expect(keySelect).toHaveValue('member-token-key');
+
+    // Clicking "Manage keys" respects the unsaved-changes guard and navigates to Keys & Secrets.
+    const [firstManageButton] = screen.getAllByRole('button', { name: /manage keys/i });
+    expect(firstManageButton).toBeDefined();
+    await user.click(firstManageButton!);
+    const guardDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(guardDialog).getByRole('button', { name: /discard changes/i }));
+    expect(
+      await screen.findByRole('heading', { name: /keys & secrets/i, level: 1 }),
+    ).toBeInTheDocument();
+  });
+
   it('supports multi-criteria filters and bulk actions across 50+ columns on WideClinicalRegistry', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'policies');

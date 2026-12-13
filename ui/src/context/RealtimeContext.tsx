@@ -54,9 +54,6 @@ function writePersistToastsPreference(persist: boolean): void {
   }
 }
 
-/** Shared React Query key holding live run IDs observed in this session (used by `PipelinesRunsScreen`). */
-export const SESSION_RUNS_KEY = ['session-runs'] as const;
-
 export interface LiveNotificationItem {
   readonly event: RealtimeEvent;
   readonly read: boolean;
@@ -79,22 +76,8 @@ export interface RealtimeContextValue {
 
 export const RealtimeContext = createContext<RealtimeContextValue | null>(null);
 
-function recordSessionRunIfNeeded(queryClient: QueryClient, event: RealtimeEvent): void {
-  if (
-    event.kind === 'run_started' ||
-    event.kind === 'run_updated' ||
-    event.kind === 'run_committed' ||
-    event.kind === 'run_aborted'
-  ) {
-    queryClient.setQueryData<string[]>(SESSION_RUNS_KEY, (prev = []) =>
-      prev.includes(event.resource_id) ? prev : [event.resource_id, ...prev],
-    );
-  }
-}
-
 /** Invalidate the exact React Query caches affected by a server-pushed {@link RealtimeEvent}. */
 export function applyRealtimeEventToCache(queryClient: QueryClient, event: RealtimeEvent): void {
-  recordSessionRunIfNeeded(queryClient, event);
   for (const target of resolveRealtimeInvalidations(event)) {
     void queryClient.invalidateQueries(target.filter);
   }
@@ -293,9 +276,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           const activeUser = userRef.current;
           if (!activeUser) return;
 
-          // Keep session run discovery immediate, while coalescing React Query invalidations
-          // so bursting events do not trigger refetch storms across tabs.
-          recordSessionRunIfNeeded(queryClient, msg.event);
+          // Coalesce React Query invalidations so bursting events do not trigger refetch storms.
           coalescer.schedule(resolveRealtimeInvalidations(msg.event));
 
           const isExternalUpdate =

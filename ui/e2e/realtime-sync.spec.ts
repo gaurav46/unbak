@@ -82,7 +82,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await operatorPage.getByRole('button', { name: /add source/i }).click();
     const connForm = operatorPage.getByRole('form', { name: /register source connection/i });
     await connForm.getByLabel(/connection name/i).fill('live-sync-clinical-gcs');
-    await connForm.getByLabel(/config \(json/i).fill('{"uri": "gs://synthetic-live/clinical/"}');
+    await connForm.getByLabel(/backup uri/i).fill('gs://synthetic-live/clinical/');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
 
     // Viewer's Tab 2 automatically renders the new connection + live toast without reloading!
@@ -106,9 +106,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       .getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i })
       .click();
 
-    await expect(
-      viewerPage.getByRole('group', { name: /runs started this session/i }),
-    ).toBeVisible();
+    await expect(viewerPage.getByRole('table', { name: /run history/i })).toBeVisible();
     await expect(viewerPage.locator('article[aria-label^="Run "]')).toBeVisible();
   });
 

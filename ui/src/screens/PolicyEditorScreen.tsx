@@ -4,6 +4,7 @@ import {
   AlertCircle,
   AlertTriangle,
   GitCompare,
+  KeyRound,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -20,6 +21,7 @@ import {
   useConnections,
   useCreatePolicy,
   useCreatePolicyVersion,
+  useKeys,
   usePolicies,
   usePolicyVersion,
   useSinks,
@@ -123,6 +125,7 @@ export interface PolicyEditorScreenProps {
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
   onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
   onRequestNavigation?: (action: () => void) => boolean;
+  onOpenKeys?: () => void;
 }
 
 export function PolicyEditorScreen({
@@ -132,6 +135,7 @@ export function PolicyEditorScreen({
   onSelectTable,
   onRegisterDirtyGuard,
   onRequestNavigation,
+  onOpenKeys,
 }: PolicyEditorScreenProps = {}) {
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
@@ -238,6 +242,7 @@ export function PolicyEditorScreen({
             routeTable={selectedTable}
             onSelectTable={onSelectTable}
             onRegisterDirtyGuard={onRegisterDirtyGuard}
+            onOpenKeys={onOpenKeys}
           />
         ) : (
           !policiesQuery.isLoading && (
@@ -379,6 +384,7 @@ interface PolicyVersionEditorProps {
   routeTable: string | null;
   onSelectTable?: (policyId: string, tableKey: string | null) => void;
   onRegisterDirtyGuard?: (guard: PolicyDirtyGuard | null) => void;
+  onOpenKeys?: () => void;
 }
 
 function PolicyVersionEditor({
@@ -386,6 +392,7 @@ function PolicyVersionEditor({
   routeTable,
   onSelectTable,
   onRegisterDirtyGuard,
+  onOpenKeys,
 }: PolicyVersionEditorProps) {
   const user = useCurrentUser();
   const { hasPermission } = useSession();
@@ -804,6 +811,7 @@ function PolicyVersionEditor({
               catalog={activeCatalog}
               environment={policy.environment}
               editable={editable}
+              onOpenKeys={onOpenKeys}
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
               }
@@ -826,6 +834,7 @@ interface TableRuleEditorProps {
   catalog: CatalogTable | undefined;
   environment: PolicyEnvironment;
   editable: boolean;
+  onOpenKeys?: () => void;
   onChange: (next: PolicyTableRule) => void;
 }
 
@@ -888,10 +897,23 @@ function filterColumnRows(
   });
 }
 
-function TableRuleEditor({ rule, catalog, environment, editable, onChange }: TableRuleEditorProps) {
+function TableRuleEditor({
+  rule,
+  catalog,
+  environment,
+  editable,
+  onOpenKeys,
+  onChange,
+}: TableRuleEditorProps) {
   const announce = useLiveAnnounce();
   const scrollContainerRef = useRef<HTMLDivElement>(null);
-
+  const { hasPermission } = useSession();
+  const canReadKeys = hasPermission('keys:read');
+  const keysQuery = useKeys(canReadKeys);
+  const tokenizationKeys = useMemo(
+    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
+    [keysQuery.data],
+  );
   const [filter, setFilter] = useState('');
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
@@ -1304,6 +1326,16 @@ function TableRuleEditor({ rule, catalog, environment, editable, onChange }: Tab
                 Clear filters
               </button>
             )}
+            {onOpenKeys && (
+              <button
+                type="button"
+                onClick={onOpenKeys}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
+              >
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                Manage keys
+              </button>
+            )}
           </div>
 
           {/* Inline bulk action bar */}
@@ -1549,15 +1581,41 @@ function TableRuleEditor({ rule, catalog, environment, editable, onChange }: Tab
                       </div>
                       <div role="cell" aria-colindex={6} className="min-w-0">
                         {col && col.action === 'tokenize' ? (
-                          <TextInput
-                            aria-label={`Key name for ${name}`}
-                            disabled={!editable}
-                            value={col.key_name ?? ''}
-                            onChange={(e) =>
-                              patchColumn(name, { key_name: e.target.value || null })
-                            }
-                            className="w-full rounded-md px-2 py-1 font-mono text-xs"
-                          />
+                          canReadKeys ? (
+                            <Select
+                              aria-label={`Key name for ${name}`}
+                              disabled={!editable}
+                              value={col.key_name ?? ''}
+                              onChange={(e) =>
+                                patchColumn(name, { key_name: e.target.value || null })
+                              }
+                              className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                            >
+                              <option value="">Select key…</option>
+                              {col.key_name &&
+                                !tokenizationKeys.some((k) => k.name === col.key_name) && (
+                                  <option value={col.key_name}>
+                                    {col.key_name} (unregistered)
+                                  </option>
+                                )}
+                              {tokenizationKeys.map((k) => (
+                                <option key={k.id} value={k.name}>
+                                  {k.name} (v{k.version})
+                                </option>
+                              ))}
+                            </Select>
+                          ) : (
+                            <TextInput
+                              aria-label={`Key name for ${name}`}
+                              disabled={!editable}
+                              value={col.key_name ?? ''}
+                              onChange={(e) =>
+                                patchColumn(name, { key_name: e.target.value || null })
+                              }
+                              placeholder="patient-token-key"
+                              className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                            />
+                          )
                         ) : (
                           <span className="text-slate-400" aria-hidden="true">
                             —
