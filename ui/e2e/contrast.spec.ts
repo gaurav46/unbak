@@ -307,14 +307,14 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       expect(connAudit.checkedButtons).toBeGreaterThanOrEqual(3);
 
       // 2. Catalog Explorer
-      await page.getByRole('button', { name: /catalog explorer/i }).click();
+      await page.getByRole('link', { name: /catalog explorer/i }).click();
       await expect(page.getByRole('heading', { name: 'Catalog Explorer', level: 1 })).toBeVisible();
       await expect(page.getByLabel(/filter columns by name/i)).toBeVisible();
       const catalogAudit = await auditScreenContrast(page, `${theme} / Catalog Explorer`);
       expect(catalogAudit.checkedControls).toBeGreaterThanOrEqual(4);
 
       // 3. Classification Queue (includes score ProgressBars + SnapshotPicker + focus-visible check)
-      await page.getByRole('button', { name: /classification queue/i }).click();
+      await page.getByRole('link', { name: /classification queue/i }).click();
       await expect(
         page.getByRole('heading', { name: 'Classification Queue', level: 1 }),
       ).toBeVisible();
@@ -347,14 +347,14 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       expect(focusMetrics.outlineWidth).toBeGreaterThanOrEqual(2);
 
       // 4. Policy Editor (open New Policy form too)
-      await page.getByRole('button', { name: /policy editor/i }).click();
+      await page.getByRole('link', { name: /policy editor/i }).click();
       await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
       await page.getByRole('button', { name: /new policy/i }).click();
       const policyAudit = await auditScreenContrast(page, `${theme} / Policy Editor`);
       expect(policyAudit.checkedControls).toBeGreaterThanOrEqual(8);
 
       // 5. Approvals (Four-Eyes)
-      await page.getByRole('button', { name: /approvals/i }).click();
+      await page.getByRole('link', { name: /approvals/i }).click();
       await expect(
         page.getByRole('heading', { name: 'Approvals (Four-Eyes)', level: 1 }),
       ).toBeVisible();
@@ -363,7 +363,7 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       expect(approvalsAudit.checkedControls).toBeGreaterThanOrEqual(1);
 
       // 6. Pipelines & Runs (open create form and start a run so the partition ProgressBar renders)
-      await page.getByRole('button', { name: /pipelines & runs/i }).click();
+      await page.getByRole('link', { name: /pipelines & runs/i }).click();
       await expect(page.getByRole('heading', { name: 'Pipelines & Runs', level: 1 })).toBeVisible();
       await page.getByRole('button', { name: /new pipeline/i }).click();
       await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
@@ -376,7 +376,7 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       expect(pipelinesAudit.checkedProgressBars).toBeGreaterThanOrEqual(1);
 
       // 7. Users & Access (check Users tab + New user form, Roles tab, and PQC tab)
-      await page.getByRole('button', { name: /users & access/i }).click();
+      await page.getByRole('link', { name: /users & access/i }).click();
       await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
       await page.getByRole('button', { name: /new user/i }).click();
       const usersTabAudit = await auditScreenContrast(page, `${theme} / Users & Access (Users)`);
@@ -397,7 +397,7 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       // 8. Sign in as Approver to verify enabled Approvals textarea
       await signOut(page);
       await signIn(page, 'morgan.approver');
-      await page.getByRole('button', { name: /approvals/i }).click();
+      await page.getByRole('link', { name: /approvals/i }).click();
       await expect(page.getByLabel(/review comment/i).first()).toBeVisible();
       const approverAudit = await auditScreenContrast(page, `${theme} / Approvals (Approver)`);
       expect(approverAudit.checkedControls).toBeGreaterThanOrEqual(2);
@@ -416,13 +416,13 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
       await setTheme(page, theme);
 
       // 1. Policy Editor: verify denied column labels render and pass contrast.
-      await page.getByRole('button', { name: /policy editor/i }).click();
+      await page.getByRole('link', { name: /policy editor/i }).click();
       await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
       await expect(page.getByText('denied', { exact: true }).first()).toBeVisible();
       await expectZeroContrastViolations(page, `Policy Editor (${theme})`);
 
       // 2. Users & Access (Users tab -> Effective Permissions Inspector with ungranted permissions).
-      await page.getByRole('button', { name: /users & access/i }).click();
+      await page.getByRole('link', { name: /users & access/i }).click();
       await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
       await page
         .getByRole('article', { name: 'User alex.steward' })
@@ -458,7 +458,7 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
       await signOut(page);
       await signIn(page, 'morgan.approver');
       await setTheme(page, theme);
-      await page.getByRole('button', { name: /approvals/i }).click();
+      await page.getByRole('link', { name: /approvals/i }).click();
       await expect(
         page.getByRole('heading', { name: 'Approvals (Four-Eyes)', level: 1 }),
       ).toBeVisible();

@@ -38,16 +38,17 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
 
     await signIn(page, 'casey.admin');
 
-    // Confirm login request sent an ML-KEM-768+AES-256-GCM envelope with zero plaintext password.
+    // Confirm login request sent an ML-KEM-768+AES-256-GCM envelope with zero plaintext password and a single-use challenge.
     const loginCall = interceptedBodies.find((c) => c.url.endsWith('/api/auth/login'));
     expect(loginCall).toBeDefined();
     expect(loginCall!.body.password).toBeUndefined();
-    expect(
-      (loginCall!.body.pqc_encrypted_password as { algorithm?: string } | undefined)?.algorithm,
-    ).toBe('ML-KEM-768+AES-256-GCM');
+    const loginEnv = loginCall!.body.pqc_encrypted_password as
+      { algorithm?: string; challenge?: string } | undefined;
+    expect(loginEnv?.algorithm).toBe('ML-KEM-768+AES-256-GCM');
+    expect(loginEnv?.challenge).toMatch(/^[A-Za-z0-9_-]{32,}$/);
 
     // Open Users & Access screen.
-    await page.getByRole('button', { name: /users & access/i }).click();
+    await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
     await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
 
@@ -80,13 +81,15 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
       page.getByText(/created user taylor\.auditor with ml-kem-768 protected credentials/i),
     ).toBeVisible();
 
-    // Verify zero plaintext password in POST /api/users payload!
+    // Verify zero plaintext password and single-use challenge in POST /api/users payload!
     const createCall = interceptedBodies.find((c) => c.url.endsWith('/api/users'));
     expect(createCall).toBeDefined();
     expect(createCall!.body.password).toBeUndefined();
-    expect(
-      (createCall!.body.pqc_encrypted_password as { algorithm?: string } | undefined)?.algorithm,
-    ).toBe('ML-KEM-768+AES-256-GCM');
+    const createEnv = createCall!.body.pqc_encrypted_password as
+      { algorithm?: string; challenge?: string } | undefined;
+    expect(createEnv?.algorithm).toBe('ML-KEM-768+AES-256-GCM');
+    expect(createEnv?.challenge).toMatch(/^[A-Za-z0-9_-]{32,}$/);
+    expect(createEnv?.challenge).not.toBe(loginEnv?.challenge);
 
     // 3. Rotate ML-KEM-768 & ML-DSA-65 keys and verify all audit signatures client-side!
     await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
@@ -115,9 +118,12 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
       'taylor.auditor',
     );
     await expect(page.getByRole('list', { name: 'Roles' })).toContainText('Compliance Auditor');
+    await expect(
+      page.getByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+    ).toBeVisible();
 
     // Verify `taylor.auditor` sees Post-Quantum Security & Audit (audit:read), NOT Users/Roles admin tabs.
-    await page.getByRole('button', { name: /users & access/i }).click();
+    await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByRole('tab', { name: /post-quantum security & audit/i })).toBeVisible();
     await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
     await expect(page.getByRole('tab', { name: /roles & permissions/i })).toHaveCount(0);
@@ -125,7 +131,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
 
   test('Non-admin Viewer cannot access Users & Access admin mutations', async ({ page }) => {
     await signIn(page, 'pat.viewer');
-    await page.getByRole('button', { name: /users & access/i }).click();
+    await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
     await expect(page.getByRole('list', { name: /your effective permissions/i })).toContainText(
       'catalog:read',
@@ -187,7 +193,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
         };
       }, entryCount);
 
-      await page.getByRole('button', { name: /users & access/i }).click();
+      await page.getByRole('link', { name: /users & access/i }).click();
       await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
       await expect(page.getByText(`${entryCount} entries`)).toBeVisible();
 

@@ -15,7 +15,8 @@ import type { EventSeverity, RealtimeEvent } from '../api/types';
 import { useRealtime } from '../context/RealtimeContext';
 import { formatTimestamp } from '../lib/format';
 import type { RealtimeTransportKind } from '../lib/realtime/types';
-import type { ScreenId } from './AppShell';
+import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
+import type { NavigateOptions, ScreenId } from './AppShell';
 
 const VALID_SCREENS = new Set<ScreenId>([
   'connections',
@@ -97,7 +98,7 @@ function severityStyles(severity: EventSeverity): {
 }
 
 interface RealtimeHeaderControlsProps {
-  onNavigate: (screen: ScreenId) => void;
+  onNavigate: (route: AppRoute, options?: NavigateOptions) => boolean | void;
 }
 
 /**
@@ -153,11 +154,20 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
   const formattedUnread = unreadCount > 0 ? formatUnreadCount(unreadCount) : null;
 
   const handleJump = (event: RealtimeEvent) => {
-    const target = toScreenId(event.screen);
-    if (target) {
-      onNavigate(target);
+    const targetRoute = routeFromRealtimeEvent(event);
+    if (targetRoute) {
       setOpen(false);
-      focusMainContent();
+      bellButtonRef.current?.focus();
+      let completed = false;
+      const finish = () => {
+        if (completed) return;
+        completed = true;
+        focusMainContent();
+      };
+      const navigated = onNavigate(targetRoute, { onComplete: finish });
+      if (navigated !== false) {
+        finish();
+      }
     }
   };
 
@@ -326,7 +336,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
 }
 
 interface RealtimeToastStackProps {
-  onNavigate: (screen: ScreenId) => void;
+  onNavigate: (route: AppRoute, options?: NavigateOptions) => boolean | void;
 }
 
 /**
@@ -412,10 +422,20 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
                 <button
                   type="button"
                   onClick={() => {
-                    hoveredToastIdsRef.current.delete(event.id);
-                    onNavigate(screenId);
-                    dismissToast(event.id);
-                    focusMainContent();
+                    const targetRoute = routeFromRealtimeEvent(event);
+                    if (!targetRoute) return;
+                    let completed = false;
+                    const finish = () => {
+                      if (completed) return;
+                      completed = true;
+                      hoveredToastIdsRef.current.delete(event.id);
+                      dismissToast(event.id);
+                      focusMainContent();
+                    };
+                    const navigated = onNavigate(targetRoute, { onComplete: finish });
+                    if (navigated !== false) {
+                      finish();
+                    }
                   }}
                   className="inline-flex items-center gap-0.5 font-semibold underline underline-offset-2"
                 >

@@ -117,11 +117,16 @@ export function CreateSecretDialog({
     if (!isServerGenerated) {
       try {
         setSealing(true);
+        let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
         const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+        if (pqcKeys.credential_kem.key_id !== challengeRes.key_id) {
+          challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+        }
         pqcEncryptedSecret = await sealSecretForUpload(
           pqcKeys.credential_kem,
           trimmedName,
           purpose,
+          challengeRes.challenge,
           secretValue,
         );
       } catch (err) {

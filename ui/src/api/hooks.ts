@@ -1,4 +1,5 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall } from './client';
 import type {
   AbortRunRequest,
@@ -109,25 +110,47 @@ export interface ReviewVariables {
   body: ReviewClassificationRequest;
 }
 
+/** Maximum number of in-flight review requests during a bulk review. */
+export const REVIEW_CONCURRENCY_LIMIT = 4;
+
 /**
  * Review one or more suggestions. The server reviews one suggestion per request, so a bulk
- * review is a sequence of calls; every outcome is reported so partial failures are visible.
+ * review runs with bounded concurrency; every outcome is reported in input order so partial
+ * failures remain visible and retryable.
  */
 export function useReviewClassifications(snapshotId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (reviews: readonly ReviewVariables[]) => {
-      const failures: { suggestionId: string; error: unknown }[] = [];
-      for (const review of reviews) {
-        try {
-          await apiCall('post', '/classifications/{id}/review', {
-            path: { id: review.suggestionId },
-            body: review.body,
-          });
-        } catch (error) {
-          failures.push({ suggestionId: review.suggestionId, error });
+      const failureByIndex = new Map<number, { suggestionId: string; error: unknown }>();
+      let nextIndex = 0;
+
+      const workerCount = Math.min(REVIEW_CONCURRENCY_LIMIT, reviews.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIndex < reviews.length) {
+          const currentIndex = nextIndex;
+          nextIndex += 1;
+          const review = reviews[currentIndex];
+          if (!review) continue;
+          try {
+            await apiCall('post', '/classifications/{id}/review', {
+              path: { id: review.suggestionId },
+              body: review.body,
+            });
+          } catch (error) {
+            failureByIndex.set(currentIndex, { suggestionId: review.suggestionId, error });
+          }
         }
+      });
+
+      await Promise.all(workers);
+
+      const failures: { suggestionId: string; error: unknown }[] = [];
+      for (let i = 0; i < reviews.length; i += 1) {
+        const failure = failureByIndex.get(i);
+        if (failure) failures.push(failure);
       }
+
       return { reviewed: reviews.length - failures.length, failures };
     },
     onSettled: () => {
@@ -260,10 +283,22 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
     });
   }
 
+  const refetch = async () => {
+    const tasks: Promise<unknown>[] = [policiesQuery.refetch()];
+    for (const q of versionQueries) {
+      if (q.error || q.isError) {
+        tasks.push(q.refetch());
+      }
+    }
+    await Promise.all(tasks);
+  };
+
   return {
     entries,
     isLoading: policiesQuery.isLoading || versionQueries.some((q) => q.isLoading),
+    isFetching: policiesQuery.isFetching || versionQueries.some((q) => q.isFetching),
     error: policiesQuery.error ?? versionQueries.find((q) => q.error)?.error ?? null,
+    refetch,
   };
 }
 
@@ -346,13 +381,22 @@ export function setRunPollIntervalMs(ms: number): void {
   runPollIntervalMs = ms;
 }
 
+/** Current active-run poll interval (also read by mock worker progression). */
+export function getRunPollIntervalMs(): number {
+  return runPollIntervalMs;
+}
+
 export function useRun(runId: string | null) {
+  const connectionState = useRealtimeConnectionState();
   return useQuery({
     queryKey: ['runs', runId],
     enabled: Boolean(runId),
     queryFn: ({ signal }) => apiCall('get', '/runs/{id}', { path: { id: runId ?? '' }, signal }),
-    refetchInterval: (query) =>
-      query.state.data && isRunActive(query.state.data) ? runPollIntervalMs : false,
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) =>
+            query.state.data && isRunActive(query.state.data) ? runPollIntervalMs : false,
   });
 }
 

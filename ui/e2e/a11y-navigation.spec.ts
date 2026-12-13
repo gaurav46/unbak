@@ -32,7 +32,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     for (const screenSpec of EXPECTED_SCREENS) {
       await page
         .getByRole('navigation', { name: 'Primary navigation' })
-        .getByRole('button', {
+        .getByRole('link', {
           name: screenSpec.button,
         })
         .click();
@@ -88,7 +88,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     ]) {
       await page
         .getByRole('navigation', { name: 'Primary navigation' })
-        .getByRole('button', {
+        .getByRole('link', {
           name: target.button,
         })
         .click();
@@ -111,7 +111,7 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
 
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
-      .getByRole('button', { name: /catalog explorer/i })
+      .getByRole('link', { name: /catalog explorer/i })
       .click();
     await page.getByRole('button', { name: /WideClinicalRegistry/ }).click();
     await expect(page.getByText(/showing 1,040 of 1,040 columns/i)).toBeVisible();

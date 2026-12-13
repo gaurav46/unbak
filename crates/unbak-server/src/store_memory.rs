@@ -3,13 +3,15 @@
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
 use std::collections::btree_map::Entry as BTreeEntry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -44,8 +46,8 @@ use crate::models::{
     DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
     FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
     ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
     SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
@@ -62,6 +64,15 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
+const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
+const MAX_PENDING_PQC_CHALLENGES: usize = 4096;
+const MAX_SEEN_PQC_ENVELOPES: usize = 8192;
+const PQC_CHALLENGE_BYTES: usize = 32;
+/// Upper bound on base64-encoded ML-KEM-768 ciphertext length (valid 1,088-byte ciphertext is 1,452 chars).
+const MAX_PQC_KEM_CT_B64_LEN: usize = 2048;
+/// Upper bound on base64-encoded AES-256-GCM nonce length (valid 12-byte nonce is 16 chars).
+const MAX_PQC_NONCE_B64_LEN: usize = 64;
 const AUDIT_QUEUE_CAPACITY: usize = 1024;
 const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
 const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -210,6 +221,204 @@ struct StoredSampleAccess {
     _reason: String,
     _audit_entry_id: Uuid,
     _accessed_at: Timestamp,
+}
+
+struct PendingPqcChallenge {
+    key_id: String,
+    expires_at: Timestamp,
+}
+
+/// Dedicated single-use challenge and envelope replay cache state, kept behind its own
+/// [`Mutex`] separate from [`StoreInner`]'s global [`RwLock`].
+struct PqcReplayState {
+    challenge_ttl: SignedDuration,
+    pending_challenges: HashMap<String, PendingPqcChallenge>,
+    pending_order: VecDeque<(Timestamp, String)>,
+    seen_envelopes: HashMap<[u8; 32], Timestamp>,
+    seen_order: VecDeque<(Timestamp, [u8; 32])>,
+}
+
+impl PqcReplayState {
+    fn new() -> Self {
+        Self {
+            challenge_ttl: SignedDuration::from_secs(DEFAULT_PQC_CHALLENGE_TTL_SECS),
+            pending_challenges: HashMap::new(),
+            pending_order: VecDeque::new(),
+            seen_envelopes: HashMap::new(),
+            seen_order: VecDeque::new(),
+        }
+    }
+
+    fn evict_expired_challenges(&mut self, now: Timestamp) {
+        while let Some((expires_at, token)) = self.pending_order.front() {
+            if !self.pending_challenges.contains_key(token) {
+                self.pending_order.pop_front();
+            } else if *expires_at <= now {
+                if let Some((_, expired_token)) = self.pending_order.pop_front()
+                    && self
+                        .pending_challenges
+                        .get(&expired_token)
+                        .is_some_and(|entry| entry.expires_at <= now)
+                {
+                    self.pending_challenges.remove(&expired_token);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.pending_order.len() > MAX_PENDING_PQC_CHALLENGES.saturating_mul(2) {
+            self.pending_order
+                .retain(|(_, token)| self.pending_challenges.contains_key(token));
+        }
+    }
+
+    fn evict_expired_seen_envelopes(&mut self, now: Timestamp) {
+        while let Some((expires_at, digest)) = self.seen_order.front() {
+            if !self.seen_envelopes.contains_key(digest) {
+                self.seen_order.pop_front();
+            } else if *expires_at <= now {
+                if let Some((_, expired_digest)) = self.seen_order.pop_front()
+                    && self
+                        .seen_envelopes
+                        .get(&expired_digest)
+                        .is_some_and(|exp| *exp <= now)
+                {
+                    self.seen_envelopes.remove(&expired_digest);
+                }
+            } else {
+                break;
+            }
+        }
+        if self.seen_order.len() > MAX_SEEN_PQC_ENVELOPES.saturating_mul(2) {
+            self.seen_order
+                .retain(|(_, digest)| self.seen_envelopes.contains_key(digest));
+        }
+    }
+
+    fn clear_pending_challenges(&mut self) {
+        self.pending_challenges.clear();
+        self.pending_order.clear();
+    }
+
+    fn issue_challenge(&mut self, key_id: String, now: Timestamp) -> Result<PqcChallengeResponse> {
+        self.evict_expired_challenges(now);
+        while self.pending_challenges.len() >= MAX_PENDING_PQC_CHALLENGES {
+            if let Some((_, oldest_token)) = self.pending_order.pop_front() {
+                self.pending_challenges.remove(&oldest_token);
+            } else {
+                break;
+            }
+        }
+        let mut raw = [0u8; PQC_CHALLENGE_BYTES];
+        getrandom::fill(&mut raw)
+            .map_err(|e| ServerError::Crypto(format!("OS CSPRNG failed for PQC challenge: {e}")))?;
+        let challenge = URL_SAFE_NO_PAD.encode(raw);
+        let expires_at = now + self.challenge_ttl;
+        self.pending_challenges.insert(
+            challenge.clone(),
+            PendingPqcChallenge {
+                key_id: key_id.clone(),
+                expires_at,
+            },
+        );
+        self.pending_order
+            .push_back((expires_at, challenge.clone()));
+        Ok(PqcChallengeResponse {
+            challenge,
+            key_id,
+            expires_at,
+        })
+    }
+
+    fn envelope_replay_digest(envelope: &PqcEncryptedEnvelope) -> Result<[u8; 32]> {
+        if envelope.kem_ciphertext_b64.len() > MAX_PQC_KEM_CT_B64_LEN {
+            return Err(ServerError::Validation(
+                "kem_ciphertext_b64 exceeds maximum allowed length".to_owned(),
+            ));
+        }
+        if envelope.nonce_b64.len() > MAX_PQC_NONCE_B64_LEN {
+            return Err(ServerError::Validation(
+                "nonce_b64 exceeds maximum allowed length".to_owned(),
+            ));
+        }
+        let kem_ct = STANDARD.decode(&envelope.kem_ciphertext_b64).map_err(|_| {
+            ServerError::Validation("malformed base64 in kem_ciphertext_b64".to_owned())
+        })?;
+        let nonce = STANDARD
+            .decode(&envelope.nonce_b64)
+            .map_err(|_| ServerError::Validation("malformed base64 in nonce_b64".to_owned()))?;
+
+        let mut hasher = Sha256::new();
+        for field in [
+            envelope.key_id.as_bytes(),
+            kem_ct.as_slice(),
+            nonce.as_slice(),
+        ] {
+            let len = u64::try_from(field.len()).unwrap_or(u64::MAX);
+            hasher.update(len.to_be_bytes());
+            hasher.update(field);
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    fn validate_and_consume_challenge(
+        &mut self,
+        challenge: &str,
+        envelope_key_id: &str,
+        active_key_id: &str,
+        digest: [u8; 32],
+        now: Timestamp,
+    ) -> Result<()> {
+        self.evict_expired_seen_envelopes(now);
+        if self
+            .seen_envelopes
+            .get(&digest)
+            .is_some_and(|expires_at| *expires_at > now)
+        {
+            return Err(ServerError::Validation(
+                "replayed ML-KEM-768 credential envelope rejected".to_owned(),
+            ));
+        }
+
+        // Remove the presented challenge before bulk eviction so an expired token
+        // produces the specific expiry error rather than being silently swept first.
+        let pending = self.pending_challenges.remove(challenge);
+        self.evict_expired_challenges(now);
+
+        let pending = pending.ok_or_else(|| {
+            ServerError::Validation(
+                "invalid, expired, or already-used PQC challenge token".to_owned(),
+            )
+        })?;
+        if pending.expires_at <= now {
+            return Err(ServerError::Validation(
+                "PQC challenge token has expired; request a new challenge from POST /api/crypto/pqc-challenge".to_owned(),
+            ));
+        }
+        if pending.key_id != envelope_key_id || pending.key_id != active_key_id {
+            return Err(ServerError::Validation(
+                "PQC challenge key_id does not match active ML-KEM-768 key".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_seen_envelope(&mut self, digest: [u8; 32], now: Timestamp) {
+        self.evict_expired_seen_envelopes(now);
+        while self.seen_envelopes.len() >= MAX_SEEN_PQC_ENVELOPES {
+            if let Some((_, oldest_digest)) = self.seen_order.pop_front() {
+                self.seen_envelopes.remove(&oldest_digest);
+            } else {
+                break;
+            }
+        }
+        let replay_ttl =
+            SignedDuration::from_secs(PQC_REPLAY_CACHE_TTL_SECS).max(self.challenge_ttl);
+        let expires_at = now + replay_ttl;
+        if self.seen_envelopes.insert(digest, expires_at).is_none() {
+            self.seen_order.push_back((expires_at, digest));
+        }
+    }
 }
 
 struct PqcKeyState {
@@ -390,6 +599,10 @@ struct StoreInner {
     pipelines: BTreeMap<Uuid, Pipeline>,
     runs: BTreeMap<Uuid, Run>,
     partitions: BTreeMap<Uuid, RunPartition>,
+    partitions_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
+    pending_partitions: BTreeSet<(String, Uuid)>,
+    pending_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
+    lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
 }
@@ -453,6 +666,10 @@ impl StoreInner {
             pipelines: BTreeMap::new(),
             runs: BTreeMap::new(),
             partitions: BTreeMap::new(),
+            partitions_by_run: BTreeMap::new(),
+            pending_partitions: BTreeSet::new(),
+            pending_by_run: BTreeMap::new(),
+            lease_expiries: BTreeSet::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
         }
@@ -662,14 +879,61 @@ impl StoreInner {
         revoked_count
     }
 
+    fn is_run_active(&self, run_id: Uuid) -> bool {
+        self.runs
+            .get(&run_id)
+            .is_some_and(|r| matches!(r.status, RunStatus::Planned | RunStatus::Running))
+    }
+
+    fn index_pending_partition(&mut self, run_id: Uuid, partition_id: String, part_row_id: Uuid) {
+        self.pending_partitions
+            .insert((partition_id.clone(), part_row_id));
+        self.pending_by_run
+            .entry(run_id)
+            .or_default()
+            .insert((partition_id, part_row_id));
+    }
+
+    fn remove_pending_partition(&mut self, run_id: Uuid, partition_id: &str, part_row_id: Uuid) {
+        let key = (partition_id.to_owned(), part_row_id);
+        self.pending_partitions.remove(&key);
+        if let Some(run_pending) = self.pending_by_run.get_mut(&run_id) {
+            run_pending.remove(&key);
+            if run_pending.is_empty() {
+                self.pending_by_run.remove(&run_id);
+            }
+        }
+    }
+
+    fn deactivate_run_indexes(&mut self, run_id: Uuid) {
+        if let Some(run_pending) = self.pending_by_run.remove(&run_id) {
+            for key in run_pending {
+                self.pending_partitions.remove(&key);
+            }
+        }
+        if let Some(run_parts) = self.partitions_by_run.get(&run_id) {
+            for (_, part_row_id) in run_parts {
+                if let Some(exp) = self
+                    .partitions
+                    .get(part_row_id)
+                    .and_then(|p| p.lease_expires_at)
+                {
+                    self.lease_expiries.remove(&(exp, *part_row_id));
+                }
+            }
+        }
+    }
+
     fn run_partitions_for(&self, run_id: Uuid) -> Vec<RunPartition> {
-        let mut parts: Vec<RunPartition> = self
-            .partitions
-            .values()
-            .filter(|p| p.run_id == run_id)
-            .cloned()
-            .collect();
-        parts.sort_by(|a, b| a.partition_id.cmp(&b.partition_id));
+        let Some(entries) = self.partitions_by_run.get(&run_id) else {
+            return Vec::new();
+        };
+        let mut parts = Vec::with_capacity(entries.len());
+        for (_, part_row_id) in entries {
+            if let Some(part) = self.partitions.get(part_row_id) {
+                parts.push(part.clone());
+            }
+        }
         parts
     }
 
@@ -844,6 +1108,7 @@ type AuditVerifyBlockingGate = (Arc<std::sync::Barrier>, Arc<std::sync::Barrier>
 pub struct InMemoryStore {
     inner: Arc<RwLock<StoreInner>>,
     pqc: Arc<RwLock<PqcKeyState>>,
+    pqc_replay: Arc<StdMutex<PqcReplayState>>,
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
     kek_provider: Arc<dyn KekProvider>,
     audit_log: Arc<RwLock<AuditLogState>>,
@@ -888,6 +1153,7 @@ impl InMemoryStore {
         let store = Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
+            pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
             kek_provider: default_kek_provider(),
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
@@ -974,6 +1240,15 @@ impl InMemoryStore {
         })?;
         self.spawn_audit_worker_on(&handle);
         Ok(())
+    }
+
+    /// Override the TTL for single-use PQC credential challenges (defaults to 60 seconds).
+    #[must_use]
+    pub fn with_pqc_challenge_ttl(self, ttl: SignedDuration) -> Self {
+        if let Ok(mut replay) = self.pqc_replay.lock() {
+            replay.challenge_ttl = ttl;
+        }
+        self
     }
 
     /// Return the number of times [`MetadataStore::verify_pqc_token`] has been invoked on this
@@ -1403,8 +1678,21 @@ impl MetadataStore for InMemoryStore {
         let secret_id_str = secret_id.to_string();
 
         let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
-            let aad = format!("keys.create:{name}:{purpose}");
-            let decrypted = self.decrypt_pqc_credential(&aad, envelope).await?;
+            let challenge = envelope
+                .challenge
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ServerError::Validation(
+                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                            .to_owned(),
+                    )
+                })?;
+            let aad = format!("keys.create:{name}:{purpose}:{challenge}");
+            let decrypted = self
+                .decrypt_pqc_credential(&aad, challenge, envelope)
+                .await?;
             if decrypted.expose_secret().is_empty() {
                 return Err(ServerError::Validation(
                     "decrypted secret value must be non-empty".to_owned(),
@@ -2525,135 +2813,146 @@ impl MetadataStore for InMemoryStore {
         req: StartRunRequest,
     ) -> Result<Run> {
         let audit_permit = self.reserve_audit_slot().await?;
-        let (result, audit_rx) =
-            {
-                let mut guard = self.write()?;
-                let (result, audit_event) =
-                    {
-                        let pipeline = guard.pipelines.get(&pipeline_id).cloned().ok_or(
-                            ServerError::NotFound {
-                                resource: "pipeline",
-                                id: pipeline_id.to_string(),
-                            },
-                        )?;
-                        let conn = guard
-                            .connections
-                            .get(&pipeline.connection_id)
-                            .cloned()
-                            .ok_or(ServerError::NotFound {
-                                resource: "connection",
-                                id: pipeline.connection_id.to_string(),
-                            })?;
-                        let policy = guard.policies.get(&pipeline.policy_id).ok_or(
-                            ServerError::NotFound {
-                                resource: "policy",
-                                id: pipeline.policy_id.to_string(),
-                            },
-                        )?;
-                        validate_policy_bindings(
-                            policy,
-                            pipeline.connection_id,
-                            pipeline.sink_id,
-                            pipeline.target_mode,
-                        )?;
-                        let pv = guard
-                            .policy_versions
-                            .get(&(pipeline.policy_id, pipeline.policy_version))
-                            .cloned()
-                            .ok_or(ServerError::NotFound {
-                                resource: "policy_version",
-                                id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
-                            })?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let pipeline =
+                    guard
+                        .pipelines
+                        .get(&pipeline_id)
+                        .cloned()
+                        .ok_or(ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        })?;
+                let conn = guard
+                    .connections
+                    .get(&pipeline.connection_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "connection",
+                        id: pipeline.connection_id.to_string(),
+                    })?;
+                let policy =
+                    guard
+                        .policies
+                        .get(&pipeline.policy_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "policy",
+                            id: pipeline.policy_id.to_string(),
+                        })?;
+                validate_policy_bindings(
+                    policy,
+                    pipeline.connection_id,
+                    pipeline.sink_id,
+                    pipeline.target_mode,
+                )?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(pipeline.policy_id, pipeline.policy_version))
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
+                    })?;
 
-                        if pv.state != PolicyVersionState::Approved {
-                            return Err(ServerError::Validation(
-                                "cannot start a run with an unapproved policy version".to_owned(),
-                            ));
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(
+                        "cannot start a run with an unapproved policy version".to_owned(),
+                    ));
+                }
+
+                let (read_mode, planned) = plan_deterministic_partitions(
+                    &conn.kind,
+                    &pv,
+                    req.partition_count.unwrap_or(4),
+                )?;
+
+                // Collect referenced key versions (IDs/versions only, never key material).
+                let mut key_versions = BTreeMap::new();
+                for table in &pv.definition.tables {
+                    for col in &table.columns {
+                        if let Some(key_name) = &col.key_name {
+                            let version = guard
+                                .secrets
+                                .values()
+                                .find(|s| s.meta.name == *key_name)
+                                .map(|s| s.meta.version)
+                                .unwrap_or(1);
+                            key_versions.insert(key_name.clone(), version);
                         }
+                    }
+                }
 
-                        let (read_mode, planned) = plan_deterministic_partitions(
-                            &conn.kind,
-                            &pv,
-                            req.partition_count.unwrap_or(4),
-                        )?;
-
-                        // Collect referenced key versions (IDs/versions only, never key material).
-                        let mut key_versions = BTreeMap::new();
-                        for table in &pv.definition.tables {
-                            for col in &table.columns {
-                                if let Some(key_name) = &col.key_name {
-                                    let version = guard
-                                        .secrets
-                                        .values()
-                                        .find(|s| s.meta.name == *key_name)
-                                        .map(|s| s.meta.version)
-                                        .unwrap_or(1);
-                                    key_versions.insert(key_name.clone(), version);
-                                }
-                            }
-                        }
-
-                        let run_id = Uuid::new_v4();
-                        let stage_id = format!("stage_{}", run_id.simple());
-                        let mut created_partitions = Vec::with_capacity(planned.len());
-                        for planned_part in planned {
-                            let part = RunPartition {
-                                id: Uuid::new_v4(),
-                                run_id,
-                                partition_id: planned_part.partition_id,
-                                table_schema: planned_part.schema_name,
-                                table_name: planned_part.table_name,
-                                spec: planned_part.spec,
-                                status: PartitionStatus::Pending,
-                                lease_owner: None,
-                                lease_expires_at: None,
-                                attempts: 0,
-                                max_attempts: DEFAULT_MAX_ATTEMPTS,
-                                checkpoint: None,
-                                write_manifest: None,
-                                error_kind: None,
-                                error_detail: None,
-                            };
-                            guard.partitions.insert(part.id, part.clone());
-                            created_partitions.push(part);
-                        }
-
-                        let run = Run {
-                            id: run_id,
-                            pipeline_id,
-                            snapshot_id: req.snapshot_id,
-                            policy_version_id: pv.id,
-                            status: RunStatus::Planned,
-                            read_mode,
-                            stage_id: Some(stage_id),
-                            commit_id: None,
-                            key_versions,
-                            rows_in: 0,
-                            rows_out: 0,
-                            bytes_written: 0,
-                            triggered_by: actor.id(),
-                            started_at: Timestamp::now(),
-                            finished_at: None,
-                            partitions: created_partitions,
-                        };
-                        guard.runs.insert(run_id, run.clone());
-                        let audit_event = AuditEvent {
-                            actor_id: Some(actor.id()),
-                            actor_role: actor.primary_role_label(),
-                            action: "run.start".to_owned(),
-                            resource_kind: "run".to_owned(),
-                            resource_id: run_id.to_string(),
-                            metadata: json!({
-                                "pipeline_id": pipeline_id,
-                                "policy_version_id": pv.id,
-                                "partition_count": run.partitions.len()
-                            }),
-                        };
-                        (run, audit_event)
+                let run_id = Uuid::new_v4();
+                let stage_id = format!("stage_{}", run_id.simple());
+                let mut created_partitions = Vec::with_capacity(planned.len());
+                for planned_part in planned {
+                    let part = RunPartition {
+                        id: Uuid::new_v4(),
+                        run_id,
+                        partition_id: planned_part.partition_id,
+                        table_schema: planned_part.schema_name,
+                        table_name: planned_part.table_name,
+                        spec: planned_part.spec,
+                        status: PartitionStatus::Pending,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        attempts: 0,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        checkpoint: None,
+                        write_manifest: None,
+                        error_kind: None,
+                        error_detail: None,
                     };
-                let audit_rx = audit_permit.enqueue(audit_event);
-                (result, audit_rx)
+                    guard.partitions.insert(part.id, part.clone());
+                    guard
+                        .partitions_by_run
+                        .entry(run_id)
+                        .or_default()
+                        .insert((part.partition_id.clone(), part.id));
+                    if part.attempts < part.max_attempts {
+                        guard.index_pending_partition(run_id, part.partition_id.clone(), part.id);
+                    }
+                    created_partitions.push(part);
+                }
+
+                let run = Run {
+                    id: run_id,
+                    pipeline_id,
+                    snapshot_id: req.snapshot_id,
+                    policy_version_id: pv.id,
+                    status: RunStatus::Planned,
+                    read_mode,
+                    stage_id: Some(stage_id),
+                    commit_id: None,
+                    key_versions,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    triggered_by: actor.id(),
+                    started_at: Timestamp::now(),
+                    finished_at: None,
+                    partitions: created_partitions,
+                };
+                guard.runs.insert(run_id, run.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.start".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "pipeline_id": pipeline_id,
+                        "policy_version_id": pv.id,
+                        "partition_count": run.partitions.len()
+                    }),
+                };
+                (run, audit_event)
             };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
         await_audit_entry(audit_rx).await?;
         Ok(result)
     }
@@ -2846,7 +3145,7 @@ impl MetadataStore for InMemoryStore {
                             resource: "run",
                             id: run_id.to_string(),
                         })?;
-                final_run.partitions = guard.run_partitions_for(run_id);
+                final_run.partitions = parts;
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -2901,10 +3200,18 @@ impl MetadataStore for InMemoryStore {
                     run.status = RunStatus::Aborted;
                     run.finished_at = Some(Timestamp::now());
                 }
-                for part in guard.partitions.values_mut() {
-                    if part.run_id == run_id && part.status != PartitionStatus::Completed {
-                        part.lease_owner = None;
-                        part.lease_expires_at = None;
+                guard.deactivate_run_indexes(run_id);
+                {
+                    let inner = &mut *guard;
+                    if let Some(entries) = inner.partitions_by_run.get(&run_id) {
+                        for (_, part_row_id) in entries {
+                            if let Some(part) = inner.partitions.get_mut(part_row_id)
+                                && part.status != PartitionStatus::Completed
+                            {
+                                part.lease_owner = None;
+                                part.lease_expires_at = None;
+                            }
+                        }
                     }
                 }
 
@@ -2975,30 +3282,50 @@ impl MetadataStore for InMemoryStore {
         let mut guard = self.write()?;
 
         // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run.
-        let mut candidates: Vec<(String, Uuid)> = guard
-            .partitions
-            .values()
-            .filter(|p| {
-                let run_active = guard
-                    .runs
-                    .get(&p.run_id)
-                    .map(|r| matches!(r.status, RunStatus::Planned | RunStatus::Running))
-                    .unwrap_or(false);
-                let run_match = req.run_id.is_none_or(|rid| p.run_id == rid);
-                let leaseable = p.status == PartitionStatus::Pending
-                    || (p.status == PartitionStatus::Leased
-                        && p.lease_expires_at.is_some_and(|exp| exp <= now));
-                run_active && run_match && leaseable && p.attempts < p.max_attempts
-            })
-            .map(|p| (p.partition_id.clone(), p.id))
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(rid) = req.run_id
+            && !guard.is_run_active(rid)
+        {
+            return Ok(None);
+        }
 
-        let Some(part_row_id) = candidates.first().map(|(_, id)| *id) else {
+        let mut best: Option<(String, Uuid)> = match req.run_id {
+            Some(rid) => guard
+                .pending_by_run
+                .get(&rid)
+                .and_then(|set| set.first().cloned()),
+            None => guard.pending_partitions.first().cloned(),
+        };
+
+        for &(_, part_row_id) in guard.lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(part) = guard.partitions.get(&part_row_id) else {
+                continue;
+            };
+            if !req.run_id.is_none_or(|rid| part.run_id == rid) {
+                continue;
+            }
+            if !guard.is_run_active(part.run_id)
+                || part.status != PartitionStatus::Leased
+                || !part.lease_expires_at.is_some_and(|exp| exp <= now)
+                || part.attempts >= part.max_attempts
+            {
+                continue;
+            }
+            let is_better = match &best {
+                None => true,
+                Some((best_pid, best_id)) => {
+                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
+                }
+            };
+            if is_better {
+                best = Some((part.partition_id.clone(), part.id));
+            }
+        }
+
+        let Some((_, part_row_id)) = best else {
             return Ok(None);
         };
 
-        let leased = {
+        let (old_status, old_exp, run_id, partition_id, new_exp, can_reclaim, leased) = {
             let part = guard
                 .partitions
                 .get_mut(&part_row_id)
@@ -3006,12 +3333,34 @@ impl MetadataStore for InMemoryStore {
                     resource: "run_partition",
                     id: part_row_id.to_string(),
                 })?;
+            let old_status = part.status;
+            let old_exp = part.lease_expires_at;
+            let new_exp = now + SignedDuration::from_secs(ttl_secs);
             part.status = PartitionStatus::Leased;
             part.lease_owner = Some(req.worker_id);
-            part.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+            part.lease_expires_at = Some(new_exp);
             part.attempts = part.attempts.saturating_add(1);
-            part.clone()
+            let can_reclaim = part.attempts < part.max_attempts;
+            (
+                old_status,
+                old_exp,
+                part.run_id,
+                part.partition_id.clone(),
+                new_exp,
+                can_reclaim,
+                part.clone(),
+            )
         };
+
+        if old_status == PartitionStatus::Pending {
+            guard.remove_pending_partition(run_id, &partition_id, part_row_id);
+        }
+        if let Some(exp) = old_exp {
+            guard.lease_expiries.remove(&(exp, part_row_id));
+        }
+        if can_reclaim {
+            guard.lease_expiries.insert((new_exp, part_row_id));
+        }
 
         if let Some(run) = guard.runs.get_mut(&leased.run_id)
             && run.status == RunStatus::Planned
@@ -3030,25 +3379,38 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<RunPartition> {
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
         let mut guard = self.write()?;
-        let part = guard
-            .partitions
-            .get_mut(&partition_row_id)
-            .ok_or(ServerError::NotFound {
-                resource: "run_partition",
-                id: partition_row_id.to_string(),
-            })?;
-        if part.status != PartitionStatus::Leased
-            || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
-        {
-            return Err(ServerError::Conflict(
-                "partition lease is no longer owned by this worker".to_owned(),
-            ));
+        let (run_id, old_exp, new_exp, can_reclaim, updated) = {
+            let part =
+                guard
+                    .partitions
+                    .get_mut(&partition_row_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "run_partition",
+                        id: partition_row_id.to_string(),
+                    })?;
+            if part.status != PartitionStatus::Leased
+                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease is no longer owned by this worker".to_owned(),
+                ));
+            }
+            let old_exp = part.lease_expires_at;
+            let new_exp = now + SignedDuration::from_secs(ttl_secs);
+            part.lease_expires_at = Some(new_exp);
+            if req.checkpoint.is_some() {
+                part.checkpoint = req.checkpoint;
+            }
+            let can_reclaim = part.attempts < part.max_attempts;
+            (part.run_id, old_exp, new_exp, can_reclaim, part.clone())
+        };
+        if let Some(exp) = old_exp {
+            guard.lease_expiries.remove(&(exp, partition_row_id));
         }
-        part.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
-        if req.checkpoint.is_some() {
-            part.checkpoint = req.checkpoint;
+        if can_reclaim && guard.is_run_active(run_id) {
+            guard.lease_expiries.insert((new_exp, partition_row_id));
         }
-        Ok(part.clone())
+        Ok(updated)
     }
 
     async fn complete_partition(
@@ -3080,7 +3442,7 @@ impl MetadataStore for InMemoryStore {
             (part.run_id, false)
         };
 
-        let completed = {
+        let (old_exp, completed) = {
             let part =
                 guard
                     .partitions
@@ -3089,12 +3451,16 @@ impl MetadataStore for InMemoryStore {
                         resource: "run_partition",
                         id: partition_row_id.to_string(),
                     })?;
+            let old_exp = part.lease_expires_at;
             part.status = PartitionStatus::Completed;
             part.write_manifest = Some(req.write_manifest.clone());
             part.lease_owner = None;
             part.lease_expires_at = None;
-            part.clone()
+            (old_exp, part.clone())
         };
+        if let Some(exp) = old_exp {
+            guard.lease_expiries.remove(&(exp, partition_row_id));
+        }
 
         if !already_completed {
             let policy_version_id = if let Some(run) = guard.runs.get_mut(&run_id) {
@@ -3127,7 +3493,7 @@ impl MetadataStore for InMemoryStore {
         req: FailPartitionRequest,
     ) -> Result<RunPartition> {
         let mut guard = self.write()?;
-        let (run_id, terminal_failure, updated) = {
+        let (run_id, partition_id, old_exp, terminal_failure, updated) = {
             let part =
                 guard
                     .partitions
@@ -3143,6 +3509,7 @@ impl MetadataStore for InMemoryStore {
                     "partition lease is not owned by this worker".to_owned(),
                 ));
             }
+            let old_exp = part.lease_expires_at;
             let can_retry = req.retryable && part.attempts < part.max_attempts;
             part.status = if can_retry {
                 PartitionStatus::Pending
@@ -3153,12 +3520,27 @@ impl MetadataStore for InMemoryStore {
             part.lease_expires_at = None;
             part.error_kind = Some(req.error_kind);
             part.error_detail = Some(req.error_detail);
-            (part.run_id, !can_retry, part.clone())
+            (
+                part.run_id,
+                part.partition_id.clone(),
+                old_exp,
+                !can_retry,
+                part.clone(),
+            )
         };
 
-        if terminal_failure && let Some(run) = guard.runs.get_mut(&run_id) {
-            run.status = RunStatus::Failed;
-            run.finished_at = Some(Timestamp::now());
+        if let Some(exp) = old_exp {
+            guard.lease_expiries.remove(&(exp, partition_row_id));
+        }
+
+        if terminal_failure {
+            if let Some(run) = guard.runs.get_mut(&run_id) {
+                run.status = RunStatus::Failed;
+                run.finished_at = Some(Timestamp::now());
+            }
+            guard.deactivate_run_indexes(run_id);
+        } else if guard.is_run_active(run_id) {
+            guard.index_pending_partition(run_id, partition_id, partition_row_id);
         }
 
         Ok(updated)
@@ -3370,32 +3752,77 @@ impl MetadataStore for InMemoryStore {
         Ok(pqc.public_keys_response())
     }
 
+    async fn issue_pqc_challenge(&self) -> Result<PqcChallengeResponse> {
+        let key_id = {
+            let pqc = self.pqc_read()?;
+            pqc.credential_kem.key_id().to_owned()
+        };
+        let mut replay = self
+            .pqc_replay
+            .lock()
+            .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
+        let now = Timestamp::now();
+        replay.issue_challenge(key_id, now)
+    }
+
     async fn decrypt_pqc_credential(
         &self,
         aad: &str,
+        challenge: &str,
         envelope: &PqcEncryptedEnvelope,
     ) -> Result<ZeroizingSecret> {
-        let kem = {
+        // Bound and decode untrusted base64 fields before acquiring any lock.
+        let digest = PqcReplayState::envelope_replay_digest(envelope)?;
+
+        let active_kem = {
             let pqc = self.pqc_read()?;
             Arc::clone(&pqc.credential_kem)
         };
+
+        {
+            let mut replay = self
+                .pqc_replay
+                .lock()
+                .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
+            let now = Timestamp::now();
+            replay.validate_and_consume_challenge(
+                challenge,
+                &envelope.key_id,
+                active_kem.key_id(),
+                digest,
+                now,
+            )?;
+        }
+
+        // Release all locks before running CPU-intensive ML-KEM-768 + AES-256-GCM decapsulation.
         let aad_owned = aad.to_owned();
         let envelope_owned = envelope.clone();
-
-        tokio::task::spawn_blocking(move || {
-            let secret_bytes = decapsulate_open(&kem, aad_owned.as_bytes(), &envelope_owned)
-                .map_err(|e| {
-                    ServerError::Validation(format!(
-                        "failed to decapsulate ML-KEM-768 credential envelope (refresh /api/crypto/pqc-keys if rotated): {e}"
-                    ))
-                })?;
+        let secret = tokio::task::spawn_blocking(move || {
+            let secret_bytes =
+                decapsulate_open(&active_kem, aad_owned.as_bytes(), &envelope_owned).map_err(
+                    |e| {
+                        ServerError::Validation(format!(
+                            "failed to decapsulate ML-KEM-768 credential envelope (refresh /api/crypto/pqc-keys if rotated): {e}"
+                        ))
+                    },
+                )?;
             let text = std::str::from_utf8(secret_bytes.expose_secret()).map_err(|_| {
                 ServerError::Validation("decrypted credential is not valid UTF-8".to_owned())
             })?;
-            Ok(secret_string(text))
+            Ok::<_, ServerError>(secret_string(text))
         })
         .await
-        .map_err(|e| ServerError::Internal(format!("PQC decapsulation task failed: {e}")))?
+        .map_err(|e| ServerError::Internal(format!("PQC decapsulation task failed: {e}")))??;
+
+        {
+            let mut replay = self
+                .pqc_replay
+                .lock()
+                .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
+            replay.record_seen_envelope(digest, Timestamp::now());
+        }
+
+        Ok(secret)
     }
 
     async fn mint_pqc_session_token(
@@ -3520,6 +3947,10 @@ impl MetadataStore for InMemoryStore {
                 pqc.kem_version = next_kem_ver;
                 pqc.credential_kem = next_kem;
                 pqc.credential_kem_created_at = now;
+                let mut replay = self.pqc_replay.lock().map_err(|_| {
+                    ServerError::Internal("PQC replay cache lock poisoned".to_owned())
+                })?;
+                replay.clear_pending_challenges();
             }
 
             if let Some((next_audit, next_token)) = generated_signing {
@@ -6325,6 +6756,114 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pqc_pending_challenges_enforces_capacity_bound_with_fifo_eviction() {
+        let mut replay = PqcReplayState::new();
+        let now = Timestamp::now();
+        let extra = 16;
+        let total = MAX_PENDING_PQC_CHALLENGES + extra;
+        let mut issued = Vec::with_capacity(total);
+
+        for _ in 0..total {
+            let resp = replay
+                .issue_challenge("pqc-kem-v1".to_owned(), now)
+                .expect("issue_challenge");
+            issued.push(resp.challenge);
+        }
+
+        assert_eq!(replay.pending_challenges.len(), MAX_PENDING_PQC_CHALLENGES);
+        assert_eq!(replay.pending_order.len(), MAX_PENDING_PQC_CHALLENGES);
+
+        for evicted in &issued[..extra] {
+            assert!(
+                !replay.pending_challenges.contains_key(evicted),
+                "oldest challenge should have been FIFO-evicted"
+            );
+        }
+        for retained in &issued[extra..] {
+            assert!(
+                replay.pending_challenges.contains_key(retained),
+                "most recent challenges must remain pending"
+            );
+        }
+    }
+
+    #[test]
+    fn pqc_seen_envelopes_enforces_capacity_bound_with_fifo_eviction() {
+        let mut replay = PqcReplayState::new();
+        let now = Timestamp::now();
+        let extra = 16;
+        let total = MAX_SEEN_PQC_ENVELOPES + extra;
+        let mut digests = Vec::with_capacity(total);
+
+        for idx in 0..total {
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            replay.record_seen_envelope(digest, now);
+            digests.push(digest);
+        }
+
+        assert_eq!(replay.seen_envelopes.len(), MAX_SEEN_PQC_ENVELOPES);
+        assert_eq!(replay.seen_order.len(), MAX_SEEN_PQC_ENVELOPES);
+
+        for evicted in &digests[..extra] {
+            assert!(
+                !replay.seen_envelopes.contains_key(evicted),
+                "oldest envelope digest should have been FIFO-evicted"
+            );
+        }
+        for retained in &digests[extra..] {
+            assert!(
+                replay.seen_envelopes.contains_key(retained),
+                "most recent envelope digests must remain cached"
+            );
+        }
+    }
+
+    #[test]
+    fn pqc_envelope_replay_digest_bounds_base64_and_length_prefixes_fields() {
+        let oversized_ct = PqcEncryptedEnvelope {
+            key_id: "pqc-kem-v1".to_owned(),
+            algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+            kem_ciphertext_b64: "A".repeat(MAX_PQC_KEM_CT_B64_LEN + 1),
+            nonce_b64: STANDARD.encode([0u8; 12]),
+            ciphertext_b64: STANDARD.encode([0u8; 32]),
+            challenge: Some("chal".to_owned()),
+        };
+        assert!(PqcReplayState::envelope_replay_digest(&oversized_ct).is_err());
+
+        let oversized_nonce = PqcEncryptedEnvelope {
+            key_id: "pqc-kem-v1".to_owned(),
+            algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+            kem_ciphertext_b64: STANDARD.encode([0u8; 32]),
+            nonce_b64: "A".repeat(MAX_PQC_NONCE_B64_LEN + 1),
+            ciphertext_b64: STANDARD.encode([0u8; 32]),
+            challenge: Some("chal".to_owned()),
+        };
+        assert!(PqcReplayState::envelope_replay_digest(&oversized_nonce).is_err());
+
+        // Length-prefixing prevents boundary ambiguity even when key_id contains NUL bytes.
+        let env_a = PqcEncryptedEnvelope {
+            key_id: "a\0b".to_owned(),
+            algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+            kem_ciphertext_b64: STANDARD.encode(b"c"),
+            nonce_b64: STANDARD.encode([1u8; 12]),
+            ciphertext_b64: STANDARD.encode([0u8; 32]),
+            challenge: Some("chal".to_owned()),
+        };
+        let env_b = PqcEncryptedEnvelope {
+            key_id: "a".to_owned(),
+            algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+            kem_ciphertext_b64: STANDARD.encode(b"b\0c"),
+            nonce_b64: STANDARD.encode([1u8; 12]),
+            ciphertext_b64: STANDARD.encode([0u8; 32]),
+            challenge: Some("chal".to_owned()),
+        };
+        let d_a = PqcReplayState::envelope_replay_digest(&env_a).expect("digest a");
+        let d_b = PqcReplayState::envelope_replay_digest(&env_b).expect("digest b");
+        assert_ne!(d_a, d_b);
+    }
+
     async fn setup_lineage_test_pipeline(
         store: &InMemoryStore,
         tables: Vec<PolicyTableRule>,
@@ -6741,18 +7280,24 @@ mod tests {
         let auth = AuthUser { profile: admin };
 
         let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
         let kem_pk = base64::engine::general_purpose::STANDARD
             .decode(&pqc_keys.credential_kem.public_key_b64)
             .expect("decode kem pk");
 
         let plaintext = "synthetic-db-password-roundtrip-2026!";
-        let env = encapsulate_seal(
+        let aad = format!(
+            "keys.create:pg-cred:connection_credential:{}",
+            challenge.challenge
+        );
+        let mut env = encapsulate_seal(
             &kem_pk,
             &pqc_keys.credential_kem.key_id,
-            b"keys.create:pg-cred:connection_credential",
+            aad.as_bytes(),
             plaintext.as_bytes(),
         )
         .expect("seal secret");
+        env.challenge = Some(challenge.challenge);
 
         let created = store
             .create_secret(
@@ -6795,5 +7340,750 @@ mod tests {
             .await
             .expect("unwrap secret after rotation");
         assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
+    }
+
+    fn simple_public_table_rules() -> Vec<PolicyTableRule> {
+        vec![PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "events".to_owned(),
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "id".to_owned(),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+            }],
+            rows: vec![],
+        }]
+    }
+
+    #[tokio::test]
+    async fn partition_indexes_preserve_deterministic_tie_breaking_across_runs() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let run_a = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run_a");
+        let run_b = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start run_b");
+
+        // Both runs share identical partition_id values, so cross-run tie-breaking
+        // must order by (partition_id, id) ascending.
+        let mut expected_all: Vec<(String, Uuid)> = run_a
+            .partitions
+            .iter()
+            .chain(run_b.partitions.iter())
+            .map(|p| (p.partition_id.clone(), p.id))
+            .collect();
+        expected_all.sort();
+
+        // First lease a specific run (run_b) and verify only run_b partitions are returned
+        // in deterministic (partition_id, id) order while run_a stays indexed.
+        let t0 = Timestamp::now();
+        let mut expected_b: Vec<(String, Uuid)> = run_b
+            .partitions
+            .iter()
+            .map(|p| (p.partition_id.clone(), p.id))
+            .collect();
+        expected_b.sort();
+
+        let b0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-b".to_owned(),
+                    run_id: Some(run_b.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease b0")
+            .expect("partition b0");
+        assert_eq!((b0.partition_id.clone(), b0.id), expected_b[0]);
+
+        // Re-fail b0 retryably so all 4 partitions are pending again.
+        store
+            .fail_partition(
+                b0.id,
+                FailPartitionRequest {
+                    worker_id: "worker-b".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "retry".to_owned(),
+                    retryable: true,
+                },
+            )
+            .await
+            .expect("retryable fail b0");
+
+        // Now lease all 4 partitions without a run_id filter and confirm exact
+        // (partition_id, id) ordering across both runs.
+        let mut leased_order = Vec::new();
+        for _ in 0..4 {
+            let p = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-all".to_owned(),
+                        run_id: None,
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease")
+                .expect("partition");
+            leased_order.push((p.partition_id, p.id));
+        }
+        assert_eq!(leased_order, expected_all);
+        assert!(
+            store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-all".to_owned(),
+                        run_id: None,
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("idle poll")
+                .is_none()
+        );
+
+        let fetched_a = store.get_run(run_a.id).await.expect("get run_a");
+        let fetched_a_keys: Vec<(String, Uuid)> = fetched_a
+            .partitions
+            .into_iter()
+            .map(|p| (p.partition_id, p.id))
+            .collect();
+        let mut expected_a: Vec<(String, Uuid)> = run_a
+            .partitions
+            .into_iter()
+            .map(|p| (p.partition_id, p.id))
+            .collect();
+        expected_a.sort();
+        assert_eq!(fetched_a_keys, expected_a);
+    }
+
+    #[tokio::test]
+    async fn partition_indexes_handle_expired_reclamation_vs_pending_and_late_worker_ops() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run");
+        assert_eq!(run.partitions.len(), 3);
+
+        let t0 = Timestamp::now();
+        // Lease p0 and p1 with short TTL; p2 remains pending.
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(10),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(10),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+        assert!(p0.partition_id < p1.partition_id);
+
+        // Advance past expiry so both p0 and p1 are expired while p2 is still pending.
+        let t1 = t0 + SignedDuration::from_secs(15);
+        let reclaimed_p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-3".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(10),
+                },
+                t1,
+            )
+            .await
+            .expect("reclaim p0")
+            .expect("p0 reclaimed");
+        assert_eq!(reclaimed_p0.id, p0.id);
+        assert_eq!(reclaimed_p0.attempts, 2);
+        assert_eq!(reclaimed_p0.lease_owner.as_deref(), Some("worker-3"));
+
+        // Non-chosen expired partition p1 must NOT have been mutated by lease_next_partition,
+        // so worker-2 can still send a late heartbeat to renew it.
+        let renewed_p1 = store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(json!({"offset": 42})),
+                },
+                t1,
+            )
+            .await
+            .expect("late heartbeat on un-reclaimed expired lease must succeed");
+        assert_eq!(renewed_p1.status, PartitionStatus::Leased);
+        assert_eq!(renewed_p1.lease_owner.as_deref(), Some("worker-2"));
+
+        // Next poll at t1 must skip renewed p1 and lease pending p2.
+        let p2 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-4".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(10),
+                },
+                t1,
+            )
+            .await
+            .expect("lease p2")
+            .expect("p2");
+        assert_ne!(p2.id, p0.id);
+        assert_ne!(p2.id, p1.id);
+
+        // Advance past p1's renewed expiry and confirm worker-2 can still complete its
+        // un-reclaimed expired lease, removing it from lease_expiries.
+        let t2 = t1 + SignedDuration::from_secs(120);
+        let completed_p1 = store
+            .complete_partition(
+                p1.id,
+                CompletePartitionRequest {
+                    worker_id: "worker-2".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: p1.partition_id.clone(),
+                        rows_in: 10,
+                        rows_out: 10,
+                        bytes_written: 64,
+                        artifact_ids: vec![],
+                    },
+                    lineage_edges: vec![],
+                },
+            )
+            .await
+            .expect("late complete on un-reclaimed expired lease must succeed");
+        assert_eq!(completed_p1.status, PartitionStatus::Completed);
+
+        // Reclaim p0 for its 3rd and final attempt (attempts == max_attempts == 3).
+        let final_p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-5".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(10),
+                },
+                t2,
+            )
+            .await
+            .expect("reclaim p0 final attempt")
+            .expect("p0 final");
+        assert_eq!(final_p0.id, p0.id);
+        assert_eq!(final_p0.attempts, DEFAULT_MAX_ATTEMPTS);
+
+        // Because p0 has reached max_attempts, it must not be indexed in lease_expiries,
+        // even after a heartbeat.
+        store
+            .heartbeat_partition(
+                p0.id,
+                HeartbeatRequest {
+                    worker_id: "worker-5".to_owned(),
+                    lease_ttl_secs: Some(10),
+                    checkpoint: None,
+                },
+                t2,
+            )
+            .await
+            .expect("heartbeat on final attempt");
+        {
+            let guard = store.read().expect("read");
+            assert!(
+                !guard.lease_expiries.iter().any(|(_, id)| *id == p0.id),
+                "partition at max_attempts must not be tracked in lease_expiries"
+            );
+            assert!(
+                !guard.lease_expiries.iter().any(|(_, id)| *id == p1.id),
+                "completed partition must not be tracked in lease_expiries"
+            );
+        }
+
+        // After p0's final attempt expires, lease_next_partition must skip p0 and reclaim p2.
+        let t3 = t2 + SignedDuration::from_secs(30);
+        let reclaimed_p2 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-6".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t3,
+            )
+            .await
+            .expect("reclaim p2")
+            .expect("p2 reclaimed");
+        assert_eq!(reclaimed_p2.id, p2.id);
+        assert_eq!(reclaimed_p2.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn partition_indexes_handle_retryable_and_terminal_failures_and_run_aborts() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let run1 = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run1");
+
+        let t0 = Timestamp::now();
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+
+        // Retryable failure re-indexes p0 into pending sets.
+        let failed_retryable = store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "io".to_owned(),
+                    error_detail: "transient".to_owned(),
+                    retryable: true,
+                },
+            )
+            .await
+            .expect("retryable fail");
+        assert_eq!(failed_retryable.status, PartitionStatus::Pending);
+
+        let re_leased_p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    run_id: Some(run1.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("re-lease p0")
+            .expect("p0 re-leased");
+        assert_eq!(re_leased_p0.id, p0.id);
+        assert_eq!(re_leased_p0.attempts, 2);
+
+        // Terminal failure marks run1 Failed and deactivates all its indexes (pending + leased).
+        let failed_terminal = store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w3".to_owned(),
+                    error_kind: "corrupt".to_owned(),
+                    error_detail: "fatal".to_owned(),
+                    retryable: false,
+                },
+            )
+            .await
+            .expect("terminal fail");
+        assert_eq!(failed_terminal.status, PartitionStatus::Failed);
+        assert_eq!(
+            store.get_run(run1.id).await.expect("get run1").status,
+            RunStatus::Failed
+        );
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.pending_partitions.is_empty());
+            assert!(guard.pending_by_run.is_empty());
+            assert!(guard.lease_expiries.is_empty());
+        }
+
+        // Late heartbeat on another leased partition of the failed run must NOT re-insert
+        // into lease_expiries, and a late retryable failure must NOT re-insert into pending sets.
+        store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "w2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: None,
+                },
+                t0 + SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("late heartbeat on failed run");
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.lease_expiries.is_empty());
+        }
+
+        store
+            .fail_partition(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "io".to_owned(),
+                    error_detail: "late retryable".to_owned(),
+                    retryable: true,
+                },
+            )
+            .await
+            .expect("late retryable fail on failed run");
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.pending_partitions.is_empty());
+            assert!(guard.pending_by_run.is_empty());
+            assert!(guard.lease_expiries.is_empty());
+        }
+        assert!(
+            store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "w4".to_owned(),
+                        run_id: None,
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0 + SignedDuration::from_secs(120),
+                )
+                .await
+                .expect("poll after terminal failure")
+                .is_none()
+        );
+
+        // Run abort deactivates all indexes, clears leases on non-completed partitions,
+        // and preserves completed partitions and run_partitions_for order.
+        let run2 = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start run2");
+        let q0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    run_id: Some(run2.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease q0")
+            .expect("q0");
+        store
+            .complete_partition(
+                q0.id,
+                CompletePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: q0.partition_id.clone(),
+                        rows_in: 1,
+                        rows_out: 1,
+                        bytes_written: 16,
+                        artifact_ids: vec![],
+                    },
+                    lineage_edges: vec![],
+                },
+            )
+            .await
+            .expect("complete q0");
+        let q1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    run_id: Some(run2.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease q1")
+            .expect("q1");
+
+        let aborted = store
+            .abort_run(
+                &op,
+                run2.id,
+                AbortRunRequest {
+                    reason: "operator cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run2");
+        assert_eq!(aborted.status, RunStatus::Aborted);
+        assert_eq!(aborted.partitions.len(), 3);
+        let aborted_q0 = aborted
+            .partitions
+            .iter()
+            .find(|p| p.id == q0.id)
+            .expect("q0 present");
+        assert_eq!(aborted_q0.status, PartitionStatus::Completed);
+        let aborted_q1 = aborted
+            .partitions
+            .iter()
+            .find(|p| p.id == q1.id)
+            .expect("q1 present");
+        assert!(aborted_q1.lease_owner.is_none());
+        assert!(aborted_q1.lease_expires_at.is_none());
+
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.pending_partitions.is_empty());
+            assert!(guard.pending_by_run.is_empty());
+            assert!(guard.lease_expiries.is_empty());
+        }
+        assert!(
+            store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "w3".to_owned(),
+                        run_id: None,
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0 + SignedDuration::from_secs(120),
+                )
+                .await
+                .expect("poll after abort")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn indexed_partition_operations_benchmark_with_10k_historical_partitions() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        // Create one real run to obtain a valid policy_version_id and template partition spec.
+        let sample_run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(4),
+                },
+            )
+            .await
+            .expect("start sample_run");
+        let t0 = Timestamp::now();
+        for _ in 0..4 {
+            let p = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-seed".to_owned(),
+                        run_id: Some(sample_run.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease")
+                .expect("partition");
+            store
+                .complete_partition(
+                    p.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-seed".to_owned(),
+                        write_manifest: crate::models::PartitionWriteManifest {
+                            partition_id: p.partition_id,
+                            rows_in: 1,
+                            rows_out: 1,
+                            bytes_written: 16,
+                            artifact_ids: vec![],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete");
+        }
+        let committed_sample = store
+            .commit_run(
+                &op,
+                sample_run.id,
+                CommitRunRequest {
+                    commit_id: "commit-sample".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit sample_run");
+        assert_eq!(committed_sample.partitions.len(), 4);
+
+        // Seed 10,240 historical completed partitions across 10 committed runs.
+        let template_spec = committed_sample.partitions[0].spec.clone();
+        {
+            let mut guard = store.write().expect("write");
+            for run_idx in 0..10u32 {
+                let hist_run_id = Uuid::new_v4();
+                let mut by_run = BTreeSet::new();
+                for part_idx in 0..1_024u32 {
+                    let part_id = Uuid::new_v4();
+                    let partition_id = format!("dbo.events:p{part_idx:04}");
+                    by_run.insert((partition_id.clone(), part_id));
+                    guard.partitions.insert(
+                        part_id,
+                        RunPartition {
+                            id: part_id,
+                            run_id: hist_run_id,
+                            partition_id,
+                            table_schema: "dbo".to_owned(),
+                            table_name: "events".to_owned(),
+                            spec: template_spec.clone(),
+                            status: PartitionStatus::Completed,
+                            lease_owner: None,
+                            lease_expires_at: None,
+                            attempts: 1,
+                            max_attempts: DEFAULT_MAX_ATTEMPTS,
+                            checkpoint: None,
+                            write_manifest: None,
+                            error_kind: None,
+                            error_detail: None,
+                        },
+                    );
+                }
+                guard.partitions_by_run.insert(hist_run_id, by_run);
+                guard.runs.insert(
+                    hist_run_id,
+                    Run {
+                        id: hist_run_id,
+                        pipeline_id: pipeline.id,
+                        snapshot_id: None,
+                        policy_version_id: committed_sample.policy_version_id,
+                        status: RunStatus::Committed,
+                        read_mode: committed_sample.read_mode,
+                        stage_id: Some(format!("stage_hist_{run_idx}")),
+                        commit_id: Some(format!("commit_hist_{run_idx}")),
+                        key_versions: BTreeMap::new(),
+                        rows_in: 1024,
+                        rows_out: 1024,
+                        bytes_written: 16_384,
+                        triggered_by: op.id(),
+                        started_at: t0,
+                        finished_at: Some(t0),
+                        partitions: Vec::new(),
+                    },
+                );
+            }
+            assert!(guard.partitions.len() >= 10_244);
+            assert_eq!(guard.partitions_by_run.len(), 11);
+            assert_eq!(
+                guard
+                    .partitions_by_run
+                    .get(&sample_run.id)
+                    .map(BTreeSet::len),
+                Some(4)
+            );
+            assert!(guard.pending_partitions.is_empty());
+            assert!(guard.pending_by_run.is_empty());
+            assert!(guard.lease_expiries.is_empty());
+        }
+
+        // Exercise 500 idle lease_next_partition polls with >10,000 historical completed partitions.
+        for _ in 0..500 {
+            let leased = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-idle".to_owned(),
+                        run_id: None,
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("idle poll");
+            assert!(leased.is_none());
+        }
+
+        // Exercise 200 get_run calls on the 4-partition run alongside >10,000 historical partitions.
+        for _ in 0..200 {
+            let fetched = store.get_run(sample_run.id).await.expect("get_run");
+            assert_eq!(fetched.partitions.len(), 4);
+        }
+
+        // Re-verify active index cardinality invariants remain O(1) / empty after repeated polls.
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(guard.partitions_by_run.len(), 11);
+            assert_eq!(
+                guard
+                    .partitions_by_run
+                    .get(&sample_run.id)
+                    .map(BTreeSet::len),
+                Some(4)
+            );
+            assert!(guard.pending_partitions.is_empty());
+            assert!(guard.pending_by_run.is_empty());
+            assert!(guard.lease_expiries.is_empty());
+        }
     }
 }

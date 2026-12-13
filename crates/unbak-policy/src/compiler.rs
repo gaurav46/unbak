@@ -16,7 +16,8 @@ use crate::model::{
 use crate::predicate::RowPredicate;
 
 /// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve on a
-/// [`ClassificationLabel::PhiDirect`] column in [`EnvironmentTag::LowerEnv`].
+/// [`ClassificationLabel::PhiDirect`] or [`ClassificationLabel::FreeTextPossiblePhi`] column in
+/// [`EnvironmentTag::LowerEnv`].
 pub const MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST: usize = 4;
 
 /// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve globally
@@ -119,7 +120,8 @@ impl PolicyCompiler {
     ///    explicitly listed non-`Drop` columns are emitted.
     /// 3. Every included column must have an entry in `classifications`.
     /// 4. Lower-env guard: when `policy.environment == EnvironmentTag::LowerEnv`, unsafe rules on
-    ///    [`ClassificationLabel::PhiDirect`] (`keep`, `cast`, `generalize`, or `redact` with
+    ///    [`ClassificationLabel::PhiDirect`] or [`ClassificationLabel::FreeTextPossiblePhi`]
+    ///    (`keep`, `cast`, `generalize`, or `redact` with
     ///    `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`) or [`ClassificationLabel::Secret`]
     ///    (`keep`, `cast`, `redact`, `generalize`) — directly or in
     ///    [`RowRule::ConditionalColumn`] — are rejected with
@@ -475,7 +477,7 @@ fn enforce_lower_env_rule(
         return Ok(());
     }
     let forbidden = match label {
-        ClassificationLabel::PhiDirect => match rule {
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match rule {
             ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             _ => false,
@@ -487,7 +489,10 @@ fn enforce_lower_env_rule(
                 | ColumnRule::Redact { .. }
                 | ColumnRule::Generalize { .. }
         ),
-        _ => false,
+        ClassificationLabel::PhiQuasi
+        | ClassificationLabel::Pii
+        | ClassificationLabel::Confidential
+        | ClassificationLabel::Public => false,
     };
     if forbidden {
         return Err(PolicyError::LowerEnvKeepForbidden {

@@ -24,7 +24,7 @@ import {
   UserPlus,
   Users,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import {
   useAuditLog,
   useCreateRole,
@@ -48,6 +48,7 @@ import type {
   PermissionEffect,
   PermissionInfo,
   PermissionOverride,
+  PqcEncryptedEnvelope,
   PqcKeySummary,
   PqcPublicKeysResponse,
   RoleRecord,
@@ -56,11 +57,12 @@ import type {
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
-import { encapsulatePassword } from '../lib/pqcKem';
+import { encapsulateChallengedPassword } from '../lib/pqcKem';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 
 type AccessTab = 'users' | 'roles' | 'pqc';
@@ -104,7 +106,15 @@ function computeLocalEffectivePermissions(
   return result;
 }
 
-export function UserManagementScreen() {
+export interface UserManagementScreenProps {
+  selectedTab?: AccessTab | null;
+  onSelectTab?: (tab: AccessTab) => void;
+}
+
+export function UserManagementScreen({
+  selectedTab: routeTab = null,
+  onSelectTab,
+}: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
 
@@ -126,11 +136,20 @@ export function UserManagementScreen() {
     return tabs;
   }, [canManageUsers, canManageRoles, canReadAudit, canManageKeys]);
 
-  const [selectedTab, setSelectedTab] = useState<AccessTab | null>(null);
+  const [localTab, setLocalTab] = useState<AccessTab | null>(null);
+  const selectedTab = onSelectTab ? routeTab : localTab;
   const activeTab: AccessTab | null =
     selectedTab && availableTabs.some((t) => t.id === selectedTab)
       ? selectedTab
       : (availableTabs[0]?.id ?? null);
+
+  const handleTabChange = (tab: AccessTab) => {
+    if (onSelectTab) {
+      onSelectTab(tab);
+    } else {
+      setLocalTab(tab);
+    }
+  };
 
   const pqcKeys = pqcKeysQuery.data;
   const permissions = permissionsQuery.data ?? [];
@@ -214,7 +233,7 @@ export function UserManagementScreen() {
           <Tabs
             tabs={availableTabs}
             activeTab={activeTab}
-            onTabChange={setSelectedTab}
+            onTabChange={handleTabChange}
             ariaLabel="Users and access sections"
             renderPanel={(tabId) => {
               if (tabId === 'users' && canManageUsers) {
@@ -356,12 +375,13 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
   }
   if (usersQuery.error) {
     return (
-      <div
-        role="alert"
-        className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-      >
-        {errorMessage(usersQuery.error, 'Could not load users.')}
-      </div>
+      <QueryErrorBanner
+        error={usersQuery.error}
+        title="Unable to load users."
+        fallback="Could not load users."
+        onRetry={() => void usersQuery.refetch()}
+        isRetrying={usersQuery.isFetching}
+      />
     );
   }
 
@@ -668,9 +688,18 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               pending={resetPassword.isPending}
                               onSubmit={async (newPassword) => {
                                 if (!pqcKeys) throw new Error('PQC keys are still loading.');
-                                const env = await encapsulatePassword(
-                                  pqcKeys.credential_kem,
+                                let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                                const activeKeys =
+                                  pqcKeys.credential_kem.key_id === challengeRes.key_id
+                                    ? pqcKeys
+                                    : await apiCall('get', '/crypto/pqc-keys');
+                                if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+                                  challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                                }
+                                const env = await encapsulateChallengedPassword(
+                                  activeKeys.credential_kem,
                                   `users.reset-password:${u.id}`,
+                                  challengeRes.challenge,
                                   newPassword,
                                 );
                                 const res = await resetPassword.mutateAsync({
@@ -708,13 +737,7 @@ interface CreateUserFormProps {
   onSubmit: (body: {
     username: string;
     display_name: string;
-    pqc_encrypted_password: {
-      key_id: string;
-      algorithm: string;
-      kem_ciphertext_b64: string;
-      nonce_b64: string;
-      ciphertext_b64: string;
-    };
+    pqc_encrypted_password: PqcEncryptedEnvelope;
     roles: string[];
     permission_overrides: PermissionOverride[];
   }) => Promise<void>;
@@ -783,9 +806,18 @@ function CreateUserForm({
     }
     try {
       const trimmedUser = username.trim();
-      const envelope = await encapsulatePassword(
-        pqcKeys.credential_kem,
+      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      const activeKeys =
+        pqcKeys.credential_kem.key_id === challengeRes.key_id
+          ? pqcKeys
+          : await apiCall('get', '/crypto/pqc-keys');
+      if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+        challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      }
+      const envelope = await encapsulateChallengedPassword(
+        activeKeys.credential_kem,
         `users.create:${trimmedUser}`,
+        challengeRes.challenge,
         password,
       );
       await onSubmit({
@@ -1425,12 +1457,13 @@ function RolesTab({ permissions }: RolesTabProps) {
   }
   if (rolesQuery.error) {
     return (
-      <div
-        role="alert"
-        className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-      >
-        {errorMessage(rolesQuery.error, 'Could not load roles.')}
-      </div>
+      <QueryErrorBanner
+        error={rolesQuery.error}
+        title="Unable to load roles."
+        fallback="Could not load roles."
+        onRetry={() => void rolesQuery.refetch()}
+        isRetrying={rolesQuery.isFetching}
+      />
     );
   }
 
@@ -2384,12 +2417,13 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
           {auditQuery.isLoading ? (
             <p className="text-sm text-slate-600">Loading audit log…</p>
           ) : auditQuery.error ? (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-            >
-              {errorMessage(auditQuery.error, 'Could not load audit log.')}
-            </div>
+            <QueryErrorBanner
+              error={auditQuery.error}
+              title="Unable to load audit log."
+              fallback="Could not load audit log."
+              onRetry={() => void auditQuery.refetch()}
+              isRetrying={auditQuery.isFetching}
+            />
           ) : (
             <>
               <div className="space-y-2">

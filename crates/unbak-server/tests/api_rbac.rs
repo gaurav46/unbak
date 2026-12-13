@@ -1188,7 +1188,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     for raw_header in [
         "Basic dXNlcjpwYXNz",
         "Bearer ",
-        "Bearer unbak_tok_nonexistent",
+        "Bearer synthetic_nonexistent_token",
     ] {
         let req = Request::builder()
             .method(Method::GET)
@@ -2895,13 +2895,24 @@ async fn create_secret_with_pqc_envelope_unwraps_wraps_under_kek_and_enforces_aa
         .expect("decode kem pk");
 
     let secret_plaintext = "synthetic-s3-credential-canary-9981";
-    let valid_env = encapsulate_seal(
+    let (st, ch1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_1 = ch1["challenge"].as_str().expect("challenge 1");
+    let mut valid_env = encapsulate_seal(
         &kem_pk_bytes,
         kem_key_id,
-        b"keys.create:s3-backup-cred:connection_credential",
+        format!("keys.create:s3-backup-cred:connection_credential:{challenge_1}").as_bytes(),
         secret_plaintext.as_bytes(),
     )
     .expect("encapsulate secret");
+    valid_env.challenge = Some(challenge_1.to_owned());
 
     // 2. Upload sealed secret via POST /api/keys -> 201 Created, never leaks plaintext.
     let (st, created) = send_json(
@@ -2934,13 +2945,24 @@ async fn create_secret_with_pqc_envelope_unwraps_wraps_under_kek_and_enforces_aa
     assert!(!audit.to_string().contains(secret_plaintext));
 
     // 4. Reject mismatched AAD (envelope sealed for a different name/purpose).
-    let wrong_aad_env = encapsulate_seal(
+    let (st, ch2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_2 = ch2["challenge"].as_str().expect("challenge 2");
+    let mut wrong_aad_env = encapsulate_seal(
         &kem_pk_bytes,
         kem_key_id,
-        b"keys.create:wrong-name:connection_credential",
+        format!("keys.create:wrong-name:connection_credential:{challenge_2}").as_bytes(),
         b"other-secret",
     )
     .expect("encapsulate wrong aad");
+    wrong_aad_env.challenge = Some(challenge_2.to_owned());
     let (st, _) = send_json(
         &h.app,
         Method::POST,
@@ -2957,13 +2979,24 @@ async fn create_secret_with_pqc_envelope_unwraps_wraps_under_kek_and_enforces_aa
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
     // 5. Reject mixing pqc_encrypted_secret with ciphertext_hex/wrapped_dek_hex.
-    let mix_env = encapsulate_seal(
+    let (st, ch3) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_3 = ch3["challenge"].as_str().expect("challenge 3");
+    let mut mix_env = encapsulate_seal(
         &kem_pk_bytes,
         kem_key_id,
-        b"keys.create:mixed-cred:connection_credential",
+        format!("keys.create:mixed-cred:connection_credential:{challenge_3}").as_bytes(),
         b"mixed-secret",
     )
     .expect("encapsulate mixed");
+    mix_env.challenge = Some(challenge_3.to_owned());
     let (st, _) = send_json(
         &h.app,
         Method::POST,

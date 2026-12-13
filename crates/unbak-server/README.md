@@ -68,10 +68,20 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
-    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
+    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
+    and invalidates all pending KEM challenges on `rotate_kem`.
+  - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
+    challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
+    pending-challenge capacity of 4,096 with FIFO/expiry eviction).
   - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
-    `POST /api/keys` (`pqc_encrypted_secret`) decapsulate `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
-    credential/secret envelopes with operation+principal AAD.
+    `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
+    into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
+    `users.create:<username>:<challenge>`, `users.reset-password:<user_id>:<challenge>`,
+    `keys.create:<name>:<purpose>:<challenge>`). Each challenge is atomically consumed on first
+    use and validated against a bounded envelope replay cache (`SHA-256` length-prefixed digest of
+    `(key_id, kem_ciphertext, nonce)`, 600-second TTL, max 8,192 entries) managed behind a dedicated
+    mutex decoupled from the global store `RwLock`, with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
+    decapsulation offloaded to `spawn_blocking` after locks are released.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and use hash-before-PQC
     verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
     offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,

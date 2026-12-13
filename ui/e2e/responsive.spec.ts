@@ -104,9 +104,9 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       );
 
       // Verify nav rail orientation matches breakpoint (< 1024px horizontal bar, >= 1024px left rail).
-      const navButtons = page.locator('nav[aria-label="Primary navigation"] button');
-      const firstBox = await navButtons.first().boundingBox();
-      const lastBox = await navButtons.last().boundingBox();
+      const navLinks = page.locator('nav[aria-label="Primary navigation"] a');
+      const firstBox = await navLinks.first().boundingBox();
+      const lastBox = await navLinks.last().boundingBox();
       expect(firstBox).not.toBeNull();
       expect(lastBox).not.toBeNull();
       if (device.expectVerticalRail) {
@@ -135,7 +135,7 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
 
       // Traverse every screen and verify zero horizontal page overflow.
       for (const screen of SCREENS) {
-        await page.getByRole('button', { name: screen.navLabel }).click();
+        await page.getByRole('link', { name: screen.navLabel }).click();
         await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
         // Wait for initial screen content to settle.
         await page.waitForLoadState('networkidle');
@@ -157,7 +157,7 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
     await page.getByLabel('Password').fill(PASSWORD);
     await page.getByRole('button', { name: /^sign in$/i }).click();
 
-    await page.getByRole('button', { name: /pipelines & runs/i }).click();
+    await page.getByRole('link', { name: /pipelines & runs/i }).click();
     await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
     await expect(page.getByText('Committed', { exact: true })).toBeVisible({ timeout: 30_000 });
     await expect(page.getByRole('heading', { name: /compliance report/i })).toBeVisible();

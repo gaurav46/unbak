@@ -7,7 +7,7 @@
 //!   [`crate::auth::authenticate_bearer_token`] (FIPS 204 `ML-DSA-65` signature + SHA-256 hash
 //!   revocation state).
 //! - **Deny-by-default RBAC filtering.** Every broadcast event is checked against the subscriber's
-//!   live resolved permissions before serialization.
+//!   live resolved permissions before transmission.
 //! - **Zero PHI / zero secrets on the wire.** Event summaries carry resource IDs, actor usernames,
 //!   and human-readable governance actions only — never raw samples, passwords, or key material.
 //! - **Immediate session revocation & live profile refresh.** When user/role mutations occur,
@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket, WebSocketUpgrade};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -360,6 +360,30 @@ pub enum WsServerFrame {
     },
 }
 
+/// Pre-serialized broadcast payload shared across all active WebSocket subscribers.
+///
+/// Wrapping [`RealtimeEvent`] and its pre-encoded [`WsServerFrame::Event`] JSON payload in an
+/// `Arc<BroadcastEvent>` avoids per-subscriber `RealtimeEvent` cloning and redundant JSON
+/// serialization during fan-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BroadcastEvent {
+    /// Structured domain event inspected for auth re-validation and RBAC filtering.
+    pub event: RealtimeEvent,
+    /// Pre-serialized [`WsServerFrame::Event`] JSON text frame, shared via `O(1)` reference
+    /// counting across all authorized WebSocket subscribers.
+    ///
+    /// `None` only if JSON serialization unexpectedly fails.
+    pub frame_json: Option<Utf8Bytes>,
+}
+
+/// Borrowed serializer mirroring [`WsServerFrame::Event`] so [`EventHub::publish`] can encode
+/// `&RealtimeEvent` without cloning.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WsEventFrameRef<'a> {
+    Event { event: &'a RealtimeEvent },
+}
+
 /// Reason why an authenticated WebSocket connection slot could not be acquired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ConnectionLimitError {
@@ -422,7 +446,7 @@ impl Drop for AuthenticatedConnectionGuard {
 /// Broadcast hub fanning control-plane mutations out to all live WebSocket subscribers.
 #[derive(Clone)]
 pub struct EventHub {
-    sender: broadcast::Sender<RealtimeEvent>,
+    sender: broadcast::Sender<Arc<BroadcastEvent>>,
     next_seq: Arc<AtomicU64>,
     connections: Arc<Semaphore>,
     max_connections: usize,
@@ -571,12 +595,31 @@ impl EventHub {
             affected_user_ids: draft.affected_user_ids,
             severity: draft.severity,
         };
-        let _ = self.sender.send(event.clone());
+        if self.sender.receiver_count() > 0 {
+            let frame_json = match serde_json::to_string(&WsEventFrameRef::Event { event: &event })
+            {
+                Ok(json) => Some(Utf8Bytes::from(json)),
+                Err(err) => {
+                    tracing::warn!(
+                        event_id = %event.id,
+                        seq = event.seq,
+                        error = %err,
+                        "failed to pre-serialize websocket event frame"
+                    );
+                    None
+                }
+            };
+            let shared = Arc::new(BroadcastEvent {
+                event: event.clone(),
+                frame_json,
+            });
+            let _ = self.sender.send(shared);
+        }
         event
     }
 
     /// Subscribe to the live broadcast stream.
-    pub fn subscribe(&self) -> broadcast::Receiver<RealtimeEvent> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Arc<BroadcastEvent>> {
         self.sender.subscribe()
     }
 
@@ -888,7 +931,14 @@ where
     let Ok(payload) = serde_json::to_string(frame) else {
         return false;
     };
-    sink.send(Message::Text(payload.into())).await.is_ok()
+    send_text_frame(sink, payload.into()).await
+}
+
+async fn send_text_frame<S>(sink: &mut S, payload: Utf8Bytes) -> bool
+where
+    S: futures::Sink<Message, Error = axum::Error> + Unpin,
+{
+    sink.send(Message::Text(payload)).await.is_ok()
 }
 
 async fn close_with_code<S>(sink: &mut S, code: u16, close_reason: &'static str)
@@ -1194,9 +1244,9 @@ async fn handle_ws_connection(
             }
             recv = events_rx.recv() => {
                 match recv {
-                    Ok(event) => {
-                        if event.kind.affects_auth_state()
-                            && auth_event_targets_user(&event, current_user.id())
+                    Ok(shared) => {
+                        if shared.event.kind.affects_auth_state()
+                            && auth_event_targets_user(&shared.event, current_user.id())
                         {
                             if !revalidate_ws_session(
                                 &mut ws_tx,
@@ -1212,10 +1262,21 @@ async fn handle_ws_connection(
                             last_full_revalidation = Instant::now();
                         }
 
-                        if can_receive_event(&current_user, &event)
-                            && !send_frame(&mut ws_tx, &WsServerFrame::Event { event }).await
-                        {
-                            break;
+                        if can_receive_event(&current_user, &shared.event) {
+                            match shared.frame_json.as_ref() {
+                                Some(frame_json) => {
+                                    if !send_text_frame(&mut ws_tx, frame_json.clone()).await {
+                                        break;
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        event_id = %shared.event.id,
+                                        seq = shared.event.seq,
+                                        "skipping websocket event with missing pre-serialized payload"
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -1720,5 +1781,83 @@ mod tests {
         assert_eq!(hub.active_pre_auth_connections(), 0);
         assert_eq!(hub.active_connections(), 0);
         assert_eq!(hub.active_connections_for_user(user_a), 0);
+    }
+
+    #[test]
+    fn event_hub_preserializes_matching_json_and_shares_arc_across_subscribers() {
+        let hub = EventHub::new();
+
+        // Publishing with zero subscribers still increments sequence numbers without error.
+        let idle_event = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::ConnectionCreated,
+            actor_id: None,
+            actor_username: "alex.steward".to_owned(),
+            actor_role: "data_steward".to_owned(),
+            resource_kind: "connection".to_owned(),
+            resource_id: "conn-idle".to_owned(),
+            parent_id: None,
+            summary: "Idle publish".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        });
+        assert_eq!(idle_event.seq, 1);
+
+        let mut rx_a = hub.subscribe();
+        let mut rx_b = hub.subscribe();
+        assert_eq!(hub.subscriber_count(), 2);
+
+        // Publish an event with all optional fields populated.
+        let actor_id = Uuid::new_v4();
+        let affected_id = Uuid::new_v4();
+        let full_event = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::UserUpdated,
+            actor_id: Some(actor_id),
+            actor_username: "casey.admin".to_owned(),
+            actor_role: "admin".to_owned(),
+            resource_kind: "user".to_owned(),
+            resource_id: affected_id.to_string(),
+            parent_id: Some("tenant-1".to_owned()),
+            summary: "Updated synthetic user permissions".to_owned(),
+            affected_user_ids: Some(vec![affected_id]),
+            severity: EventSeverity::Warning,
+        });
+
+        let msg_a = rx_a.try_recv().expect("subscriber A receives full event");
+        let msg_b = rx_b.try_recv().expect("subscriber B receives full event");
+        assert!(Arc::ptr_eq(&msg_a, &msg_b));
+        assert_eq!(msg_a.event, full_event);
+
+        let expected_full = serde_json::to_string(&WsServerFrame::Event { event: full_event })
+            .expect("serialize expected full event");
+        assert_eq!(
+            msg_a.frame_json.as_ref().map(Utf8Bytes::as_str),
+            Some(expected_full.as_str())
+        );
+
+        // Publish an event with optional fields omitted (`None`).
+        let sparse_event = hub.publish(RealtimeEventDraft {
+            kind: RealtimeEventKind::PolicyCreated,
+            actor_id: None,
+            actor_username: "alex.steward".to_owned(),
+            actor_role: "data_steward".to_owned(),
+            resource_kind: "policy".to_owned(),
+            resource_id: "pol-1".to_owned(),
+            parent_id: None,
+            summary: "Created policy".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        });
+
+        let sparse_a = rx_a.try_recv().expect("subscriber A receives sparse event");
+        let sparse_b = rx_b.try_recv().expect("subscriber B receives sparse event");
+        assert!(Arc::ptr_eq(&sparse_a, &sparse_b));
+        let expected_sparse = serde_json::to_string(&WsServerFrame::Event {
+            event: sparse_event,
+        })
+        .expect("serialize expected sparse event");
+        assert_eq!(
+            sparse_a.frame_json.as_ref().map(Utf8Bytes::as_str),
+            Some(expected_sparse.as_str())
+        );
     }
 }

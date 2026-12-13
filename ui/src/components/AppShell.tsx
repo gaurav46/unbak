@@ -11,10 +11,11 @@ import {
   SlidersHorizontal,
   UserCog,
 } from 'lucide-react';
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from 'react';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { serializeRoute, type AppRoute } from '../lib/router';
 
 export type ScreenId =
   | 'connections'
@@ -94,13 +95,36 @@ export const NAV_ITEMS: readonly NavItem[] = [
   },
 ] as const;
 
+export interface NavigateOptions {
+  replace?: boolean;
+  onComplete?: () => void;
+}
+
 interface AppShellProps {
   activeScreen: ScreenId;
   onSelectScreen: (screen: ScreenId) => void;
+  onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
+  hrefForScreen?: (screen: ScreenId) => string;
   children: ReactNode;
 }
 
-export function AppShell({ activeScreen, onSelectScreen, children }: AppShellProps) {
+function isModifiedClick(event: MouseEvent<HTMLAnchorElement>): boolean {
+  return event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
+}
+
+export function AppShell({
+  activeScreen,
+  onSelectScreen,
+  onNavigate,
+  hrefForScreen,
+  children,
+}: AppShellProps) {
+  const handleRouteNavigate = (route: AppRoute, options?: NavigateOptions): boolean | void => {
+    if (onNavigate) return onNavigate(route, options);
+    onSelectScreen(route.screen);
+    options?.onComplete?.();
+    return true;
+  };
   const user = useCurrentUser();
   const { logout } = useSession();
   const mainRef = useRef<HTMLElement | null>(null);
@@ -166,14 +190,21 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const isActive = item.id === activeScreen;
+              const href = hrefForScreen
+                ? hrefForScreen(item.id)
+                : serializeRoute({ screen: item.id, params: {} });
               return (
-                <button
+                <a
                   key={item.id}
-                  type="button"
+                  href={href}
                   aria-current={isActive ? 'page' : undefined}
                   aria-label={item.label}
                   title={item.label}
-                  onClick={() => onSelectScreen(item.id)}
+                  onClick={(event) => {
+                    if (isModifiedClick(event)) return;
+                    event.preventDefault();
+                    onSelectScreen(item.id);
+                  }}
                   className={`group flex w-[76px] sm:w-20 shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
                     isActive
                       ? 'font-bold text-on-surface'
@@ -190,7 +221,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
                     <Icon className="h-5 w-5" aria-hidden="true" />
                   </span>
                   {item.shortLabel}
-                </button>
+                </a>
               );
             })}
           </nav>
@@ -221,7 +252,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
             </div>
 
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-              <RealtimeHeaderControls onNavigate={onSelectScreen} />
+              <RealtimeHeaderControls onNavigate={handleRouteNavigate} />
               <ThemeSwitcher />
               <div
                 role="region"
@@ -270,7 +301,7 @@ export function AppShell({ activeScreen, onSelectScreen, children }: AppShellPro
         </main>
       </div>
 
-      <RealtimeToastStack onNavigate={onSelectScreen} />
+      <RealtimeToastStack onNavigate={handleRouteNavigate} />
     </div>
   );
 }
