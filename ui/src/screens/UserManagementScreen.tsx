@@ -572,7 +572,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               tone={isEditing ? 'primary' : 'neutral'}
                               onClick={editDisclosure.toggle}
                               className={`inline-flex min-h-9 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold ${
-                                isEditing ? 'bg-indigo-50 text-indigo-900' : ''
+                                isEditing ? 'bg-indigo-50! text-indigo-900' : ''
                               }`}
                             >
                               {isEditing && (
@@ -585,7 +585,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               tone={isResetting ? 'primary' : 'neutral'}
                               onClick={resetDisclosure.toggle}
                               className={`inline-flex min-h-9 items-center gap-1 rounded-full px-3 py-1.5 text-xs font-semibold ${
-                                isResetting ? 'bg-indigo-50 text-indigo-900' : ''
+                                isResetting ? 'bg-indigo-50! text-indigo-900' : ''
                               }`}
                             >
                               <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
