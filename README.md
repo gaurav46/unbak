@@ -143,13 +143,20 @@ Generate throwaway dev secrets (never reuse in staging/production — `.dev-secr
 
 ```bash
 mkdir -p .dev-secrets
-DEV_KEK_B64="$(openssl rand -base64 32)"
-printf '{"active_kek_id":"dev-kek-01","keys":{"dev-kek-01":"%s"}}\n' "$DEV_KEK_B64" > .dev-secrets/kek.json
+if [ ! -f .dev-secrets/kek.json ]; then
+  DEV_KEK_B64="$(openssl rand -base64 32)"
+  printf '{"active_kek_id":"dev-kek-01","keys":{"dev-kek-01":"%s"}}\n' "$DEV_KEK_B64" > .dev-secrets/kek.json
+fi
 chmod 0400 .dev-secrets/kek.json
-openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password
+if [ ! -f .dev-secrets/admin-password ]; then
+  openssl rand -base64 18 > .dev-secrets/admin-password
+fi
+chmod 0600 .dev-secrets/admin-password
 
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
 ```
+
+Once the stack is up, open `http://localhost:5173` and sign in as `admin` using the password generated in `.dev-secrets/admin-password` (for example, `cat .dev-secrets/admin-password`). The Step 3 mock credentials (`casey.admin` / `demo-password`) do not work here because Compose runs the UI with `VITE_USE_MOCKS=false`, which connects to the live server and hides the mock login hint banner. To generate fresh dev secrets later, delete `.dev-secrets/` and rerun the commands above.
 
 ### 5. Production Kubernetes (Helm)
 
