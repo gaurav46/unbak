@@ -7,17 +7,23 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('ConnectionsSnapshotsScreen', () => {
-  it('validates JSON object configs, handles cancel/secret_id, and surfaces server errors on forms', async () => {
+  it('validates typed per-kind forms, collapsed Advanced JSON, and surfaces server errors', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
-    // Source connection form: non-object JSON (array) rejected locally.
+    // Source connection form: mssql-bak typed fields + non-object Advanced JSON rejected locally.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const connForm = screen.getByRole('form', { name: /register source connection/i });
     await user.type(within(connForm).getByLabelText(/connection name/i), 'bad-array-conn');
-    const connConfig = within(connForm).getByLabelText(/config \(json, no secrets\)/i);
-    await user.clear(connConfig);
+    await user.type(
+      within(connForm).getByLabelText(/backup uri/i),
+      's3://clinical-backups/prod/nightly.bak',
+    );
+    await user.click(
+      within(connForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
+    );
+    const connConfig = within(connForm).getByLabelText(/advanced json \(optional, no secrets\)/i);
     await user.click(connConfig);
     await user.paste('[1, 2]');
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
@@ -25,7 +31,16 @@ describe('ConnectionsSnapshotsScreen', () => {
       /config must be a json object/i,
     );
 
-    // Empty config parses as {} and secret_id is forwarded; trigger server error first.
+    // Operator lacks keys:read -> renders a TextInput fallback so they can still attach a secret_id UUID.
+    const operatorSecretInput = within(connForm).getByLabelText(/credential secret \(optional\)/i);
+    expect(operatorSecretInput).toBeEnabled();
+    expect(operatorSecretInput.tagName).toBe('INPUT');
+    expect(
+      within(connForm).queryByRole('button', { name: /\+ new secret/i }),
+    ).not.toBeInTheDocument();
+    await user.type(operatorSecretInput, '00000000-0000-4000-8014-000000000002');
+
+    // Clear Advanced JSON and trigger server 409 conflict error.
     server.use(
       http.post(`${API_BASE}/connections`, () =>
         HttpResponse.json(
@@ -35,31 +50,45 @@ describe('ConnectionsSnapshotsScreen', () => {
       ),
     );
     await user.clear(connConfig);
-    await user.type(within(connForm).getByLabelText(/secret id/i), 'sec-001');
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(
       /connection name already registered/i,
     );
 
-    // Allow creation to succeed with empty config and secret_id -> renders Secret badge and — config.
+    // Allow creation to succeed -> renders new connection and typed config summary.
     server.resetHandlers();
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
-    expect(await screen.findByText('sec-001')).toBeInTheDocument();
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(await within(sourcesSection).findByText('bad-array-conn')).toBeInTheDocument();
 
-    // Re-open connection form and click Cancel.
+    // Re-open connection form, switch to PostgreSQL, verify typed fields, then Cancel.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const reopenedConnForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.selectOptions(within(reopenedConnForm).getByLabelText(/source kind/i), 'postgres');
+    expect(within(reopenedConnForm).getByLabelText(/^host$/i)).toBeInTheDocument();
+    expect(within(reopenedConnForm).getByLabelText(/^port$/i)).toHaveValue(5432);
+    expect(within(reopenedConnForm).getByLabelText(/^database$/i)).toBeInTheDocument();
     await user.click(within(reopenedConnForm).getByRole('button', { name: /^cancel$/i }));
     expect(
       screen.queryByRole('form', { name: /register source connection/i }),
     ).not.toBeInTheDocument();
 
-    // Sink form: malformed JSON config error, server validation error (bad URL), then Cancel.
+    // Sink form: Iceberg malformed Advanced JSON error, server URL validation error, Operator secret TextInput fallback, then Cancel.
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     const sinkForm = screen.getByRole('form', { name: /register target sink/i });
+    const operatorSinkSecretInput = within(sinkForm).getByLabelText(
+      /credential secret \(optional\)/i,
+    );
+    expect(operatorSinkSecretInput).toBeEnabled();
+    expect(operatorSinkSecretInput.tagName).toBe('INPUT');
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'bad-sink');
-    const sinkConfig = within(sinkForm).getByLabelText(/sink config \(json, no secrets\)/i);
-    await user.clear(sinkConfig);
+    await user.selectOptions(within(sinkForm).getByLabelText(/sink engine/i), 'iceberg');
+    await user.type(within(sinkForm).getByLabelText(/object store url/i), 'http://invalid-scheme');
+    await user.type(within(sinkForm).getByLabelText(/^namespace$/i), 'lake_prod');
+    await user.click(
+      within(sinkForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
+    );
+    const sinkConfig = within(sinkForm).getByLabelText(/advanced json \(optional, no secrets\)/i);
     await user.type(sinkConfig, 'not-json');
     await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
     expect(await within(sinkForm).findByRole('alert')).toHaveTextContent(/not valid json/i);
@@ -67,7 +96,6 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.clear(sinkConfig);
     await user.click(sinkConfig);
     await user.paste('{"retries": 3}');
-    await user.type(within(sinkForm).getByLabelText(/object store url/i), 'http://invalid-scheme');
     await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
     expect(await within(sinkForm).findByRole('alert')).toHaveTextContent(
       /object store url must use/i,
@@ -77,37 +105,19 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(screen.queryByRole('form', { name: /register target sink/i })).not.toBeInTheDocument();
   });
 
-  it('submits optional secret_id on Add Sink form, clears on success, and renders it in Target Sinks', async () => {
+  it('submits selected secret_id or null on Add Sink form and clears on success', async () => {
     const user = userEvent.setup();
-    renderAppAs('riley.operator', 'connections');
+    renderAppAs('casey.admin', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
 
-    // Submit with a Secret ID -> persisted by MSW, rendered in Target Sinks, and cleared on reopen.
-    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
-    const sinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-    await user.type(within(sinkForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
-    await user.type(
-      within(sinkForm).getByLabelText(/secret id/i),
-      '  7f3c9a12-4b8e-4d21-9c0a-2e6f8b1d3a45  ',
-    );
-    await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
-
-    expect(
-      await within(sinksSection).findByText('7f3c9a12-4b8e-4d21-9c0a-2e6f8b1d3a45'),
-    ).toBeInTheDocument();
-    expect(
-      within(sinksSection).queryByRole('form', { name: /register target sink/i }),
-    ).not.toBeInTheDocument();
-
-    // Reopen form and verify the Secret ID input was cleared.
-    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
-    const reopenedForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-    expect(within(reopenedForm).getByLabelText(/secret id/i)).toHaveValue('');
-
-    // Verify exact request payloads: trimmed secret_id when provided, null when blank.
-    const submittedPayloads: Array<{ name: string; secret_id?: string | null }> = [];
+    // Verify exact request payloads: null when blank, selected secret ID when chosen.
+    const submittedPayloads: Array<{
+      name: string;
+      secret_id?: string | null;
+      config?: unknown;
+    }> = [];
     server.use(
       http.post(`${API_BASE}/sinks`, async ({ request }) => {
         const body = (await request.json()) as {
@@ -117,7 +127,11 @@ describe('ConnectionsSnapshotsScreen', () => {
           object_store_url?: string | null;
           secret_id?: string | null;
         };
-        submittedPayloads.push({ name: body.name, secret_id: body.secret_id });
+        submittedPayloads.push({
+          name: body.name,
+          secret_id: body.secret_id,
+          config: body.config,
+        });
         return HttpResponse.json(
           {
             id: `sink-test-${submittedPayloads.length}`,
@@ -126,7 +140,7 @@ describe('ConnectionsSnapshotsScreen', () => {
             config: body.config ?? {},
             object_store_url: body.object_store_url ?? null,
             secret_id: body.secret_id ?? null,
-            created_by: 'u-operator',
+            created_by: 'u-admin',
             created_at: new Date().toISOString(),
           },
           { status: 201 },
@@ -134,21 +148,33 @@ describe('ConnectionsSnapshotsScreen', () => {
       }),
     );
 
-    // Blank secret_id submits null.
-    await user.type(within(reopenedForm).getByLabelText(/sink name/i), 'unauth-sink');
-    await user.click(within(reopenedForm).getByRole('button', { name: /save sink/i }));
+    // 1. Blank secret_id submits null.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const firstForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    await user.type(within(firstForm).getByLabelText(/sink name/i), 'unauth-sink');
+    await user.type(within(firstForm).getByLabelText(/^endpoint$/i), 'https://ch.internal:8443');
+    await user.type(within(firstForm).getByLabelText(/^database$/i), 'lower_env');
+    await user.click(within(firstForm).getByRole('button', { name: /save sink/i }));
     await waitFor(() => {
       expect(
         within(sinksSection).queryByRole('form', { name: /register target sink/i }),
       ).not.toBeInTheDocument();
     });
 
-    // Whitespace-padded secret_id submits trimmed string.
+    // 2. Selected secret_id from dropdown submits its ID and clears on reopen.
     await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
-    const thirdForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-    await user.type(within(thirdForm).getByLabelText(/sink name/i), 'trimmed-secret-sink');
-    await user.type(within(thirdForm).getByLabelText(/secret id/i), '  sec-sink-42  ');
-    await user.click(within(thirdForm).getByRole('button', { name: /save sink/i }));
+    const secondForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    const secretSelect = within(secondForm).getByLabelText(/credential secret \(optional\)/i);
+    expect(secretSelect).toHaveValue('');
+    const s3Option = await within(secondForm).findByRole('option', {
+      name: /s3-clinical-backups-cred/i,
+    });
+    const s3SecretId = s3Option.getAttribute('value') ?? '';
+    await user.type(within(secondForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
+    await user.type(within(secondForm).getByLabelText(/^endpoint$/i), 'https://ch.internal:8443');
+    await user.type(within(secondForm).getByLabelText(/^database$/i), 'clinical_lower');
+    await user.selectOptions(secretSelect, s3SecretId);
+    await user.click(within(secondForm).getByRole('button', { name: /save sink/i }));
     await waitFor(() => {
       expect(
         within(sinksSection).queryByRole('form', { name: /register target sink/i }),
@@ -156,9 +182,55 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
 
     expect(submittedPayloads).toEqual([
-      { name: 'unauth-sink', secret_id: null },
-      { name: 'trimmed-secret-sink', secret_id: 'sec-sink-42' },
+      {
+        name: 'unauth-sink',
+        secret_id: null,
+        config: { endpoint: 'https://ch.internal:8443', database: 'lower_env' },
+      },
+      {
+        name: 'auth-clickhouse-sink',
+        secret_id: s3SecretId,
+        config: { endpoint: 'https://ch.internal:8443', database: 'clinical_lower' },
+      },
     ]);
+  });
+
+  it('lets admin create a secret inline via + New Secret and auto-selects it on Add Source', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    await within(sourcesSection).findByText('clinical-backups-s3');
+
+    // Open Add Source -> Credential Secret dropdown populated from /keys + "+ New Secret" button.
+    await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+    const connForm = within(sourcesSection).getByRole('form', {
+      name: /register source connection/i,
+    });
+    const secretSelect = await within(connForm).findByLabelText(/credential secret \(optional\)/i);
+    await within(connForm).findByRole('option', { name: /s3-clinical-backups-cred/i });
+
+    // Create a new secret inline via + New Secret -> auto-selected in dropdown.
+    await user.click(within(connForm).getByRole('button', { name: /\+ new secret/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'inline-s3-cred');
+    await user.type(within(dialog).getByLabelText(/secret value/i), 'super-secret-token-value');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(secretSelect).toHaveDisplayValue(/inline-s3-cred/i);
+
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'nightly-ehr-s3');
+    await user.type(
+      within(connForm).getByLabelText(/backup uri/i),
+      's3://clinical-backups/nightly/',
+    );
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+
+    expect(await within(sourcesSection).findByText('nightly-ehr-s3')).toBeInTheDocument();
+    // Plaintext secret must never appear anywhere in the DOM.
+    expect(screen.queryByText(/super-secret-token-value/)).not.toBeInTheDocument();
   });
 
   it('shows alerts when connections, sinks, or snapshots queries fail', async () => {

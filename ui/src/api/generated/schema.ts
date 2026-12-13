@@ -1154,6 +1154,7 @@ export interface components {
             ciphertext_hex?: string | null;
             kek_id: string;
             name: string;
+            pqc_encrypted_secret?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             purpose: string;
             wrapped_dek_hex?: string | null;
         };

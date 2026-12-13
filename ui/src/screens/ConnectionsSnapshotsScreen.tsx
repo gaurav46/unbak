@@ -3,6 +3,8 @@ import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Database,
   GitBranch,
@@ -19,11 +21,13 @@ import {
   useCreateConnection,
   useCreateSink,
   useDiscoveryJobs,
+  useKeys,
   useSinks,
   useSnapshots,
   useTriggerDiscovery,
 } from '../api/hooks';
-import type { Connection, DiscoveryJob } from '../api/types';
+import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
+import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { OutlinedButton, Select, TextArea, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -45,8 +49,10 @@ const SINK_KINDS = [
   { value: 'iceberg', label: 'Apache Iceberg' },
 ] as const;
 
-/** Parse the free-form `config` object. Secrets never go here: they are referenced by id. */
-function parseConfig(text: string): { value?: Record<string, unknown>; error?: string } {
+const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
+
+/** Parse optional extra JSON fields from the Advanced JSON disclosure. Secrets never go here. */
+function parseAdvancedJson(text: string): { value?: Record<string, unknown>; error?: string } {
   if (!text.trim()) return { value: {} };
   try {
     const parsed: unknown = JSON.parse(text);
@@ -68,50 +74,130 @@ function configSummary(config: unknown): string {
     .join(' · ');
 }
 
+function secretLabel(secret: SecretRef): string {
+  return `${secret.name} (${secret.purpose}, v${secret.version})`;
+}
+
 export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
   const { hasPermission } = useSession();
-  // Mirrors the server's granular RBAC for POST /connections and POST /sinks.
+  // Mirrors the server's granular RBAC for POST /connections, POST /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
+  const canReadKeys = hasPermission('keys:read');
+  const canManageKeys = hasPermission('keys:manage');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
+  const keysQuery = useKeys(canReadKeys);
   const createConnection = useCreateConnection();
   const createSink = useCreateSink();
 
+  const secrets = keysQuery.data ?? [];
+
+  // Source connection form state
   const [showConnForm, setShowConnForm] = useState(false);
   const [connName, setConnName] = useState('');
   const [connKind, setConnKind] = useState<string>(SOURCE_KINDS[0].value);
-  const [connConfig, setConnConfig] = useState('{\n  "uri": ""\n}');
+  const [connBackupUri, setConnBackupUri] = useState('');
+  const [connDbFilter, setConnDbFilter] = useState('');
+  const [connPgHost, setConnPgHost] = useState('');
+  const [connPgPort, setConnPgPort] = useState('5432');
+  const [connPgDatabase, setConnPgDatabase] = useState('');
+  const [connPgSslMode, setConnPgSslMode] = useState<string>(PG_SSL_MODES[0]);
+  const [showConnAdvanced, setShowConnAdvanced] = useState(false);
+  const [connAdvancedJson, setConnAdvancedJson] = useState('');
   const [connSecretId, setConnSecretId] = useState('');
   const [connError, setConnError] = useState<string | null>(null);
 
+  // Target sink form state
   const [showSinkForm, setShowSinkForm] = useState(false);
   const [sinkName, setSinkName] = useState('');
   const [sinkKind, setSinkKind] = useState<string>(SINK_KINDS[0].value);
-  const [sinkUrl, setSinkUrl] = useState('');
-  const [sinkConfig, setSinkConfig] = useState('{}');
+  const [sinkChEndpoint, setSinkChEndpoint] = useState('');
+  const [sinkChDatabase, setSinkChDatabase] = useState('');
+  const [sinkIcebergUrl, setSinkIcebergUrl] = useState('');
+  const [sinkIcebergNamespace, setSinkIcebergNamespace] = useState('');
+  const [showSinkAdvanced, setShowSinkAdvanced] = useState(false);
+  const [sinkAdvancedJson, setSinkAdvancedJson] = useState('');
   const [sinkSecretId, setSinkSecretId] = useState('');
   const [sinkError, setSinkError] = useState<string | null>(null);
 
+  // Shared inline "+ New Secret" dialog target ('connection' | 'sink' | null)
+  const [secretDialogTarget, setSecretDialogTarget] = useState<'connection' | 'sink' | null>(null);
+
+  const resetConnForm = () => {
+    setConnName('');
+    setConnBackupUri('');
+    setConnDbFilter('');
+    setConnPgHost('');
+    setConnPgPort('5432');
+    setConnPgDatabase('');
+    setConnPgSslMode(PG_SSL_MODES[0]);
+    setShowConnAdvanced(false);
+    setConnAdvancedJson('');
+    setConnSecretId('');
+    setConnError(null);
+  };
+
+  const resetSinkForm = () => {
+    setSinkName('');
+    setSinkChEndpoint('');
+    setSinkChDatabase('');
+    setSinkIcebergUrl('');
+    setSinkIcebergNamespace('');
+    setShowSinkAdvanced(false);
+    setSinkAdvancedJson('');
+    setSinkSecretId('');
+    setSinkError(null);
+  };
+
   const handleCreateConnection = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const config = parseConfig(connConfig);
-    if (config.error) {
-      setConnError(config.error);
+    const advanced = parseAdvancedJson(connAdvancedJson);
+    if (advanced.error) {
+      setConnError(advanced.error);
       return;
     }
+
+    const typedConfig: Record<string, unknown> = {};
+    if (connKind === 'mssql-bak') {
+      const uri = connBackupUri.trim();
+      if (!uri) {
+        setConnError('Backup URI is required for SQL Server backup (.bak) sources.');
+        return;
+      }
+      typedConfig.uri = uri;
+      if (connDbFilter.trim()) {
+        typedConfig.database_filter = connDbFilter.trim();
+      }
+    } else if (connKind === 'postgres') {
+      const host = connPgHost.trim();
+      const database = connPgDatabase.trim();
+      const port = Number.parseInt(connPgPort.trim(), 10);
+      if (!host || !database) {
+        setConnError('Host and Database are required for PostgreSQL sources.');
+        return;
+      }
+      if (!Number.isFinite(port) || port < 1 || port > 65535) {
+        setConnError('Port must be a valid TCP port between 1 and 65535.');
+        return;
+      }
+      typedConfig.host = host;
+      typedConfig.port = port;
+      typedConfig.database = database;
+      typedConfig.sslmode = connPgSslMode;
+    }
+
     setConnError(null);
     createConnection.mutate(
       {
         name: connName.trim(),
         kind: connKind,
-        config: config.value,
+        config: { ...(advanced.value ?? {}), ...typedConfig },
         secret_id: connSecretId.trim() || null,
       },
       {
         onSuccess: () => {
-          setConnName('');
-          setConnSecretId('');
+          resetConnForm();
           setShowConnForm(false);
         },
         onError: (err) => setConnError(errorMessage(err)),
@@ -121,25 +207,47 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
   const handleCreateSink = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    const config = parseConfig(sinkConfig);
-    if (config.error) {
-      setSinkError(config.error);
+    const advanced = parseAdvancedJson(sinkAdvancedJson);
+    if (advanced.error) {
+      setSinkError(advanced.error);
       return;
     }
+
+    const typedConfig: Record<string, unknown> = {};
+    let objectStoreUrl: string | null = null;
+
+    if (sinkKind === 'clickhouse') {
+      const endpoint = sinkChEndpoint.trim();
+      const database = sinkChDatabase.trim();
+      if (!endpoint || !database) {
+        setSinkError('Endpoint and Database are required for ClickHouse sinks.');
+        return;
+      }
+      typedConfig.endpoint = endpoint;
+      typedConfig.database = database;
+    } else if (sinkKind === 'iceberg') {
+      const url = sinkIcebergUrl.trim();
+      const namespace = sinkIcebergNamespace.trim();
+      if (!url || !namespace) {
+        setSinkError('Object Store URL and Namespace are required for Apache Iceberg sinks.');
+        return;
+      }
+      objectStoreUrl = url;
+      typedConfig.namespace = namespace;
+    }
+
     setSinkError(null);
     createSink.mutate(
       {
         name: sinkName.trim(),
         kind: sinkKind,
-        config: config.value,
-        object_store_url: sinkUrl.trim() || null,
+        config: { ...(advanced.value ?? {}), ...typedConfig },
+        object_store_url: objectStoreUrl,
         secret_id: sinkSecretId.trim() || null,
       },
       {
         onSuccess: () => {
-          setSinkName('');
-          setSinkUrl('');
-          setSinkSecretId('');
+          resetSinkForm();
           setShowSinkForm(false);
         },
         onError: (err) => setSinkError(errorMessage(err)),
@@ -154,7 +262,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           Registering sources and sinks requires the Operator or Admin role.
         </p>
       )}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         <section
           aria-labelledby="connections-heading"
           className="rounded-xl border border-slate-200 bg-white shadow-xs"
@@ -193,7 +301,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                   <div {...panelProps}>
                     <form
                       onSubmit={handleCreateConnection}
-                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
+                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3.5"
                       aria-label="Register source connection"
                     >
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -224,7 +332,10 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           <Select
                             id="conn-kind"
                             value={connKind}
-                            onChange={(e) => setConnKind(e.target.value)}
+                            onChange={(e) => {
+                              setConnKind(e.target.value);
+                              setConnError(null);
+                            }}
                             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
                           >
                             {SOURCE_KINDS.map((k) => (
@@ -234,35 +345,201 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                             ))}
                           </Select>
                         </div>
+
+                        {connKind === 'mssql-bak' ? (
+                          <>
+                            <div className="sm:col-span-2">
+                              <label
+                                htmlFor="conn-uri"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Backup URI
+                              </label>
+                              <TextInput
+                                id="conn-uri"
+                                type="text"
+                                required
+                                value={connBackupUri}
+                                onChange={(e) => setConnBackupUri(e.target.value)}
+                                placeholder="s3://clinical-backups/mssql/full/"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label
+                                htmlFor="conn-db-filter"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Database Filter (optional)
+                              </label>
+                              <TextInput
+                                id="conn-db-filter"
+                                type="text"
+                                value={connDbFilter}
+                                onChange={(e) => setConnDbFilter(e.target.value)}
+                                placeholder="e.g. ClinicalDW"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div>
+                              <label
+                                htmlFor="conn-pg-host"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Host
+                              </label>
+                              <TextInput
+                                id="conn-pg-host"
+                                type="text"
+                                required
+                                value={connPgHost}
+                                onChange={(e) => setConnPgHost(e.target.value)}
+                                placeholder="pg.synthetic.example"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="conn-pg-port"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Port
+                              </label>
+                              <TextInput
+                                id="conn-pg-port"
+                                type="number"
+                                min={1}
+                                max={65535}
+                                required
+                                value={connPgPort}
+                                onChange={(e) => setConnPgPort(e.target.value)}
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="conn-pg-database"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Database
+                              </label>
+                              <TextInput
+                                id="conn-pg-database"
+                                type="text"
+                                required
+                                value={connPgDatabase}
+                                onChange={(e) => setConnPgDatabase(e.target.value)}
+                                placeholder="e.g. claims"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label
+                                htmlFor="conn-pg-sslmode"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                SSL Mode
+                              </label>
+                              <Select
+                                id="conn-pg-sslmode"
+                                value={connPgSslMode}
+                                onChange={(e) => setConnPgSslMode(e.target.value)}
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              >
+                                {PG_SSL_MODES.map((mode) => (
+                                  <option key={mode} value={mode}>
+                                    {mode}
+                                  </option>
+                                ))}
+                              </Select>
+                            </div>
+                          </>
+                        )}
+
                         <div className="sm:col-span-2">
-                          <label
-                            htmlFor="conn-config"
-                            className="block text-xs font-medium text-slate-700"
+                          <button
+                            type="button"
+                            aria-expanded={showConnAdvanced}
+                            onClick={() => setShowConnAdvanced((prev) => !prev)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
                           >
-                            Config (JSON, no secrets)
-                          </label>
-                          <TextArea
-                            id="conn-config"
-                            rows={3}
-                            value={connConfig}
-                            onChange={(e) => setConnConfig(e.target.value)}
-                            className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-                          />
+                            {showConnAdvanced ? (
+                              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            Advanced JSON (optional, no secrets)
+                          </button>
+                          {showConnAdvanced && (
+                            <div className="mt-2">
+                              <label htmlFor="conn-advanced-json" className="sr-only">
+                                Advanced JSON (optional, no secrets)
+                              </label>
+                              <TextArea
+                                id="conn-advanced-json"
+                                rows={3}
+                                value={connAdvancedJson}
+                                onChange={(e) => setConnAdvancedJson(e.target.value)}
+                                placeholder='{"region": "us-east-1"}'
+                                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                              />
+                            </div>
+                          )}
                         </div>
+
                         <div className="sm:col-span-2">
                           <label
                             htmlFor="conn-secret-id"
                             className="block text-xs font-medium text-slate-700"
                           >
-                            Secret ID (optional, from Keys)
+                            Credential Secret (optional)
                           </label>
-                          <TextInput
-                            id="conn-secret-id"
-                            type="text"
-                            value={connSecretId}
-                            onChange={(e) => setConnSecretId(e.target.value)}
-                            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                          />
+                          <div className="mt-1 flex items-center gap-2">
+                            {canReadKeys ? (
+                              <>
+                                <Select
+                                  id="conn-secret-id"
+                                  value={connSecretId}
+                                  onChange={(e) => setConnSecretId(e.target.value)}
+                                  className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+                                >
+                                  <option value="">Select a secret from Keys...</option>
+                                  {secrets.map((sec) => (
+                                    <option key={sec.id} value={sec.id}>
+                                      {secretLabel(sec)}
+                                    </option>
+                                  ))}
+                                </Select>
+                                <OutlinedButton
+                                  disabled={!canManageKeys}
+                                  onClick={() => setSecretDialogTarget('connection')}
+                                  title={
+                                    canManageKeys
+                                      ? 'Create a new envelope-encrypted secret'
+                                      : 'Creating secrets requires keys:manage (Admin role)'
+                                  }
+                                  className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                                >
+                                  + New Secret
+                                </OutlinedButton>
+                              </>
+                            ) : (
+                              <TextInput
+                                id="conn-secret-id"
+                                type="text"
+                                value={connSecretId}
+                                onChange={(e) => setConnSecretId(e.target.value)}
+                                placeholder="Optional secret UUID from Keys"
+                                className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            )}
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Secrets are envelope-encrypted and never stored in config JSON.
+                          </p>
                         </div>
                       </div>
                       {connError && (
@@ -280,7 +557,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                         <button
                           type="submit"
                           disabled={createConnection.isPending}
-                          className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                          className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                         >
                           Save Source Connection
                         </button>
@@ -363,7 +640,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                   <div {...panelProps}>
                     <form
                       onSubmit={handleCreateSink}
-                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3"
+                      className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3.5"
                       aria-label="Register target sink"
                     >
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -394,7 +671,10 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           <Select
                             id="sink-kind"
                             value={sinkKind}
-                            onChange={(e) => setSinkKind(e.target.value)}
+                            onChange={(e) => {
+                              setSinkKind(e.target.value);
+                              setSinkError(null);
+                            }}
                             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
                           >
                             {SINK_KINDS.map((k) => (
@@ -404,51 +684,164 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                             ))}
                           </Select>
                         </div>
+
+                        {sinkKind === 'clickhouse' ? (
+                          <>
+                            <div className="sm:col-span-2">
+                              <label
+                                htmlFor="sink-ch-endpoint"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Endpoint
+                              </label>
+                              <TextInput
+                                id="sink-ch-endpoint"
+                                type="text"
+                                required
+                                value={sinkChEndpoint}
+                                onChange={(e) => setSinkChEndpoint(e.target.value)}
+                                placeholder="http://clickhouse.synthetic.example:8123"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label
+                                htmlFor="sink-ch-database"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Database
+                              </label>
+                              <TextInput
+                                id="sink-ch-database"
+                                type="text"
+                                required
+                                value={sinkChDatabase}
+                                onChange={(e) => setSinkChDatabase(e.target.value)}
+                                placeholder="e.g. clinical_sandbox"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="sm:col-span-2">
+                              <label
+                                htmlFor="sink-iceberg-url"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Object Store URL
+                              </label>
+                              <TextInput
+                                id="sink-iceberg-url"
+                                type="text"
+                                required
+                                value={sinkIcebergUrl}
+                                onChange={(e) => setSinkIcebergUrl(e.target.value)}
+                                placeholder="s3://synthetic-warehouse/iceberg/"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label
+                                htmlFor="sink-iceberg-namespace"
+                                className="block text-xs font-medium text-slate-700"
+                              >
+                                Namespace
+                              </label>
+                              <TextInput
+                                id="sink-iceberg-namespace"
+                                type="text"
+                                required
+                                value={sinkIcebergNamespace}
+                                onChange={(e) => setSinkIcebergNamespace(e.target.value)}
+                                placeholder="e.g. claims_lake"
+                                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            </div>
+                          </>
+                        )}
+
                         <div className="sm:col-span-2">
-                          <label
-                            htmlFor="sink-url"
-                            className="block text-xs font-medium text-slate-700"
+                          <button
+                            type="button"
+                            aria-expanded={showSinkAdvanced}
+                            onClick={() => setShowSinkAdvanced((prev) => !prev)}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
                           >
-                            Object Store URL (optional)
-                          </label>
-                          <TextInput
-                            id="sink-url"
-                            type="text"
-                            value={sinkUrl}
-                            onChange={(e) => setSinkUrl(e.target.value)}
-                            placeholder="s3://synthetic-warehouse/iceberg/"
-                            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                          />
+                            {showSinkAdvanced ? (
+                              <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                            Advanced JSON (optional, no secrets)
+                          </button>
+                          {showSinkAdvanced && (
+                            <div className="mt-2">
+                              <label htmlFor="sink-advanced-json" className="sr-only">
+                                Advanced JSON (optional, no secrets)
+                              </label>
+                              <TextArea
+                                id="sink-advanced-json"
+                                rows={2}
+                                value={sinkAdvancedJson}
+                                onChange={(e) => setSinkAdvancedJson(e.target.value)}
+                                placeholder='{"retries": 3}'
+                                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                              />
+                            </div>
+                          )}
                         </div>
-                        <div className="sm:col-span-2">
-                          <label
-                            htmlFor="sink-config"
-                            className="block text-xs font-medium text-slate-700"
-                          >
-                            Sink Config (JSON, no secrets)
-                          </label>
-                          <TextArea
-                            id="sink-config"
-                            rows={2}
-                            value={sinkConfig}
-                            onChange={(e) => setSinkConfig(e.target.value)}
-                            className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-                          />
-                        </div>
+
                         <div className="sm:col-span-2">
                           <label
                             htmlFor="sink-secret-id"
                             className="block text-xs font-medium text-slate-700"
                           >
-                            Secret ID (optional, from Keys)
+                            Credential Secret (optional)
                           </label>
-                          <TextInput
-                            id="sink-secret-id"
-                            type="text"
-                            value={sinkSecretId}
-                            onChange={(e) => setSinkSecretId(e.target.value)}
-                            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                          />
+                          <div className="mt-1 flex items-center gap-2">
+                            {canReadKeys ? (
+                              <>
+                                <Select
+                                  id="sink-secret-id"
+                                  value={sinkSecretId}
+                                  onChange={(e) => setSinkSecretId(e.target.value)}
+                                  className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+                                >
+                                  <option value="">Select a secret from Keys...</option>
+                                  {secrets.map((sec) => (
+                                    <option key={sec.id} value={sec.id}>
+                                      {secretLabel(sec)}
+                                    </option>
+                                  ))}
+                                </Select>
+                                <OutlinedButton
+                                  disabled={!canManageKeys}
+                                  onClick={() => setSecretDialogTarget('sink')}
+                                  title={
+                                    canManageKeys
+                                      ? 'Create a new envelope-encrypted secret'
+                                      : 'Creating secrets requires keys:manage (Admin role)'
+                                  }
+                                  className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+                                >
+                                  + New Secret
+                                </OutlinedButton>
+                              </>
+                            ) : (
+                              <TextInput
+                                id="sink-secret-id"
+                                type="text"
+                                value={sinkSecretId}
+                                onChange={(e) => setSinkSecretId(e.target.value)}
+                                placeholder="Optional secret UUID from Keys"
+                                className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                              />
+                            )}
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Secrets are envelope-encrypted and never stored in config JSON.
+                          </p>
                         </div>
                       </div>
                       {sinkError && (
@@ -466,7 +859,7 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                         <button
                           type="submit"
                           disabled={createSink.isPending}
-                          className="rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+                          className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                         >
                           Save Sink
                         </button>
@@ -544,6 +937,21 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           ))}
         </div>
       </section>
+
+      <CreateSecretDialog
+        open={secretDialogTarget !== null}
+        defaultPurpose="connection_credential"
+        title="New Credential Secret"
+        onClose={() => setSecretDialogTarget(null)}
+        onCreated={(created) => {
+          if (secretDialogTarget === 'connection') {
+            setConnSecretId(created.id);
+          } else if (secretDialogTarget === 'sink') {
+            setSinkSecretId(created.id);
+          }
+          setSecretDialogTarget(null);
+        }}
+      />
     </div>
   );
 }

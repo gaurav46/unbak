@@ -3262,3 +3262,165 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
     assert!(sanitized_detail.contains("Bearer <redacted>"));
     assert!(sanitized_detail.contains("password=<redacted>"));
 }
+
+#[tokio::test]
+async fn create_secret_with_pqc_envelope_unwraps_wraps_under_kek_and_enforces_aad() {
+    use base64::Engine as _;
+    use unbak_keys::encapsulate_seal;
+    use unbak_server::RealtimeEventKind;
+
+    let h = setup_harness().await;
+
+    // 1. Fetch active ML-KEM-768 public key from GET /api/crypto/pqc-keys.
+    let (st, pqc_keys) = send_json(&h.app, Method::GET, "/api/crypto/pqc-keys", None, None).await;
+    assert_eq!(st, StatusCode::OK);
+    let kem_key_id = pqc_keys["credential_kem"]["key_id"]
+        .as_str()
+        .expect("kem key_id");
+    let kem_pk_b64 = pqc_keys["credential_kem"]["public_key_b64"]
+        .as_str()
+        .expect("kem public_key_b64");
+    let kem_pk_bytes = base64::engine::general_purpose::STANDARD
+        .decode(kem_pk_b64)
+        .expect("decode kem pk");
+
+    let secret_plaintext = "synthetic-s3-credential-canary-9981";
+    let (st, ch1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_1 = ch1["challenge"].as_str().expect("challenge 1");
+    let mut valid_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:s3-backup-cred:connection_credential:{challenge_1}").as_bytes(),
+        secret_plaintext.as_bytes(),
+    )
+    .expect("encapsulate secret");
+    valid_env.challenge = Some(challenge_1.to_owned());
+
+    // 2. Upload sealed secret via POST /api/keys -> 201 Created, never leaks plaintext.
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "s3-backup-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": valid_env,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "pqc secret create failed: {created}"
+    );
+    assert_eq!(created["name"], "s3-backup-cred");
+    assert_eq!(created["purpose"], "connection_credential");
+    assert_eq!(created["algorithm"], "AES-256-GCM");
+    assert_eq!(created["version"], 1);
+    assert!(!created.to_string().contains(secret_plaintext));
+
+    // 3. Audit log must not contain secret plaintext.
+    let (st, audit) = send_json(&h.app, Method::GET, "/api/audit", Some(&h.admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!audit.to_string().contains(secret_plaintext));
+
+    // 4. Reject mismatched AAD (envelope sealed for a different name/purpose).
+    let (st, ch2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_2 = ch2["challenge"].as_str().expect("challenge 2");
+    let mut wrong_aad_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:wrong-name:connection_credential:{challenge_2}").as_bytes(),
+        b"other-secret",
+    )
+    .expect("encapsulate wrong aad");
+    wrong_aad_env.challenge = Some(challenge_2.to_owned());
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "actual-name",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "pqc_encrypted_secret": wrong_aad_env,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Reject mixing pqc_encrypted_secret with ciphertext_hex/wrapped_dek_hex.
+    let (st, ch3) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let challenge_3 = ch3["challenge"].as_str().expect("challenge 3");
+    let mut mix_env = encapsulate_seal(
+        &kem_pk_bytes,
+        kem_key_id,
+        format!("keys.create:mixed-cred:connection_credential:{challenge_3}").as_bytes(),
+        b"mixed-secret",
+    )
+    .expect("encapsulate mixed");
+    mix_env.challenge = Some(challenge_3.to_owned());
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "mixed-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe",
+            "pqc_encrypted_secret": mix_env,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Reject partial pre-wrapped hex (wrapped_dek_hex omitted).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_tok),
+        Some(json!({
+            "name": "partial-hex",
+            "purpose": "connection_credential",
+            "kek_id": "kek-primary-2026",
+            "ciphertext_hex": "deadbeef",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Key events route to the `keys` screen.
+    assert_eq!(RealtimeEventKind::KeyCreated.default_screen(), "keys");
+    assert_eq!(RealtimeEventKind::KeyRotated.default_screen(), "keys");
+}
