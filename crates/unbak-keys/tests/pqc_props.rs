@@ -10,9 +10,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use unbak_keys::{
     ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM, ENVELOPE_VERSION_V2, EnvelopeCipher,
-    FileKekProvider, KeyError, ML_DSA_65_VK_LEN, ML_KEM_768_EK_LEN, MlDsa65Keypair,
-    MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM, decapsulate_open,
-    encapsulate_seal, encapsulate_seal_deterministic, verify_ml_dsa_65, verify_ml_dsa_65_b64,
+    FileKekProvider, KeyError, ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, ML_KEM_768_EK_LEN,
+    MlDsa65Keypair, MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT,
+    PQC_CREDENTIAL_ENVELOPE_ALGORITHM, decapsulate_open, encapsulate_seal,
+    encapsulate_seal_deterministic, verify_ml_dsa_65, verify_ml_dsa_65_b64,
 };
 
 #[test]
@@ -119,12 +120,39 @@ fn ml_dsa_65_sign_verify_and_tamper_detection() {
     assert!(format!("{kp:?}").contains("MlDsa65Keypair"));
 
     let digest = b"a3f1c9e07b2d4f68a1e5c3b7d9f20e4c6b8a1d3f5e7c9b0a2d4f6e8c0b1a3d5f";
+    let sig_raw = kp
+        .sign_raw_with_context(PQC_AUDIT_SIG_CONTEXT, digest)
+        .expect("sign raw audit digest");
+    assert_eq!(sig_raw.len(), ML_DSA_65_SIG_LEN);
+    kp.verify_raw_with_context(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
+        .expect("raw signature verifies");
+
+    let cached_vk = kp.verifying_key();
+    assert!(format!("{cached_vk:?}").contains("MlDsa65VerifyingKey"));
+    cached_vk
+        .verify_raw(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
+        .expect("cached vk verifies raw signature");
+    let decoded_vk =
+        MlDsa65VerifyingKey::from_bytes(kp.verifying_key_bytes()).expect("decode vk bytes");
+    decoded_vk
+        .verify_raw(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
+        .expect("decoded vk bytes verifies raw signature");
+    let decoded_vk_b64 =
+        MlDsa65VerifyingKey::from_b64(&kp.verifying_key_b64()).expect("decode vk b64");
+    decoded_vk_b64
+        .verify_raw(PQC_AUDIT_SIG_CONTEXT, digest, &sig_raw)
+        .expect("decoded vk b64 verifies raw signature");
+
     let sig_b64 = kp
         .sign_with_context(PQC_AUDIT_SIG_CONTEXT, digest)
         .expect("sign audit digest");
+    assert_eq!(STANDARD.decode(&sig_b64).expect("b64"), sig_raw);
 
     kp.verify_with_context(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
         .expect("valid signature verifies");
+    cached_vk
+        .verify_b64(PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64)
+        .expect("cached vk verifies b64 signature");
     verify_ml_dsa_65_b64(
         &kp.verifying_key_b64(),
         PQC_AUDIT_SIG_CONTEXT,

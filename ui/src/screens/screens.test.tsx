@@ -94,10 +94,11 @@ describe('Policy Editor', () => {
 
     await user.selectOptions(screen.getByLabelText(/action for first_name/i), 'redact');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await screen.findByRole('status')).toHaveTextContent(/saved as draft v4/i);
+    const main = screen.getByRole('main');
+    expect(await within(main).findByRole('status')).toHaveTextContent(/saved as draft v4/i);
 
     await user.click(await screen.findByRole('button', { name: /submit v4 for approval/i }));
-    expect(await screen.findByRole('status')).toHaveTextContent(/v4 submitted for approval/i);
+    expect(await within(main).findByRole('status')).toHaveTextContent(/v4 submitted for approval/i);
   });
 
   it('is read-only for a viewer', async () => {
