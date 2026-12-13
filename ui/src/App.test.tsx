@@ -39,9 +39,9 @@ describe('sign-in', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(/signed out/i);
   });
 
-  it('returns to the login screen when the server rejects the token', async () => {
+  it('returns to the login screen when the server rejects the token and resets activeScreen on re-sign-in', async () => {
     renderAppAs('alex.steward');
-    // Simulate an expired or revoked token.
+    // Simulate an expired or revoked token while navigating to a non-default screen.
     setBearerToken('revoked-token');
     const user = userEvent.setup();
     await user.click(screen.getByRole('link', { name: /pipelines & runs/i }));
@@ -50,6 +50,59 @@ describe('sign-in', () => {
     expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
       /session expired or was revoked/i,
     );
+
+    // Re-signing in as the same user resets activeScreen back to initialScreen.
+    await user.type(screen.getByLabelText(/username/i), 'alex.steward');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Connections & Snapshots - unbak');
+    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+  });
+
+  it('resets activeScreen and snapshotSelection when signing out from Users & Access and signing in as a non-admin', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin');
+
+    // Select a non-default snapshot via Connections -> Catalog Explorer.
+    await user.click(
+      await screen.findByRole('button', {
+        name: /inspect catalog of claims@2026-12-05T02:00:00Z/i,
+      }),
+    );
+    expect(await screen.findByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+
+    // Navigate to Users & Access as admin, then sign out.
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'Users & Access', level: 1 }),
+    ).toBeInTheDocument();
+
+    const adminPanel = screen.getByRole('region', { name: /signed-in user/i });
+    await user.click(within(adminPanel).getByRole('button', { name: /sign out/i }));
+    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+
+    // Sign in as a non-admin viewer and verify landing on Connections & Snapshots.
+    await user.type(screen.getByLabelText(/username/i), 'pat.viewer');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+    ).toBeInTheDocument();
+    expect(document.title).toBe('Connections & Snapshots - unbak');
+    expect(screen.queryByText(/administrator permissions required/i)).not.toBeInTheDocument();
+    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+
+    // Opening Catalog Explorer confirms snapshotSelection was cleared back to the default snapshot.
+    const viewerNav = screen.getByRole('navigation', { name: /primary navigation/i });
+    await user.click(within(viewerNav).getByRole('link', { name: /catalog explorer/i }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'public.claims' })).not.toBeInTheDocument();
   });
 });
 

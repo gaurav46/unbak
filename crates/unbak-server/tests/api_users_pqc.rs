@@ -11,6 +11,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use jiff::SignedDuration;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_keys::{
@@ -18,8 +19,8 @@ use unbak_keys::{
     encapsulate_seal,
 };
 use unbak_server::models::{
-    AuditListResponse, AuditVerifyResponse, LoginResponse, Permission, PqcPublicKeysResponse, Role,
-    RoleRecord, UserProfile,
+    AuditListResponse, AuditVerifyResponse, LoginResponse, Permission, PqcChallengeResponse,
+    PqcPublicKeysResponse, Role, RoleRecord, UserProfile,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, PQC_TOKEN_PREFIX, build_router,
@@ -64,18 +65,42 @@ async fn fetch_pqc_keys(app: &Router) -> PqcPublicKeysResponse {
     serde_json::from_value(body).expect("parse PqcPublicKeysResponse")
 }
 
-fn seal_password_pqc(keys: &PqcPublicKeysResponse, aad: &str, password: &str) -> Value {
+async fn fetch_pqc_challenge(app: &Router) -> PqcChallengeResponse {
+    let (status, body) =
+        send_json(app, Method::POST, "/api/crypto/pqc-challenge", None, None).await;
+    assert_eq!(status, StatusCode::OK, "pqc-challenge failed: {body}");
+    serde_json::from_value(body).expect("parse PqcChallengeResponse")
+}
+
+fn seal_password_pqc_with_challenge(
+    keys: &PqcPublicKeysResponse,
+    aad_prefix: &str,
+    challenge: &str,
+    password: &str,
+) -> Value {
     let ek_bytes = STANDARD
         .decode(&keys.credential_kem.public_key_b64)
         .expect("decode EK");
-    let env = encapsulate_seal(
+    let aad = format!("{aad_prefix}:{challenge}");
+    let mut env = encapsulate_seal(
         &ek_bytes,
         &keys.credential_kem.key_id,
         aad.as_bytes(),
         password.as_bytes(),
     )
     .expect("encapsulate_seal");
+    env.challenge = Some(challenge.to_owned());
     serde_json::to_value(&env).expect("serialize envelope")
+}
+
+async fn seal_password_pqc(
+    app: &Router,
+    keys: &PqcPublicKeysResponse,
+    aad_prefix: &str,
+    password: &str,
+) -> Value {
+    let challenge = fetch_pqc_challenge(app).await;
+    seal_password_pqc_with_challenge(keys, aad_prefix, &challenge.challenge, password)
 }
 
 async fn pqc_login(
@@ -84,8 +109,8 @@ async fn pqc_login(
     username: &str,
     password: &str,
 ) -> (StatusCode, Value) {
-    let aad = format!("auth.login:{username}");
-    let env = seal_password_pqc(keys, &aad, password);
+    let aad_prefix = format!("auth.login:{username}");
+    let env = seal_password_pqc(app, keys, &aad_prefix, password).await;
     send_json(
         app,
         Method::POST,
@@ -181,7 +206,13 @@ async fn pqc_ml_kem_768_login_ml_dsa_65_tokens_and_tamper_rejection() {
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 
     // Wrong AAD on ML-KEM-768 credential envelope fails closed with 422.
-    let wrong_aad_env = seal_password_pqc(&keys, "auth.login:other.user", "synthetic-admin-pass-1");
+    let wrong_aad_env = seal_password_pqc(
+        &app,
+        &keys,
+        "auth.login:other.user",
+        "synthetic-admin-pass-1",
+    )
+    .await;
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -289,10 +320,12 @@ async fn admin_user_role_permission_overrides_session_revocation_and_guardrails(
 
     // Create new user with ML-KEM-768 encapsulated password + custom role + explicit grant/deny overrides.
     let create_env = seal_password_pqc(
+        &app,
         &keys,
         "users.create:taylor.auditor",
         "synthetic-auditor-pass-9",
-    );
+    )
+    .await;
     let (st, created_user_val) = send_json(
         &app,
         Method::POST,
@@ -405,10 +438,12 @@ async fn admin_user_role_permission_overrides_session_revocation_and_guardrails(
 
     // Reset password via ML-KEM-768 revokes active sessions and replaces credentials.
     let reset_env = seal_password_pqc(
+        &app,
         &keys,
         &format!("users.reset-password:{}", auditor.id),
         "synthetic-rotated-pass-77",
-    );
+    )
+    .await;
     let (st, reset_body) = send_json(
         &app,
         Method::POST,
@@ -661,7 +696,13 @@ async fn pqc_key_rotation_preserves_audit_verification_and_four_eyes_stays_enfor
     .await;
     assert_eq!(st, StatusCode::CREATED, "create dual role: {dual_role_val}");
 
-    let dual_env = seal_password_pqc(&keys_v2, "users.create:dual.user", "synthetic-dual-pass-8");
+    let dual_env = seal_password_pqc(
+        &app,
+        &keys_v2,
+        "users.create:dual.user",
+        "synthetic-dual-pass-8",
+    )
+    .await;
     let (st, _) = send_json(
         &app,
         Method::POST,
@@ -1227,7 +1268,6 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
 async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_outcomes() {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jiff::{SignedDuration, Timestamp};
-    use unbak_server::TOKEN_PREFIX;
 
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
@@ -1247,7 +1287,7 @@ async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_out
     let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json.to_string().as_bytes());
     let sig_b64 = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
     let forged_pqt = format!("{PQC_TOKEN_PREFIX}{claims_b64}.{sig_b64}");
-    let unknown_tok = format!("{TOKEN_PREFIX}{}", "0".repeat(64));
+    let unknown_tok = format!("nonpqc_test_{}", "0".repeat(64));
 
     let (st_pqt, body_pqt) =
         send_json(&app, Method::GET, "/api/auth/me", Some(&forged_pqt), None).await;
@@ -1319,4 +1359,245 @@ async fn unknown_forged_pqc_token_matches_opaque_401_and_preserves_pqc_token_out
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
     assert_eq!(revoked_body, body_tok);
+}
+
+#[tokio::test]
+async fn pqc_credential_envelopes_reject_replay_missing_unknown_expired_and_rotated_challenges() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // 1. Replaying an identical POST /api/auth/login envelope is rejected on the second call.
+    let login_env = seal_password_pqc(
+        &app,
+        &keys,
+        "auth.login:casey.admin",
+        "synthetic-admin-pass-1",
+    )
+    .await;
+    let login_payload = json!({
+        "username": "casey.admin",
+        "pqc_encrypted_password": login_env
+    });
+    let (st1, body1) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(login_payload.clone()),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK, "initial login should succeed: {body1}");
+    let admin_tok = serde_json::from_value::<LoginResponse>(body1)
+        .expect("parse LoginResponse")
+        .access_token;
+
+    let (st2, body2) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(login_payload),
+    )
+    .await;
+    assert_eq!(
+        st2,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "replayed login envelope must be rejected: {body2}"
+    );
+
+    // 2. Replaying an identical POST /api/users envelope is rejected on the second call.
+    let create_env = seal_password_pqc(
+        &app,
+        &keys,
+        "users.create:replay.user",
+        "synthetic-replay-pass-1",
+    )
+    .await;
+    let create_payload = json!({
+        "username": "replay.user",
+        "display_name": "Replay User",
+        "pqc_encrypted_password": create_env,
+        "roles": ["viewer"]
+    });
+    let (st1, created_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(create_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st1,
+        StatusCode::CREATED,
+        "initial create_user should succeed: {created_val}"
+    );
+    let created_user: UserProfile =
+        serde_json::from_value(created_val).expect("parse created UserProfile");
+
+    let (st2, body2) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(create_payload),
+    )
+    .await;
+    assert_eq!(
+        st2,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "replayed create_user envelope must be rejected before user lookup/creation: {body2}"
+    );
+
+    // 3. Replaying an identical POST /api/users/{id}/reset-password envelope is rejected on the second call.
+    let reset_env = seal_password_pqc(
+        &app,
+        &keys,
+        &format!("users.reset-password:{}", created_user.id),
+        "synthetic-replay-pass-2",
+    )
+    .await;
+    let reset_payload = json!({ "pqc_encrypted_password": reset_env });
+    let reset_uri = format!("/api/users/{}/reset-password", created_user.id);
+    let (st1, body1) = send_json(
+        &app,
+        Method::POST,
+        &reset_uri,
+        Some(&admin_tok),
+        Some(reset_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        st1,
+        StatusCode::OK,
+        "initial reset_user_password should succeed: {body1}"
+    );
+    let (st2, body2) = send_json(
+        &app,
+        Method::POST,
+        &reset_uri,
+        Some(&admin_tok),
+        Some(reset_payload),
+    )
+    .await;
+    assert_eq!(
+        st2,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "replayed reset_user_password envelope must be rejected: {body2}"
+    );
+
+    // 4. Missing challenge field on PqcEncryptedEnvelope is rejected with 422.
+    let ek_bytes = STANDARD
+        .decode(&keys.credential_kem.public_key_b64)
+        .expect("decode EK");
+    let no_challenge_env = encapsulate_seal(
+        &ek_bytes,
+        &keys.credential_kem.key_id,
+        b"auth.login:casey.admin",
+        b"synthetic-admin-pass-1",
+    )
+    .expect("encapsulate_seal");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": no_challenge_env
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Unknown/fabricated challenge is rejected with 422.
+    let fake_challenge_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        "unissued-challenge-token",
+        "synthetic-admin-pass-1",
+    );
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": fake_challenge_env
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 6. Challenge issued before KEM key rotation is invalidated by rotation.
+    let pre_rot_challenge = fetch_pqc_challenge(&app).await;
+    let (st, rot_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/crypto/pqc-keys/rotate",
+        Some(&admin_tok),
+        Some(json!({
+            "reason": "Invalidate pre-rotation challenges",
+            "rotate_kem": true,
+            "rotate_signing": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "rotate failed: {rot_val}");
+    let keys_v2: PqcPublicKeysResponse = serde_json::from_value(rot_val).expect("parse v2 keys");
+    let pre_rot_env = seal_password_pqc_with_challenge(
+        &keys_v2,
+        "auth.login:casey.admin",
+        &pre_rot_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": pre_rot_env
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Expired challenge is rejected deterministically with 422 (no wall-clock sleep).
+    let short_ttl_store =
+        Arc::new(InMemoryStore::new().with_pqc_challenge_ttl(SignedDuration::ZERO));
+    let short_ttl_app = build_router(AppState::new(short_ttl_store.clone()));
+    bootstrap_admin(&short_ttl_store, "casey.admin", "synthetic-admin-pass-1").await;
+    let short_keys = fetch_pqc_keys(&short_ttl_app).await;
+    let expired_env = seal_password_pqc(
+        &short_ttl_app,
+        &short_keys,
+        "auth.login:casey.admin",
+        "synthetic-admin-pass-1",
+    )
+    .await;
+    let (st, body) = send_json(
+        &short_ttl_app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": expired_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expired challenge must be rejected: {body}"
+    );
+    assert!(
+        body.to_string().contains("has expired"),
+        "expected specific expired-challenge error message, got: {body}"
+    );
 }

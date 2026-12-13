@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   GitCompare,
@@ -40,7 +41,9 @@ import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormC
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
+import { formatNumber } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
   clearPolicyDraft,
@@ -71,8 +74,15 @@ const LABELS: readonly ClassificationLabel[] = [
   'free_text_possible_phi',
 ];
 
-/** Rendering thousands of editable rows at once is slow; the filter narrows wide tables. */
-const MAX_EDITOR_ROWS = 200;
+type AllowStateFilter = 'all' | 'allowed' | 'denied';
+type ClassificationFilterValue = '' | '__unclassified__' | ClassificationLabel;
+type ActionFilterValue = '' | '__denied__' | ColumnAction;
+type BulkClassificationValue = '__unchanged__' | '' | ClassificationLabel;
+type BulkActionValue = '__unchanged__' | ColumnAction;
+
+const UNCHANGED = '__unchanged__' as const;
+const UNCLASSIFIED_FILTER = '__unclassified__' as const;
+const DENIED_ACTION_FILTER = '__denied__' as const;
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
   return `${t.schema_name}.${t.table_name}`;
@@ -763,7 +773,7 @@ function PolicyVersionEditor({
           </ul>
         </section>
 
-        <div className="xl:col-span-8 space-y-4">
+        <div className="xl:col-span-8 min-w-0 space-y-4">
           {activeKey && activeRule ? (
             <TableRuleEditor
               key={activeKey}
@@ -794,42 +804,301 @@ interface TableRuleEditorProps {
   onChange: (next: PolicyTableRule) => void;
 }
 
+interface ColumnRowView {
+  name: string;
+  catalogLabel: string | null;
+  rule: PolicyColumnRule | undefined;
+}
+
+function buildColumnRows(
+  catalogColumns: CatalogTable['columns'] | undefined,
+  ruleColumns: readonly PolicyColumnRule[],
+): ColumnRowView[] {
+  const ruleByName = new Map<string, PolicyColumnRule>();
+  for (const c of ruleColumns) ruleByName.set(c.column, c);
+
+  const names = new Map<string, string | null>();
+  for (const c of catalogColumns ?? []) names.set(c.name, c.classification_label ?? null);
+  for (const c of ruleColumns) if (!names.has(c.column)) names.set(c.column, null);
+
+  return [...names.entries()].map(([name, catalogLabel]) => ({
+    name,
+    catalogLabel,
+    rule: ruleByName.get(name),
+  }));
+}
+
+function filterColumnRows(
+  candidateRows: readonly ColumnRowView[],
+  nameQuery: string,
+  clsFilter: ClassificationFilterValue,
+  allowFilter: AllowStateFilter,
+  actFilter: ActionFilterValue,
+): ColumnRowView[] {
+  const term = nameQuery.trim().toLowerCase();
+  return candidateRows.filter((r) => {
+    if (term && !r.name.toLowerCase().includes(term)) return false;
+
+    if (allowFilter === 'allowed' && !r.rule) return false;
+    if (allowFilter === 'denied' && r.rule) return false;
+
+    if (clsFilter) {
+      const effectiveLabel = r.rule ? (r.rule.classification ?? null) : asLabel(r.catalogLabel);
+      if (clsFilter === UNCLASSIFIED_FILTER) {
+        if (effectiveLabel !== null) return false;
+      } else if (effectiveLabel !== clsFilter) {
+        return false;
+      }
+    }
+
+    if (actFilter) {
+      if (actFilter === DENIED_ACTION_FILTER) {
+        if (r.rule) return false;
+      } else if (r.rule?.action !== actFilter) {
+        return false;
+      }
+    }
+
+    return true;
+  });
+}
+
 function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorProps) {
+  const announce = useLiveAnnounce();
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
   const [filter, setFilter] = useState('');
-  const [allowedOnly, setAllowedOnly] = useState(false);
+  const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
+  const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
+  const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
+
+  const [selectedColumns, setSelectedColumns] = useState<Set<string>>(() => new Set());
+  const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
+  const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
+  const [bulkKeyName, setBulkKeyName] = useState('');
+
   const [ruleKind, setRuleKind] = useState<'exclude_when' | 'when'>('exclude_when');
   const [ruleExpr, setRuleExpr] = useState('');
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
 
-  const rows = useMemo(() => {
-    const names = new Map<string, string | null>();
-    for (const c of catalog?.columns ?? []) names.set(c.name, c.classification_label ?? null);
-    for (const c of rule.columns) if (!names.has(c.column)) names.set(c.column, null);
-    return [...names.entries()].map(([name, catalogLabel]) => ({
-      name,
-      catalogLabel,
-      rule: rule.columns.find((c) => c.column === name),
-    }));
-  }, [catalog, rule.columns]);
-
-  const term = filter.trim().toLowerCase();
-  const visible = rows.filter(
-    (r) => (!allowedOnly || r.rule) && (!term || r.name.toLowerCase().includes(term)),
+  const rows = useMemo(
+    () => buildColumnRows(catalog?.columns, rule.columns),
+    [catalog, rule.columns],
   );
+
+  const visible = useMemo(
+    () => filterColumnRows(rows, filter, classificationFilter, allowStateFilter, actionFilter),
+    [rows, filter, classificationFilter, allowStateFilter, actionFilter],
+  );
+
+  const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
+  const visibleSelectedNames = useMemo(
+    () => visible.filter((r) => selectedColumns.has(r.name)).map((r) => r.name),
+    [visible, selectedColumns],
+  );
+  const selectedCount = visibleSelectedNames.length;
+  const allVisibleSelected = visible.length > 0 && selectedCount === visible.length;
+  const someVisibleSelected = selectedCount > 0 && !allVisibleSelected;
+  const hasActiveFilters =
+    filter.trim().length > 0 ||
+    classificationFilter !== '' ||
+    allowStateFilter !== 'all' ||
+    actionFilter !== '';
+
+  const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
+    setSelectedColumns((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const pruned = new Set<string>();
+      for (const name of prev) {
+        if (nextVisible.has(name)) pruned.add(name);
+        else changed = true;
+      }
+      return changed ? pruned : prev;
+    });
+  };
+
+  const pruneSelectionForFilters = (
+    nextFilter: string,
+    nextCls: ClassificationFilterValue,
+    nextAllow: AllowStateFilter,
+    nextAct: ActionFilterValue,
+  ) => {
+    const nextVisible = new Set(
+      filterColumnRows(rows, nextFilter, nextCls, nextAllow, nextAct).map((r) => r.name),
+    );
+    pruneSelectionToVisible(nextVisible);
+  };
+
+  const pruneSelectionForColumns = (nextColumns: readonly PolicyColumnRule[]) => {
+    const nextRows = buildColumnRows(catalog?.columns, nextColumns);
+    const nextVisible = new Set(
+      filterColumnRows(nextRows, filter, classificationFilter, allowStateFilter, actionFilter).map(
+        (r) => r.name,
+      ),
+    );
+    pruneSelectionToVisible(nextVisible);
+  };
+
+  const clearFilters = () => {
+    setFilter('');
+    setClassificationFilter('');
+    setAllowStateFilter('all');
+    setActionFilter('');
+  };
+
+  const toggleSelectColumn = (name: string) => {
+    setSelectedColumns((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedColumns(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.name)));
+  };
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: visible.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => 48,
+    overscan: 8,
+    initialRect: { width: 800, height: 420 },
+    observeElementRect: (instance, cb) => {
+      const element = instance.scrollElement;
+      if (!element) return;
+      const emit = () => {
+        const rect = element.getBoundingClientRect();
+        cb({
+          width: rect.width > 0 ? rect.width : 800,
+          height: rect.height > 0 ? rect.height : 420,
+        });
+      };
+      emit();
+      if (typeof ResizeObserver === 'undefined') return;
+      const observer = new ResizeObserver(emit);
+      observer.observe(element);
+      return () => observer.disconnect();
+    },
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  const catalogLabelByName = useMemo(() => {
+    const map = new Map<string, string | null>();
+    for (const r of rows) map.set(r.name, r.catalogLabel);
+    return map;
+  }, [rows]);
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
     const others = rule.columns.filter((c) => c.column !== name);
-    onChange({ ...rule, columns: next ? [...others, next] : others });
+    const nextColumns = next ? [...others, next] : others;
+    pruneSelectionForColumns(nextColumns);
+    onChange({ ...rule, columns: nextColumns });
   };
 
   const patchColumn = (name: string, patch: Partial<PolicyColumnRule>) => {
     const current = rule.columns.find((c) => c.column === name);
     if (!current) return;
-    onChange({
-      ...rule,
-      columns: rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c)),
+    const nextColumns = rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c));
+    pruneSelectionForColumns(nextColumns);
+    onChange({ ...rule, columns: nextColumns });
+  };
+
+  const applyBulkAllow = () => {
+    if (!editable || visibleSelectedNames.length === 0) return;
+    const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
+    const additions: PolicyColumnRule[] = [];
+    for (const name of visibleSelectedNames) {
+      if (!existingByName.has(name)) {
+        additions.push({
+          column: name,
+          action: 'drop',
+          classification: asLabel(catalogLabelByName.get(name)),
+        });
+      }
+    }
+    if (additions.length > 0) {
+      const nextColumns = [...rule.columns, ...additions];
+      pruneSelectionForColumns(nextColumns);
+      onChange({ ...rule, columns: nextColumns });
+    }
+    announce(
+      `Allowed ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+    );
+  };
+
+  const applyBulkDeny = () => {
+    if (!editable || visibleSelectedNames.length === 0) return;
+    const targetSet = new Set(visibleSelectedNames);
+    const nextColumns = rule.columns.filter((c) => !targetSet.has(c.column));
+    if (nextColumns.length !== rule.columns.length) {
+      pruneSelectionForColumns(nextColumns);
+      onChange({ ...rule, columns: nextColumns });
+    }
+    announce(
+      `Denied ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+    );
+  };
+
+  const canApplyBulkAttributes =
+    editable && selectedCount > 0 && (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED);
+
+  const applyBulkAttributes = () => {
+    if (!canApplyBulkAttributes) return;
+    const targetSet = new Set(visibleSelectedNames);
+    const trimmedKey = bulkKeyName.trim();
+    const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
+
+    const updatedExisting = rule.columns.map((col) => {
+      if (!targetSet.has(col.column)) return col;
+      const nextAction = bulkAction !== UNCHANGED ? bulkAction : col.action;
+      const nextClassification =
+        bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
+      const next: PolicyColumnRule = {
+        ...col,
+        action: nextAction,
+        classification: nextClassification,
+      };
+      if (bulkAction === 'tokenize') {
+        next.key_name = trimmedKey || col.key_name || null;
+      } else if (bulkAction !== UNCHANGED) {
+        next.key_name = null;
+      }
+      return next;
     });
+
+    const additions: PolicyColumnRule[] = [];
+    for (const name of visibleSelectedNames) {
+      if (existingByName.has(name)) continue;
+      // Preserve deny-by-default semantics: default action to `drop` unless another action was chosen.
+      const nextAction: ColumnAction = bulkAction !== UNCHANGED ? bulkAction : 'drop';
+      const nextClassification =
+        bulkClassification !== UNCHANGED
+          ? asLabel(bulkClassification)
+          : asLabel(catalogLabelByName.get(name));
+      const added: PolicyColumnRule = {
+        column: name,
+        action: nextAction,
+        classification: nextClassification,
+      };
+      if (nextAction === 'tokenize') {
+        added.key_name = trimmedKey || null;
+      }
+      additions.push(added);
+    }
+
+    const nextColumns = [...updatedExisting, ...additions];
+    pruneSelectionForColumns(nextColumns);
+    onChange({ ...rule, columns: nextColumns });
+    announce(
+      `Updated ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+    );
   };
 
   const addRowRule = () => {
@@ -846,6 +1115,9 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
   };
 
   const allowedNames = rule.columns.map((c) => c.column);
+
+  // Keep visibleNameSet referenced for clarity when checking active selection membership.
+  const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
 
   return (
     <>
@@ -887,134 +1159,363 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
 
       <section
         aria-labelledby="column-rules-heading"
-        className="rounded-xl border border-slate-200 bg-white shadow-xs"
+        className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
       >
-        <div className="border-b border-slate-200 px-4 py-3 flex flex-wrap items-center justify-between gap-2">
-          <h3 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
-            Column allow-list ({rule.columns.length} of {rows.length} allowed)
-          </h3>
+        <div className="border-b border-slate-200 px-4 py-3 space-y-3">
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <h3 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
+              Column allow-list ({formatNumber(rule.columns.length)} of {formatNumber(rows.length)}{' '}
+              allowed)
+            </h3>
+            <span className="text-xs text-slate-600" data-testid="policy-column-match-count">
+              Showing {formatNumber(visible.length)} matching{' '}
+              {visible.length === 1 ? 'column' : 'columns'}
+            </span>
+          </div>
+
+          {/* Filter row */}
           <div className="flex flex-wrap items-center gap-2">
             <TextInput
               type="search"
               aria-label="Filter columns"
               value={filter}
-              onChange={(e) => setFilter(e.target.value)}
+              onChange={(e) => {
+                const next = e.target.value;
+                setFilter(next);
+                pruneSelectionForFilters(
+                  next,
+                  classificationFilter,
+                  allowStateFilter,
+                  actionFilter,
+                );
+              }}
               placeholder="Filter columns…"
-              className="min-w-0 rounded-md px-2 py-1 text-xs"
+              className="min-w-0 w-full sm:w-44 rounded-md px-2.5 py-1 text-xs"
             />
-            <label className="inline-flex items-center gap-1 text-xs">
-              <Checkbox checked={allowedOnly} onChange={(e) => setAllowedOnly(e.target.checked)} />
-              Allowed only
-            </label>
+            <Select
+              aria-label="Filter by classification"
+              value={classificationFilter}
+              onChange={(e) => {
+                const next = e.target.value as ClassificationFilterValue;
+                setClassificationFilter(next);
+                pruneSelectionForFilters(filter, next, allowStateFilter, actionFilter);
+              }}
+              className="rounded-md px-2 py-1 text-xs"
+            >
+              <option value="">All classifications</option>
+              <option value={UNCLASSIFIED_FILTER}>unclassified</option>
+              {LABELS.map((l) => (
+                <option key={l} value={l}>
+                  {l}
+                </option>
+              ))}
+            </Select>
+            <Select
+              aria-label="Filter by allow state"
+              value={allowStateFilter}
+              onChange={(e) => {
+                const next = e.target.value as AllowStateFilter;
+                setAllowStateFilter(next);
+                pruneSelectionForFilters(filter, classificationFilter, next, actionFilter);
+              }}
+              className="rounded-md px-2 py-1 text-xs"
+            >
+              <option value="all">All states</option>
+              <option value="allowed">Allowed</option>
+              <option value="denied">Denied</option>
+            </Select>
+            <Select
+              aria-label="Filter by action"
+              value={actionFilter}
+              onChange={(e) => {
+                const next = e.target.value as ActionFilterValue;
+                setActionFilter(next);
+                pruneSelectionForFilters(filter, classificationFilter, allowStateFilter, next);
+              }}
+              className="rounded-md px-2 py-1 text-xs"
+            >
+              <option value="">All actions</option>
+              <option value={DENIED_ACTION_FILTER}>Denied (excluded)</option>
+              {COLUMN_ACTIONS.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </Select>
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearFilters}
+                className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
+              >
+                Clear filters
+              </button>
+            )}
+          </div>
+
+          {/* Inline bulk action bar */}
+          <div
+            role="region"
+            aria-label="Bulk column actions"
+            className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 flex flex-wrap items-center gap-2"
+          >
+            <span className="text-xs font-semibold text-indigo-900">
+              {formatNumber(selectedCount)} selected
+            </span>
+            <OutlinedButton
+              disabled={!editable || selectedCount === 0}
+              onClick={applyBulkAllow}
+              className="rounded-md px-2.5 py-1 text-xs font-medium"
+            >
+              Allow
+            </OutlinedButton>
+            <OutlinedButton
+              disabled={!editable || selectedCount === 0}
+              onClick={applyBulkDeny}
+              className="rounded-md px-2.5 py-1 text-xs font-medium"
+            >
+              Deny
+            </OutlinedButton>
+            <div className="hidden sm:block h-4 w-px bg-indigo-200" aria-hidden="true" />
+            <Select
+              aria-label="Bulk classification"
+              disabled={!editable || selectedCount === 0}
+              value={bulkClassification}
+              onChange={(e) => setBulkClassification(e.target.value as BulkClassificationValue)}
+              className="rounded-md px-2 py-1 text-xs"
+            >
+              <option value={UNCHANGED}>Keep classification</option>
+              <option value="">unclassified</option>
+              {LABELS.map((l) => (
+                <option key={l} value={l}>
+                  {l}
+                </option>
+              ))}
+            </Select>
+            <Select
+              aria-label="Bulk action"
+              disabled={!editable || selectedCount === 0}
+              value={bulkAction}
+              onChange={(e) => setBulkAction(e.target.value as BulkActionValue)}
+              className="rounded-md px-2 py-1 text-xs"
+            >
+              <option value={UNCHANGED}>Keep action</option>
+              {COLUMN_ACTIONS.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </Select>
+            {bulkAction === 'tokenize' && (
+              <TextInput
+                aria-label="Bulk key name"
+                disabled={!editable || selectedCount === 0}
+                value={bulkKeyName}
+                onChange={(e) => setBulkKeyName(e.target.value)}
+                placeholder="Key name…"
+                className="w-36 rounded-md px-2 py-1 text-xs font-mono"
+              />
+            )}
+            <button
+              type="button"
+              disabled={!canApplyBulkAttributes}
+              onClick={applyBulkAttributes}
+              className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              Apply
+            </button>
           </div>
         </div>
-        <div className="overflow-x-auto">
-          <table className="min-w-full text-left text-xs">
-            <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-              <tr>
-                <th scope="col" className="px-3 py-2">
+
+        {/* Virtualized column table */}
+        <div
+          ref={scrollContainerRef}
+          data-testid="policy-column-grid"
+          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
+          tabIndex={0}
+          role="region"
+          aria-label="Virtualized column allow-list"
+          className="h-[420px] sm:h-[460px] overflow-auto scroll-pt-12 focus-visible:outline-offset-[-2px]"
+        >
+          <div
+            role="table"
+            aria-labelledby="column-rules-heading"
+            aria-rowcount={visible.length > 0 ? visible.length + 1 : 2}
+            aria-colcount={6}
+            className="min-w-[630px] text-left text-xs"
+          >
+            <div role="rowgroup" className="sticky top-0 z-10">
+              <div
+                role="row"
+                aria-rowindex={1}
+                className="grid grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px] items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+              >
+                <div role="columnheader" aria-colindex={1}>
+                  <Checkbox
+                    ref={(el) => {
+                      if (el) el.indeterminate = someVisibleSelected;
+                    }}
+                    aria-label="Select all visible columns"
+                    checked={allVisibleSelected}
+                    disabled={visible.length === 0}
+                    onChange={toggleSelectAllVisible}
+                  />
+                </div>
+                <div role="columnheader" aria-colindex={2}>
                   Allow
-                </th>
-                <th scope="col" className="px-3 py-2">
+                </div>
+                <div role="columnheader" aria-colindex={3}>
                   Column
-                </th>
-                <th scope="col" className="px-3 py-2">
+                </div>
+                <div role="columnheader" aria-colindex={4}>
                   Classification
-                </th>
-                <th scope="col" className="px-3 py-2">
+                </div>
+                <div role="columnheader" aria-colindex={5}>
                   Action
-                </th>
-                <th scope="col" className="px-3 py-2">
+                </div>
+                <div role="columnheader" aria-colindex={6}>
                   Key name
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {visible.slice(0, MAX_EDITOR_ROWS).map(({ name, catalogLabel, rule: col }) => (
-                <tr key={name}>
-                  <td className="px-3 py-1.5">
-                    <Checkbox
-                      aria-label={`Allow column ${name}`}
-                      checked={Boolean(col)}
-                      disabled={!editable}
-                      onChange={(e) =>
-                        setColumn(
-                          name,
-                          e.target.checked
-                            ? {
-                                column: name,
-                                action: 'drop',
-                                classification: asLabel(catalogLabel),
-                              }
-                            : null,
-                        )
-                      }
-                    />
-                  </td>
-                  <td className="px-3 py-1.5 font-mono">{name}</td>
-                  <td className="px-3 py-1.5">
-                    {col ? (
-                      <Select
-                        aria-label={`Classification for ${name}`}
-                        disabled={!editable}
-                        value={col.classification ?? ''}
-                        onChange={(e) =>
-                          patchColumn(name, { classification: asLabel(e.target.value) })
-                        }
-                        className="rounded-md px-2 py-1 text-xs"
+                </div>
+              </div>
+            </div>
+
+            {visible.length === 0 ? (
+              <div role="rowgroup">
+                <div role="row" aria-rowindex={2}>
+                  <div
+                    role="cell"
+                    aria-colindex={1}
+                    aria-colspan={6}
+                    className="px-4 py-8 text-xs text-slate-500"
+                  >
+                    No columns match the current filter.
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
+                {virtualRows.map((virtualRow) => {
+                  const item = visible[virtualRow.index];
+                  if (!item) return null;
+                  const { name, catalogLabel, rule: col } = item;
+                  const selected = isRowSelected(name);
+                  return (
+                    <div
+                      key={name}
+                      role="row"
+                      aria-rowindex={virtualRow.index + 2}
+                      data-index={virtualRow.index}
+                      style={{
+                        position: 'absolute',
+                        top: 0,
+                        left: 0,
+                        width: '100%',
+                        height: `${virtualRow.size}px`,
+                        transform: `translateY(${virtualRow.start}px)`,
+                      }}
+                      className={`grid grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px] items-center border-b border-slate-100 px-3 ${
+                        selected ? 'bg-indigo-50/70' : 'hover:bg-slate-50/90'
+                      }`}
+                    >
+                      <div role="cell" aria-colindex={1}>
+                        <Checkbox
+                          aria-label={`Select column ${name}`}
+                          checked={selected}
+                          onChange={() => toggleSelectColumn(name)}
+                        />
+                      </div>
+                      <div role="cell" aria-colindex={2}>
+                        <Checkbox
+                          aria-label={`Allow column ${name}`}
+                          checked={Boolean(col)}
+                          disabled={!editable}
+                          onChange={(e) =>
+                            setColumn(
+                              name,
+                              e.target.checked
+                                ? {
+                                    column: name,
+                                    action: 'drop',
+                                    classification: asLabel(catalogLabel),
+                                  }
+                                : null,
+                            )
+                          }
+                        />
+                      </div>
+                      <div
+                        role="cell"
+                        aria-colindex={3}
+                        className="pr-2 min-w-0 font-mono truncate"
                       >
-                        <option value="">unclassified</option>
-                        {LABELS.map((l) => (
-                          <option key={l} value={l}>
-                            {l}
-                          </option>
-                        ))}
-                      </Select>
-                    ) : (
-                      <ClassificationBadge label={catalogLabel} />
-                    )}
-                  </td>
-                  <td className="px-3 py-1.5">
-                    {col ? (
-                      <Select
-                        aria-label={`Action for ${name}`}
-                        disabled={!editable}
-                        value={col.action}
-                        onChange={(e) =>
-                          patchColumn(name, { action: e.target.value as ColumnAction })
-                        }
-                        className="rounded-md px-2 py-1 text-xs"
-                      >
-                        {COLUMN_ACTIONS.map((a) => (
-                          <option key={a} value={a}>
-                            {a}
-                          </option>
-                        ))}
-                      </Select>
-                    ) : (
-                      <span className="text-slate-500">denied</span>
-                    )}
-                  </td>
-                  <td className="px-3 py-1.5">
-                    {col && col.action === 'tokenize' && (
-                      <TextInput
-                        aria-label={`Key name for ${name}`}
-                        disabled={!editable}
-                        value={col.key_name ?? ''}
-                        onChange={(e) => patchColumn(name, { key_name: e.target.value || null })}
-                        className="w-40 rounded-md px-2 py-1 font-mono"
-                      />
-                    )}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {visible.length > MAX_EDITOR_ROWS && (
-            <p className="px-4 py-2 text-xs text-slate-500">
-              Showing {MAX_EDITOR_ROWS} of {visible.length} columns. Filter to see the rest.
-            </p>
-          )}
+                        {name}
+                      </div>
+                      <div role="cell" aria-colindex={4} className="pr-2 min-w-0">
+                        {col ? (
+                          <Select
+                            aria-label={`Classification for ${name}`}
+                            disabled={!editable}
+                            value={col.classification ?? ''}
+                            onChange={(e) =>
+                              patchColumn(name, { classification: asLabel(e.target.value) })
+                            }
+                            className="w-full rounded-md px-2 py-1 text-xs"
+                          >
+                            <option value="">unclassified</option>
+                            {LABELS.map((l) => (
+                              <option key={l} value={l}>
+                                {l}
+                              </option>
+                            ))}
+                          </Select>
+                        ) : (
+                          <ClassificationBadge label={catalogLabel} />
+                        )}
+                      </div>
+                      <div role="cell" aria-colindex={5} className="pr-2 min-w-0">
+                        {col ? (
+                          <Select
+                            aria-label={`Action for ${name}`}
+                            disabled={!editable}
+                            value={col.action}
+                            onChange={(e) =>
+                              patchColumn(name, { action: e.target.value as ColumnAction })
+                            }
+                            className="w-full rounded-md px-2 py-1 text-xs"
+                          >
+                            {COLUMN_ACTIONS.map((a) => (
+                              <option key={a} value={a}>
+                                {a}
+                              </option>
+                            ))}
+                          </Select>
+                        ) : (
+                          <span className="text-slate-500">denied</span>
+                        )}
+                      </div>
+                      <div role="cell" aria-colindex={6} className="min-w-0">
+                        {col && col.action === 'tokenize' ? (
+                          <TextInput
+                            aria-label={`Key name for ${name}`}
+                            disabled={!editable}
+                            value={col.key_name ?? ''}
+                            onChange={(e) =>
+                              patchColumn(name, { key_name: e.target.value || null })
+                            }
+                            className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                          />
+                        ) : (
+                          <span className="text-slate-400" aria-hidden="true">
+                            —
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
       </section>
 
