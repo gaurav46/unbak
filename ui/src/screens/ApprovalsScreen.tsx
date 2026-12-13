@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
+import { Checkbox, TextArea } from '../components/FormControls';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
@@ -67,7 +68,7 @@ export function ApprovalsScreen() {
           </span>
         </div>
         <label className="inline-flex items-center gap-2 text-xs text-slate-700">
-          <input type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
+          <Checkbox checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
           Show decided and draft versions
         </label>
       </div>
@@ -292,13 +293,13 @@ function ApprovalCard({ entry, currentUserId, onDecided }: ApprovalCardProps) {
             >
               Review comment (optional, kept in the audit record)
             </label>
-            <textarea
+            <TextArea
               id={`approval-comment-${version.id}`}
               rows={2}
               disabled={!canDecide}
               value={comment}
               onChange={(e) => setComment(e.target.value)}
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:bg-slate-100 disabled:text-slate-500"
+              className="w-full rounded-lg px-3 py-2 text-sm"
             />
             <div className="flex flex-wrap items-center gap-2">
               <button

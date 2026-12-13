@@ -12,6 +12,7 @@ import { errorMessage } from '../api/client';
 import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { DetailPopover } from '../components/DetailPopover';
+import { Checkbox, TextInput } from '../components/FormControls';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -353,7 +354,7 @@ export function CatalogExplorerScreen({
                   className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
                   aria-hidden="true"
                 />
-                <input
+                <TextInput
                   type="search"
                   aria-label="Filter columns by name, type, or label"
                   value={columnFilter}
@@ -362,19 +363,17 @@ export function CatalogExplorerScreen({
                     setColumnFilter(e.target.value);
                   }}
                   placeholder="Filter columns by name, type, label, or docs…"
-                  className="w-full rounded-md border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-sm"
+                  className="w-full rounded-md pl-8 pr-3 py-1.5 text-sm"
                 />
               </div>
 
               <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={unsupportedOnly}
                   onChange={(e) => {
                     hasFilteredRef.current = true;
                     setUnsupportedOnly(e.target.checked);
                   }}
-                  className="rounded border-slate-300 text-indigo-600"
                 />
                 Unsupported types only
               </label>

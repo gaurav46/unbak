@@ -25,6 +25,7 @@ import type {
   PolicyTableRule,
   TargetMode,
 } from '../api/types';
+import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
 
@@ -52,9 +53,6 @@ const LABELS: readonly ClassificationLabel[] = [
 
 /** Rendering thousands of editable rows at once is slow; the filter narrows wide tables. */
 const MAX_EDITOR_ROWS = 200;
-
-const SELECT_CLASS =
-  'rounded-md border border-slate-300 bg-white px-2 py-1 text-xs disabled:bg-slate-100';
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
   return `${t.schema_name}.${t.table_name}`;
@@ -188,70 +186,70 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
     >
       <label className="block">
         <span className="font-medium text-slate-700">Name</span>
-        <input
+        <TextInput
           required
           value={name}
           onChange={(e) => setName(e.target.value)}
-          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+          className="mt-1 w-full rounded-md px-2 py-1"
         />
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Description</span>
-        <input
+        <TextInput
           value={description}
           onChange={(e) => setDescription(e.target.value)}
-          className="mt-1 w-full rounded-md border border-slate-300 px-2 py-1"
+          className="mt-1 w-full rounded-md px-2 py-1"
         />
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Environment</span>
-        <select
+        <Select
           value={environment}
           onChange={(e) => setEnvironment(e.target.value as PolicyEnvironment)}
-          className={`mt-1 w-full ${SELECT_CLASS}`}
+          className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
           <option value="lower-env">lower-env</option>
           <option value="prod-analytics">prod-analytics</option>
-        </select>
+        </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Target mode</span>
-        <select
+        <Select
           value={targetMode}
           onChange={(e) => setTargetMode(e.target.value as TargetMode)}
-          className={`mt-1 w-full ${SELECT_CLASS}`}
+          className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
           <option value="raw">raw</option>
           <option value="lake">lake</option>
-        </select>
+        </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Source connection</span>
-        <select
+        <Select
           value={connectionId}
           onChange={(e) => setConnectionId(e.target.value)}
-          className={`mt-1 w-full ${SELECT_CLASS}`}
+          className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
           {connections.map((c) => (
             <option key={c.id} value={c.id}>
               {c.name}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Sink</span>
-        <select
+        <Select
           value={sinkId}
           onChange={(e) => setSinkId(e.target.value)}
-          className={`mt-1 w-full ${SELECT_CLASS}`}
+          className="mt-1 w-full rounded-md px-2 py-1 text-xs"
         >
           {sinks.map((s) => (
             <option key={s.id} value={s.id}>
               {s.name}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       {error && (
         <div role="alert" className="text-rose-700">
@@ -389,15 +387,14 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
             Save as v{policy.latest_version + 1} (draft)
           </button>
           {latest && (
-            <button
-              type="button"
+            <OutlinedButton
               disabled={!editable || dirty || latest?.state !== 'draft' || submitVersion.isPending}
               onClick={submitForApproval}
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
             >
               <Send className="h-3.5 w-3.5" aria-hidden="true" />
               Submit v{policy.latest_version} for Approval
-            </button>
+            </OutlinedButton>
           )}
           {!canAuthor && (
             <span className="text-xs text-slate-500">
@@ -445,8 +442,7 @@ function PolicyVersionEditor({ policy }: { policy: Policy }) {
                   key={key}
                   className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
                 >
-                  <input
-                    type="checkbox"
+                  <Checkbox
                     aria-label={`Include table ${key}`}
                     checked={included}
                     disabled={!editable}
@@ -564,21 +560,21 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
         </h3>
         <div className="flex flex-wrap items-center gap-2 text-xs">
           <label htmlFor="entity-type">Entity type</label>
-          <input
+          <TextInput
             id="entity-type"
             disabled={!editable}
             value={rule.entity_type ?? ''}
             onChange={(e) => onChange({ ...rule, entity_type: e.target.value || null })}
             placeholder="e.g. patient"
-            className="rounded-md border border-slate-300 px-2 py-1 disabled:bg-slate-100"
+            className="rounded-md px-2 py-1"
           />
           <label htmlFor="entity-key">Key column</label>
-          <select
+          <Select
             id="entity-key"
             disabled={!editable}
             value={rule.entity_key_column ?? ''}
             onChange={(e) => onChange({ ...rule, entity_key_column: e.target.value || null })}
-            className={SELECT_CLASS}
+            className="rounded-md px-2 py-1 text-xs"
           >
             <option value="">(none)</option>
             {rows.map((r) => (
@@ -586,7 +582,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                 {r.name}
               </option>
             ))}
-          </select>
+          </Select>
         </div>
       </section>
 
@@ -599,20 +595,16 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
             Column allow-list ({rule.columns.length} of {rows.length} allowed)
           </h3>
           <div className="flex flex-wrap items-center gap-2">
-            <input
+            <TextInput
               type="search"
               aria-label="Filter columns"
               value={filter}
               onChange={(e) => setFilter(e.target.value)}
               placeholder="Filter columns…"
-              className="min-w-0 rounded-md border border-slate-300 px-2 py-1 text-xs"
+              className="min-w-0 rounded-md px-2 py-1 text-xs"
             />
             <label className="inline-flex items-center gap-1 text-xs">
-              <input
-                type="checkbox"
-                checked={allowedOnly}
-                onChange={(e) => setAllowedOnly(e.target.checked)}
-              />
+              <Checkbox checked={allowedOnly} onChange={(e) => setAllowedOnly(e.target.checked)} />
               Allowed only
             </label>
           </div>
@@ -642,8 +634,7 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
               {visible.slice(0, MAX_EDITOR_ROWS).map(({ name, catalogLabel, rule: col }) => (
                 <tr key={name}>
                   <td className="px-3 py-1.5">
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       aria-label={`Allow column ${name}`}
                       checked={Boolean(col)}
                       disabled={!editable}
@@ -664,14 +655,14 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                   <td className="px-3 py-1.5 font-mono">{name}</td>
                   <td className="px-3 py-1.5">
                     {col ? (
-                      <select
+                      <Select
                         aria-label={`Classification for ${name}`}
                         disabled={!editable}
                         value={col.classification ?? ''}
                         onChange={(e) =>
                           patchColumn(name, { classification: asLabel(e.target.value) })
                         }
-                        className={SELECT_CLASS}
+                        className="rounded-md px-2 py-1 text-xs"
                       >
                         <option value="">unclassified</option>
                         {LABELS.map((l) => (
@@ -679,40 +670,40 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                             {l}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     ) : (
                       <ClassificationBadge label={catalogLabel} />
                     )}
                   </td>
                   <td className="px-3 py-1.5">
                     {col ? (
-                      <select
+                      <Select
                         aria-label={`Action for ${name}`}
                         disabled={!editable}
                         value={col.action}
                         onChange={(e) =>
                           patchColumn(name, { action: e.target.value as ColumnAction })
                         }
-                        className={SELECT_CLASS}
+                        className="rounded-md px-2 py-1 text-xs"
                       >
                         {COLUMN_ACTIONS.map((a) => (
                           <option key={a} value={a}>
                             {a}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     ) : (
                       <span className="text-slate-500">denied</span>
                     )}
                   </td>
                   <td className="px-3 py-1.5">
                     {col && col.action === 'tokenize' && (
-                      <input
+                      <TextInput
                         aria-label={`Key name for ${name}`}
                         disabled={!editable}
                         value={col.key_name ?? ''}
                         onChange={(e) => patchColumn(name, { key_name: e.target.value || null })}
-                        className="w-40 rounded-md border border-slate-300 px-2 py-1 font-mono disabled:bg-slate-100"
+                        className="w-40 rounded-md px-2 py-1 font-mono"
                       />
                     )}
                   </td>
@@ -768,29 +759,29 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
         </ul>
         {editable && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
-            <select
+            <Select
               aria-label="Row rule kind"
               value={ruleKind}
               onChange={(e) => setRuleKind(e.target.value as 'exclude_when' | 'when')}
-              className={SELECT_CLASS}
+              className="rounded-md px-2 py-1 text-xs"
             >
               <option value="exclude_when">exclude rows when</option>
               <option value="when">override a column when</option>
-            </select>
-            <input
+            </Select>
+            <TextInput
               aria-label="Row rule expression"
               value={ruleExpr}
               onChange={(e) => setRuleExpr(e.target.value)}
               placeholder="facility_code = 'BH01'"
-              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] rounded-md border border-slate-300 px-2 py-1 font-mono"
+              className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] rounded-md px-2 py-1 font-mono"
             />
             {ruleKind === 'when' && (
               <>
-                <select
+                <Select
                   aria-label="Override column"
                   value={ruleColumn}
                   onChange={(e) => setRuleColumn(e.target.value)}
-                  className={SELECT_CLASS}
+                  className="rounded-md px-2 py-1 text-xs"
                 >
                   <option value="">(column)</option>
                   {allowedNames.map((n) => (
@@ -798,19 +789,19 @@ function TableRuleEditor({ rule, catalog, editable, onChange }: TableRuleEditorP
                       {n}
                     </option>
                   ))}
-                </select>
-                <select
+                </Select>
+                <Select
                   aria-label="Override action"
                   value={ruleAction}
                   onChange={(e) => setRuleAction(e.target.value as ColumnAction)}
-                  className={SELECT_CLASS}
+                  className="rounded-md px-2 py-1 text-xs"
                 >
                   {COLUMN_ACTIONS.map((a) => (
                     <option key={a} value={a}>
                       {a}
                     </option>
                   ))}
-                </select>
+                </Select>
               </>
             )}
             <button
