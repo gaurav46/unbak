@@ -71,6 +71,7 @@ const SCREENS: readonly { navLabel: RegExp; heading: string }[] = [
   { navLabel: /policy editor/i, heading: 'Policy Editor' },
   { navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
   { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
+  { navLabel: /keys & secrets/i, heading: 'Keys & Secrets' },
   { navLabel: /users & access/i, heading: 'Users & Access' },
 ];
 

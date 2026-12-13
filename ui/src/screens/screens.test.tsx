@@ -166,11 +166,13 @@ describe('Pipelines & Runs', () => {
       screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
     );
     await waitFor(
-      () => {
-        const runArticle = screen.getByRole('article', { name: /^Run /i });
-        expect(within(runArticle).getByText('Committed')).toBeInTheDocument();
+      () =>
+        expect(
+          within(screen.getByRole('article', { name: /^Run / })).getByText('Committed'),
+        ).toBeInTheDocument(),
+      {
+        timeout: 5000,
       },
-      { timeout: 5000 },
     );
     expect(await screen.findByText(/canary leak scan/i)).toHaveTextContent(/passed/i);
     expect(await screen.findByText(/column lineage/i)).toBeInTheDocument();

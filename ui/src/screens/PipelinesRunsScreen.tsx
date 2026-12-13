@@ -1,5 +1,16 @@
-import { useState, type FormEvent } from 'react';
-import { Activity, FileCheck, KeyRound, Play, Plus, ScanSearch, ShieldCheck } from 'lucide-react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  Activity,
+  Check,
+  Copy,
+  FileCheck,
+  KeyRound,
+  Play,
+  Plus,
+  RotateCcw,
+  ScanSearch,
+  ShieldCheck,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   isRunActive,
@@ -17,24 +28,73 @@ import {
   useSinks,
   useStartRun,
 } from '../api/hooks';
-import type { DryRunResponse, Pipeline, RunStatus, TargetMode } from '../api/types';
+import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
 import { OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
-import { ProgressBar } from '../components/ProgressBar';
+import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useSession } from '../context/SessionContext';
-import { formatBytes, formatNumber, formatShortHash, formatTimestamp } from '../lib/format';
+import {
+  formatBytes,
+  formatDuration,
+  formatNumber,
+  formatShortHash,
+  formatTimestamp,
+} from '../lib/format';
 
-const RUN_STATUS_OPTIONS: readonly { value: RunStatus; label: string }[] = [
-  { value: 'planned', label: 'Planned' },
-  { value: 'running', label: 'Running' },
-  { value: 'committing', label: 'Committing' },
-  { value: 'committed', label: 'Committed' },
-  { value: 'failed', label: 'Failed' },
-  { value: 'aborted', label: 'Aborted' },
+const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
+  'planned',
+  'running',
+  'committing',
+  'committed',
+  'failed',
+  'aborted',
 ];
+
+function formatRunDuration(run: Pick<Run, 'started_at' | 'finished_at'>): string {
+  if (!run.finished_at) return 'In progress';
+  const startMs = Date.parse(run.started_at);
+  const endMs = Date.parse(run.finished_at);
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return '—';
+  return formatDuration(Math.max(0, Math.round((endMs - startMs) / 1000)));
+}
+
+function formatShortRunId(id: string): string {
+  return id.length > 12 ? `run-${id.slice(0, 8)}` : id;
+}
+
+function progressToneForRun(status: RunStatus): ProgressBarTone {
+  if (status === 'failed') return 'error';
+  if (status === 'committed') return 'success';
+  if (status === 'aborted') return 'warning';
+  return 'primary';
+}
+
+function useCopyFeedback() {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    };
+  }, []);
+
+  const copy = (value: string) => {
+    void navigator.clipboard?.writeText(value).catch(() => {
+      // Clipboard API may be unavailable in restricted contexts.
+    });
+    setCopiedId(value);
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      setCopiedId((current) => (current === value ? null : current));
+    }, 1800);
+  };
+
+  return { copiedId, copy };
+}
 
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
@@ -58,20 +118,43 @@ export function PipelinesRunsScreen({
   const connections = useConnections().data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
+  const { copiedId, copy } = useCopyFeedback();
 
   const [showCreate, setShowCreate] = useState(false);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
-  const [lookupId, setLookupId] = useState('');
   const [pipelineFilter, setPipelineFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
+  const [lookupId, setLookupId] = useState('');
+  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
+  const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
 
   const runsQuery = useRuns({
-    pipelineId: pipelineFilter || undefined,
+    pipeline_id: pipelineFilter || undefined,
     status: statusFilter || undefined,
   });
-  const runs = runsQuery.data ?? [];
+
+  const normalizedSearch = lookupId.trim().toLowerCase();
+  const allFetchedRuns = runsQuery.data ?? [];
+  const visibleRuns = normalizedSearch
+    ? allFetchedRuns.filter((run) => run.id.toLowerCase().includes(normalizedSearch))
+    : allFetchedRuns;
+
+  const hasActiveFilters = Boolean(pipelineFilter || statusFilter || normalizedSearch);
+  const effectiveSelectedRunId = onSelectRun ? routeRunId : localSelectedRunId;
+
+  // Preserve active run selection across filter changes when it still matches; fall back to
+  // the newest matching run otherwise. Pinned IDs (explicit Open lookup or newly started runs)
+  // and URL-selected runs stay selected until the operator clicks another row or a filter excludes them.
+  const activeRunId =
+    pinnedRunId ??
+    (effectiveSelectedRunId &&
+    (!hasActiveFilters || visibleRuns.some((run) => run.id === effectiveSelectedRunId))
+      ? effectiveSelectedRunId
+      : (visibleRuns[0]?.id ?? null));
+
+  const nameOf = (list: { id: string; name: string }[], id: string) =>
+    list.find((x) => x.id === id)?.name ?? id.slice(-8);
 
   const selectRun = (runId: string | null) => {
     if (onSelectRun) {
@@ -81,11 +164,15 @@ export function PipelinesRunsScreen({
     }
   };
 
-  // Prefer the URL-selected run (when controlled), otherwise explicit local selection, then newest persisted run.
-  const activeRunId = (onSelectRun ? routeRunId : localSelectedRunId) ?? runs[0]?.id ?? null;
+  const selectRunFromTable = (runId: string) => {
+    setPinnedRunId(null);
+    selectRun(runId);
+  };
 
-  const nameOf = (list: { id: string; name: string }[], id: string) =>
-    list.find((x) => x.id === id)?.name ?? id.slice(-8);
+  const selectNewRun = (runId: string) => {
+    setPinnedRunId(runId);
+    selectRun(runId);
+  };
 
   const handleDryRun = (pipeline: Pipeline) => {
     setActionError(null);
@@ -101,7 +188,7 @@ export function PipelinesRunsScreen({
       { pipelineId: pipeline.id, body: {} },
       {
         onSuccess: (run) => {
-          selectRun(run.id);
+          selectNewRun(run.id);
         },
         onError: (err) => setActionError(errorMessage(err)),
       },
@@ -238,15 +325,18 @@ export function PipelinesRunsScreen({
 
       <section aria-labelledby="runs-heading" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <h2 id="runs-heading" className="text-base font-semibold text-slate-900 mr-1">
-              Runs
-            </h2>
+          <h2 id="runs-heading" className="text-base font-semibold text-slate-900">
+            Runs
+          </h2>
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <Select
               aria-label="Filter by pipeline"
               value={pipelineFilter}
-              onChange={(e) => setPipelineFilter(e.target.value)}
-              className="rounded-full py-1 pl-3 pr-7 text-xs font-medium"
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setPipelineFilter(e.target.value);
+              }}
+              className="h-8 rounded-lg px-2.5 text-xs min-w-[150px]"
             >
               <option value="">All pipelines</option>
               {pipelines.map((pipe) => (
@@ -258,151 +348,182 @@ export function PipelinesRunsScreen({
             <Select
               aria-label="Filter by status"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as RunStatus | '')}
-              className="rounded-full py-1 pl-3 pr-7 text-xs font-medium"
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setStatusFilter(e.target.value as RunStatus | '');
+              }}
+              className="h-8 rounded-lg px-2.5 text-xs"
             >
               <option value="">All statuses</option>
-              {RUN_STATUS_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
+              {RUN_STATUS_OPTIONS.map((status) => (
+                <option key={status} value={status}>
+                  {status}
                 </option>
               ))}
             </Select>
-          </div>
-          <form
-            className="flex flex-wrap items-center gap-2 w-full sm:w-auto"
-            onSubmit={(e: FormEvent<HTMLFormElement>) => {
-              e.preventDefault();
-              if (lookupId.trim()) selectRun(lookupId.trim());
-            }}
-          >
-            <label htmlFor="run-lookup" className="text-xs text-slate-700 whitespace-nowrap">
-              Open run by ID
-            </label>
-            <TextInput
-              id="run-lookup"
-              value={lookupId}
-              onChange={(e) => setLookupId(e.target.value)}
-              className="min-w-0 flex-1 sm:w-56 sm:flex-none rounded-full px-3 py-1.5 sm:py-1 font-mono text-xs"
-            />
-            <OutlinedButton
-              type="submit"
-              className="rounded-full px-3.5 py-1.5 sm:py-1 text-xs font-semibold shrink-0"
+            <form
+              className="flex flex-wrap items-center gap-1.5 flex-1 sm:flex-none"
+              onSubmit={(e: FormEvent<HTMLFormElement>) => {
+                e.preventDefault();
+                const trimmed = lookupId.trim();
+                if (trimmed) {
+                  selectNewRun(trimmed);
+                }
+              }}
             >
-              Open
-            </OutlinedButton>
-          </form>
+              <label htmlFor="run-lookup" className="sr-only">
+                Open run by ID
+              </label>
+              <TextInput
+                id="run-lookup"
+                value={lookupId}
+                onChange={(e) => {
+                  setPinnedRunId(null);
+                  setLookupId(e.target.value);
+                }}
+                placeholder="Search run ID"
+                className="h-8 min-w-0 flex-1 sm:w-52 sm:flex-none rounded-lg px-2.5 font-mono text-xs"
+              />
+              <OutlinedButton
+                type="submit"
+                className="h-8 rounded-full px-3 text-xs font-semibold shrink-0"
+              >
+                Open
+              </OutlinedButton>
+            </form>
+          </div>
         </div>
 
         {runsQuery.error && (
           <QueryErrorBanner
             error={runsQuery.error}
-            title="Unable to load recent runs."
+            title="Unable to load runs."
             onRetry={() => void runsQuery.refetch()}
             isRetrying={runsQuery.isFetching}
           />
         )}
 
-        <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden">
-          <div className="px-4 sm:px-5 py-3 border-b border-slate-100">
-            <h3 className="text-sm font-semibold text-slate-900">Recent Runs</h3>
-          </div>
-          {runsQuery.isLoading ? (
-            <div className="px-4 sm:px-5 py-4">
-              <LoadingStatus as="p" className="text-xs text-slate-500">
-                Loading recent runs…
-              </LoadingStatus>
-            </div>
-          ) : runs.length === 0 ? (
-            <p className="px-4 sm:px-5 py-4 text-xs text-slate-500">
-              {pipelineFilter || statusFilter
-                ? 'No runs match the selected filters.'
-                : 'Start a run, or open one by ID, to see its progress and compliance report.'}
-            </p>
-          ) : (
-            <div className="overflow-x-auto" role="region" aria-label="Recent runs">
-              <table className="min-w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                    <th scope="col" className="py-2.5 px-4 sm:px-5">
-                      Pipeline
-                    </th>
-                    <th scope="col" className="py-2.5 px-4">
-                      Status
-                    </th>
-                    <th scope="col" className="py-2.5 px-4">
-                      Started
-                    </th>
-                    <th scope="col" className="py-2.5 px-4">
-                      Partitions
-                    </th>
-                    <th scope="col" className="py-2.5 px-4">
-                      Rows out
-                    </th>
-                    <th scope="col" className="py-2.5 px-4 sm:px-5">
-                      Run ID
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 text-xs tabular-nums">
-                  {runs.map((run) => {
-                    const isSelected = activeRunId === run.id;
-                    const done = run.partitions.filter((p) => p.status === 'completed').length;
-                    const total = run.partitions.length;
-                    const pipelineName = nameOf(pipelines, run.pipeline_id);
-                    const shortId = `run-${run.id.slice(-8)}`;
-                    return (
-                      <tr
-                        key={run.id}
-                        className={isSelected ? 'bg-indigo-50' : 'hover:bg-slate-50'}
-                      >
-                        <td className="py-3 px-4 sm:px-5">
+        {runsQuery.isLoading ? (
+          <LoadingStatus as="p" className="text-sm text-slate-500">
+            Loading runs…
+          </LoadingStatus>
+        ) : visibleRuns.length > 0 ? (
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
+            <table className="min-w-full text-left text-xs" aria-label="Run history">
+              <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                <tr>
+                  <th scope="col" className="px-4 py-2.5">
+                    Run ID
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Pipeline
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Status
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Partitions
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Rows / Bytes
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Started
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Duration
+                  </th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/80">
+                {visibleRuns.map((run) => {
+                  const isSelected = activeRunId === run.id;
+                  const completedParts = run.partitions.filter(
+                    (p) => p.status === 'completed',
+                  ).length;
+                  const totalParts = run.partitions.length;
+                  const isCopied = copiedId === run.id;
+
+                  return (
+                    <tr
+                      key={run.id}
+                      data-selected={isSelected ? 'true' : undefined}
+                      className={
+                        isSelected
+                          ? 'bg-indigo-50/70 transition-colors'
+                          : 'hover:bg-slate-50/80 transition-colors'
+                      }
+                    >
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             aria-pressed={isSelected}
-                            onClick={() => selectRun(run.id)}
-                            className="text-left font-medium text-slate-900 hover:text-indigo-700 hover:underline"
+                            onClick={() => selectRunFromTable(run.id)}
+                            title={run.id}
+                            className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
+                              isSelected
+                                ? 'font-bold text-indigo-900'
+                                : 'font-semibold text-slate-900'
+                            }`}
                           >
-                            {pipelineName}
+                            {formatShortRunId(run.id)}
                           </button>
-                        </td>
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <RunStatusBadge status={run.status} />
-                        </td>
-                        <td className="py-3 px-4 text-slate-600 whitespace-nowrap">
-                          {formatTimestamp(run.started_at)}
-                        </td>
-                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
-                          {done} / {total}
-                        </td>
-                        <td className="py-3 px-4 text-slate-700 whitespace-nowrap">
-                          {formatNumber(run.rows_out)}
-                        </td>
-                        <td className="py-3 px-4 sm:px-5 font-mono text-slate-700 whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => selectRun(run.id)}
-                            aria-label={`Select run ${shortId}`}
-                            className="font-mono text-slate-700 hover:text-indigo-700 hover:underline"
+                          <OutlinedButton
+                            onClick={() => copy(run.id)}
+                            aria-label={`Copy run ID ${run.id}`}
+                            title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
+                            className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
                           >
-                            {shortId}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-
-        {activeRunId ? (
-          <RunDetail runId={activeRunId} pipelines={pipelines} />
+                            {isCopied ? (
+                              <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                            ) : (
+                              <Copy className="h-3 w-3" aria-hidden="true" />
+                            )}
+                          </OutlinedButton>
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
+                        {nameOf(pipelines, run.pipeline_id)}
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <RunStatusBadge status={run.status} />
+                      </td>
+                      <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
+                        {completedParts} / {totalParts}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
+                        {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
+                      </td>
+                      <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
+                        {formatTimestamp(run.started_at)}
+                      </td>
+                      <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
+                        {formatRunDuration(run)}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <p className="text-sm text-slate-500">
-            Start a run, or open one by ID, to see its progress and compliance report.
+            {hasActiveFilters
+              ? 'No runs match the current filters.'
+              : 'Start a run, or open one by ID, to see its progress and compliance report.'}
           </p>
+        )}
+
+        {activeRunId && (
+          <RunDetail
+            key={activeRunId}
+            runId={activeRunId}
+            canExecute={canStart}
+            onRunStarted={selectNewRun}
+            copiedId={copiedId}
+            onCopyId={copy}
+          />
         )}
       </section>
     </div>
@@ -565,17 +686,26 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   );
 }
 
-function RunDetail({ runId, pipelines }: { runId: string; pipelines: readonly Pipeline[] }) {
-  const { hasPermission } = useSession();
-  const canAbort = hasPermission('runs:execute');
+interface RunDetailProps {
+  runId: string;
+  canExecute: boolean;
+  onRunStarted: (runId: string) => void;
+  copiedId: string | null;
+  onCopyId: (runId: string) => void;
+}
+
+function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunDetailProps) {
   const runQuery = useRun(runId);
   const run = runQuery.data;
   const committed = run?.status === 'committed';
+  const canRerunStatus = run?.status === 'failed' || run?.status === 'aborted';
   const reportQuery = useComplianceReport(runId, committed);
   const lineageQuery = useRunLineage(runId, committed);
   const abort = useAbortRun();
+  const rerun = useStartRun();
   const [abortReason, setAbortReason] = useState('');
   const [abortError, setAbortError] = useState<string | null>(null);
+  const [rerunError, setRerunError] = useState<string | null>(null);
 
   if (runQuery.isLoading) {
     return (
@@ -600,8 +730,23 @@ function RunDetail({ runId, pipelines }: { runId: string; pipelines: readonly Pi
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
-  const pipelineName =
-    pipelines.find((p) => p.id === run.pipeline_id)?.name ?? run.pipeline_id.slice(-8);
+  const isCopied = copiedId === run.id;
+
+  const handleRerun = () => {
+    setRerunError(null);
+    rerun.mutate(
+      {
+        pipelineId: run.pipeline_id,
+        body: run.snapshot_id ? { snapshot_id: run.snapshot_id } : {},
+      },
+      {
+        onSuccess: (created) => {
+          onRunStarted(created.id);
+        },
+        onError: (err) => setRerunError(errorMessage(err)),
+      },
+    );
+  };
 
   return (
     <div className="space-y-4">
@@ -612,26 +757,63 @@ function RunDetail({ runId, pipelines }: { runId: string; pipelines: readonly Pi
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <Activity className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-            <h3 className="text-sm font-bold text-slate-900">
-              {pipelineName} ·{' '}
-              <span className="font-mono font-semibold break-all sm:break-normal">{run.id}</span>
-            </h3>
+            <span className="font-mono text-sm font-semibold break-all sm:break-normal">
+              {run.id}
+            </span>
             <RunStatusBadge status={run.status} />
+            <OutlinedButton
+              onClick={() => onCopyId(run.id)}
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+            >
+              {isCopied ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                  Copied
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3 w-3" aria-hidden="true" />
+                  Copy Run ID
+                </>
+              )}
+            </OutlinedButton>
           </div>
-          <span className="text-xs text-slate-600">
-            Read mode <strong>{run.read_mode}</strong>
-            {run.commit_id && (
-              <>
-                {' '}
-                · commit <span className="font-mono">{run.commit_id}</span>
-              </>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="text-xs text-slate-600">
+              Read mode <strong>{run.read_mode}</strong>
+              {run.commit_id && (
+                <>
+                  {' '}
+                  · commit <span className="font-mono">{run.commit_id}</span>
+                </>
+              )}
+            </span>
+            {canRerunStatus && (
+              <button
+                type="button"
+                disabled={!canExecute || rerun.isPending}
+                onClick={handleRerun}
+                className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                Re-run Pipeline
+              </button>
             )}
-          </span>
+          </div>
         </div>
+
+        {rerunError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+          >
+            {rerunError}
+          </div>
+        )}
 
         <div>
           <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
-            <span>
+            <span className="font-semibold text-slate-800">
               Partitions {done} / {total}
             </span>
             <span>
@@ -639,7 +821,11 @@ function RunDetail({ runId, pipelines }: { runId: string; pipelines: readonly Pi
               {formatBytes(run.bytes_written)}
             </span>
           </div>
-          <ProgressBar value={pct} ariaLabel="Partitions completed" tone="primary" />
+          <ProgressBar
+            value={pct}
+            ariaLabel="Partitions completed"
+            tone={progressToneForRun(run.status)}
+          />
         </div>
 
         <div className="overflow-x-auto rounded-lg border border-slate-200">
@@ -659,32 +845,57 @@ function RunDetail({ runId, pipelines }: { runId: string; pipelines: readonly Pi
                   Lease owner
                 </th>
                 <th scope="col" className="px-3 py-2">
+                  Error detail
+                </th>
+                <th scope="col" className="px-3 py-2 text-right">
                   Rows out
                 </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {run.partitions.map((p) => (
-                <tr key={p.id}>
-                  <td className="px-3 py-1.5 font-mono">{p.partition_id}</td>
-                  <td className="px-3 py-1.5">
-                    {p.status}
-                    {p.error_kind ? ` (${p.error_kind})` : ''}
-                  </td>
-                  <td className="px-3 py-1.5">
-                    {p.attempts}/{p.max_attempts}
-                  </td>
-                  <td className="px-3 py-1.5 font-mono">{p.lease_owner ?? '—'}</td>
-                  <td className="px-3 py-1.5">
-                    {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
-                  </td>
-                </tr>
-              ))}
+              {run.partitions.map((p) => {
+                const isFailed = p.status === 'failed';
+                return (
+                  <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
+                    <td className="px-3 py-2 font-mono">{p.partition_id}</td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span
+                        className={
+                          isFailed
+                            ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
+                            : p.status === 'completed'
+                              ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+                              : undefined
+                        }
+                      >
+                        {p.status}
+                        {p.error_kind ? ` (${p.error_kind})` : ''}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 tabular-nums">
+                      {p.attempts}/{p.max_attempts}
+                    </td>
+                    <td className="px-3 py-2 font-mono">{p.lease_owner ?? '—'}</td>
+                    <td
+                      className={
+                        p.error_detail
+                          ? 'px-3 py-2 font-mono text-rose-800 break-words max-w-md'
+                          : 'px-3 py-2 text-slate-500'
+                      }
+                    >
+                      {p.error_detail ?? '—'}
+                    </td>
+                    <td className="px-3 py-2 text-right tabular-nums">
+                      {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
 
-        {canAbort && isRunActive(run) && (
+        {canExecute && isRunActive(run) && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <label htmlFor="abort-reason">Abort reason</label>
             <TextInput

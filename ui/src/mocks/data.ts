@@ -12,6 +12,7 @@ import type {
   ClassificationSuggestion,
   ComplianceReport,
   Connection,
+  DiscoveryJob,
   LineageEdge,
   Permission,
   PermissionInfo,
@@ -25,7 +26,7 @@ import type {
   PqcPublicKeysResponse,
   RoleRecord,
   Run,
-  RunPartition,
+  SecretRef,
   SinkRecord,
   SourceSnapshot,
   UserProfile,
@@ -67,6 +68,8 @@ const ID = {
   audit: 16,
   classification: 17,
   role: 18,
+  discoveryJob: 19,
+  secret: 20,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -608,6 +611,60 @@ export const SINK_ICEBERG = mockId(ID.sink, 2);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
 export const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
 export const SNAP_CLAIMS = mockId(ID.snapshot, 3);
+export const SECRET_PATIENT_TOKEN = mockId(ID.secret, 1);
+export const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
+export const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
+export const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
+
+function initialSecrets(): SecretRef[] {
+  const adminId = mockUserByUsername('casey.admin').id;
+  return [
+    {
+      id: SECRET_PATIENT_TOKEN,
+      name: 'patient-token-key',
+      purpose: 'tokenization',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-01T09:15:00Z',
+      rotated_at: null,
+    },
+    {
+      id: SECRET_MEMBER_TOKEN,
+      name: 'member-token-key',
+      purpose: 'tokenization',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 2,
+      created_by: adminId,
+      created_at: '2026-11-01T09:20:00Z',
+      rotated_at: '2026-11-28T14:00:00Z',
+    },
+    {
+      id: SECRET_S3_CLINICAL,
+      name: 's3-clinical-backups-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-02T09:45:00Z',
+      rotated_at: null,
+    },
+    {
+      id: SECRET_PG_CLAIMS,
+      name: 'pg-claims-readonly-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-02T09:50:00Z',
+      rotated_at: null,
+    },
+  ];
+}
 
 function initialConnections(): Connection[] {
   return [
@@ -944,9 +1001,11 @@ export interface MockState {
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
+  secrets: SecretRef[];
   connections: Connection[];
   sinks: SinkRecord[];
   snapshots: SourceSnapshot[];
+  discoveryJobs: DiscoveryJob[];
   catalogs: Map<string, MockCatalog>;
   suggestions: ClassificationSuggestion[];
   /** Server-side only; returned solely through the audited unmask endpoint. */
@@ -1252,358 +1311,6 @@ export function validatePolicyDefinition(
 export const PIPELINE_CLINICAL = mockId(ID.pipeline, 1);
 export const PIPELINE_CLAIMS = mockId(ID.pipeline, 2);
 
-export const RUN_CLAIMS_LATEST = mockId(ID.run, 1);
-export const RUN_CLINICAL_ACTIVE = mockId(ID.run, 2);
-export const RUN_CLAIMS_PREV = mockId(ID.run, 3);
-export const RUN_CLINICAL_FAILED = mockId(ID.run, 4);
-
-function buildSeededRuns(): {
-  runs: Run[];
-  reports: ComplianceReport[];
-  lineage: LineageEdge[];
-} {
-  let partSeq = 1;
-  const makePartition = (
-    runId: string,
-    tableSchema: string,
-    tableName: string,
-    idx: number,
-    status: RunPartition['status'],
-    rowsIn: number,
-    rowsOut: number,
-    bytesWritten: number,
-    opts?: { leaseOwner?: string | null; errorKind?: string | null; errorDetail?: string | null },
-  ): RunPartition => {
-    const id = mockId(ID.partition, partSeq);
-    partSeq += 1;
-    const partitionId = `${tableSchema}.${tableName}#${idx}`;
-    return {
-      id,
-      run_id: runId,
-      partition_id: partitionId,
-      table_schema: tableSchema,
-      table_name: tableName,
-      spec: { shard: idx },
-      status,
-      attempts: status === 'pending' ? 0 : status === 'failed' ? 3 : 1,
-      max_attempts: 3,
-      lease_owner: opts?.leaseOwner ?? null,
-      lease_expires_at: null,
-      checkpoint: null,
-      error_kind: opts?.errorKind ?? null,
-      error_detail: opts?.errorDetail ?? null,
-      write_manifest:
-        status === 'completed'
-          ? {
-              partition_id: partitionId,
-              rows_in: rowsIn,
-              rows_out: rowsOut,
-              bytes_written: bytesWritten,
-              artifact_ids: [`part-${runId.slice(-6)}-${idx}.parquet`],
-            }
-          : null,
-    };
-  };
-
-  const claimsPvId = mockId(ID.policyVersion, 4);
-  const clinicalPvId = mockId(ID.policyVersion, 2);
-
-  const runClaimsLatest: Run = {
-    id: RUN_CLAIMS_LATEST,
-    pipeline_id: PIPELINE_CLAIMS,
-    policy_version_id: claimsPvId,
-    snapshot_id: SNAP_CLAIMS,
-    status: 'committed',
-    read_mode: 'streaming',
-    stage_id: 'stage-9f3a1c',
-    commit_id: 'commit-3a1c82',
-    key_versions: { 'member-tok-key': 3 },
-    rows_in: 148_920,
-    rows_out: 148_200,
-    bytes_written: 65_431_142,
-    triggered_by: OPERATOR,
-    started_at: '2026-12-13T02:00:00Z',
-    finished_at: '2026-12-13T02:04:18Z',
-    partitions: [
-      makePartition(
-        RUN_CLAIMS_LATEST,
-        'public',
-        'claims',
-        0,
-        'completed',
-        37_230,
-        37_050,
-        16_357_785,
-      ),
-      makePartition(
-        RUN_CLAIMS_LATEST,
-        'public',
-        'claims',
-        1,
-        'completed',
-        37_230,
-        37_050,
-        16_357_785,
-      ),
-      makePartition(
-        RUN_CLAIMS_LATEST,
-        'public',
-        'claims',
-        2,
-        'completed',
-        37_230,
-        37_050,
-        16_357_786,
-      ),
-      makePartition(
-        RUN_CLAIMS_LATEST,
-        'public',
-        'claims',
-        3,
-        'completed',
-        37_230,
-        37_050,
-        16_357_786,
-      ),
-    ],
-  };
-
-  const runClinicalActive: Run = {
-    id: RUN_CLINICAL_ACTIVE,
-    pipeline_id: PIPELINE_CLINICAL,
-    policy_version_id: clinicalPvId,
-    snapshot_id: SNAP_CLINICAL_DIFF,
-    status: 'running',
-    read_mode: 'selective',
-    stage_id: 'stage-7b2e04',
-    commit_id: null,
-    key_versions: { 'patient-tok-key': 3, 'patient-shift-key': 3 },
-    rows_in: 84_500,
-    rows_out: 84_110,
-    bytes_written: 34_812_400,
-    triggered_by: OPERATOR,
-    started_at: '2026-12-13T01:42:00Z',
-    finished_at: null,
-    partitions: [
-      makePartition(
-        RUN_CLINICAL_ACTIVE,
-        'dbo',
-        'Patients',
-        0,
-        'completed',
-        28_100,
-        28_000,
-        11_604_000,
-      ),
-      makePartition(
-        RUN_CLINICAL_ACTIVE,
-        'dbo',
-        'Patients',
-        1,
-        'completed',
-        28_200,
-        28_050,
-        11_604_200,
-      ),
-      makePartition(
-        RUN_CLINICAL_ACTIVE,
-        'dbo',
-        'Encounters',
-        0,
-        'completed',
-        28_200,
-        28_060,
-        11_604_200,
-      ),
-      makePartition(RUN_CLINICAL_ACTIVE, 'dbo', 'Encounters', 1, 'leased', 0, 0, 0, {
-        leaseOwner: 'worker-02',
-      }),
-    ],
-  };
-
-  const runClaimsPrev: Run = {
-    id: RUN_CLAIMS_PREV,
-    pipeline_id: PIPELINE_CLAIMS,
-    policy_version_id: claimsPvId,
-    snapshot_id: SNAP_CLAIMS,
-    status: 'committed',
-    read_mode: 'streaming',
-    stage_id: 'stage-5a8d19',
-    commit_id: 'commit-5a8d19',
-    key_versions: { 'member-tok-key': 3 },
-    rows_in: 147_410,
-    rows_out: 146_950,
-    bytes_written: 64_120_800,
-    triggered_by: OPERATOR,
-    started_at: '2026-12-12T02:00:00Z',
-    finished_at: '2026-12-12T02:04:05Z',
-    partitions: [
-      makePartition(
-        RUN_CLAIMS_PREV,
-        'public',
-        'claims',
-        0,
-        'completed',
-        36_852,
-        36_738,
-        16_030_200,
-      ),
-      makePartition(
-        RUN_CLAIMS_PREV,
-        'public',
-        'claims',
-        1,
-        'completed',
-        36_852,
-        36_738,
-        16_030_200,
-      ),
-      makePartition(
-        RUN_CLAIMS_PREV,
-        'public',
-        'claims',
-        2,
-        'completed',
-        36_853,
-        36_737,
-        16_030_200,
-      ),
-      makePartition(
-        RUN_CLAIMS_PREV,
-        'public',
-        'claims',
-        3,
-        'completed',
-        36_853,
-        36_737,
-        16_030_200,
-      ),
-    ],
-  };
-
-  const runClinicalFailed: Run = {
-    id: RUN_CLINICAL_FAILED,
-    pipeline_id: PIPELINE_CLINICAL,
-    policy_version_id: clinicalPvId,
-    snapshot_id: SNAP_CLINICAL_FULL,
-    status: 'failed',
-    read_mode: 'selective',
-    stage_id: 'stage-3c1f88',
-    commit_id: null,
-    key_versions: { 'patient-tok-key': 3, 'patient-shift-key': 3 },
-    rows_in: 41_200,
-    rows_out: 41_020,
-    bytes_written: 17_450_000,
-    triggered_by: OPERATOR,
-    started_at: '2026-12-11T18:15:00Z',
-    finished_at: '2026-12-11T18:18:42Z',
-    partitions: [
-      makePartition(
-        RUN_CLINICAL_FAILED,
-        'dbo',
-        'Patients',
-        0,
-        'completed',
-        20_600,
-        20_510,
-        8_725_000,
-      ),
-      makePartition(
-        RUN_CLINICAL_FAILED,
-        'dbo',
-        'Patients',
-        1,
-        'completed',
-        20_600,
-        20_510,
-        8_725_000,
-      ),
-      makePartition(RUN_CLINICAL_FAILED, 'dbo', 'Encounters', 0, 'failed', 0, 0, 0, {
-        errorKind: 'transient',
-        errorDetail: 'sink write timeout after 3 attempts',
-      }),
-      makePartition(RUN_CLINICAL_FAILED, 'dbo', 'Encounters', 1, 'pending', 0, 0, 0),
-    ],
-  };
-
-  const claimsColumnSummary = CLAIMS_V1.tables.flatMap((t) =>
-    t.columns.map((c) => ({
-      table: `${t.schema_name}.${t.table_name}`,
-      column: c.column,
-      classification: c.classification ?? 'unclassified',
-      rule: c.action,
-    })),
-  );
-
-  const reports: ComplianceReport[] = [
-    {
-      id: mockId(ID.report, 1),
-      run_id: RUN_CLAIMS_LATEST,
-      policy_version_id: claimsPvId,
-      approver_ids: [JORDAN],
-      column_summary: claimsColumnSummary,
-      row_rule_hits: { 'exclude_when(test_claim = true)': 720 },
-      key_versions: { 'member-tok-key': 3 },
-      rows_in: runClaimsLatest.rows_in,
-      rows_out: runClaimsLatest.rows_out,
-      leak_scan_passed: true,
-      fuzzy_pages_measured: 0,
-      snapshot_hash: 'sha256:claims-20261213-0200',
-      report_hash: 'sha256:9f3a1c8277a0b4c1d2e3f4a5b6c7d8e9',
-      created_at: '2026-12-13T02:04:18Z',
-    },
-    {
-      id: mockId(ID.report, 2),
-      run_id: RUN_CLAIMS_PREV,
-      policy_version_id: claimsPvId,
-      approver_ids: [JORDAN],
-      column_summary: claimsColumnSummary,
-      row_rule_hits: { 'exclude_when(test_claim = true)': 460 },
-      key_versions: { 'member-tok-key': 3 },
-      rows_in: runClaimsPrev.rows_in,
-      rows_out: runClaimsPrev.rows_out,
-      leak_scan_passed: true,
-      fuzzy_pages_measured: 0,
-      snapshot_hash: 'sha256:claims-20261212-0200',
-      report_hash: 'sha256:5a8d19e044b1c2d3e4f5a6b7c8d9e0f1',
-      created_at: '2026-12-12T02:04:05Z',
-    },
-  ];
-
-  let lineageSeq = 1;
-  const makeLineage = (runId: string, createdAt: string): LineageEdge[] =>
-    CLAIMS_V1.tables.flatMap((t) =>
-      t.columns
-        .filter((c) => c.action !== 'drop')
-        .map((c) => {
-          const id = mockId(ID.lineage, lineageSeq);
-          lineageSeq += 1;
-          return {
-            id,
-            run_id: runId,
-            policy_version_id: claimsPvId,
-            source_table: `${t.schema_name}.${t.table_name}`,
-            source_column: c.column,
-            dest_table: `lake.${t.table_name}`,
-            dest_column: c.column,
-            rule: c.action,
-            created_at: createdAt,
-          };
-        }),
-    );
-
-  const lineage: LineageEdge[] = [
-    ...makeLineage(RUN_CLAIMS_LATEST, '2026-12-13T02:04:18Z'),
-    ...makeLineage(RUN_CLAIMS_PREV, '2026-12-12T02:04:05Z'),
-  ];
-
-  return {
-    runs: [runClaimsLatest, runClinicalActive, runClaimsPrev, runClinicalFailed],
-    reports,
-    lineage,
-  };
-}
-
 export function createInitialMockState(): MockState {
   idCounter = 1000;
   const snapshots = initialSnapshots();
@@ -1735,7 +1442,24 @@ export function createInitialMockState(): MockState {
     },
   ];
 
-  const seededRuns = buildSeededRuns();
+  const discoveryJobs: DiscoveryJob[] = [
+    {
+      id: mockId(ID.discoveryJob, 1),
+      connection_id: CONN_CLINICAL,
+      status: 'completed',
+      requested_by: OPERATOR,
+      lease_owner: 'worker-local-1',
+      lease_expires_at: null,
+      snapshot_id: SNAP_CLINICAL_DIFF,
+      tables_discovered: CLINICAL_TABLES.length,
+      suggestions_registered: suggestions.filter((s) => s.snapshot_id === SNAP_CLINICAL_DIFF)
+        .length,
+      error_detail: null,
+      created_at: '2026-12-01T02:00:00Z',
+      started_at: '2026-12-01T02:00:01Z',
+      finished_at: '2026-12-01T02:00:04Z',
+    },
+  ];
 
   return {
     users: MOCK_USERS.map((u) => ({
@@ -1748,9 +1472,11 @@ export function createInitialMockState(): MockState {
     pqc: null,
     pqcInit: null,
     auditEntries: [],
+    secrets: initialSecrets(),
     connections: initialConnections(),
     sinks: initialSinks(),
     snapshots,
+    discoveryJobs,
     catalogs,
     suggestions,
     unmaskedSamples,
@@ -1758,9 +1484,9 @@ export function createInitialMockState(): MockState {
     policyVersions,
     approvals,
     pipelines,
-    runs: seededRuns.runs,
-    reports: seededRuns.reports,
-    lineage: seededRuns.lineage,
+    runs: [],
+    reports: [],
+    lineage: [],
     auditCount: 0,
   };
 }

@@ -1,4 +1,10 @@
-import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { apiCall } from './client';
 import type {
@@ -8,6 +14,7 @@ import type {
   CreatePipelineRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
+  CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
   Policy,
@@ -17,6 +24,7 @@ import type {
   ResetPasswordRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
+  RotateSecretRequest,
   Run,
   RunStatus,
   SourceSnapshot,
@@ -69,6 +77,39 @@ export function useSnapshots(connectionId: string | null) {
       apiCall('get', '/connections/{id}/snapshots', {
         path: { id: connectionId ?? '' },
         signal,
+      }),
+  });
+}
+
+/** Discovery jobs for a source connection; polls while any job is pending or leased by a worker. */
+export function useDiscoveryJobs(connectionId: string | null) {
+  return useQuery({
+    queryKey: ['connections', connectionId, 'discovery-jobs'],
+    enabled: Boolean(connectionId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/connections/{id}/discovery-jobs', {
+        path: { id: connectionId ?? '' },
+        signal,
+      }),
+    refetchInterval: (query) => {
+      const jobs = query.state.data;
+      const hasActive = jobs?.some((j) => j.status === 'pending' || j.status === 'leased');
+      return hasActive ? 1500 : false;
+    },
+  });
+}
+
+/** Enqueue an asynchronous snapshot discovery job (`POST /connections/{id}/discover`, HTTP 202). */
+export function useTriggerDiscovery(connectionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiCall('post', '/connections/{id}/discover', {
+        path: { id: connectionId },
+      }),
+    onSuccess: () =>
+      queryClient.invalidateQueries({
+        queryKey: ['connections', connectionId, 'discovery-jobs'],
       }),
   });
 }
@@ -372,6 +413,13 @@ export function useDryRunPipeline() {
   });
 }
 
+export interface RunListFilters {
+  pipeline_id?: string;
+  status?: RunStatus;
+  limit?: number;
+  offset?: number;
+}
+
 export function useStartRun() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -379,48 +427,8 @@ export function useStartRun() {
       apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ['runs', 'list'] });
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
     },
-  });
-}
-
-export interface RunListFilters {
-  pipelineId?: string;
-  status?: RunStatus;
-  limit?: number;
-  offset?: number;
-}
-
-/** List persisted pipeline runs sorted newest-first with optional pipeline/status filters. */
-export function useRuns(filters: RunListFilters = {}) {
-  const connectionState = useRealtimeConnectionState();
-  const { pipelineId, status, limit, offset } = filters;
-  return useQuery({
-    queryKey: [
-      'runs',
-      'list',
-      {
-        pipelineId: pipelineId ?? null,
-        status: status ?? null,
-        limit: limit ?? null,
-        offset: offset ?? null,
-      },
-    ],
-    queryFn: ({ signal }) =>
-      apiCall('get', '/runs', {
-        query: {
-          pipeline_id: pipelineId,
-          status,
-          limit,
-          offset,
-        },
-        signal,
-      }),
-    refetchInterval:
-      connectionState === 'connected'
-        ? false
-        : (query) =>
-            query.state.data?.some((run) => isRunActive(run)) ? runPollIntervalMs : false,
   });
 }
 
@@ -440,6 +448,28 @@ export function setRunPollIntervalMs(ms: number): void {
 /** Current active-run poll interval (also read by mock worker progression). */
 export function getRunPollIntervalMs(): number {
   return runPollIntervalMs;
+}
+
+export function useRuns(filters: RunListFilters = {}) {
+  const connectionState = useRealtimeConnectionState();
+  return useQuery({
+    queryKey: ['runs', 'list', filters],
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs', {
+        query: {
+          pipeline_id: filters.pipeline_id,
+          status: filters.status,
+          limit: filters.limit,
+          offset: filters.offset,
+        },
+        signal,
+      }),
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) => (query.state.data?.some(isRunActive) ? runPollIntervalMs : false),
+  });
 }
 
 export function useRun(runId: string | null) {
@@ -463,7 +493,7 @@ export function useAbortRun() {
       apiCall('post', '/runs/{id}/abort', { path: { id: runId }, body }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ['runs', 'list'] });
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
     },
   });
 }
@@ -505,6 +535,41 @@ export function useRotatePqcKeys() {
       apiCall('post', '/crypto/pqc-keys/rotate', { body }),
     onSuccess: (updated) => {
       queryClient.setQueryData(['crypto', 'pqc-keys'], updated);
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Envelope-encrypted Keys & Secrets (ADR 0008)
+// ---------------------------------------------------------------------------------------------
+
+export function useKeys(enabled = true) {
+  return useQuery({
+    queryKey: ['keys'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/keys', { signal }),
+  });
+}
+
+export function useCreateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateSecretRequest) => apiCall('post', '/keys', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRotateKey() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ secretId, body }: { secretId: string; body: RotateSecretRequest }) =>
+      apiCall('post', '/keys/{id}/rotate', { path: { id: secretId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['keys'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
