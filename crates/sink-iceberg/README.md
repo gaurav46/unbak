@@ -37,14 +37,15 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   `panic!` on library paths; checked arithmetic on all size, row, sequence, and counter updates.
 - **Bounded memory:** when opening a rolling Parquet file while holding zero permits,
   `PartitionParquetWriter` atomically acquires the file's full row-group working-set reservation
-  `(effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes).min(budget_capacity)`
-  from `unbak_core::ByteBudget` before initializing `ArrowWriter`, keeps that reservation across
-  batches until the file rolls or finishes (moving every `BudgetPermit` into `spawn_blocking`
-  closures), and never calls blocking `acquire_cancellable` while holding an active permit. This
-  eliminates both hold-and-wait ABBA deadlocks across concurrent partitions and
-  reserve-after-allocate regressions; all permits are released cleanly on completion, error, or
-  cancellation. When sharing a worker `ByteBudget` with an upstream bounded-channel producer (such
-  as `WorkerRunner`), size
+  `effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes` whenever it
+  fits in `budget_capacity` (or acquires `reserve_bytes` plus non-blocking available headroom when
+  it exceeds `budget_capacity`, avoiding deadlocks with upstream bounded-channel producers) from
+  `unbak_core::ByteBudget` before initializing `ArrowWriter`, keeps that reservation across batches
+  until the file rolls or finishes (moving every `BudgetPermit` into `spawn_blocking` closures),
+  and never calls blocking `acquire_cancellable` while holding an active permit. This eliminates
+  both hold-and-wait ABBA deadlocks across concurrent partitions and reserve-after-allocate
+  regressions; all permits are released cleanly on completion, error, or cancellation. When sharing
+  a worker `ByteBudget` with an upstream bounded-channel producer (such as `WorkerRunner`), size
   `(channel_capacity + 1) * max_batch_bytes + effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + max_batch_bytes <= worker_byte_budget`
   (with defaults `16 MiB` `max_row_group_bytes`, `channel_capacity = 8`, and `4 MiB` batches:
   `36 MiB + 16 MiB + 4 KiB + 4 MiB = 56 MiB + 4 KiB <= 64 MiB`).
@@ -52,7 +53,7 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   metadata or column metrics. Column metrics record only counts and sizes (never min/max value
   bounds).
 - **Idempotent retries & snapshot immutability (ADR 0010):** Parquet data file names are pure
-  functions of `(run_id, partition_id, batch_seq)` and are streamed atomically via temp file +
+  functions of `(run_id, partition_id, file_seq)` and are streamed atomically via temp file +
   `sync_all()` + rename, so same-run partition retries overwrite the exact same path with
   byte-identical output while distinct runs never overwrite previously committed immutable snapshot
   files.

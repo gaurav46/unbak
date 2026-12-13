@@ -327,8 +327,8 @@ fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutc
     let (encoded_bytes, writer_memory_bytes) =
         file.write_batch(&annotated_batch, effective_max_row_group_bytes)?;
 
-    // Drop the incoming batch before shrinking the permit so transient batch memory is freed
-    // before returning excess bytes to ByteBudget.
+    // Drop the incoming batch before finalizing or checking retained writer memory so transient
+    // batch memory is freed promptly.
     drop(annotated_batch);
 
     if encoded_bytes >= target_file_size_bytes {
@@ -338,7 +338,7 @@ fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutc
         // Keep the full upfront row-group reservation across batches until this file rolls or
         // finishes so subsequent batches never call blocking `acquire_cancellable` while holding
         // `writer_permit`. Fail fast if `ArrowWriter` exceeded its reserved ceiling (possible only
-        // when `effective_max_row_group_bytes + reserve_bytes` was clamped to `budget_capacity`).
+        // when `effective_max_row_group_bytes + reserve_bytes` exceeded `budget_capacity`).
         let retained_bytes = writer_memory_bytes
             .checked_add(PARQUET_WRITER_OVERHEAD_BYTES)
             .ok_or_else(|| {
@@ -371,11 +371,14 @@ fn write_batch_blocking(params: BlockingWriteParams) -> Result<BlockingWriteOutc
 ///   before encoding (failing fast with [`Error::BudgetExceeded`] rather than over-allocating).
 /// - When opening a new active file while holding **0 permits**, the writer atomically acquires
 ///   the full row-group working-set reservation
-///   `(effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes).min(capacity)`
-///   and keeps that [`BudgetPermit`] on the active file across batches until the file rolls or
-///   finishes. Subsequent batches never call blocking `acquire_cancellable` while holding an
-///   active permit, eliminating hold-and-wait ABBA deadlocks across concurrent partitions and
-///   bounded worker channels as well as reserve-after-allocate regressions.
+///   `effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes` whenever
+///   it fits within `capacity` (or acquires `reserve_bytes` plus non-blocking available headroom
+///   when `effective_max_row_group_bytes + reserve_bytes > capacity`, so an upstream
+///   bounded-channel producer holding queued permits never deadlocks), and keeps that
+///   [`BudgetPermit`] on the active file across batches until the file rolls or finishes.
+///   Subsequent batches never call blocking `acquire_cancellable` while holding an active permit,
+///   eliminating hold-and-wait ABBA deadlocks across concurrent partitions and bounded worker
+///   channels as well as reserve-after-allocate regressions.
 /// - Every [`BudgetPermit`] is moved into the `spawn_blocking` closure so dropping or cancelling
 ///   an async future mid-write never releases permits before the blocking thread frees its
 ///   buffers.
@@ -670,9 +673,9 @@ impl PartitionParquetWriter {
         } else {
             // Holding 0 permits: acquire the active file's full row-group working-set permit
             // (`effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes`,
-            // which equals `effective_max_row_group_bytes + reserve_bytes`) atomically upfront,
-            // clamped to `budget_capacity`. Keeping this reservation until the file rolls or
-            // finishes guarantees zero blocking acquisitions while holding `writer_permit`.
+            // which equals `effective_max_row_group_bytes + reserve_bytes`) atomically upfront
+            // whenever it fits in `budget_capacity`. Keeping this reservation until the file rolls
+            // or finishes guarantees zero blocking acquisitions while holding `writer_permit`.
             let desired_upfront = self
                 .effective_max_row_group_bytes
                 .checked_add(reserve_bytes)
@@ -682,11 +685,41 @@ impl PartitionParquetWriter {
                         "writer reservation estimate overflow",
                     )
                 })?;
-            let upfront_reservation = desired_upfront.min(budget_capacity);
-            let initial = ctx
-                .budget()
-                .acquire_cancellable(upfront_reservation, ctx.cancel())
-                .await?;
+            let initial = if desired_upfront <= budget_capacity {
+                ctx.budget()
+                    .acquire_cancellable(desired_upfront, ctx.cancel())
+                    .await?
+            } else {
+                // When `effective_max_row_group_bytes + reserve_bytes > budget_capacity`, never
+                // block waiting for 100% of `budget_capacity`, which would deadlock an upstream
+                // bounded-channel producer already holding queued permits in the shared budget.
+                // Acquire `reserve_bytes` at 0 held bytes, then speculatively claim available
+                // headroom non-blockingly before initializing `ArrowWriter`.
+                let mut permit = ctx
+                    .budget()
+                    .acquire_cancellable(reserve_bytes, ctx.cancel())
+                    .await?;
+                let max_extra = budget_capacity.saturating_sub(reserve_bytes);
+                let avail = ctx.budget().available();
+                let target_extra = if avail >= max_extra {
+                    max_extra
+                } else {
+                    avail.saturating_sub(reserve_bytes).max(avail / 2)
+                };
+                if target_extra > 0 {
+                    if let Some(extra) = ctx.budget().try_acquire(target_extra)? {
+                        permit.merge(extra)?;
+                    } else {
+                        let fallback = ctx.budget().available() / 2;
+                        if fallback > 0
+                            && let Some(extra) = ctx.budget().try_acquire(fallback)?
+                        {
+                            permit.merge(extra)?;
+                        }
+                    }
+                }
+                permit
+            };
             Ok(ActiveOrPermit::InitialPermit(initial))
         }
     }

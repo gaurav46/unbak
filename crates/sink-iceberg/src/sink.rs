@@ -61,10 +61,12 @@ pub struct IcebergConfig {
     /// Maximum buffered Parquet row-group size in bytes (`1..=MAX_BUDGET_CAPACITY`, default `16 MiB`).
     ///
     /// When opening a rolling Parquet file, [`PartitionParquetWriter`] atomically reserves
-    /// `(effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes).min(budget_capacity)`
-    /// while holding zero permits and keeps that reservation until the file rolls or finishes,
-    /// eliminating hold-and-wait deadlocks across concurrent partitions. Callers sharing a worker
-    /// [`unbak_core::ByteBudget`] with an upstream bounded-channel producer (such as
+    /// `effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes` while
+    /// holding zero permits whenever that fits in `ctx.budget().capacity()` (or `reserve_bytes`
+    /// plus non-blocking available headroom when it exceeds `budget_capacity`, avoiding deadlocks
+    /// with upstream bounded-channel producers) and keeps that reservation until the file rolls or
+    /// finishes, eliminating hold-and-wait deadlocks across concurrent partitions. Callers sharing
+    /// a worker [`unbak_core::ByteBudget`] with an upstream bounded-channel producer (such as
     /// `WorkerRunner`) should size
     /// `(channel_capacity + 1) * max_batch_bytes + effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + max_batch_bytes <= worker_byte_budget`
     /// so producer channel permits and the active Parquet writer reservation coexist without

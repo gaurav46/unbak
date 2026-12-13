@@ -2013,3 +2013,104 @@ async fn concurrent_partitions_sharing_tight_budget_complete_without_abba_deadlo
         );
     }
 }
+
+#[tokio::test]
+async fn default_config_smaller_shared_budget_mpsc_channel_does_not_deadlock() {
+    use std::time::Duration;
+
+    // Default `IcebergConfig` has `max_row_group_bytes = 16 MiB`, which exceeds a `4 MiB` worker
+    // `ByteBudget`. Clamping the blocking upfront reservation to `budget_capacity` (100% of the
+    // budget) would deadlock permanently against an upstream bounded-channel producer holding
+    // queued batch permits. Acquiring `reserve_bytes` + non-blocking headroom avoids deadlocking
+    // while keeping `ArrowWriter` memory budgeted and output byte-identical (ADR 0010).
+    let schema = synthetic_rolling_schema();
+    let table = TableId::new("dbo", "default_cfg_small_budget");
+    let target = TargetSchema {
+        table: table.clone(),
+        arrow_schema: Arc::clone(&schema),
+        primary_key: vec!["id".to_owned()],
+    };
+    let part = make_synthetic_partition(&table, 0);
+
+    let num_batches: usize = 16;
+    let rows_per_batch: usize = 64;
+    let batches: Vec<RecordBatch> = (0..num_batches)
+        .map(|b| {
+            synthetic_rolling_batch(
+                &schema,
+                i64::try_from(b * rows_per_batch).expect("i64"),
+                rows_per_batch,
+                64,
+            )
+        })
+        .collect();
+
+    let run_once = |budget_bytes: usize, dir_label: &'static str| {
+        let batches_owned = batches.clone();
+        let target_ref = &target;
+        let part_ref = &part;
+        async move {
+            let warehouse = TempWarehouse::new(dir_label);
+            let catalog = Arc::new(InMemorySqlCatalog::new("small_mpsc_lake").expect("catalog"));
+            let sink = IcebergSink::new(
+                IcebergConfig::new(warehouse.path(), "dbo"),
+                Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+            )
+            .expect("sink");
+
+            let budget = Arc::new(ByteBudget::new(budget_bytes).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new("default-cfg-small-budget"),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let stage = sink
+                .prepare(&ctx, target_ref, WriteMode::Raw)
+                .await
+                .expect("prepare");
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<unbak_core::Result<BudgetedBatch>>(8);
+            let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
+            let sink_fut = sink.write(&ctx, &stage, part_ref, sink_stream);
+
+            let producer_budget = Arc::clone(&budget);
+            let producer_cancel = ctx.cancel().clone();
+            let producer_fut = async move {
+                for batch in batches_owned {
+                    let batch_bytes = batch.get_array_memory_size().max(1);
+                    let permit = producer_budget
+                        .acquire_cancellable(batch_bytes, &producer_cancel)
+                        .await?;
+                    tx.send(Ok(BudgetedBatch {
+                        batch,
+                        _permit: permit,
+                    }))
+                    .await
+                    .map_err(|_| Error::transient("mpsc_producer", "channel closed"))?;
+                }
+                drop(tx);
+                Ok::<(), Error>(())
+            };
+
+            let (producer_res, sink_res) = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(producer_fut, sink_fut)
+            })
+            .await
+            .expect("default IcebergConfig on 4 MiB shared-budget mpsc channel must not deadlock");
+            producer_res.expect("producer succeeds");
+            let write = sink_res.expect("sink write succeeds");
+
+            assert_eq!(budget.stats().in_use, 0);
+            assert!(budget.stats().peak_in_use <= budget_bytes);
+            assert_eq!(write.artifact_ids.len(), 1);
+            std::fs::read(&write.artifact_ids[0]).expect("read parquet")
+        }
+    };
+
+    let small_budget_bytes = run_once(4 * 1024 * 1024, "default-cfg-4mib").await;
+    let large_budget_bytes = run_once(32 * 1024 * 1024, "default-cfg-32mib").await;
+    assert_eq!(
+        small_budget_bytes, large_budget_bytes,
+        "4 MiB shared-budget output must be byte-identical to 32 MiB output (ADR 0010)"
+    );
+}
