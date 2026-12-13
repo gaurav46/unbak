@@ -21,6 +21,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
   overrides (`deny` always wins).
 - **Admin safety guardrails:**
+  - **Privilege-subset, non-self-escalation & target-dominance:** user and role mutations
+    re-verify the caller's live permissions under the store write lock (failing closed if deleted
+    or demoted), reject granting any permission the caller does not hold, block self-escalation on
+    one's own account or assigned roles, and require `target_prev_perms ⊆ actor_perms` before
+    modifying/deleting/resetting/revoking sessions on another user or modifying/deleting a role.
+  - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
+    provisions an initial admin without `policies:approve` or `samples:unmask`;
+    `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
+    `approver` account via CLI bootstrap (each user/password-file pair is enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
   - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own
@@ -50,26 +59,40 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
     never emits sample values or secrets, re-validates tokens on targeted auth mutations,
-    `RecvError::Lagged` (before `Resync`), `Ping`, and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL`
-    (`60 s`) ticks, pushes live `profile_updated` frames on permission expansion, pushes immediate
-    `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on transient store
-    errors), and observes a `CancellationToken` to close active sockets with `1001 Going Away`
-    during graceful shutdown.
+    `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
+    while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
+    `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
+    `profile_updated` frames on permission expansion, pushes immediate `session_revoked` + close
+    `4401` on revocation/expiry/downgrade (or `1011` on transient store errors), and observes a
+    `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly.
   - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` decapsulate
     `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
-  - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
-    the signature and SHA-256 revocation state in `api_tokens`.
-- **Bounded Argon2id concurrency & login load shedding:**
+  - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and use hash-before-PQC
+    verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
+    offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
+    preventing unauthenticated CPU amplification and store read-lock contention.
+- **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
     inside `spawn_blocking` so cancelled requests cannot leak capacity before Argon2id frees its
     19 MiB buffer.
-  - Unauthenticated `POST /api/auth/login` requests enforce route-level load shedding (defaulting to
-    1 permit below the Argon2id cap when cap > 1) and fail-fast verification, returning HTTP `429 Too Many Requests`
-    with `code: "too_many_requests"` and `Retry-After: 1` without exposing user existence.
+  - Unauthenticated `POST /api/auth/login` requests cap request bodies at `16 KiB`
+    (`LOGIN_MAX_BODY_BYTES`, returning HTTP `413 Payload Too Large` without consuming a permit),
+    enforce a `10 s` request timeout (`DEFAULT_LOGIN_REQUEST_TIMEOUT`, returning HTTP `408 Request Timeout`),
+    and acquire the fail-fast login concurrency permit (defaulting to 1 permit below the Argon2id
+    cap when cap > 1) only *after* `Json<LoginRequest>` body extraction completes — preventing slow
+    or partial request bodies from starving legitimate logins while still shedding concurrent active
+    Argon2id bursts with HTTP `429 Too Many Requests` (`code: "too_many_requests"` and
+    `Retry-After: 1`) without exposing user existence.
+  - All other REST routes enforce a `30 s` request timeout (`DEFAULT_HTTP_REQUEST_TIMEOUT`), while
+    `GET /api/events/ws` is explicitly excluded from the HTTP request timeout layer so long-lived
+    WebSocket streams are not terminated.
+  - The `unbak-server` binary configures Hyper HTTP/1 connections with a `10 s` header read timeout
+    (`DEFAULT_HTTP1_HEADER_READ_TIMEOUT`) and `.with_upgrades()` so stalled unauthenticated TCP
+    connections are closed cleanly without breaking WebSocket upgrades.
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
@@ -78,7 +101,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
-  [`audit::verify_chain_with_pqc`] and `POST /api/audit/verify`.
+  [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`. Concurrent cryptographic
+  verifications on `GET /api/audit` (unverified suffix) and `GET /api/audit/verify` are bounded by
+  a concurrency semaphore and return `429 Too Many Requests` (`too_many_requests`) when saturated.
 - **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
   returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres

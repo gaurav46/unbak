@@ -87,6 +87,160 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(within(snapSelect).getByText(/no snapshots discovered/i)).toBeInTheDocument();
   });
 
+  it('exposes valid ARIA table semantics, focusable scroll region, and empty-state row structure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const scrollRegion = screen.getByTestId('virtualized-column-grid');
+    expect(scrollRegion).toHaveAttribute('role', 'region');
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+
+    const table = screen.getByRole('table', { name: 'dbo.Patients' });
+    expect(table).toHaveAttribute('aria-rowcount', '10');
+    expect(table).toHaveAttribute('aria-colcount', '7');
+
+    const rowgroups = within(table).getAllByRole('rowgroup');
+    expect(rowgroups).toHaveLength(2);
+
+    const headerRow = within(rowgroups[0]!).getByRole('row');
+    expect(headerRow).toHaveAttribute('aria-rowindex', '1');
+    const columnHeaders = within(headerRow).getAllByRole('columnheader');
+    expect(columnHeaders).toHaveLength(7);
+    columnHeaders.forEach((header, idx) => {
+      expect(header).toHaveAttribute('aria-colindex', String(idx + 1));
+    });
+
+    const dataRows = within(rowgroups[1]!).getAllByRole('row');
+    expect(dataRows.length).toBeGreaterThan(0);
+    expect(dataRows[0]).toHaveAttribute('aria-rowindex', '2');
+    const firstRowCells = within(dataRows[0]!).getAllByRole('cell');
+    expect(firstRowCells).toHaveLength(7);
+    firstRowCells.forEach((cell, idx) => {
+      expect(cell).toHaveAttribute('aria-colindex', String(idx + 1));
+    });
+
+    // Filtering to zero columns preserves valid table -> rowgroup -> row -> cell structure.
+    const filterInput = screen.getByLabelText(/filter columns by name, type, or label/i);
+    await user.type(filterInput, 'no-such-column-xyz');
+
+    expect(table).toHaveAttribute('aria-rowcount', '2');
+    for (const child of Array.from(table.children)) {
+      expect(child).toHaveAttribute('role', 'rowgroup');
+    }
+    const emptyRowGroups = within(table).getAllByRole('rowgroup');
+    expect(emptyRowGroups).toHaveLength(2);
+    const emptyRow = within(emptyRowGroups[1]!).getByRole('row');
+    expect(emptyRow).toHaveAttribute('aria-rowindex', '2');
+    const emptyCell = within(emptyRow).getByRole('cell');
+    expect(emptyCell).toHaveAttribute('aria-colspan', '7');
+    expect(emptyCell).toHaveTextContent(/no columns match the current filter/i);
+  });
+
+  it('opens and dismisses DetailPopover via keyboard for unsupported_reason and non-empty description', async () => {
+    const longDescription =
+      'Primary clinical identifier assigned at registration; retained across inpatient and outpatient visits.';
+    const unsupportedReason = 'hierarchyid is not decoded yet';
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, ({ params }) =>
+        HttpResponse.json({
+          snapshot_id: String(params.id),
+          tables: [
+            {
+              id: '00000000-0000-4000-8005-000000000901',
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              description: 'Synthetic patient demographics',
+              estimated_rows: 1000,
+              estimated_bytes: 65536,
+              primary_key: ['patient_id'],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: '00000000-0000-4000-8006-000000000901',
+                  name: 'patient_id',
+                  ordinal: 1,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: true,
+                  classification_label: 'public',
+                  description: null,
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000902',
+                  name: 'org_node',
+                  ordinal: 2,
+                  logical_type: 'unsupported',
+                  native_type: 'hierarchyid',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: null,
+                  description: longDescription,
+                  unsupported_reason: unsupportedReason,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Null description renders plain text without an interactive button.
+    const table = screen.getByRole('table', { name: 'dbo.Patients' });
+    const rows = within(table).getAllByRole('row');
+    const patientRowCells = within(rows[1]!).getAllByRole('cell');
+    expect(within(patientRowCells[5]!).queryByRole('button')).not.toBeInTheDocument();
+    expect(patientRowCells[5]).toHaveTextContent('—');
+
+    // Keyboard open/dismiss of the Unsupported badge popover.
+    const unsupportedButton = within(table).getByRole('button', { name: /^unsupported$/i });
+    expect(unsupportedButton).toHaveAttribute('aria-expanded', 'false');
+    unsupportedButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(unsupportedButton).toHaveAttribute('aria-expanded', 'true');
+    const unsupportedDialog = screen.getByRole('dialog', {
+      name: /unsupported type details for org_node/i,
+    });
+    expect(unsupportedDialog).toHaveTextContent('Unsupported type');
+    expect(unsupportedDialog).toHaveTextContent(unsupportedReason);
+    expect(unsupportedDialog).toHaveTextContent('Press Esc to close');
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /unsupported type details for org_node/i }),
+    ).not.toBeInTheDocument();
+    expect(unsupportedButton).toHaveAttribute('aria-expanded', 'false');
+    expect(unsupportedButton).toHaveFocus();
+
+    // Keyboard open/dismiss of the Documentation popover.
+    const docButton = screen.getByRole('button', { name: longDescription });
+    expect(docButton).toHaveAttribute('aria-expanded', 'false');
+    docButton.focus();
+    await user.keyboard(' ');
+
+    expect(docButton).toHaveAttribute('aria-expanded', 'true');
+    const docDialog = screen.getByRole('dialog', { name: /documentation for org_node/i });
+    expect(docDialog).toHaveTextContent('Documentation');
+    expect(docDialog).toHaveTextContent(longDescription);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /documentation for org_node/i }),
+    ).not.toBeInTheDocument();
+    expect(docButton).toHaveAttribute('aria-expanded', 'false');
+    expect(docButton).toHaveFocus();
+  });
+
   it('announces debounced filtered column counts without moving focus or announcing grid scroll', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'catalog');

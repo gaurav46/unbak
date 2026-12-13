@@ -21,10 +21,14 @@ pub mod sql;
 pub mod store;
 pub mod store_memory;
 
-pub use api::{AppState, build_router};
+pub use api::{
+    AppState, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_LOGIN_REQUEST_TIMEOUT, LOGIN_MAX_BODY_BYTES,
+    build_router,
+};
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
-    verify_chain, verify_chain_with_pqc,
+    verify_chain, verify_chain_from, verify_chain_segment_with_pqc,
+    verify_chain_segment_with_pqc_decoded, verify_chain_with_pqc, verify_chain_with_pqc_decoded,
 };
 pub use auth::{
     Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, TOKEN_PREFIX,
@@ -33,14 +37,16 @@ pub use auth::{
     enforce_four_eyes, generate_bearer_token, hash_bearer_token, hash_password,
     hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
     verify_password, verify_password_async, verify_pqc_bearer_token,
+    verify_pqc_bearer_token_decoded,
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
     DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
-    DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity,
-    RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY,
-    WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE,
-    WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, can_receive_event,
+    DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL,
+    DEFAULT_WS_PING_PQC_COOLDOWN, EventHub, EventSeverity, RealtimeEvent, RealtimeEventDraft,
+    RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
+    WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
+    WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use store::{

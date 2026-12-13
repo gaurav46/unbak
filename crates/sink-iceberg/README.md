@@ -19,9 +19,11 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   `snapshot-log`, `metadata-log`) and companion snapshot data-file manifests (file paths, record
   counts, byte sizes, partition values, and data-safe column metrics) serialized atomically to
   `<location>/metadata/v<seq>-<hash>.metadata.json`.
-- **Parquet/ZSTD Writer (`writer.rs`):** streams Arrow `RecordBatch`es directly into ZSTD-compressed
-  Parquet files with Iceberg `PARQUET:field_id` metadata at run-scoped deterministic partition-keyed
-  paths (`data/<run_segment>-<partition_id>-<batch_seq:06>.parquet`) under `unbak_core::ByteBudget`.
+- **Rolling Parquet/ZSTD Writer (`writer.rs`):** `PartitionParquetWriter` streams multiple Arrow
+  `RecordBatch`es per partition through one ZSTD-compressed `ArrowWriter` with Iceberg
+  `PARQUET:field_id` metadata, rolling at `target_file_size_bytes` (default 128 MiB) to run-scoped
+  deterministic partition-keyed paths (`data/<run_segment>-<partition_id>-<file_seq:06>.parquet`)
+  under `unbak_core::ByteBudget`.
 - **Iceberg Sink (`sink.rs`):** `IcebergSink` implementing `unbak_core::Sink` (`prepare` ->
   `write` -> `commit` / `abort`) with idempotent partition retries, single-coordinator CAS commits,
   duplicate-partition rejection, and clean `abort` rollback of uncommitted staged files.
@@ -33,14 +35,25 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
 
 - `#![forbid(unsafe_code)]` and `#![warn(clippy::pedantic)]`; zero `unwrap()`, `expect()`, or
   `panic!` on library paths; checked arithmetic on all size, row, sequence, and counter updates.
-- **Bounded memory:** every Parquet encode/write buffer reserves permits from
-  `unbak_core::ByteBudget` via `acquire_cancellable` before allocating and releases permits on
-  completion, error, or cancellation.
+- **Bounded memory:** when opening a rolling Parquet file while holding zero permits,
+  `PartitionParquetWriter` atomically acquires the file's full row-group working-set reservation
+  `effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + batch_array_bytes` whenever it
+  fits in `budget_capacity` (or acquires `reserve_bytes` plus non-blocking available headroom when
+  it exceeds `budget_capacity`, avoiding deadlocks with upstream bounded-channel producers) from
+  `unbak_core::ByteBudget` before initializing `ArrowWriter`, keeps that reservation across batches
+  until the file rolls or finishes (moving every `BudgetPermit` into `spawn_blocking` closures),
+  and never calls blocking `acquire_cancellable` while holding an active permit. This eliminates
+  both hold-and-wait ABBA deadlocks across concurrent partitions and reserve-after-allocate
+  regressions; all permits are released cleanly on completion, error, or cancellation. When sharing
+  a worker `ByteBudget` with an upstream bounded-channel producer (such as `WorkerRunner`), size
+  `(channel_capacity + 1) * max_batch_bytes + effective_max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + max_batch_bytes <= worker_byte_budget`
+  (with defaults `16 MiB` `max_row_group_bytes`, `channel_capacity = 8`, and `4 MiB` batches:
+  `36 MiB + 16 MiB + 4 KiB + 4 MiB = 56 MiB + 4 KiB <= 64 MiB`).
 - **Data safety (ADR 0009):** never logs, returns in errors, or persists raw row/cell values in
   metadata or column metrics. Column metrics record only counts and sizes (never min/max value
   bounds).
 - **Idempotent retries & snapshot immutability (ADR 0010):** Parquet data file names are pure
-  functions of `(run_id, partition_id, batch_seq)` and are streamed atomically via temp file +
+  functions of `(run_id, partition_id, file_seq)` and are streamed atomically via temp file +
   `sync_all()` + rename, so same-run partition retries overwrite the exact same path with
   byte-identical output while distinct runs never overwrite previously committed immutable snapshot
   files.

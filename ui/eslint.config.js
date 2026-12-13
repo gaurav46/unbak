@@ -34,6 +34,10 @@ export default tseslint.config(
       '@typescript-eslint/no-explicit-any': 'error',
       '@typescript-eslint/no-unused-vars': ['error', { argsIgnorePattern: '^_' }],
       '@typescript-eslint/consistent-type-imports': ['error', { prefer: 'type-imports' }],
+      'jsx-a11y/label-has-associated-control': [
+        'error',
+        { controlComponents: ['TextInput', 'Select', 'TextArea', 'Checkbox'] },
+      ],
     },
   },
   {
