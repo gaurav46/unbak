@@ -38,7 +38,11 @@ kek:
   keyName: "kek.json"
   # Container path exported as UNBAK_KEK_FILE. Mounted read-only from the parent
   # directory (without subPath) so kubelet propagates secret updates atomically.
-  mountPath: "/run/secrets/unbak/kek"
+  # Must live in a sibling directory separate from worker.auth.mountPath (render
+  # fails closed if parent directories match or nest).
+  # Note: unbak-server currently uses InMemoryStore and ignores UNBAK_KEK_FILE
+  # until the Postgres persistence milestone ships.
+  mountPath: "/run/secrets/unbak/kek/kek.json"
   # 288 decimal (0440 octal, -r--r-----): readable by non-root UID 65532 via
   # fsGroup: 65532 when Kubernetes mounts Secret files owned by root:<fsGroup>.
   # Satisfies unbak-keys strict FD permission check `(mode & 0o027) == 0`
@@ -50,6 +54,10 @@ kek:
 # ------------------------------------------------------------------------------
 # Holds catalog, policies, approvals, append-only audit log, envelope-encrypted
 # secrets, partition lease queue, and the Iceberg SQL catalog schema.
+# Current runtime note: unbak-server currently initializes InMemoryStore and
+# ignores DATABASE_URL (and UNBAK_DB_* / UNBAK_ICEBERG_SCHEMA / UNBAK_RUN_MIGRATIONS)
+# until the Postgres persistence milestone ships. Keep postgres.existingSecretName
+# provisioned so Risk R7 secret separation is verified ahead of persistence rollout.
 postgres:
   # REQUIRED: Pre-created Secret containing the Postgres connection string.
   # Keep this Secret independent of `kek.existingSecretName` (Risk R7).
@@ -88,7 +96,12 @@ server:
     automountServiceAccountToken: false
     annotations: {}
 
+  # Passed to unbak-server as --bind=0.0.0.0:<listenPort>.
   listenPort: 8080
+
+  # Optional explicit allowed CORS origins passed as repeatable --cors-origin
+  # flags to unbak-server (empty = same-origin only).
+  corsOrigins: []
 
   service:
     type: ClusterIP
@@ -228,13 +241,18 @@ worker:
     # 288 decimal (0440 octal, -r--r-----): readable by UID 65532 via fsGroup: 65532.
     defaultMode: 288
 
-  # Per-worker ByteBudget cap passed as --memory-limit and UNBAK_BYTE_BUDGET_BYTES
-  # (Goal G3: flat memory bounded by --memory-limit + fixed runtime overhead).
-  # Default: 4 GiB (4294967296 bytes), paired with a 6 GiB container memory limit.
-  byteBudgetBytes: 4294967296
+  # Per-worker ByteBudget cap passed as --memory-limit-bytes and UNBAK_BYTE_BUDGET_BYTES
+  # (Goal G3: flat memory bounded by --memory-limit-bytes + fixed runtime overhead).
+  # Must be between 1 and 4294967295 (unbak_core::MAX_BUDGET_CAPACITY = u32::MAX;
+  # Helm rendering fails closed outside this range).
+  # Default: 4294967295 bytes (~4 GiB), paired with a 6 GiB container memory limit.
+  byteBudgetBytes: 4294967295
 
   concurrency:
+    # Passed to unbak-worker as --poll-interval-ms (round(leasePollIntervalSeconds * 1000)).
+    # Must be >= 0.001 so --poll-interval-ms renders >= 1ms (fails closed otherwise).
     leasePollIntervalSeconds: 2
+    # Reserved for upcoming worker CLI/config milestones (not currently passed as CLI flags).
     heartbeatIntervalSeconds: 15
     maxConcurrentPartitions: 1
 
@@ -242,6 +260,8 @@ worker:
   terminationGracePeriodSeconds: 120
 
   # Bounded ephemeral scratch directory for encrypted LOB spill files (deleted on exit).
+  # Mounted as a writable emptyDir and exported as UNBAK_SCRATCH_DIR (encrypted spill
+  # CLI wiring is reserved for an upcoming milestone).
   ephemeralScratch:
     mountPath: "/var/tmp/unbak"
     sizeLimit: 10Gi
@@ -296,6 +316,8 @@ worker:
 # ------------------------------------------------------------------------------
 # OIDC Authentication & Group-to-Role Mapping (P2)
 # ------------------------------------------------------------------------------
+# Current runtime note: unbak-server currently ignores UNBAK_OIDC_* environment
+# variables until the OIDC milestone ships.
 oidc:
   enabled: false
   # OpenID Connect discovery issuer URL (e.g. https://idp.example.com).

@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Verify deploy/helm/unbak renders valid args, sibling secret mounts, and fail-closed guards."""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+CHART_DIR = REPO_ROOT / "deploy" / "helm" / "unbak"
+SERVER_MAIN_RS = REPO_ROOT / "crates" / "unbak-server" / "src" / "main.rs"
+WORKER_MAIN_RS = REPO_ROOT / "crates" / "unbak-worker" / "src" / "main.rs"
+
+BASE_VALID_SETS = [
+    "kek.existingSecretName=unbak-kek",
+    "postgres.existingSecretName=unbak-postgres",
+    "worker.auth.existingSecretName=unbak-worker-auth",
+    "networkPolicy.enabled=false",
+]
+MAX_BUDGET_CAPACITY = (1 << 32) - 1  # unbak_core::MAX_BUDGET_CAPACITY (u32::MAX)
+
+
+def helm_bin() -> str:
+    configured = os.environ.get("HELM_BIN")
+    if configured:
+        return configured
+    found = shutil.which("helm")
+    if not found:
+        raise RuntimeError("helm executable not found on PATH (set HELM_BIN to override)")
+    return found
+
+
+def run_helm(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [helm_bin(), *args],
+        cwd=REPO_ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def render_chart(extra_sets: list[str] | None = None) -> list[dict[str, Any]]:
+    cmd = ["template", "unbak", str(CHART_DIR)]
+    for item in BASE_VALID_SETS + (extra_sets or []):
+        cmd.extend(["--set", item])
+    proc = run_helm(cmd)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"helm template unexpectedly failed (exit {proc.returncode}):\n{proc.stderr}"
+        )
+    return [doc for doc in yaml.safe_load_all(proc.stdout) if isinstance(doc, dict)]
+
+
+def render_chart_expect_failure(extra_sets: list[str], expected_substring: str) -> None:
+    cmd = ["template", "unbak", str(CHART_DIR)]
+    for item in BASE_VALID_SETS + extra_sets:
+        cmd.extend(["--set", item])
+    proc = run_helm(cmd)
+    if proc.returncode == 0:
+        raise AssertionError(
+            f"expected helm template to fail for overrides {extra_sets}, but it succeeded"
+        )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    if expected_substring not in combined:
+        raise AssertionError(
+            f"expected error containing {expected_substring!r}, got:\n{combined}"
+        )
+
+
+def parse_clap_long_flags_from_source(
+    source: str, struct_name: str, source_label: str = "<source>"
+) -> set[str]:
+    match = re.search(
+        rf"struct\s+{re.escape(struct_name)}\s*\{{(?P<body>.*?)\n\}}",
+        source,
+        re.DOTALL,
+    )
+    if not match:
+        raise AssertionError(f"could not locate struct {struct_name} in {source_label}")
+    body = match.group("body")
+
+    flags: set[str] = set()
+    pending_args: list[str] = []
+    collecting_arg: list[str] | None = None
+    for raw_line in body.splitlines():
+        line = raw_line.strip()
+        if collecting_arg is not None:
+            collecting_arg.append(line)
+            if ")]" in line:
+                pending_args.append(" ".join(collecting_arg))
+                collecting_arg = None
+            continue
+        if line.startswith("#[arg("):
+            if ")]" in line:
+                pending_args.append(line)
+            else:
+                collecting_arg = [line]
+            continue
+        if pending_args and not line.startswith("#[") and not line.startswith("//"):
+            field_match = re.match(r"(?:pub\s+)?(?P<name>[a-zA-Z0-9_]+)\s*:", line)
+            if field_match:
+                combined_arg = " ".join(pending_args)
+                explicit = re.search(r'long\s*=\s*"([^"]+)"', combined_arg)
+                if explicit:
+                    flags.add(f"--{explicit.group(1)}")
+                elif re.search(r"\blong\b", combined_arg):
+                    flags.add(f"--{field_match.group('name').replace('_', '-')}")
+                pending_args.clear()
+    if not flags:
+        raise AssertionError(f"no clap --long flags parsed from {struct_name} in {source_label}")
+    return flags
+
+
+def extract_clap_long_flags(main_rs: Path, struct_name: str) -> set[str]:
+    return parse_clap_long_flags_from_source(
+        main_rs.read_text(encoding="utf-8"), struct_name, str(main_rs)
+    )
+
+
+def verify_clap_parser_multiline() -> None:
+    sample = """
+struct SampleArgs {
+    #[arg(
+        long,
+        default_value = "http://127.0.0.1:8080",
+    )]
+    server_url: String,
+
+    #[arg(
+        long = "cors-origin",
+        value_name = "ORIGIN"
+    )]
+    cors_origins: Vec<String>,
+}
+"""
+    parsed = parse_clap_long_flags_from_source(sample, "SampleArgs", "<multiline-test>")
+    assert parsed == {"--server-url", "--cors-origin"}, f"multiline clap parse failed: {parsed}"
+
+
+def extract_flag_names(args: list[str]) -> set[str]:
+    names: set[str] = set()
+    for arg in args:
+        if arg.startswith("--"):
+            names.add(arg.split("=", 1)[0])
+    return names
+
+
+def find_deployment(docs: list[dict[str, Any]], name_suffix: str) -> dict[str, Any]:
+    for doc in docs:
+        if doc.get("kind") == "Deployment" and doc.get("metadata", {}).get("name", "").endswith(
+            name_suffix
+        ):
+            return doc
+    raise AssertionError(f"Deployment ending with {name_suffix!r} not found")
+
+
+def paths_overlap(dir_a: str, dir_b: str) -> bool:
+    a = posixpath.normpath(dir_a)
+    b = posixpath.normpath(dir_b)
+    if a == b:
+        return True
+    a_prefix = a.rstrip("/") + "/"
+    b_prefix = b.rstrip("/") + "/"
+    return b.startswith(a_prefix) or a.startswith(b_prefix)
+
+
+def verify_default_render(server_flags: set[str], worker_flags: set[str]) -> None:
+    docs = render_chart()
+
+    server = find_deployment(docs, "-server")
+    server_container = server["spec"]["template"]["spec"]["containers"][0]
+    server_args = server_container.get("args", [])
+    assert server_args == ["--bind=0.0.0.0:8080"], f"unexpected server args: {server_args}"
+    unknown_server = extract_flag_names(server_args) - server_flags
+    assert not unknown_server, f"unsupported server flags: {unknown_server}"
+
+    server_env = {e["name"]: e.get("value") for e in server_container.get("env", [])}
+    assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:8080", (
+        f"unexpected UNBAK_LISTEN_ADDR: {server_env['UNBAK_LISTEN_ADDR']}"
+    )
+
+    server_sc = server_container["securityContext"]
+    assert server_sc["readOnlyRootFilesystem"] is True
+    assert server_sc["runAsUser"] == 65532
+
+    server_mounts = {m["name"]: m for m in server_container["volumeMounts"]}
+    assert server_mounts["kek"]["mountPath"] == "/run/secrets/unbak/kek"
+    assert server_mounts["kek"]["readOnly"] is True
+    assert "subPath" not in server_mounts["kek"]
+
+    server_volumes = {v["name"]: v for v in server["spec"]["template"]["spec"]["volumes"]}
+    assert server_volumes["kek"]["secret"]["defaultMode"] == 288
+    assert server_volumes["kek"]["secret"]["items"] == [{"key": "kek.json", "path": "kek.json"}]
+
+    worker = find_deployment(docs, "-worker")
+    worker_container = worker["spec"]["template"]["spec"]["containers"][0]
+    worker_args = worker_container.get("args", [])
+    expected_worker_args = [
+        "--server-url=http://unbak-server:8080",
+        "--worker-id=$(UNBAK_WORKER_ID)",
+        "--token-file",
+        "/run/secrets/unbak/worker/token",
+        f"--memory-limit-bytes={MAX_BUDGET_CAPACITY}",
+        "--poll-interval-ms=2000",
+    ]
+    assert worker_args == expected_worker_args, (
+        f"unexpected worker args:\n  got:      {worker_args}\n  expected: {expected_worker_args}"
+    )
+    budget_arg = next(a for a in worker_args if a.startswith("--memory-limit-bytes="))
+    budget_val = int(budget_arg.split("=", 1)[1])
+    assert 1 <= budget_val <= MAX_BUDGET_CAPACITY, (
+        f"rendered --memory-limit-bytes={budget_val} outside [1, {MAX_BUDGET_CAPACITY}]"
+    )
+    poll_arg = next(a for a in worker_args if a.startswith("--poll-interval-ms="))
+    poll_val = int(poll_arg.split("=", 1)[1])
+    assert poll_val >= 1, f"rendered --poll-interval-ms={poll_val} must be >= 1"
+    unknown_worker = extract_flag_names(worker_args) - worker_flags
+    assert not unknown_worker, f"unsupported worker flags: {unknown_worker}"
+    assert "ports" not in worker_container, "worker container must expose zero inbound ports"
+
+    worker_sc = worker_container["securityContext"]
+    assert worker_sc["readOnlyRootFilesystem"] is True
+    assert worker_sc["runAsUser"] == 65532
+
+    worker_mounts = {m["name"]: m for m in worker_container["volumeMounts"]}
+    kek_mount = worker_mounts["kek"]
+    auth_mount = worker_mounts["worker-auth"]
+    assert kek_mount["mountPath"] == "/run/secrets/unbak/kek"
+    assert kek_mount["readOnly"] is True
+    assert "subPath" not in kek_mount
+    assert auth_mount["mountPath"] == "/run/secrets/unbak/worker"
+    assert auth_mount["readOnly"] is True
+    assert "subPath" not in auth_mount
+    assert not paths_overlap(kek_mount["mountPath"], auth_mount["mountPath"])
+
+    worker_volumes = {v["name"]: v for v in worker["spec"]["template"]["spec"]["volumes"]}
+    assert worker_volumes["kek"]["secret"]["defaultMode"] == 288
+    assert worker_volumes["kek"]["secret"]["items"] == [{"key": "kek.json", "path": "kek.json"}]
+    assert worker_volumes["worker-auth"]["secret"]["defaultMode"] == 288
+    assert worker_volumes["worker-auth"]["secret"]["items"] == [{"key": "token", "path": "token"}]
+
+
+def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> None:
+    docs = render_chart(
+        [
+            "server.listenPort=9090",
+            "server.corsOrigins[0]=https://ui.example.com",
+            "server.corsOrigins[1]=https://admin.example.com",
+            "worker.concurrency.leasePollIntervalSeconds=0.29",
+            "kek.mountPath=/run/secrets/unbak/kek/kek.json",
+            "worker.auth.mountPath=/run/secrets/unbak/kek-worker/token",
+        ]
+    )
+    server = find_deployment(docs, "-server")
+    server_container = server["spec"]["template"]["spec"]["containers"][0]
+    server_args = server_container["args"]
+    assert server_args == [
+        "--bind=0.0.0.0:9090",
+        "--cors-origin=https://ui.example.com",
+        "--cors-origin=https://admin.example.com",
+    ], f"unexpected custom server args: {server_args}"
+    server_env = {e["name"]: e.get("value") for e in server_container.get("env", [])}
+    assert server_env["UNBAK_LISTEN_ADDR"] == "0.0.0.0:9090"
+    assert not (extract_flag_names(server_args) - server_flags)
+
+    worker = find_deployment(docs, "-worker")
+    worker_args = worker["spec"]["template"]["spec"]["containers"][0]["args"]
+    assert "--poll-interval-ms=290" in worker_args, (
+        f"expected rounded 290ms poll interval for 0.29s: {worker_args}"
+    )
+    assert not (extract_flag_names(worker_args) - worker_flags)
+
+
+def verify_fail_closed_guards() -> None:
+    # Identical parent directories
+    render_chart_expect_failure(
+        [
+            "kek.mountPath=/run/secrets/unbak/kek.json",
+            "worker.auth.mountPath=/run/secrets/unbak/token",
+        ],
+        "Secret mount path collision",
+    )
+    # kek parent dir nests worker.auth parent dir (previous buggy default)
+    render_chart_expect_failure(
+        [
+            "kek.mountPath=/run/secrets/unbak/kek",
+            "worker.auth.mountPath=/run/secrets/unbak/worker/token",
+        ],
+        "Secret mount path collision",
+    )
+    # worker.auth parent dir nests kek parent dir (reverse)
+    render_chart_expect_failure(
+        [
+            "kek.mountPath=/run/secrets/unbak/kek/kek.json",
+            "worker.auth.mountPath=/run/secrets/unbak/token",
+        ],
+        "Secret mount path collision",
+    )
+    # Root directory nesting
+    render_chart_expect_failure(
+        [
+            "kek.mountPath=/kek.json",
+            "worker.auth.mountPath=/run/secrets/unbak/worker/token",
+        ],
+        "Secret mount path collision",
+    )
+    # Trailing-slash and relative secret mount paths
+    render_chart_expect_failure(
+        ["kek.mountPath=/run/secrets/unbak/kek/kek.json/"],
+        "Invalid kek.mountPath",
+    )
+    render_chart_expect_failure(
+        ["worker.auth.mountPath=/run/secrets/unbak/worker/token/"],
+        "Invalid worker.auth.mountPath",
+    )
+    render_chart_expect_failure(
+        ["kek.mountPath=run/secrets/unbak/kek/kek.json"],
+        "Invalid kek.mountPath",
+    )
+    render_chart_expect_failure(
+        ["worker.auth.mountPath=run/secrets/unbak/worker/token"],
+        "Invalid worker.auth.mountPath",
+    )
+    # worker.byteBudgetBytes bounds (1..=unbak_core::MAX_BUDGET_CAPACITY)
+    render_chart_expect_failure(
+        [f"worker.byteBudgetBytes={MAX_BUDGET_CAPACITY + 1}"],
+        "Invalid worker.byteBudgetBytes",
+    )
+    render_chart_expect_failure(
+        ["worker.byteBudgetBytes=0"],
+        "Invalid worker.byteBudgetBytes",
+    )
+    render_chart_expect_failure(
+        ["worker.byteBudgetBytes=-1"],
+        "Invalid worker.byteBudgetBytes",
+    )
+    # worker.concurrency.leasePollIntervalSeconds bounds (>= 0.001)
+    render_chart_expect_failure(
+        ["worker.concurrency.leasePollIntervalSeconds=0"],
+        "Invalid worker.concurrency.leasePollIntervalSeconds",
+    )
+    render_chart_expect_failure(
+        ["worker.concurrency.leasePollIntervalSeconds=-1"],
+        "Invalid worker.concurrency.leasePollIntervalSeconds",
+    )
+    render_chart_expect_failure(
+        ["worker.concurrency.leasePollIntervalSeconds=0.0004"],
+        "Invalid worker.concurrency.leasePollIntervalSeconds",
+    )
+    # Risk R7 blast-radius separation preserved
+    render_chart_expect_failure(
+        ["postgres.existingSecretName=unbak-kek"],
+        "Risk R7 violation",
+    )
+    render_chart_expect_failure(
+        ["worker.auth.existingSecretName=unbak-kek"],
+        "Risk R7 violation",
+    )
+
+
+def verify_helm_lint() -> None:
+    cmd = ["lint", str(CHART_DIR)]
+    for item in BASE_VALID_SETS:
+        cmd.extend(["--set", item])
+    proc = run_helm(cmd)
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"helm lint failed (exit {proc.returncode}):\n{proc.stdout}\n{proc.stderr}"
+        )
+
+
+def main() -> int:
+    verify_clap_parser_multiline()
+    server_flags = extract_clap_long_flags(SERVER_MAIN_RS, "ServerArgs")
+    worker_flags = extract_clap_long_flags(WORKER_MAIN_RS, "WorkerArgs")
+    verify_default_render(server_flags, worker_flags)
+    verify_custom_overrides(server_flags, worker_flags)
+    verify_fail_closed_guards()
+    verify_helm_lint()
+    print(
+        "Helm render verification passed "
+        f"(server flags: {sorted(server_flags)}; worker flags: {sorted(worker_flags)})"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
