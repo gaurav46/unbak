@@ -17,12 +17,13 @@ This guide covers local development with Docker Compose, production Kubernetes d
 
 For local development and synthetic backup testing, use `deploy/docker-compose.yml`. With no profile it runs the infrastructure only (Postgres, ClickHouse, and an S3-compatible object store: RustFS, service name `minio`). The `app` profile adds `unbak-server` and `unbak-worker`, and the `ui` profile adds the UI dev server wired to that server (so it needs the `app` profile too).
 
-**1. Create the dev-only secrets** in `.dev-secrets/` (git-ignored). Never reuse these values in staging or production, and never put a real key here. First the KEK keyring:
+**1. Create the dev-only secrets** in `.dev-secrets/` (git-ignored). Never reuse these values in staging or production, and never put a real key here. First the KEK keyring (rerunning preserves existing files and re-enforces permissions; delete `.dev-secrets/` to regenerate):
 
 ```bash
 mkdir -p .dev-secrets
-DEV_KEK_B64="$(openssl rand -base64 32)"
-cat > .dev-secrets/kek.json <<EOF
+if [ ! -f .dev-secrets/kek.json ]; then
+  DEV_KEK_B64="$(openssl rand -base64 32)"
+  cat > .dev-secrets/kek.json <<EOF
 {
   "active_kek_id": "dev-kek-01",
   "keys": {
@@ -30,13 +31,17 @@ cat > .dev-secrets/kek.json <<EOF
   }
 }
 EOF
+fi
 chmod 0400 .dev-secrets/kek.json
 ```
 
 Then the bootstrap admin's password (the server creates user `admin` with it on every start):
 
 ```bash
-openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password
+if [ ! -f .dev-secrets/admin-password ]; then
+  openssl rand -base64 18 > .dev-secrets/admin-password
+fi
+chmod 0600 .dev-secrets/admin-password
 ```
 
 **2. Start the full dev stack:**
