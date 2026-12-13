@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   columnSizingFeature,
   flexRender,
@@ -11,9 +11,14 @@ import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
+import { DetailPopover } from '../components/DetailPopover';
+import { Checkbox, TextInput } from '../components/FormControls';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
+
+export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
 const CATALOG_TABLE_FEATURES = tableFeatures({
   columnSizingFeature,
@@ -30,10 +35,12 @@ export function CatalogExplorerScreen({
   onChangeSelection,
 }: CatalogExplorerScreenProps) {
   const catalogQuery = useCatalog(selection.snapshotId);
+  const announce = useLiveAnnounce();
 
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [columnFilter, setColumnFilter] = useState('');
   const [unsupportedOnly, setUnsupportedOnly] = useState(false);
+  const hasFilteredRef = useRef(false);
 
   const tables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
   const activeTable: CatalogTable | undefined = useMemo(
@@ -58,6 +65,19 @@ export function CatalogExplorerScreen({
         .some((v) => v.toLowerCase().includes(term));
     });
   }, [activeColumns, columnFilter, unsupportedOnly]);
+
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const popoverResetKey = `${activeTable?.id ?? ''}:${columnFilter}:${String(unsupportedOnly)}`;
+
+  useEffect(() => {
+    if (!hasFilteredRef.current) return;
+    const timer = window.setTimeout(() => {
+      announce(
+        `Showing ${formatNumber(filteredColumns.length)} of ${formatNumber(activeColumns.length)} columns`,
+      );
+    }, FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [announce, filteredColumns.length, activeColumns.length, columnFilter, unsupportedOnly]);
 
   const tableColumns = useMemo<ColumnDef<CatalogTableFeatures, CatalogColumn>[]>(
     () => [
@@ -110,11 +130,24 @@ export function CatalogExplorerScreen({
         accessorKey: 'description',
         header: 'Documentation',
         size: 280,
-        cell: ({ row }) => (
-          <div className="text-xs text-slate-700 truncate" title={row.original.description ?? ''}>
-            {row.original.description ?? '—'}
-          </div>
-        ),
+        cell: ({ row }) => {
+          const description = row.original.description?.trim();
+          if (!description) {
+            return <span className="text-xs text-slate-500">—</span>;
+          }
+          return (
+            <DetailPopover
+              heading="Documentation"
+              content={description}
+              ariaLabel={`Documentation for ${row.original.name}`}
+              scrollContainerRef={scrollContainerRef}
+              resetKey={popoverResetKey}
+              triggerClassName="block w-full truncate rounded-xs text-left text-xs text-slate-700 hover:text-slate-900 cursor-pointer"
+            >
+              {description}
+            </DetailPopover>
+          );
+        },
       },
       {
         accessorKey: 'unsupported_reason',
@@ -122,19 +155,23 @@ export function CatalogExplorerScreen({
         size: 150,
         cell: ({ row }) =>
           row.original.unsupported_reason ? (
-            <span
-              className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900"
-              title={row.original.unsupported_reason}
+            <DetailPopover
+              heading="Unsupported type"
+              content={row.original.unsupported_reason}
+              ariaLabel={`Unsupported type details for ${row.original.name}`}
+              scrollContainerRef={scrollContainerRef}
+              resetKey={popoverResetKey}
+              triggerClassName="inline-flex items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
             >
               <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
               Unsupported
-            </span>
+            </DetailPopover>
           ) : (
             <span className="text-xs text-emerald-700 font-medium">Supported</span>
           ),
       },
     ],
-    [],
+    [popoverResetKey],
   );
 
   const reactTable = useTable({
@@ -144,7 +181,6 @@ export function CatalogExplorerScreen({
   });
 
   const rows = reactTable.getRowModel().rows;
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -318,22 +354,26 @@ export function CatalogExplorerScreen({
                   className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
                   aria-hidden="true"
                 />
-                <input
+                <TextInput
                   type="search"
                   aria-label="Filter columns by name, type, or label"
                   value={columnFilter}
-                  onChange={(e) => setColumnFilter(e.target.value)}
+                  onChange={(e) => {
+                    hasFilteredRef.current = true;
+                    setColumnFilter(e.target.value);
+                  }}
                   placeholder="Filter columns by name, type, label, or docs…"
-                  className="w-full rounded-md border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-sm"
+                  className="w-full rounded-md pl-8 pr-3 py-1.5 text-sm"
                 />
               </div>
 
               <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
+                <Checkbox
                   checked={unsupportedOnly}
-                  onChange={(e) => setUnsupportedOnly(e.target.checked)}
-                  className="rounded border-slate-300 text-indigo-600"
+                  onChange={(e) => {
+                    hasFilteredRef.current = true;
+                    setUnsupportedOnly(e.target.checked);
+                  }}
                 />
                 Unsupported types only
               </label>
@@ -343,31 +383,62 @@ export function CatalogExplorerScreen({
           <div
             ref={scrollContainerRef}
             data-testid="virtualized-column-grid"
-            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto scroll-pt-14"
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
+            tabIndex={0}
+            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto scroll-pt-14 focus-visible:outline-offset-[-2px]"
             role="region"
             aria-label="Virtualized column catalog grid"
           >
-            <div className="min-w-[1040px]">
+            <div
+              role="table"
+              aria-labelledby="column-grid-heading"
+              aria-rowcount={rows.length > 0 ? rows.length + 1 : 2}
+              aria-colcount={tableColumns.length}
+              className="min-w-[1040px]"
+            >
               {/* Sticky header */}
-              <div
-                role="row"
-                className="sticky top-0 z-10 grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
-              >
-                {reactTable.getHeaderGroups()[0]?.headers.map((header) => (
-                  <div key={header.id} role="columnheader">
-                    {flexRender(header.column.columnDef.header, header.getContext())}
-                  </div>
-                ))}
+              <div role="rowgroup" className="sticky top-0 z-10">
+                <div
+                  role="row"
+                  aria-rowindex={1}
+                  className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                >
+                  {reactTable.getHeaderGroups()[0]?.headers.map((header, colIndex) => (
+                    <div key={header.id} role="columnheader" aria-colindex={colIndex + 1}>
+                      {flexRender(header.column.columnDef.header, header.getContext())}
+                    </div>
+                  ))}
+                </div>
               </div>
 
               {catalogQuery.isLoading ? (
-                <div className="px-5 py-8 text-sm text-slate-500">Loading columns…</div>
+                <div role="rowgroup">
+                  <div role="row" aria-rowindex={2}>
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={tableColumns.length}
+                      className="px-5 py-8 text-sm text-slate-500"
+                    >
+                      Loading columns…
+                    </div>
+                  </div>
+                </div>
               ) : rows.length === 0 ? (
-                <div className="px-5 py-8 text-sm text-slate-500">
-                  No columns match the current filter.
+                <div role="rowgroup">
+                  <div role="row" aria-rowindex={2}>
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={tableColumns.length}
+                      className="px-5 py-8 text-sm text-slate-500"
+                    >
+                      No columns match the current filter.
+                    </div>
+                  </div>
                 </div>
               ) : (
-                <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+                <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
                   {virtualRows.map((virtualRow) => {
                     const row = rows[virtualRow.index];
                     if (!row) return null;
@@ -375,6 +446,7 @@ export function CatalogExplorerScreen({
                       <div
                         key={row.id}
                         role="row"
+                        aria-rowindex={virtualRow.index + 2}
                         data-index={virtualRow.index}
                         style={{
                           position: 'absolute',
@@ -386,8 +458,13 @@ export function CatalogExplorerScreen({
                         }}
                         className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 px-4 hover:bg-slate-50/90"
                       >
-                        {row.getAllCells().map((cell) => (
-                          <div key={cell.id} role="cell" className="pr-2 min-w-0">
+                        {row.getAllCells().map((cell, cellIndex) => (
+                          <div
+                            key={cell.id}
+                            role="cell"
+                            aria-colindex={cellIndex + 1}
+                            className="pr-2 min-w-0"
+                          >
                             {flexRender(cell.column.columnDef.cell, cell.getContext())}
                           </div>
                         ))}

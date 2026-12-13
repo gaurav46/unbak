@@ -9,13 +9,16 @@ import type {
   SuggestionStatus,
   UnmaskSampleResponse,
 } from '../api/types';
+import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import {
   LiveStatusRegion,
   LoadingStatus,
   type LiveStatusTone,
 } from '../components/LiveStatusRegion';
+import { ProgressBar } from '../components/ProgressBar';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
@@ -307,13 +310,12 @@ export function ClassificationQueueScreen({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
+              <OutlinedButton
                 onClick={toggleSelectAllVisible}
-                className="rounded-full border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                className="rounded-full px-3 py-1.5 text-xs font-medium"
               >
                 Toggle Select All ({selectedIds.size})
-              </button>
+              </OutlinedButton>
               <button
                 type="button"
                 disabled={!canReview || selectedIds.size === 0 || review.isPending}
@@ -422,20 +424,25 @@ function SuggestionCard({
   onReview,
 }: SuggestionCardProps) {
   const unmask = useUnmaskSample();
+  const announce = useLiveAnnounce();
   const [overrideLabel, setOverrideLabel] = useState<ClassificationLabel>(sug.suggested_label);
   const [promptOpen, setPromptOpen] = useState(false);
   const [reason, setReason] = useState('');
   const [unmaskError, setUnmaskError] = useState<string | null>(null);
   const [unmasked, setUnmasked] = useState<UnmaskSampleResponse | null>(null);
 
+  const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
+
   // Re-mask automatically so revealed values never linger on screen.
   useEffect(() => {
     if (!unmasked) return;
-    const timer = window.setTimeout(() => setUnmasked(null), UNMASK_VISIBLE_MS);
+    const timer = window.setTimeout(() => {
+      setUnmasked(null);
+      announce(`Samples for ${qualifiedName} were automatically re-masked.`);
+    }, UNMASK_VISIBLE_MS);
     return () => window.clearTimeout(timer);
-  }, [unmasked]);
+  }, [announce, qualifiedName, unmasked]);
 
-  const qualifiedName = `${sug.table_ref}.${sug.column_name}`;
   const scorePct = Math.round(sug.score * 100);
   const shownSamples = unmasked ? unmasked.unmasked_samples : sug.masked_samples;
 
@@ -449,6 +456,9 @@ function SuggestionCard({
           setUnmasked(response);
           setPromptOpen(false);
           setReason('');
+          announce(
+            `Unmasked samples for ${qualifiedName} (audit entry ${response.audit_entry_id}).`,
+          );
         },
         onError: (err) => setUnmaskError(errorMessage(err, 'Audited unmask failed.')),
       },
@@ -462,12 +472,11 @@ function SuggestionCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex items-start gap-3 min-w-0">
-          <input
-            type="checkbox"
+          <Checkbox
             aria-label={`Select ${qualifiedName}`}
             checked={checked}
             onChange={onToggle}
-            className="mt-1 h-4 w-4 rounded border-slate-300 text-indigo-600 shrink-0"
+            className="mt-1 shrink-0"
           />
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -505,21 +514,11 @@ function SuggestionCard({
             <span className="text-slate-500">Score</span>
             <span className="font-semibold text-slate-900">{scorePct}%</span>
           </div>
-          <div
-            role="progressbar"
-            aria-label={`Detector score for ${sug.column_name}`}
-            aria-valuenow={scorePct}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            className="h-2 w-full rounded-full bg-slate-200 overflow-hidden"
-          >
-            <div
-              className={`h-full rounded-full ${
-                scorePct >= 90 ? 'bg-emerald-600' : scorePct >= 80 ? 'bg-amber-500' : 'bg-rose-500'
-              }`}
-              style={{ width: `${scorePct}%` }}
-            />
-          </div>
+          <ProgressBar
+            value={scorePct}
+            ariaLabel={`Detector score for ${sug.column_name}`}
+            tone={scorePct >= 90 ? 'success' : scorePct >= 80 ? 'warning' : 'error'}
+          />
         </div>
       </div>
 
@@ -529,7 +528,7 @@ function SuggestionCard({
             type="button"
             disabled={reviewPending}
             onClick={() => onReview('accept')}
-            className="rounded-full border border-emerald-300 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+            className="rounded-full border border-emerald-600 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
           >
             Accept
           </button>
@@ -537,33 +536,32 @@ function SuggestionCard({
             type="button"
             disabled={reviewPending}
             onClick={() => onReview('reject')}
-            className="rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+            className="rounded-full border border-rose-600 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
           >
             Reject
           </button>
           <label htmlFor={`override-${sug.id}`} className="sr-only">
             Override label for {qualifiedName}
           </label>
-          <select
+          <Select
             id={`override-${sug.id}`}
             value={overrideLabel}
             onChange={(e) => setOverrideLabel(e.target.value as ClassificationLabel)}
-            className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs"
+            className="rounded-md px-2 py-1 text-xs"
           >
             {ALL_LABELS.map((l) => (
               <option key={l} value={l}>
                 {l}
               </option>
             ))}
-          </select>
-          <button
-            type="button"
+          </Select>
+          <OutlinedButton
             disabled={reviewPending}
             onClick={() => onReview('override', overrideLabel)}
-            className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+            className="rounded-full px-3 py-1 text-xs font-semibold hover:bg-slate-100"
           >
             Override
-          </button>
+          </OutlinedButton>
         </div>
       )}
 
@@ -582,14 +580,16 @@ function SuggestionCard({
 
           {canUnmask ? (
             unmasked ? (
-              <button
-                type="button"
-                onClick={() => setUnmasked(null)}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+              <OutlinedButton
+                onClick={() => {
+                  setUnmasked(null);
+                  announce(`Re-masked samples for ${qualifiedName}.`);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold hover:bg-slate-100"
               >
                 <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
                 Re-mask Samples
-              </button>
+              </OutlinedButton>
             ) : (
               <button
                 type="button"
@@ -597,7 +597,7 @@ function SuggestionCard({
                   setPromptOpen(true);
                   setUnmaskError(null);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-md border border-rose-300 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
+                className="inline-flex items-center gap-1.5 rounded-md border border-rose-600 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100"
               >
                 <Eye className="h-3.5 w-3.5" aria-hidden="true" />
                 Unmask (Audited)
@@ -620,12 +620,12 @@ function SuggestionCard({
               Audit justification (recorded in the audit log)
             </label>
             <div className="flex flex-wrap gap-2">
-              <input
+              <TextInput
                 id={`unmask-reason-${sug.id}`}
                 type="text"
                 value={reason}
                 onChange={(e) => setReason(e.target.value)}
-                className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md border border-slate-300 px-2.5 py-1.5 text-xs"
+                className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md px-2.5 py-1.5 text-xs"
               />
               <button
                 type="button"
@@ -635,13 +635,12 @@ function SuggestionCard({
               >
                 Confirm Audited Unmask
               </button>
-              <button
-                type="button"
+              <OutlinedButton
                 onClick={() => setPromptOpen(false)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-700 hover:bg-slate-50"
+                className="rounded-md px-2.5 py-1.5 text-xs"
               >
                 Cancel
-              </button>
+              </OutlinedButton>
             </div>
             {unmaskError && (
               <div role="alert" className="text-xs text-rose-700">

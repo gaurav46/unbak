@@ -21,6 +21,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
   overrides (`deny` always wins).
 - **Admin safety guardrails:**
+  - **Privilege-subset, non-self-escalation & target-dominance:** user and role mutations
+    re-verify the caller's live permissions under the store write lock (failing closed if deleted
+    or demoted), reject granting any permission the caller does not hold, block self-escalation on
+    one's own account or assigned roles, and require `target_prev_perms ⊆ actor_perms` before
+    modifying/deleting/resetting/revoking sessions on another user or modifying/deleting a role.
+  - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
+    provisions an initial admin without `policies:approve` or `samples:unmask`;
+    `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
+    `approver` account via CLI bootstrap (each user/password-file pair is enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
   - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own
@@ -31,12 +40,22 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     policy version (`author_id != approver_id`), even if a custom role or override grants both
     `policies:author` and `policies:approve`.
 - **Real-time WebSocket event stream (`GET /api/events/ws`, ADR 0013):**
+  - **Handshake `Origin` validation:** before acquiring any concurrency permit, `ws_events_handler`
+    validates present `Origin` headers against `--cors-origin` (`allowed_origins`) and the request
+    `Host` header (normalizing case and default ports, supporting IPv6 and TLS-terminating reverse
+    proxies across `http`/`https`). Disallowed, duplicate, `null`, malformed, or non-HTTP(S)
+    origins are rejected with HTTP `403 Forbidden`; non-browser clients omitting `Origin` remain
+    allowed.
   - **In-band `ML-DSA-65` authentication & pre-auth hardening:** clients authenticate on the first
     WebSocket JSON frame within 5 seconds (`WS_AUTH_TIMEOUT`) inside a non-`Clone` `ZeroizingSecret`
     buffer; bearer tokens never appear in URL query strings. Incoming frames/messages are capped at
-    `16 KiB` (`WS_MAX_MESSAGE_SIZE` / `WS_MAX_FRAME_SIZE`), concurrent connections are bounded per
-    server instance (`DEFAULT_MAX_WS_CONNECTIONS = 1024`, returning HTTP `429`), and invalid,
-    revoked, or timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`).
+    `16 KiB` (`WS_MAX_MESSAGE_SIZE` / `WS_MAX_FRAME_SIZE`). Unauthenticated handshakes draw from an
+    isolated pre-auth pool (`DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS = 64`, returning HTTP `429`) and
+    promote on authentication to the bounded authenticated pool (`DEFAULT_MAX_WS_CONNECTIONS = 1024`)
+    with a per-user cap (`DEFAULT_MAX_WS_CONNECTIONS_PER_USER = 16`). Invalid, revoked, or
+    timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`), while connections
+    exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
+    with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
     never emits sample values or secrets, re-validates tokens on targeted auth mutations,
@@ -52,14 +71,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` password envelopes with operation+principal AAD.
   - Bearer tokens (`unbak_pqt_...`) are signed with FIPS 204 `ML-DSA-65` and verified against both
     the signature and SHA-256 revocation state in `api_tokens`.
-- **Bounded Argon2id concurrency & login load shedding:**
+- **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
     inside `spawn_blocking` so cancelled requests cannot leak capacity before Argon2id frees its
     19 MiB buffer.
-  - Unauthenticated `POST /api/auth/login` requests enforce route-level load shedding (defaulting to
-    1 permit below the Argon2id cap when cap > 1) and fail-fast verification, returning HTTP `429 Too Many Requests`
-    with `code: "too_many_requests"` and `Retry-After: 1` without exposing user existence.
+  - Unauthenticated `POST /api/auth/login` requests cap request bodies at `16 KiB`
+    (`LOGIN_MAX_BODY_BYTES`, returning HTTP `413 Payload Too Large` without consuming a permit),
+    enforce a `10 s` request timeout (`DEFAULT_LOGIN_REQUEST_TIMEOUT`, returning HTTP `408 Request Timeout`),
+    and acquire the fail-fast login concurrency permit (defaulting to 1 permit below the Argon2id
+    cap when cap > 1) only *after* `Json<LoginRequest>` body extraction completes — preventing slow
+    or partial request bodies from starving legitimate logins while still shedding concurrent active
+    Argon2id bursts with HTTP `429 Too Many Requests` (`code: "too_many_requests"` and
+    `Retry-After: 1`) without exposing user existence.
+  - All other REST routes enforce a `30 s` request timeout (`DEFAULT_HTTP_REQUEST_TIMEOUT`), while
+    `GET /api/events/ws` is explicitly excluded from the HTTP request timeout layer so long-lived
+    WebSocket streams are not terminated.
+  - The `unbak-server` binary configures Hyper HTTP/1 connections with a `10 s` header read timeout
+    (`DEFAULT_HTTP1_HEADER_READ_TIMEOUT`) and `.with_upgrades()` so stalled unauthenticated TCP
+    connections are closed cleanly without breaking WebSocket upgrades.
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
@@ -68,7 +98,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
-  [`audit::verify_chain_with_pqc`] and `POST /api/audit/verify`.
+  [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`. Concurrent cryptographic
+  verifications on `GET /api/audit` (unverified suffix) and `GET /api/audit/verify` are bounded by
+  a concurrency semaphore and return `429 Too Many Requests` (`too_many_requests`) when saturated.
 - **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
   returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres

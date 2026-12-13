@@ -412,10 +412,119 @@ pub fn derive_hybrid_kek(
     Ok(okm)
 }
 
+/// Pre-decoded NIST FIPS 204 `ML-DSA-65` verifying (public) key.
+///
+/// Decoding the 1,952-byte FIPS 204 verifying key once and reusing this handle avoids repeating
+/// polynomial unpacking on every signature verification.
+#[derive(Clone)]
+pub struct MlDsa65VerifyingKey {
+    verifying_key: VerifyingKey<MlDsa65>,
+}
+
+impl fmt::Debug for MlDsa65VerifyingKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MlDsa65VerifyingKey")
+            .field("algorithm", &PQC_SIG_ALGORITHM)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AsRef<Self> for MlDsa65VerifyingKey {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+impl MlDsa65VerifyingKey {
+    /// Decode a 1,952-byte FIPS 204 `ML-DSA-65` verifying key once for repeated verification.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::PqcCrypto`] if `verifying_key_bytes` is not 1,952 bytes long.
+    pub fn from_bytes(verifying_key_bytes: &[u8]) -> Result<Self> {
+        let vk_arr: [u8; ML_DSA_65_VK_LEN] =
+            verifying_key_bytes
+                .try_into()
+                .map_err(|_| KeyError::PqcCrypto {
+                    stage: "ml-dsa-verify",
+                    reason: format!(
+                        "expected {ML_DSA_65_VK_LEN}-byte ML-DSA-65 verifying key, got {} bytes",
+                        verifying_key_bytes.len()
+                    ),
+                })?;
+        let verifying_key =
+            VerifyingKey::<MlDsa65>::decode(&EncodedVerifyingKey::<MlDsa65>::from(vk_arr));
+        Ok(Self { verifying_key })
+    }
+
+    /// Decode a standard base64-encoded FIPS 204 `ML-DSA-65` verifying key.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::PqcCrypto`] if base64 decoding fails or the key length is invalid.
+    pub fn from_b64(verifying_key_b64: &str) -> Result<Self> {
+        let vk_bytes = STANDARD
+            .decode(verifying_key_b64)
+            .map_err(|_| KeyError::PqcCrypto {
+                stage: "ml-dsa-verify",
+                reason: "malformed base64 in ML-DSA-65 verifying key".to_owned(),
+            })?;
+        Self::from_bytes(&vk_bytes)
+    }
+
+    /// Verify a raw 3,309-byte FIPS 204 `ML-DSA-65` signature without re-decoding the public key.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::PqcCrypto`] if the signature is malformed or fails verification.
+    pub fn verify_raw(&self, context: &[u8], message: &[u8], signature_bytes: &[u8]) -> Result<()> {
+        let sig_arr: [u8; ML_DSA_65_SIG_LEN] =
+            signature_bytes
+                .try_into()
+                .map_err(|_| KeyError::PqcCrypto {
+                    stage: "ml-dsa-verify",
+                    reason: format!(
+                        "expected {ML_DSA_65_SIG_LEN}-byte ML-DSA-65 signature, got {} bytes",
+                        signature_bytes.len()
+                    ),
+                })?;
+        let sig = Signature::<MlDsa65>::decode(&EncodedSignature::<MlDsa65>::from(sig_arr))
+            .ok_or_else(|| KeyError::PqcCrypto {
+                stage: "ml-dsa-verify",
+                reason: "ML-DSA-65 signature failed structural decoding".to_owned(),
+            })?;
+
+        if self
+            .verifying_key
+            .verify_with_context(message, context, &sig)
+        {
+            Ok(())
+        } else {
+            Err(KeyError::PqcCrypto {
+                stage: "ml-dsa-verify",
+                reason: "ML-DSA-65 signature verification failed".to_owned(),
+            })
+        }
+    }
+
+    /// Verify a standard base64-encoded FIPS 204 `ML-DSA-65` signature without re-decoding the
+    /// public key.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::PqcCrypto`] if base64 decoding fails or the signature is invalid.
+    pub fn verify_b64(&self, context: &[u8], message: &[u8], signature_b64: &str) -> Result<()> {
+        let sig_vec = STANDARD
+            .decode(signature_b64)
+            .map_err(|_| KeyError::PqcCrypto {
+                stage: "ml-dsa-verify",
+                reason: "malformed base64 in ML-DSA-65 signature".to_owned(),
+            })?;
+        self.verify_raw(context, message, &sig_vec)
+    }
+}
+
 /// Server-held NIST FIPS 204 `ML-DSA-65` signing keypair (seed/expanded key zeroized on drop).
 pub struct MlDsa65Keypair {
     key_id: String,
     signing_key: SigningKey<MlDsa65>,
+    verifying_key: MlDsa65VerifyingKey,
     verifying_key_bytes: Vec<u8>,
     fingerprint_sha256: String,
 }
@@ -446,11 +555,13 @@ impl MlDsa65Keypair {
     pub fn from_seed(key_id: impl Into<String>, seed_bytes: &[u8; 32]) -> Self {
         let seed = ml_dsa::Seed::from(*seed_bytes);
         let sk = SigningKey::<MlDsa65>::from_seed(&seed);
-        let vk_bytes = sk.verifying_key().encode().to_vec();
+        let vk = sk.verifying_key().clone();
+        let vk_bytes = vk.encode().to_vec();
         let fingerprint_sha256 = sha256_hex(&vk_bytes);
         Self {
             key_id: key_id.into(),
             signing_key: sk,
+            verifying_key: MlDsa65VerifyingKey { verifying_key: vk },
             verifying_key_bytes: vk_bytes,
             fingerprint_sha256,
         }
@@ -460,6 +571,12 @@ impl MlDsa65Keypair {
     #[must_use]
     pub fn key_id(&self) -> &str {
         &self.key_id
+    }
+
+    /// Pre-decoded ML-DSA-65 verifying (public) key handle.
+    #[must_use]
+    pub fn verifying_key(&self) -> MlDsa65VerifyingKey {
+        self.verifying_key.clone()
     }
 
     /// Raw 1,952-byte ML-DSA-65 verifying (public) key.
@@ -481,11 +598,11 @@ impl MlDsa65Keypair {
     }
 
     /// Sign `message` with FIPS 204 domain `context` (length `<= 255`) using deterministic
-    /// ML-DSA-65, returning a standard base64-encoded 3,309-byte signature.
+    /// ML-DSA-65, returning raw 3,309-byte signature bytes.
     ///
     /// # Errors
     /// Returns [`KeyError::PqcCrypto`] if `context` exceeds 255 bytes or signing fails.
-    pub fn sign_with_context(&self, context: &[u8], message: &[u8]) -> Result<String> {
+    pub fn sign_raw_with_context(&self, context: &[u8], message: &[u8]) -> Result<Vec<u8>> {
         let sig = self
             .signing_key
             .expanded_key()
@@ -494,10 +611,34 @@ impl MlDsa65Keypair {
                 stage: "ml-dsa-sign",
                 reason: "ML-DSA-65 signing failed (context must be <= 255 bytes)".to_owned(),
             })?;
-        Ok(STANDARD.encode(sig.encode().as_slice()))
+        Ok(sig.encode().as_slice().to_vec())
     }
 
-    /// Verify a base64-encoded ML-DSA-65 signature against this keypair's verifying key.
+    /// Sign `message` with FIPS 204 domain `context` (length `<= 255`) using deterministic
+    /// ML-DSA-65, returning a standard base64-encoded 3,309-byte signature.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::PqcCrypto`] if `context` exceeds 255 bytes or signing fails.
+    pub fn sign_with_context(&self, context: &[u8], message: &[u8]) -> Result<String> {
+        let sig_bytes = self.sign_raw_with_context(context, message)?;
+        Ok(STANDARD.encode(&sig_bytes))
+    }
+
+    /// Verify a raw 3,309-byte ML-DSA-65 signature against this keypair's pre-decoded verifying key.
+    ///
+    /// # Errors
+    /// Returns [`KeyError::PqcCrypto`] if decoding fails or the signature is invalid.
+    pub fn verify_raw_with_context(
+        &self,
+        context: &[u8],
+        message: &[u8],
+        signature_bytes: &[u8],
+    ) -> Result<()> {
+        self.verifying_key
+            .verify_raw(context, message, signature_bytes)
+    }
+
+    /// Verify a base64-encoded ML-DSA-65 signature against this keypair's pre-decoded verifying key.
     ///
     /// # Errors
     /// Returns [`KeyError::PqcCrypto`] if decoding fails or the signature is invalid.
@@ -507,7 +648,8 @@ impl MlDsa65Keypair {
         message: &[u8],
         signature_b64: &str,
     ) -> Result<()> {
-        verify_ml_dsa_65(&self.verifying_key_bytes, context, message, signature_b64)
+        self.verifying_key
+            .verify_b64(context, message, signature_b64)
     }
 }
 
@@ -522,48 +664,11 @@ pub fn verify_ml_dsa_65(
     message: &[u8],
     signature_b64: &str,
 ) -> Result<()> {
-    let vk_arr: [u8; ML_DSA_65_VK_LEN] =
-        verifying_key_bytes
-            .try_into()
-            .map_err(|_| KeyError::PqcCrypto {
-                stage: "ml-dsa-verify",
-                reason: format!(
-                    "expected {ML_DSA_65_VK_LEN}-byte ML-DSA-65 verifying key, got {} bytes",
-                    verifying_key_bytes.len()
-                ),
-            })?;
-    let vk = VerifyingKey::<MlDsa65>::decode(&EncodedVerifyingKey::<MlDsa65>::from(vk_arr));
-
-    let sig_vec = STANDARD
-        .decode(signature_b64)
-        .map_err(|_| KeyError::PqcCrypto {
-            stage: "ml-dsa-verify",
-            reason: "malformed base64 in ML-DSA-65 signature".to_owned(),
-        })?;
-    let sig_arr: [u8; ML_DSA_65_SIG_LEN] =
-        sig_vec
-            .try_into()
-            .map_err(|v: Vec<u8>| KeyError::PqcCrypto {
-                stage: "ml-dsa-verify",
-                reason: format!(
-                    "expected {ML_DSA_65_SIG_LEN}-byte ML-DSA-65 signature, got {} bytes",
-                    v.len()
-                ),
-            })?;
-    let sig = Signature::<MlDsa65>::decode(&EncodedSignature::<MlDsa65>::from(sig_arr))
-        .ok_or_else(|| KeyError::PqcCrypto {
-            stage: "ml-dsa-verify",
-            reason: "ML-DSA-65 signature failed structural decoding".to_owned(),
-        })?;
-
-    if vk.verify_with_context(message, context, &sig) {
-        Ok(())
-    } else {
-        Err(KeyError::PqcCrypto {
-            stage: "ml-dsa-verify",
-            reason: "ML-DSA-65 signature verification failed".to_owned(),
-        })
-    }
+    MlDsa65VerifyingKey::from_bytes(verifying_key_bytes)?.verify_b64(
+        context,
+        message,
+        signature_b64,
+    )
 }
 
 /// Verify a base64-encoded FIPS 204 `ML-DSA-65` signature using a base64-encoded public key.
@@ -576,13 +681,7 @@ pub fn verify_ml_dsa_65_b64(
     message: &[u8],
     signature_b64: &str,
 ) -> Result<()> {
-    let vk_bytes = STANDARD
-        .decode(verifying_key_b64)
-        .map_err(|_| KeyError::PqcCrypto {
-            stage: "ml-dsa-verify",
-            reason: "malformed base64 in ML-DSA-65 verifying key".to_owned(),
-        })?;
-    verify_ml_dsa_65(&vk_bytes, context, message, signature_b64)
+    MlDsa65VerifyingKey::from_b64(verifying_key_b64)?.verify_b64(context, message, signature_b64)
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

@@ -98,29 +98,34 @@ for benchmarks or realistic throughput.
 
 ## 5. Run
 
-### 5.1 The CLI
+### 5.1 The CLI (Standalone Demo Mode)
 
 The CLI works without any services. Every command accepts `--json` for the stable machine-readable
 envelope (`schema_version = "1"`).
+
+Standalone `catalog`, `plan`, and `run` execute local synthetic simulations (no real source files
+are read and no sink files are written) and require `--demo` with a supported connector kind
+(`mssql-bak` or `postgres`). Local utility commands (`verify`, `openapi`, and `lake views`) perform
+real local operations without `--demo`.
 
 ```bash
 cargo run -p unbak-cli -- --help
 ```
 
 ```bash
-cargo run -p unbak-cli -- plan --table dbo.patients --columns patient_id,status --partitions 4
+cargo run -p unbak-cli -- plan --demo --table dbo.patients --columns patient_id,status --partitions 4
 ```
 
 ```bash
-cargo run -p unbak-cli -- --json run --workers 2 --partitions 4
+cargo run -p unbak-cli -- --json run --demo --workers 2 --partitions 4
 ```
 
 ```bash
 cargo run -p unbak-cli -- openapi --output /tmp/openapi.json
 ```
 
-Other subcommands: `catalog`, `verify --policy-file <file>` / `verify --audit-file <file>`, and
-`lake views`. Run any of them with `--help` for its options.
+Other subcommands: `catalog --demo`, `verify --policy-file <file>` / `verify --audit-file <file>`,
+and `lake views`. Run any of them with `--help` for its options.
 
 ### 5.2 The control-plane server
 
@@ -161,8 +166,12 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user`,
-`--bootstrap-admin-password-file`. Logging is controlled by `RUST_LOG`.
+Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
+`--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
+account), and `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
+provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
+separation of duties). Passing only one flag from either pair returns a CLI argument error. Logging
+is controlled by `RUST_LOG`.
 
 ### 5.3 A worker
 
