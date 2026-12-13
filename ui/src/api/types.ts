@@ -13,6 +13,15 @@ export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];
 export type SinkRecord = Schemas['SinkRecord'];
 export type CreateSinkRequest = Schemas['CreateSinkRequest'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
+export type DiscoveryJobStatus = Schemas['DiscoveryJobStatus'];
+export type DiscoveryJob = Schemas['DiscoveryJob'];
+export type ConnectionDiscoveryStatus = Schemas['ConnectionDiscoveryStatus'];
+export type LeasedDiscoveryJob = Schemas['LeasedDiscoveryJob'];
+export type LeaseDiscoveryJobResponse = Schemas['LeaseDiscoveryJobResponse'];
+export type DiscoveredSnapshotInput = Schemas['DiscoveredSnapshotInput'];
+export type CompleteDiscoveryJobRequest = Schemas['CompleteDiscoveryJobRequest'];
+export type FailDiscoveryJobRequest = Schemas['FailDiscoveryJobRequest'];
+export type LeaseDiscoveryJobRequest = Schemas['LeaseDiscoveryJobRequest'];
 
 export type CatalogResponse = Schemas['CatalogResponse'];
 export type CatalogTable = Schemas['CatalogTableDto'];

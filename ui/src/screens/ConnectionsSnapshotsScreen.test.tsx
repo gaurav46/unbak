@@ -199,4 +199,105 @@ describe('ConnectionsSnapshotsScreen', () => {
       ]),
     );
   });
+
+  it('auto-queues discovery on new connections, triggers Refresh Snapshots, and retries failed jobs', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    // Existing seeded connection displays Last synced timestamp and enabled Refresh Snapshots button.
+    const refreshExisting = await screen.findByRole('button', {
+      name: /refresh snapshots for clinical-backups-s3/i,
+    });
+    expect(refreshExisting).toBeEnabled();
+
+    // Clicking Refresh Snapshots enqueues a discovery job and disables the button while active.
+    await user.click(refreshExisting);
+    await waitFor(() => {
+      expect(refreshExisting).toBeDisabled();
+    });
+    expect(await screen.findByText(/discovery queued/i)).toBeInTheDocument();
+
+    // Registering a new connection shows the guided empty state and auto-queued status.
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'fresh-pg-source');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+
+    expect(await screen.findByText(/no snapshots discovered yet/i)).toBeInTheDocument();
+    const discoverBtn = screen.getByRole('button', {
+      name: /discover snapshots for fresh-pg-source/i,
+    });
+    expect(discoverBtn).toBeDisabled();
+
+    // Simulate a failed discovery status with a sanitized error and verify one-click Retry Discovery.
+    let retryCalled = false;
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery`, ({ params }) =>
+        HttpResponse.json({
+          connection_id: String(params.id),
+          snapshot_count: 0,
+          last_completed_at: null,
+          latest_job: {
+            id: '00000000-0000-4000-8013-000000000099',
+            connection_id: String(params.id),
+            status: retryCalled ? 'queued' : 'failed',
+            triggered_by: null,
+            lease_owner: null,
+            lease_expires_at: null,
+            attempts: 3,
+            max_attempts: 3,
+            snapshots_discovered: 0,
+            error_detail: retryCalled ? null : 'Unable to reach backup archive directory',
+            created_at: '2026-12-01T10:00:00Z',
+            started_at: '2026-12-01T10:00:01Z',
+            finished_at: retryCalled ? null : '2026-12-01T10:00:05Z',
+          },
+        }),
+      ),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        retryCalled = true;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8013-000000000100',
+            connection_id: String(params.id),
+            status: 'queued',
+            triggered_by: null,
+            lease_owner: null,
+            lease_expires_at: null,
+            attempts: 0,
+            max_attempts: 3,
+            snapshots_discovered: 0,
+            error_detail: null,
+            created_at: '2026-12-01T10:05:00Z',
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    expect(
+      (await screen.findAllByText(/unable to reach backup archive directory/i)).length,
+    ).toBeGreaterThan(0);
+    const retryButtons = screen.getAllByRole('button', { name: /retry discovery/i });
+    const firstRetry = retryButtons[0];
+    expect(firstRetry).toBeDefined();
+    if (firstRetry) {
+      await user.click(firstRetry);
+    }
+    await waitFor(() => {
+      expect(retryCalled).toBe(true);
+    });
+  });
+
+  it('disables Refresh Snapshots and Discover Snapshots controls for read-only Viewers', async () => {
+    renderAppAs('pat.viewer', 'connections');
+    const refreshBtn = await screen.findByRole('button', {
+      name: /refresh snapshots for clinical-backups-s3/i,
+    });
+    expect(refreshBtn).toBeDisabled();
+  });
 });

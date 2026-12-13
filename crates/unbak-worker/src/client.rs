@@ -114,7 +114,7 @@ impl HttpLeaseClient {
         })
     }
 
-    async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
+    pub(crate) async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
         &self,
         context: &'static str,
         path: &str,

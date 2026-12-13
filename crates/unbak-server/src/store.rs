@@ -15,17 +15,18 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompletePartitionRequest,
-    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DocEntry, DryRunResponse,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, Permission,
-    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompletePartitionRequest, ComplianceReport, Connection, ConnectionDiscoveryStatus,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteRoleResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
+    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -175,6 +176,45 @@ pub trait MetadataStore: Send + Sync {
 
     /// List snapshots discovered for a connection.
     async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
+
+    /// Enqueue an asynchronous snapshot discovery job for `connection_id`.
+    ///
+    /// Returns [`ServerError::Conflict`] if a `queued` or `running` discovery job already exists
+    /// for `connection_id`.
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob>;
+
+    /// Return the latest discovery job state, completion timestamp, and snapshot count for a
+    /// connection.
+    async fn get_connection_discovery(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<ConnectionDiscoveryStatus>;
+
+    /// Atomically lease the next queued or expired-lease discovery job for a worker.
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Mark a leased discovery job completed and persist its discovered snapshots via
+    /// [`MetadataStore::register_snapshot`].
+    async fn complete_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob>;
+
+    /// Report a discovery job failure, scrubbing any sensitive tokens from `error_detail`.
+    async fn fail_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob>;
 
     /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
@@ -507,6 +547,82 @@ pub trait MetadataStore: Send + Sync {
     /// enforce role target-dominance (`prev_perms ⊆ actor.permissions`), returning
     /// [`ServerError::Forbidden`] if the role holds any permission `actor` lacks.
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
+}
+
+/// Maximum length for sanitized discovery error summaries stored in metadata and returned by APIs.
+pub const MAX_DISCOVERY_ERROR_DETAIL_LEN: usize = 512;
+
+/// Scrub potential credentials, bearer tokens, URI userinfo, and control characters from a
+/// discovery failure message so raw secrets or sample values can never be persisted or emitted.
+pub fn sanitize_discovery_error_detail(raw: &str) -> String {
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() {
+        return "Snapshot discovery failed.".to_owned();
+    }
+
+    let mut sanitized_tokens = Vec::new();
+    let mut redact_next = false;
+    for token in trimmed.split(' ') {
+        if redact_next {
+            sanitized_tokens.push("<redacted>".to_owned());
+            redact_next = false;
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        if lower == "bearer" || lower == "basic" {
+            sanitized_tokens.push(token.to_owned());
+            redact_next = true;
+            continue;
+        }
+        if lower.starts_with("unbak_tok_")
+            || lower.starts_with("unbak_pqt_")
+            || lower.starts_with("bearer")
+        {
+            sanitized_tokens.push("<redacted>".to_owned());
+            continue;
+        }
+        if let Some(scheme_idx) = token.find("://") {
+            let after_scheme = &token[scheme_idx + 3..];
+            if let Some(at_idx) = after_scheme.find('@') {
+                let slash_idx = after_scheme.find('/').unwrap_or(after_scheme.len());
+                if at_idx < slash_idx {
+                    let prefix = &token[..scheme_idx + 3];
+                    let suffix = &after_scheme[at_idx + 1..];
+                    sanitized_tokens.push(format!("{prefix}<redacted>@{suffix}"));
+                    continue;
+                }
+            }
+        }
+        let sep = token.find('=').or_else(|| token.find(':'));
+        if let Some(idx) = sep {
+            let key_lower = token[..idx].to_ascii_lowercase();
+            let is_sensitive_key = FORBIDDEN_CONFIG_CREDENTIAL_TOKENS
+                .iter()
+                .any(|kw| key_lower.contains(kw))
+                || key_lower.contains("auth");
+            if is_sensitive_key {
+                let delim = &token[idx..=idx];
+                sanitized_tokens.push(format!("{}{delim}<redacted>", &token[..idx]));
+                continue;
+            }
+        }
+        sanitized_tokens.push(token.to_owned());
+    }
+
+    let joined = sanitized_tokens.join(" ");
+    if joined.len() <= MAX_DISCOVERY_ERROR_DETAIL_LEN {
+        joined
+    } else {
+        let mut end = MAX_DISCOVERY_ERROR_DETAIL_LEN;
+        while end > 0 && !joined.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &joined[..end])
+    }
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).

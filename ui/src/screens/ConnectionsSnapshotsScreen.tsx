@@ -1,27 +1,32 @@
 import { useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   Cloud,
   Database,
   GitBranch,
   HardDrive,
   Layers,
+  Loader2,
   Plus,
+  RefreshCw,
   Server,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
+  useConnectionDiscovery,
   useConnections,
   useCreateConnection,
   useCreateSink,
   useSinks,
   useSnapshots,
+  useTriggerDiscovery,
 } from '../api/hooks';
 import type { Connection } from '../api/types';
 import { OutlinedButton, Select, TextArea, TextInput } from '../components/FormControls';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
-import { formatShortHash } from '../lib/format';
+import { formatShortHash, formatTimestamp } from '../lib/format';
 
 interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
@@ -471,7 +476,12 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
         </div>
         <div className="p-4 sm:p-5 space-y-4">
           {(connectionsQuery.data ?? []).map((conn) => (
-            <ConnectionSnapshots key={conn.id} connection={conn} onInspect={onInspectSnapshot} />
+            <ConnectionSnapshots
+              key={conn.id}
+              connection={conn}
+              canManage={canRegister}
+              onInspect={onInspectSnapshot}
+            />
           ))}
         </div>
       </section>
@@ -481,67 +491,210 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
 function ConnectionSnapshots({
   connection,
+  canManage,
   onInspect,
 }: {
   connection: Connection;
+  canManage: boolean;
   onInspect: (selection: SnapshotSelection) => void;
 }) {
   const snapshotsQuery = useSnapshots(connection.id);
+  const discoveryQuery = useConnectionDiscovery(connection.id);
+  const triggerDiscovery = useTriggerDiscovery(connection.id);
+  const [triggerError, setTriggerError] = useState<string | null>(null);
+
   const snapshots = [...(snapshotsQuery.data ?? [])].sort((a, b) =>
     a.discovered_at.localeCompare(b.discovered_at),
   );
 
+  const discovery = discoveryQuery.data;
+  const latestJob = discovery?.latest_job ?? null;
+  const isQueued = latestJob?.status === 'queued';
+  const isRunning = latestJob?.status === 'running';
+  const isActive = isQueued || isRunning;
+  const isFailed = latestJob?.status === 'failed';
+  const lastCompletedAt = discovery?.last_completed_at ?? null;
+  const canTrigger = canManage && !isActive && !triggerDiscovery.isPending;
+
+  const handleTriggerDiscovery = () => {
+    setTriggerError(null);
+    triggerDiscovery.mutate(undefined, {
+      onError: (err) => setTriggerError(errorMessage(err)),
+    });
+  };
+
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-      <div className="flex items-center gap-2 mb-3">
-        <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-        <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
-        <span className="text-xs text-slate-500">
-          ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-2.5 mb-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
+          <h3 className="text-sm font-semibold text-slate-900 truncate">{connection.name}</h3>
+          <span className="text-xs text-slate-500 whitespace-nowrap">
+            ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5">
+          {isActive ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700">
+              <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+              {isRunning ? 'Discovering…' : 'Discovery queued…'}
+            </span>
+          ) : isFailed ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-700">
+              <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+              Discovery failed
+            </span>
+          ) : lastCompletedAt ? (
+            <span className="text-xs text-slate-500">
+              Last synced {formatTimestamp(lastCompletedAt)}
+            </span>
+          ) : (
+            <span className="text-xs text-slate-500">Never scanned</span>
+          )}
+          <OutlinedButton
+            disabled={!canTrigger}
+            onClick={handleTriggerDiscovery}
+            aria-label={`Refresh snapshots for ${connection.name}`}
+            title={
+              !canManage
+                ? 'Requires Operator or Admin role to trigger discovery'
+                : isActive
+                  ? 'Snapshot discovery is already in progress'
+                  : undefined
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${isActive || triggerDiscovery.isPending ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            Refresh Snapshots
+          </OutlinedButton>
+        </div>
       </div>
+
+      {isActive && (
+        <div
+          role="status"
+          className="mb-3 flex items-center gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900"
+        >
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
+          <span>
+            {isRunning
+              ? 'Worker is scanning this source for snapshots. New snapshots will appear automatically.'
+              : 'Snapshot discovery job queued for a worker. Snapshots will appear automatically when complete.'}
+          </span>
+        </div>
+      )}
+
+      {(isFailed || triggerError) && (
+        <div
+          role="alert"
+          className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="font-semibold">Snapshot discovery failed</div>
+              <p className="mt-0.5 text-rose-800 break-words">
+                {triggerError ?? latestJob?.error_detail ?? 'Worker could not scan this source.'}
+              </p>
+            </div>
+          </div>
+          <OutlinedButton
+            disabled={!canTrigger}
+            onClick={handleTriggerDiscovery}
+            aria-label={`Retry discovery for ${connection.name}`}
+            className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Retry Discovery
+          </OutlinedButton>
+        </div>
+      )}
+
       {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
       {snapshotsQuery.error && (
         <div role="alert" className="text-xs text-rose-700">
           {errorMessage(snapshotsQuery.error)}
         </div>
       )}
-      <ul className="space-y-2">
-        {snapshots.map((snap) => (
-          <li
-            key={snap.id}
-            className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
-          >
-            <div className="space-y-1 min-w-0">
-              <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
-                {snap.snapshot_key}
-              </div>
-              <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
-                {snap.database_name && (
-                  <span>
-                    Database: <strong>{snap.database_name}</strong>
-                  </span>
-                )}
-                {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
-                {snap.content_hash && (
-                  <span className="font-mono text-slate-500">
-                    Hash: {formatShortHash(snap.content_hash)}
-                  </span>
-                )}
-                <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
-              </div>
-            </div>
-            <OutlinedButton
-              onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
-              aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+
+      {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 ? (
+        <div className="rounded-lg border border-dashed border-slate-300 bg-white px-5 py-6 text-center">
+          <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-full bg-indigo-50 text-indigo-600">
+            <Database className="h-4 w-4" aria-hidden="true" />
+          </div>
+          <p className="text-sm font-semibold text-slate-900">No snapshots discovered yet</p>
+          <p className="mt-1 text-xs text-slate-500 max-w-md mx-auto">
+            {isActive
+              ? 'A worker is scanning this source. Discovered snapshots will appear here automatically.'
+              : 'Run snapshot discovery to scan this source and unlock catalog inspection.'}
+          </p>
+          <div className="mt-4">
+            <button
+              type="button"
+              disabled={!canTrigger}
+              onClick={handleTriggerDiscovery}
+              aria-label={`Discover snapshots for ${connection.name}`}
+              title={
+                !canManage
+                  ? 'Requires Operator or Admin role to trigger discovery'
+                  : isActive
+                    ? 'Snapshot discovery is already in progress'
+                    : undefined
+              }
+              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50"
             >
-              Inspect Catalog
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </OutlinedButton>
-          </li>
-        ))}
-      </ul>
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${isActive || triggerDiscovery.isPending ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              {isActive ? 'Discovery in progress…' : 'Discover Snapshots'}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <ul className="space-y-2">
+          {snapshots.map((snap) => (
+            <li
+              key={snap.id}
+              className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
+            >
+              <div className="space-y-1 min-w-0">
+                <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
+                  {snap.snapshot_key}
+                </div>
+                <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                  {snap.database_name && (
+                    <span>
+                      Database: <strong>{snap.database_name}</strong>
+                    </span>
+                  )}
+                  {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
+                  {snap.content_hash && (
+                    <span className="font-mono text-slate-500">
+                      Hash: {formatShortHash(snap.content_hash)}
+                    </span>
+                  )}
+                  <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
+                </div>
+              </div>
+              <OutlinedButton
+                onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+                aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                Inspect Catalog
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </OutlinedButton>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

@@ -71,6 +71,38 @@ export function useSnapshots(connectionId: string | null) {
   });
 }
 
+/** Latest async discovery job state and last sync timestamp for a connection. */
+export function useConnectionDiscovery(connectionId: string | null) {
+  return useQuery({
+    queryKey: ['connections', connectionId, 'discovery'],
+    enabled: Boolean(connectionId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/connections/{id}/discovery', {
+        path: { id: connectionId ?? '' },
+        signal,
+      }),
+    refetchInterval: (query) => {
+      const status = query.state.data?.latest_job?.status;
+      return status === 'queued' || status === 'running' ? 3_000 : false;
+    },
+  });
+}
+
+/** Enqueue an async worker-leased snapshot discovery job (`202 Accepted`). */
+export function useTriggerDiscovery(connectionId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: () =>
+      apiCall('post', '/connections/{id}/discover', {
+        path: { id: connectionId },
+      }),
+    onSettled: () => {
+      void queryClient.invalidateQueries({ queryKey: ['connections', connectionId, 'discovery'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections', connectionId, 'snapshots'] });
+    },
+  });
+}
+
 /** The most recently discovered snapshot, used where the UI needs "the current" catalog. */
 export function latestSnapshot(snapshots: readonly SourceSnapshot[] | undefined) {
   if (!snapshots || snapshots.length === 0) return undefined;

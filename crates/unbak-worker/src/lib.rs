@@ -10,11 +10,16 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+pub mod discovery;
 pub mod error;
 pub mod lineage;
 pub mod runner;
 
 pub use client::{HttpLeaseClient, PartitionLeaseClient};
+pub use discovery::{
+    DEFAULT_DISCOVERY_LEASE_TTL_SECS, DefaultSnapshotDiscoverer, DiscoveryLeaseClient,
+    SnapshotDiscoverer, catalog_to_dtos, poll_discovery_once,
+};
 pub use error::{Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};
 pub use runner::{DEFAULT_BYTE_BUDGET, DEFAULT_CHANNEL_CAPACITY, WorkerConfig, WorkerRunner};

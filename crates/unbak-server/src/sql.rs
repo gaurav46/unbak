@@ -36,6 +36,13 @@ pub const MIGRATION_0004_UP: &str =
 pub const MIGRATION_0004_DOWN: &str =
     include_str!("../../../migrations/0004_lineage_edges_unique_index.down.sql");
 
+/// Embedded SQL for `migrations/0005_discovery_jobs.up.sql`.
+pub const MIGRATION_0005_UP: &str = include_str!("../../../migrations/0005_discovery_jobs.up.sql");
+
+/// Embedded SQL for `migrations/0005_discovery_jobs.down.sql`.
+pub const MIGRATION_0005_DOWN: &str =
+    include_str!("../../../migrations/0005_discovery_jobs.down.sql");
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -220,6 +227,87 @@ RETURNING id, run_id, policy_version_id,
           source_table, source_column, rule, dest_table, dest_column, created_at;
 "#;
 
+/// Atomically lease the next queued or expired-lease discovery job using `FOR UPDATE SKIP LOCKED`.
+///
+/// Parameters:
+/// - `$1`: `worker_id` (`TEXT`)
+/// - `$2`: `lease_ttl_secs` (`BIGINT`)
+/// - `$3`: optional `connection_id` (`UUID`, nullable)
+pub const LEASE_NEXT_DISCOVERY_JOB_SQL: &str = r#"
+WITH candidate AS (
+    SELECT id
+    FROM discovery_jobs
+    WHERE ($3::uuid IS NULL OR connection_id = $3)
+      AND (
+          status = 'queued'
+          OR (status = 'running' AND lease_expires_at <= now())
+      )
+      AND attempts < max_attempts
+    ORDER BY created_at ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+UPDATE discovery_jobs dj
+SET status = 'running',
+    lease_owner = $1,
+    lease_expires_at = now() + make_interval(secs => $2),
+    attempts = dj.attempts + 1,
+    started_at = COALESCE(dj.started_at, now()),
+    updated_at = now()
+FROM candidate
+WHERE dj.id = candidate.id
+RETURNING dj.*;
+"#;
+
+/// Mark a leased discovery job completed and release its worker lease.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `snapshots_discovered` (`INTEGER`)
+pub const COMPLETE_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET status = 'completed',
+    snapshots_discovered = $3,
+    error_detail = NULL,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    finished_at = now(),
+    updated_at = now()
+WHERE id = $1
+  AND status = 'running'
+  AND lease_owner = $2
+RETURNING *;
+"#;
+
+/// Record a discovery job failure, requeueing when `retryable` and attempts remain, or marking it
+/// permanently `failed` with a sanitized error summary.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `retryable` (`BOOLEAN`)
+/// - `$4`: `error_detail` (`TEXT`)
+pub const FAIL_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET status = CASE
+        WHEN $3 AND attempts < max_attempts THEN 'queued'
+        ELSE 'failed'
+    END,
+    lease_owner = NULL,
+    lease_expires_at = NULL,
+    error_detail = $4,
+    finished_at = CASE
+        WHEN $3 AND attempts < max_attempts THEN NULL
+        ELSE now()
+    END,
+    updated_at = now()
+WHERE id = $1
+  AND status = 'running'
+  AND lease_owner = $2
+RETURNING *;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +421,16 @@ mod tests {
             "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
         ));
         assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+
+        // Migration 0005: async worker-leased discovery_jobs table and partial active unique index.
+        assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));
+        assert!(MIGRATION_0005_UP.contains("idx_discovery_jobs_active_connection"));
+        assert!(MIGRATION_0005_UP.contains("WHERE status IN ('queued', 'running')"));
+        assert!(MIGRATION_0005_DOWN.contains("DROP TABLE IF EXISTS discovery_jobs;"));
+        assert!(LEASE_NEXT_DISCOVERY_JOB_SQL.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(COMPLETE_DISCOVERY_JOB_SQL.contains("status = 'completed'"));
+        assert!(
+            FAIL_DISCOVERY_JOB_SQL.contains("WHEN $3 AND attempts < max_attempts THEN 'queued'")
+        );
     }
 }

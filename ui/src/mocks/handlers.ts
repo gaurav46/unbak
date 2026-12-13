@@ -16,6 +16,7 @@ import {
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  CompleteDiscoveryJobRequest,
   ComplianceReport,
   CreateConnectionRequest,
   CreatePipelineRequest,
@@ -24,7 +25,10 @@ import type {
   CreateRoleRequest,
   CreateSinkRequest,
   CreateUserRequest,
+  DiscoveryJob,
   EventSeverity,
+  FailDiscoveryJobRequest,
+  LeaseDiscoveryJobRequest,
   LoginRequest,
   Permission,
   PermissionOverride,
@@ -86,6 +90,7 @@ interface MockStateSyncSnapshot {
   connections: MockState['connections'];
   sinks: MockState['sinks'];
   snapshots: MockState['snapshots'];
+  discoveryJobs: MockState['discoveryJobs'];
   catalogs: [string, NonNullable<ReturnType<MockState['catalogs']['get']>>][];
   suggestions: MockState['suggestions'];
   policies: MockState['policies'];
@@ -119,6 +124,7 @@ function serializeStateSync(): MockStateSyncSnapshot {
     connections: state.connections.map((c) => ({ ...c })),
     sinks: state.sinks.map((s) => ({ ...s })),
     snapshots: state.snapshots.map((s) => ({ ...s })),
+    discoveryJobs: state.discoveryJobs.map((j) => ({ ...j })),
     catalogs: [...state.catalogs.entries()].map(([id, cat]) => [
       id,
       {
@@ -155,6 +161,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   state.connections = snap.connections;
   state.sinks = snap.sinks;
   state.snapshots = snap.snapshots;
+  if (Array.isArray(snap.discoveryJobs)) {
+    state.discoveryJobs = snap.discoveryJobs;
+  }
   if (Array.isArray(snap.catalogs)) {
     state.catalogs = new Map(snap.catalogs);
   }
@@ -1284,6 +1293,7 @@ export const handlers: HttpHandler[] = [
       if (!body.name?.trim() || !body.kind?.trim()) {
         throw validation('connection name and kind must be non-empty');
       }
+      const now = new Date().toISOString();
       const created = {
         id: nextMockId(MOCK_ID_KIND.connection),
         name: body.name,
@@ -1291,9 +1301,24 @@ export const handlers: HttpHandler[] = [
         config: body.config ?? {},
         secret_id: body.secret_id ?? null,
         created_by: caller.id,
-        created_at: new Date().toISOString(),
+        created_at: now,
       };
       state.connections.push(created);
+      state.discoveryJobs.push({
+        id: nextMockId(MOCK_ID_KIND.discoveryJob),
+        connection_id: created.id,
+        status: 'queued',
+        triggered_by: caller.id,
+        lease_owner: null,
+        lease_expires_at: null,
+        attempts: 0,
+        max_attempts: 3,
+        snapshots_discovered: 0,
+        error_detail: null,
+        created_at: now,
+        started_at: null,
+        finished_at: null,
+      });
       emitMockEvent(caller, {
         kind: 'connection_created',
         resourceKind: 'connection',
@@ -1348,6 +1373,170 @@ export const handlers: HttpHandler[] = [
     const id = params.id ?? '';
     if (!state.connections.some((c) => c.id === id)) throw notFound('connection', id);
     return state.snapshots.filter((s) => s.connection_id === id);
+  }),
+  route('get', '/connections/{id}/discovery', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const id = params.id ?? '';
+    if (!state.connections.some((c) => c.id === id)) throw notFound('connection', id);
+    const jobs = state.discoveryJobs
+      .filter((j) => j.connection_id === id)
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+    const latestJob = jobs[0] ?? null;
+    const lastCompleted = jobs.find((j) => j.status === 'completed' && j.finished_at);
+    const snapshotCount = state.snapshots.filter((s) => s.connection_id === id).length;
+    return {
+      connection_id: id,
+      snapshot_count: snapshotCount,
+      latest_job: latestJob,
+      last_completed_at: lastCompleted?.finished_at ?? null,
+    };
+  }),
+  route(
+    'post',
+    '/connections/{id}/discover',
+    ({ params, caller }) => {
+      requirePermission(caller, 'connections:manage');
+      const id = params.id ?? '';
+      const conn = state.connections.find((c) => c.id === id);
+      if (!conn) throw notFound('connection', id);
+      const active = state.discoveryJobs.find(
+        (j) => j.connection_id === id && (j.status === 'queued' || j.status === 'running'),
+      );
+      if (active) {
+        throw conflict(`snapshot discovery job ${active.id} is already ${active.status}`);
+      }
+      const now = new Date().toISOString();
+      const job: DiscoveryJob = {
+        id: nextMockId(MOCK_ID_KIND.discoveryJob),
+        connection_id: id,
+        status: 'queued',
+        triggered_by: caller.id,
+        lease_owner: null,
+        lease_expires_at: null,
+        attempts: 0,
+        max_attempts: 3,
+        snapshots_discovered: 0,
+        error_detail: null,
+        created_at: now,
+        started_at: null,
+        finished_at: null,
+      };
+      state.discoveryJobs.push(job);
+      emitMockEvent(caller, {
+        kind: 'snapshot_discovered',
+        resourceKind: 'connection',
+        resourceId: id,
+        summary: `Queued snapshot discovery for "${conn.name}"`,
+        severity: 'info',
+      });
+      return job;
+    },
+    { status: 202 },
+  ),
+  route('post', '/worker/discovery/lease', async ({ request, caller }) => {
+    requirePermission(caller, 'runs:execute');
+    const body = await jsonBody<LeaseDiscoveryJobRequest>(request);
+    const workerId = body.worker_id?.trim();
+    if (!workerId) throw validation('worker_id must be non-empty');
+    const job = state.discoveryJobs.find(
+      (j) =>
+        j.status === 'queued' && (!body.connection_id || j.connection_id === body.connection_id),
+    );
+    if (!job) return { job: null };
+    const conn = state.connections.find((c) => c.id === job.connection_id);
+    if (!conn) return { job: null };
+    const now = new Date();
+    const ttl = Math.max(10, Math.min(body.lease_ttl_secs ?? 120, 3600));
+    job.status = 'running';
+    job.lease_owner = workerId;
+    job.lease_expires_at = new Date(now.getTime() + ttl * 1000).toISOString();
+    job.attempts += 1;
+    job.started_at = job.started_at ?? now.toISOString();
+    emitMockEvent(caller, {
+      kind: 'snapshot_discovered',
+      resourceKind: 'connection',
+      resourceId: conn.id,
+      summary: `Worker ${workerId} started snapshot discovery for "${conn.name}"`,
+      severity: 'info',
+    });
+    return { job: { job: { ...job }, connection: { ...conn } } };
+  }),
+  route('post', '/worker/discovery/{id}/complete', async ({ request, params, caller }) => {
+    requirePermission(caller, 'runs:execute');
+    const body = await jsonBody<CompleteDiscoveryJobRequest>(request);
+    const job = state.discoveryJobs.find((j) => j.id === params.id);
+    if (!job) throw notFound('discovery job', params.id ?? '');
+    if (job.status !== 'running' || job.lease_owner !== body.worker_id) {
+      throw conflict('discovery job is not leased by this worker');
+    }
+    const now = new Date().toISOString();
+    const inputs = body.snapshots ?? [];
+    for (const input of inputs) {
+      const existing = state.snapshots.find(
+        (s) => s.connection_id === job.connection_id && s.snapshot_key === input.snapshot_key,
+      );
+      if (existing) {
+        existing.database_name = input.database_name ?? existing.database_name;
+        existing.backup_lsn = input.backup_lsn ?? existing.backup_lsn;
+        existing.discovered_at = now;
+        if (input.tables) {
+          state.catalogs.set(existing.id, { snapshotId: existing.id, tables: input.tables });
+        }
+      } else {
+        const snapId = nextMockId(MOCK_ID_KIND.snapshot);
+        state.snapshots.push({
+          id: snapId,
+          connection_id: job.connection_id,
+          snapshot_key: input.snapshot_key,
+          database_name: input.database_name ?? null,
+          backup_lsn: input.backup_lsn ?? null,
+          content_hash: null,
+          discovered_at: now,
+        });
+        state.catalogs.set(snapId, { snapshotId: snapId, tables: input.tables ?? [] });
+      }
+    }
+    job.status = 'completed';
+    job.lease_owner = null;
+    job.lease_expires_at = null;
+    job.snapshots_discovered = inputs.length;
+    job.error_detail = null;
+    job.finished_at = now;
+    emitMockEvent(caller, {
+      kind: 'snapshot_discovered',
+      resourceKind: 'connection',
+      resourceId: job.connection_id,
+      summary: `Discovered ${inputs.length} snapshot${inputs.length === 1 ? '' : 's'}`,
+      severity: 'success',
+    });
+    return { ...job };
+  }),
+  route('post', '/worker/discovery/{id}/fail', async ({ request, params, caller }) => {
+    requirePermission(caller, 'runs:execute');
+    const body = await jsonBody<FailDiscoveryJobRequest>(request);
+    const job = state.discoveryJobs.find((j) => j.id === params.id);
+    if (!job) throw notFound('discovery job', params.id ?? '');
+    if (job.status !== 'running' || job.lease_owner !== body.worker_id) {
+      throw conflict('discovery job is not leased by this worker');
+    }
+    const now = new Date().toISOString();
+    job.lease_owner = null;
+    job.lease_expires_at = null;
+    job.error_detail = body.error_detail?.trim() || 'Snapshot discovery failed.';
+    if (body.retryable && job.attempts < job.max_attempts) {
+      job.status = 'queued';
+    } else {
+      job.status = 'failed';
+      job.finished_at = now;
+    }
+    emitMockEvent(caller, {
+      kind: 'snapshot_discovered',
+      resourceKind: 'connection',
+      resourceId: job.connection_id,
+      summary: `Snapshot discovery ${job.status === 'queued' ? 'requeued' : 'failed'}`,
+      severity: 'warning',
+    });
+    return { ...job };
   }),
   route('get', '/snapshots/{id}/catalog', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

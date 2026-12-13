@@ -880,6 +880,126 @@ pub struct SourceSnapshot {
     pub discovered_at: Timestamp,
 }
 
+/// Lifecycle state of an asynchronous worker-leased snapshot discovery job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryJobStatus {
+    /// Job is queued and waiting for an available worker lease.
+    Queued,
+    /// Job is actively leased by a worker scanning the source.
+    Running,
+    /// Discovery scan succeeded and snapshots were persisted.
+    Completed,
+    /// Discovery scan failed permanently (or exhausted retries) with a sanitized error summary.
+    Failed,
+}
+
+/// Asynchronous snapshot discovery job record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveryJob {
+    /// Unique discovery job identifier.
+    pub id: Uuid,
+    /// Target source connection ID.
+    pub connection_id: Uuid,
+    /// Current lifecycle status.
+    pub status: DiscoveryJobStatus,
+    /// User who triggered discovery (or registered the connection).
+    pub triggered_by: Option<Uuid>,
+    /// Worker currently holding the lease, if running.
+    pub lease_owner: Option<String>,
+    /// Lease expiration timestamp in UTC, if running.
+    pub lease_expires_at: Option<Timestamp>,
+    /// Number of worker lease attempts so far.
+    pub attempts: u32,
+    /// Maximum allowed worker lease attempts before permanent failure.
+    pub max_attempts: u32,
+    /// Number of snapshots discovered/registered by this job.
+    pub snapshots_discovered: u32,
+    /// Sanitized, value-free error summary when the job failed (never contains secrets or row values).
+    pub error_detail: Option<String>,
+    /// Timestamp when the job was queued.
+    pub created_at: Timestamp,
+    /// Timestamp when a worker first started executing the job.
+    pub started_at: Option<Timestamp>,
+    /// Timestamp when the job reached a terminal state (`completed` or `failed`).
+    pub finished_at: Option<Timestamp>,
+}
+
+/// Live discovery status summary returned by `GET /api/connections/{id}/discovery`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionDiscoveryStatus {
+    /// Target source connection ID.
+    pub connection_id: Uuid,
+    /// Current number of snapshots registered for this connection.
+    pub snapshot_count: u64,
+    /// Most recent discovery job for this connection, if any has ever been queued.
+    pub latest_job: Option<DiscoveryJob>,
+    /// Completion timestamp of the most recent successful discovery job, if any.
+    pub last_completed_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /api/worker/discovery/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseDiscoveryJobRequest {
+    /// Unique worker instance identifier.
+    pub worker_id: String,
+    /// Optional connection ID filter (if omitted, leases the oldest queued job across connections).
+    pub connection_id: Option<Uuid>,
+    /// Lease duration in seconds (clamped to `[5, 3600]`, default `60`).
+    pub lease_ttl_secs: Option<i64>,
+}
+
+/// Leased discovery job paired with non-secret connection metadata for worker execution.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeasedDiscoveryJob {
+    /// Leased discovery job metadata.
+    pub job: DiscoveryJob,
+    /// Non-secret source connection configuration (credentials are referenced by `secret_id` only).
+    pub connection: Connection,
+}
+
+/// Response returned by `POST /api/worker/discovery/lease`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LeaseDiscoveryJobResponse {
+    /// Leased discovery job and connection metadata, or `null` when the queue is empty.
+    pub job: Option<LeasedDiscoveryJob>,
+}
+
+/// Single discovered snapshot payload submitted by a worker on job completion.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredSnapshotInput {
+    /// Unique snapshot key within the connection (e.g., `.bak` filename or LSN/timestamp key).
+    pub snapshot_key: String,
+    /// Optional source database name.
+    pub database_name: Option<String>,
+    /// Optional backup LSN.
+    pub backup_lsn: Option<String>,
+    /// Discovered catalog tables, columns, and foreign keys.
+    #[serde(default)]
+    pub tables: Vec<CatalogTableDto>,
+}
+
+/// Request body for `POST /api/worker/discovery/{id}/complete`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompleteDiscoveryJobRequest {
+    /// Worker ID completing the leased discovery job.
+    pub worker_id: String,
+    /// Discovered snapshots and their catalog schemas to register via `MetadataStore::register_snapshot`.
+    #[serde(default)]
+    pub snapshots: Vec<DiscoveredSnapshotInput>,
+}
+
+/// Request body for `POST /api/worker/discovery/{id}/fail`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FailDiscoveryJobRequest {
+    /// Worker ID reporting the discovery failure.
+    pub worker_id: String,
+    /// Sanitized, value-free error summary (control plane also scrubs credentials/secrets).
+    pub error_detail: String,
+    /// Whether the failure is transient and eligible for automatic requeueing.
+    pub retryable: bool,
+}
+
 /// Catalog column representation returned by `GET /api/snapshots/{id}/catalog`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CatalogColumnDto {

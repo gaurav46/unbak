@@ -12,6 +12,7 @@ import type {
   ClassificationSuggestion,
   ComplianceReport,
   Connection,
+  DiscoveryJob,
   LineageEdge,
   Permission,
   PermissionInfo,
@@ -66,6 +67,7 @@ const ID = {
   audit: 16,
   classification: 17,
   role: 18,
+  discoveryJob: 19,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -942,6 +944,7 @@ export interface MockState {
   connections: Connection[];
   sinks: SinkRecord[];
   snapshots: SourceSnapshot[];
+  discoveryJobs: DiscoveryJob[];
   catalogs: Map<string, MockCatalog>;
   suggestions: ClassificationSuggestion[];
   /** Server-side only; returned solely through the audited unmask endpoint. */
@@ -1378,6 +1381,30 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const connections = initialConnections();
+  const discoveryJobs: DiscoveryJob[] = connections.map((conn, idx) => {
+    const connSnaps = snapshots
+      .filter((s) => s.connection_id === conn.id)
+      .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+    const latest = connSnaps[0];
+    const ts = latest?.discovered_at ?? conn.created_at;
+    return {
+      id: mockId(ID.discoveryJob, idx + 1),
+      connection_id: conn.id,
+      status: 'completed',
+      triggered_by: OPERATOR,
+      lease_owner: 'worker-discovery-01',
+      lease_expires_at: null,
+      attempts: 1,
+      max_attempts: 3,
+      snapshots_discovered: connSnaps.length,
+      error_detail: null,
+      created_at: ts,
+      started_at: ts,
+      finished_at: ts,
+    };
+  });
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
@@ -1389,9 +1416,10 @@ export function createInitialMockState(): MockState {
     pqc: null,
     pqcInit: null,
     auditEntries: [],
-    connections: initialConnections(),
+    connections,
     sinks: initialSinks(),
     snapshots,
+    discoveryJobs,
     catalogs,
     suggestions,
     unmaskedSamples,

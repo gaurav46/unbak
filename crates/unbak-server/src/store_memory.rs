@@ -37,12 +37,14 @@ use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
     AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
-    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteRoleResponse, DeleteUserResponse, DocEntry, DocObjectKind, DryRunResponse, EntityType,
-    FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest, LineageEdge, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    CompleteDiscoveryJobRequest, CompletePartitionRequest, ComplianceColumnSummary,
+    ComplianceReport, Connection, ConnectionDiscoveryStatus, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
+    DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
+    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcEncryptedEnvelope,
     PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
     ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
@@ -53,8 +55,9 @@ use crate::models::{
 use crate::store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
     NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    reject_credential_keys_in_config, render_duckdb_views_sql, sanitize_discovery_error_detail,
+    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -289,6 +292,7 @@ struct StoreInner {
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
+    discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
@@ -352,6 +356,7 @@ impl StoreInner {
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            discovery_jobs: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
@@ -1401,8 +1406,13 @@ impl MetadataStore for InMemoryStore {
         hasher.update(snapshot_key.as_bytes());
         let content_hash = hex::encode(hasher.finalize());
 
+        let existing_id = guard
+            .snapshots
+            .values()
+            .find(|s| s.connection_id == connection_id && s.snapshot_key == snapshot_key)
+            .map(|s| s.id);
         let snapshot = SourceSnapshot {
-            id: Uuid::new_v4(),
+            id: existing_id.unwrap_or_else(Uuid::new_v4),
             connection_id,
             snapshot_key,
             database_name,
@@ -1429,6 +1439,379 @@ impl MetadataStore for InMemoryStore {
             .filter(|s| s.connection_id == connection_id)
             .cloned()
             .collect())
+    }
+
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob> {
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                if !guard.connections.contains_key(&connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    });
+                }
+
+                // Expire any stale running job that exhausted all attempts so it cannot block
+                // subsequent discovery triggers indefinitely.
+                for job in guard.discovery_jobs.values_mut() {
+                    if job.connection_id == connection_id
+                        && job.status == DiscoveryJobStatus::Running
+                        && job.attempts >= job.max_attempts
+                        && job.lease_expires_at.is_some_and(|exp| exp <= now)
+                    {
+                        job.status = DiscoveryJobStatus::Failed;
+                        job.lease_owner = None;
+                        job.lease_expires_at = None;
+                        job.finished_at = Some(now);
+                        if job.error_detail.is_none() {
+                            job.error_detail =
+                                Some("Worker lease expired before discovery completed.".to_owned());
+                        }
+                    }
+                }
+
+                let has_active = guard.discovery_jobs.values().any(|job| {
+                    job.connection_id == connection_id
+                        && matches!(
+                            job.status,
+                            DiscoveryJobStatus::Queued | DiscoveryJobStatus::Running
+                        )
+                });
+                if has_active {
+                    return Err(ServerError::Conflict(
+                        "a snapshot discovery job is already queued or running for this connection"
+                            .to_owned(),
+                    ));
+                }
+
+                let job = DiscoveryJob {
+                    id: Uuid::new_v4(),
+                    connection_id,
+                    status: DiscoveryJobStatus::Queued,
+                    triggered_by: Some(actor.id()),
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    attempts: 0,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    snapshots_discovered: 0,
+                    error_detail: None,
+                    created_at: now,
+                    started_at: None,
+                    finished_at: None,
+                };
+                guard.discovery_jobs.insert(job.id, job.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "connection.discover.enqueue".to_owned(),
+                    resource_kind: "discovery_job".to_owned(),
+                    resource_id: job.id.to_string(),
+                    metadata: json!({"connection_id": connection_id}),
+                };
+                (job, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn get_connection_discovery(
+        &self,
+        connection_id: Uuid,
+    ) -> Result<ConnectionDiscoveryStatus> {
+        let guard = self.read()?;
+        if !guard.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        let snapshot_count = u64::try_from(
+            guard
+                .snapshots
+                .values()
+                .filter(|s| s.connection_id == connection_id)
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
+
+        let mut jobs: Vec<&DiscoveryJob> = guard
+            .discovery_jobs
+            .values()
+            .filter(|j| j.connection_id == connection_id)
+            .collect();
+        jobs.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let latest_job = jobs.last().copied().cloned();
+        let last_completed_at = jobs
+            .iter()
+            .rev()
+            .find(|j| j.status == DiscoveryJobStatus::Completed)
+            .and_then(|j| j.finished_at);
+
+        Ok(ConnectionDiscoveryStatus {
+            connection_id,
+            snapshot_count,
+            latest_job,
+            last_completed_at,
+        })
+    }
+
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let mut guard = self.write()?;
+
+        let mut candidates: Vec<(Timestamp, Uuid)> = guard
+            .discovery_jobs
+            .values()
+            .filter(|job| {
+                let conn_match = req.connection_id.is_none_or(|cid| job.connection_id == cid);
+                let leaseable = job.status == DiscoveryJobStatus::Queued
+                    || (job.status == DiscoveryJobStatus::Running
+                        && job.lease_expires_at.is_some_and(|exp| exp <= now));
+                conn_match
+                    && leaseable
+                    && job.attempts < job.max_attempts
+                    && guard.connections.contains_key(&job.connection_id)
+            })
+            .map(|job| (job.created_at, job.id))
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let Some((_, job_id)) = candidates.first().copied() else {
+            return Ok(None);
+        };
+
+        let leased_job = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            job.status = DiscoveryJobStatus::Running;
+            job.lease_owner = Some(req.worker_id);
+            job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+            job.attempts = job.attempts.saturating_add(1);
+            if job.started_at.is_none() {
+                job.started_at = Some(now);
+            }
+            job.clone()
+        };
+
+        let connection = guard
+            .connections
+            .get(&leased_job.connection_id)
+            .cloned()
+            .ok_or(ServerError::NotFound {
+                resource: "connection",
+                id: leased_job.connection_id.to_string(),
+            })?;
+
+        Ok(Some(LeasedDiscoveryJob {
+            job: leased_job,
+            connection,
+        }))
+    }
+
+    async fn complete_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let discovered_count = u32::try_from(req.snapshots.len()).map_err(|_| {
+            ServerError::Validation(
+                "too many snapshots reported in a single discovery job".to_owned(),
+            )
+        })?;
+
+        let connection_id = {
+            let guard = self.read()?;
+            let job = guard
+                .discovery_jobs
+                .get(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            if job.status == DiscoveryJobStatus::Completed
+                && job.snapshots_discovered == discovered_count
+            {
+                return Ok(job.clone());
+            }
+            if job.status != DiscoveryJobStatus::Running
+                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "discovery job lease is not owned by this worker".to_owned(),
+                ));
+            }
+            job.connection_id
+        };
+
+        for snap in req.snapshots {
+            if snap.snapshot_key.trim().is_empty() {
+                return Err(ServerError::Validation(
+                    "snapshot_key must be non-empty".to_owned(),
+                ));
+            }
+            self.register_snapshot(
+                connection_id,
+                snap.snapshot_key,
+                snap.database_name,
+                snap.backup_lsn,
+                snap.tables,
+            )
+            .await?;
+        }
+
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                if job.status == DiscoveryJobStatus::Completed
+                    && job.snapshots_discovered == discovered_count
+                {
+                    return Ok(job.clone());
+                }
+                if job.status != DiscoveryJobStatus::Running
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.status = DiscoveryJobStatus::Completed;
+                job.snapshots_discovered = discovered_count;
+                job.error_detail = None;
+                job.lease_owner = None;
+                job.lease_expires_at = None;
+                job.finished_at = Some(now);
+                let completed = job.clone();
+                let audit_event = AuditEvent {
+                    actor_id: None,
+                    actor_role: "worker".to_owned(),
+                    action: "connection.discover.complete".to_owned(),
+                    resource_kind: "discovery_job".to_owned(),
+                    resource_id: completed.id.to_string(),
+                    metadata: json!({
+                        "connection_id": completed.connection_id,
+                        "worker_id": req.worker_id,
+                        "snapshots_discovered": discovered_count
+                    }),
+                };
+                (completed, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn fail_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized = sanitize_discovery_error_detail(&req.error_detail);
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                if job.status != DiscoveryJobStatus::Running
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                let requeued = req.retryable && job.attempts < job.max_attempts;
+                if requeued {
+                    job.status = DiscoveryJobStatus::Queued;
+                    job.finished_at = None;
+                } else {
+                    job.status = DiscoveryJobStatus::Failed;
+                    job.finished_at = Some(now);
+                }
+                job.lease_owner = None;
+                job.lease_expires_at = None;
+                job.error_detail = Some(sanitized.clone());
+                let updated = job.clone();
+                let audit_event = AuditEvent {
+                    actor_id: None,
+                    actor_role: "worker".to_owned(),
+                    action: if requeued {
+                        "connection.discover.requeue".to_owned()
+                    } else {
+                        "connection.discover.fail".to_owned()
+                    },
+                    resource_kind: "discovery_job".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "connection_id": updated.connection_id,
+                        "worker_id": req.worker_id,
+                        "requeued": requeued,
+                        "attempts": updated.attempts,
+                        "error_detail": sanitized
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
     }
 
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse> {

@@ -288,6 +288,14 @@ fn build_paths() -> Value {
         json!({ "get": op("listSnapshots", "catalog", "List snapshots discovered for a connection", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("SourceSnapshot") })) }),
     );
     add(
+        "/api/connections/{id}/discover",
+        json!({ "post": op("triggerDiscovery", "connections", "Queue an asynchronous snapshot discovery job for a connection (connections:manage)", true, json!([id_param.clone()]), None, "202", ref_schema("DiscoveryJob")) }),
+    );
+    add(
+        "/api/connections/{id}/discovery",
+        json!({ "get": op("getConnectionDiscovery", "catalog", "Get latest snapshot discovery job status, timestamps, and snapshot count for a connection", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionDiscoveryStatus")) }),
+    );
+    add(
         "/api/snapshots/{id}/catalog",
         json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),
     );
@@ -404,6 +412,18 @@ fn build_paths() -> Value {
     add(
         "/api/worker/partitions/{id}/fail",
         json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
+    );
+    add(
+        "/api/worker/discovery/lease",
+        json!({ "post": op("leaseDiscoveryJob", "worker", "Lease the next queued snapshot discovery job via SKIP LOCKED semantics (runs:execute)", true, json!([]), Some(req_body("LeaseDiscoveryJobRequest")), "200", ref_schema("LeaseDiscoveryJobResponse")) }),
+    );
+    add(
+        "/api/worker/discovery/{id}/complete",
+        json!({ "post": op("completeDiscoveryJob", "worker", "Complete a leased discovery job and persist discovered snapshots (runs:execute)", true, json!([id_param.clone()]), Some(req_body("CompleteDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+    );
+    add(
+        "/api/worker/discovery/{id}/fail",
+        json!({ "post": op("failDiscoveryJob", "worker", "Report a discovery job failure with sanitized error summary (runs:execute)", true, json!([id_param.clone()]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
     );
     add(
         "/api/keys",
@@ -910,6 +930,113 @@ fn build_schemas() -> Value {
                 "backup_lsn": { "type": ["string", "null"] },
                 "content_hash": { "type": ["string", "null"] },
                 "discovered_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "DiscoveryJobStatus",
+        json!({ "type": "string", "enum": ["queued", "running", "completed", "failed"] }),
+    );
+    add(
+        "DiscoveryJob",
+        json!({
+            "type": "object",
+            "required": ["id", "connection_id", "status", "attempts", "max_attempts", "snapshots_discovered", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("DiscoveryJobStatus"),
+                "triggered_by": { "type": ["string", "null"], "format": "uuid" },
+                "lease_owner": { "type": ["string", "null"] },
+                "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "attempts": { "type": "integer", "minimum": 0 },
+                "max_attempts": { "type": "integer", "minimum": 1 },
+                "snapshots_discovered": { "type": "integer", "minimum": 0 },
+                "error_detail": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "started_at": { "type": ["string", "null"], "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "ConnectionDiscoveryStatus",
+        json!({
+            "type": "object",
+            "required": ["connection_id", "snapshot_count"],
+            "properties": {
+                "connection_id": { "type": "string", "format": "uuid" },
+                "snapshot_count": { "type": "integer", "minimum": 0 },
+                "latest_job": { "oneOf": [ref_schema("DiscoveryJob"), { "type": "null" }] },
+                "last_completed_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "LeaseDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 }
+            }
+        }),
+    );
+    add(
+        "LeasedDiscoveryJob",
+        json!({
+            "type": "object",
+            "required": ["job", "connection"],
+            "properties": {
+                "job": ref_schema("DiscoveryJob"),
+                "connection": ref_schema("Connection")
+            }
+        }),
+    );
+    add(
+        "LeaseDiscoveryJobResponse",
+        json!({
+            "type": "object",
+            "properties": {
+                "job": { "oneOf": [ref_schema("LeasedDiscoveryJob"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "DiscoveredSnapshotInput",
+        json!({
+            "type": "object",
+            "required": ["snapshot_key"],
+            "properties": {
+                "snapshot_key": { "type": "string" },
+                "database_name": { "type": ["string", "null"] },
+                "backup_lsn": { "type": ["string", "null"] },
+                "tables": { "type": "array", "items": ref_schema("CatalogTableDto") }
+            }
+        }),
+    );
+    add(
+        "CompleteDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "snapshots": { "type": "array", "items": ref_schema("DiscoveredSnapshotInput") }
+            }
+        }),
+    );
+    add(
+        "FailDiscoveryJobRequest",
+        json!({
+            "type": "object",
+            "required": ["worker_id", "error_detail", "retryable"],
+            "properties": {
+                "worker_id": { "type": "string" },
+                "error_detail": { "type": "string" },
+                "retryable": { "type": "boolean" }
             }
         }),
     );
