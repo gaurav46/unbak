@@ -1,6 +1,44 @@
-import { act } from '@testing-library/react';
+import { act, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderAppAs } from '../test/renderApp';
+
+describe('AppShell', () => {
+  it('moves programmatic focus to main#main-content when activating the skip link via keyboard', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'connections');
+
+    // Wait for the lazy-loaded Connections screen to mount inside <main>.
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const skipLink = screen.getByRole('link', { name: /skip to main content/i });
+    const main = screen.getByRole('main');
+
+    expect(main).toHaveAttribute('id', 'main-content');
+    expect(main).toHaveAttribute('tabindex', '-1');
+    expect(main).toHaveClass('focus:outline-none', 'focus-visible:outline-2');
+
+    await user.tab();
+    expect(document.activeElement).toBe(skipLink);
+
+    await user.keyboard('{Enter}');
+    expect(document.activeElement).toBe(main);
+
+    await user.tab();
+    expect(document.activeElement).not.toBe(main);
+    expect(main.contains(document.activeElement)).toBe(true);
+  });
+
+  it('renders a single Primary navigation landmark and no complementary aside landmark', async () => {
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const navs = screen.getAllByRole('navigation');
+    expect(navs).toHaveLength(1);
+    expect(navs[0]).toHaveAccessibleName('Primary navigation');
+    expect(screen.queryAllByRole('complementary')).toHaveLength(0);
+  });
+});
 
 describe('AppShell sticky header offset', () => {
   afterEach(() => {
