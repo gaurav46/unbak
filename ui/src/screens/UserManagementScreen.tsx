@@ -2092,7 +2092,8 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
   const effectiveLimit = auditQuery.data?.limit ?? AUDIT_PAGE_SIZE;
   const hasMore = auditQuery.data?.has_more ?? effectiveOffset + entries.length < totalEntries;
-  const isPartialPage = hasMore || effectiveOffset > 0 || entries.length < totalEntries;
+  const isPartialPage =
+    Boolean(auditQuery.data) && (hasMore || effectiveOffset > 0 || entries.length < totalEntries);
   const rangeStart = entries.length > 0 ? effectiveOffset + 1 : 0;
   const rangeEnd = effectiveOffset + entries.length;
   const currentPage = Math.floor(effectiveOffset / effectiveLimit) + 1;

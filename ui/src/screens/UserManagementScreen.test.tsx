@@ -337,6 +337,80 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(seenQueries).toContainEqual({ limit: '100', offset: '100' });
   });
 
+  it('hides partial-page range and banner while page 2 is loading or fails with 429', async () => {
+    const user = userEvent.setup();
+    let resolvePage2: (() => void) | null = null;
+    const page2Pending = new Promise<void>((resolve) => {
+      resolvePage2 = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (offset === 0) {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-page-1-entry',
+                seq: 1,
+                actor_id: null,
+                actor_role: 'admin',
+                action: 'audit.page1.event',
+                resource_kind: 'doc',
+                resource_id: 'dbo.page1_doc',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'a'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T09:00:00Z',
+              },
+            ],
+            total: 150,
+            limit,
+            offset: 0,
+            has_more: true,
+          });
+        }
+
+        await page2Pending;
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'too_many_requests',
+              message: 'Audit verification busy; please retry shortly.',
+            },
+          },
+          { status: 429 },
+        );
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'users');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+
+    // While page 2 is loading, partial-page header range and note must not render bogus 0–100 of 0 values.
+    expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
+
+    // When page 2 fails with 429, show error alert and still suppress the partial-page banner/range.
+    resolvePage2!();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/audit verification busy/i);
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
+  });
+
   it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {
     const user = userEvent.setup();
     const signals: Array<AbortSignal | undefined> = [];
