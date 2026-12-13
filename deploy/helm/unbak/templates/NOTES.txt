@@ -12,12 +12,19 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 {{- else }}
    - Static replicas: {{ .Values.worker.replicaCount }}
 {{- end }}
-   - Per-worker ByteBudget (--memory-limit): {{ .Values.worker.byteBudgetBytes }} bytes
-   - Ephemeral scratch quota: {{ .Values.worker.ephemeralScratch.sizeLimit }} at {{ .Values.worker.ephemeralScratch.mountPath }}
-   - Worker auth Secret "{{ .Values.worker.auth.existingSecretName }}" mounted read-only at {{ .Values.worker.auth.mountPath }}
+   - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --token-file, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000)) }}
+   - Ephemeral scratch mount: {{ .Values.worker.ephemeralScratch.sizeLimit }} at {{ .Values.worker.ephemeralScratch.mountPath }}
+   - Sibling read-only Secret mounts (no subPath, atomic rotation preserved):
+     * KEK Secret "{{ .Values.kek.existingSecretName }}" mounted at {{ dir .Values.kek.mountPath }} (file {{ .Values.kek.mountPath }})
+     * Worker auth Secret "{{ .Values.worker.auth.existingSecretName }}" mounted at {{ dir .Values.worker.auth.mountPath }} (file {{ .Values.worker.auth.mountPath }})
    - Enforce CNI/service-mesh mTLS (Cilium/Istio/Linkerd) or TLS on unbak-server for worker-to-server bearer token traffic.
 
-3. CRITICAL SECURITY REMINDERS (ADR 0008 & Risk R7):
+3. CURRENT RUNTIME LIMITS:
+   - unbak-server currently initializes InMemoryStore (state is ephemeral and not shared across replicas or pod restarts)
+     and ignores DATABASE_URL, UNBAK_KEK_FILE, and UNBAK_OIDC_* until the Postgres persistence and OIDC milestones ship.
+   - unbak-server currently accepts --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}) and optional repeatable --cors-origin flags.
+
+4. CRITICAL SECURITY REMINDERS (ADR 0008 & Risk R7):
    - KEK Secret "{{ .Values.kek.existingSecretName }}" is mounted read-only at {{ .Values.kek.mountPath }} (UNBAK_KEK_FILE).
    - BLAST-RADIUS SEPARATION (Risk R7): Ensure "{{ .Values.kek.existingSecretName }}" is synced from
      an isolated secret store with narrow RBAC and is NEVER backed up alongside the Postgres metadata DB.
@@ -28,17 +35,18 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      (EnvelopeCipher::rewrap_dek) before retiring the old key id.
 {{- if .Values.networkPolicy.enabled }}
 
-4. NetworkPolicies are ENABLED:
+5. NetworkPolicies are ENABLED:
    - Workers enforce default-deny INGRESS and explicit EGRESS.
    - Review `networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`,
      and `networkPolicy.server.ingressFrom` in values.yaml to scope exact CIDRs/selectors for production.
 {{- else }}
 
-4. WARNING: NetworkPolicies are DISABLED (`networkPolicy.enabled=false`).
+5. WARNING: NetworkPolicies are DISABLED (`networkPolicy.enabled=false`).
    Enable NetworkPolicies before running production workloads so worker pods remain unreachable inbound.
 {{- end }}
 {{- if not .Values.oidc.enabled }}
 
-5. Authentication: OIDC is disabled (`oidc.enabled=false`). Configure `oidc.*` with your identity provider
-   and group-to-role mappings before exposing unbak to production users.
+6. Authentication: OIDC is disabled (`oidc.enabled=false`). Configure `oidc.*` with your identity provider
+   and group-to-role mappings before exposing unbak to production users (note: UNBAK_OIDC_* is ignored
+   until the OIDC milestone ships).
 {{- end }}

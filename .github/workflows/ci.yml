@@ -171,6 +171,21 @@ jobs:
           args: --offline --no-progress './**/*.md'
           fail: true
 
+  helm:
+    name: Helm · lint and render contract
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.17.2
+      - name: Verify Helm chart render and CLI contract
+        run: |
+          python3 -c "import yaml" 2>/dev/null || python3 -m pip install --quiet pyyaml
+          python3 deploy/helm/verify_render.py
+
   pr-title:
     name: PR title · Conventional Commits
     if: github.event_name == 'pull_request'

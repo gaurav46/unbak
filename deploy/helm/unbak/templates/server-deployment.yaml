@@ -38,6 +38,11 @@ spec:
         - name: unbak-server
           image: {{ include "unbak.server.image" . }}
           imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          args:
+            - {{ printf "--bind=0.0.0.0:%d" (int64 .Values.server.listenPort) | quote }}
+            {{- range .Values.server.corsOrigins }}
+            - {{ printf "--cors-origin=%s" . | quote }}
+            {{- end }}
           securityContext:
             {{- toYaml .Values.server.securityContext | nindent 12 }}
           ports:

@@ -163,6 +163,24 @@ KEK and Postgres Secrets).
 {{- end }}
 
 {{/*
+Validate that kek.mountPath and worker.auth.mountPath live in non-overlapping
+sibling directories. Both Secrets are mounted read-only from their parent
+directory without subPath (preserving atomic kubelet secret rotation), so
+identical or nested parent directories cause kubelet mount failures at startup.
+*/}}
+{{- define "unbak.validateSecretMountPaths" -}}
+{{- $kekPath := required "kek.mountPath must not be empty" .Values.kek.mountPath -}}
+{{- $authPath := required "worker.auth.mountPath must not be empty" .Values.worker.auth.mountPath -}}
+{{- $kekDir := dir (clean $kekPath) -}}
+{{- $authDir := dir (clean $authPath) -}}
+{{- $kekPrefix := printf "%s/" (trimSuffix "/" $kekDir) -}}
+{{- $authPrefix := printf "%s/" (trimSuffix "/" $authDir) -}}
+{{- if or (eq $kekDir $authDir) (hasPrefix $kekPrefix $authDir) (hasPrefix $authPrefix $kekDir) -}}
+{{- fail (printf "Secret mount path collision: kek.mountPath parent directory (%s) and worker.auth.mountPath parent directory (%s) must not be identical or nested inside each other because both Secrets are mounted read-only without subPath. Configure sibling directories such as kek.mountPath=/run/secrets/unbak/kek/kek.json and worker.auth.mountPath=/run/secrets/unbak/worker/token." $kekDir $authDir) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Compute cloud workload identity annotations for the worker ServiceAccount.
 */}}
 {{- define "unbak.worker.workloadIdentityAnnotations" -}}

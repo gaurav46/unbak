@@ -3,7 +3,8 @@
 # - ZERO inbound ports and NO Kubernetes Service (pull-only lease loop).
 # - Non-root UID 65532, readOnlyRootFilesystem, drop ALL capabilities, RuntimeDefault seccomp.
 # - Bounded emptyDir scratch with explicit sizeLimit for encrypted LOB spill files.
-# - Dedicated read-only KEK mount at /run/secrets/unbak/kek (UNBAK_KEK_FILE).
+# - Dedicated read-only KEK mount at /run/secrets/unbak/kek/kek.json (UNBAK_KEK_FILE).
+{{- include "unbak.validateSecretMountPaths" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -52,25 +53,23 @@ spec:
           imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
           # Intentionally NO containerPorts: workers expose zero inbound surface.
           args:
-            - {{ printf "--server-url=http://%s-server:%v" (include "unbak.fullname" .) .Values.server.service.port | quote }}
+            - {{ printf "--server-url=http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
+            - "--worker-id=$(UNBAK_WORKER_ID)"
             - "--token-file"
             - {{ .Values.worker.auth.mountPath | quote }}
-            - {{ printf "--memory-limit=%v" .Values.worker.byteBudgetBytes | quote }}
-            - {{ printf "--scratch-dir=%s" .Values.worker.ephemeralScratch.mountPath | quote }}
-            - {{ printf "--poll-interval-secs=%v" .Values.worker.concurrency.leasePollIntervalSeconds | quote }}
-            - {{ printf "--heartbeat-interval-secs=%v" .Values.worker.concurrency.heartbeatIntervalSeconds | quote }}
-            - {{ printf "--max-concurrent-partitions=%v" .Values.worker.concurrency.maxConcurrentPartitions | quote }}
+            - {{ printf "--memory-limit-bytes=%d" (int64 .Values.worker.byteBudgetBytes) | quote }}
+            - {{ printf "--poll-interval-ms=%d" (int64 (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000)) | quote }}
           securityContext:
             {{- toYaml .Values.worker.securityContext | nindent 12 }}
           env:
             - name: UNBAK_SERVER_URL
-              value: {{ printf "http://%s-server:%v" (include "unbak.fullname" .) .Values.server.service.port | quote }}
+              value: {{ printf "http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
             - name: UNBAK_WORKER_TOKEN_FILE
               value: {{ .Values.worker.auth.mountPath | quote }}
             - name: UNBAK_KEK_FILE
               value: {{ .Values.kek.mountPath | quote }}
             - name: UNBAK_BYTE_BUDGET_BYTES
-              value: {{ .Values.worker.byteBudgetBytes | quote }}
+              value: {{ printf "%d" (int64 .Values.worker.byteBudgetBytes) | quote }}
             - name: UNBAK_SCRATCH_DIR
               value: {{ .Values.worker.ephemeralScratch.mountPath | quote }}
             - name: UNBAK_WORKER_ID
