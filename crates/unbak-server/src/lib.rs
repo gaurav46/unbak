@@ -41,7 +41,7 @@ pub use auth::{
 };
 pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
-    DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
+    BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
     DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL,
     DEFAULT_WS_PING_PQC_COOLDOWN, EventHub, EventSeverity, RealtimeEvent, RealtimeEventDraft,
     RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
