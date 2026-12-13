@@ -1,5 +1,6 @@
 import { useEffect, useMemo } from 'react';
 import { latestSnapshot, useConnections, useSnapshots } from '../api/hooks';
+import { Select } from './FormControls';
 
 export interface SnapshotSelection {
   connectionId: string | null;
@@ -40,11 +41,11 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
         <label htmlFor={`${idPrefix}-connection`} className="text-xs font-semibold text-slate-700">
           Connection
         </label>
-        <select
+        <Select
           id={`${idPrefix}-connection`}
           value={connectionId ?? ''}
           onChange={(e) => onChange({ connectionId: e.target.value || null, snapshotId: null })}
-          className="max-w-full min-w-0 flex-1 sm:flex-none rounded-md border border-slate-300 bg-white px-3 py-2 sm:py-1.5 text-sm"
+          className="max-w-full min-w-0 flex-1 sm:flex-none rounded-md px-3 py-2 sm:py-1.5 text-sm"
         >
           {connections.length === 0 && <option value="">No connections</option>}
           {connections.map((c) => (
@@ -52,19 +53,19 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
               {c.name}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
 
       <div className="flex flex-wrap items-center gap-2 max-w-full min-w-0 w-full sm:w-auto">
         <label htmlFor={`${idPrefix}-snapshot`} className="text-xs font-semibold text-slate-700">
           Snapshot
         </label>
-        <select
+        <Select
           id={`${idPrefix}-snapshot`}
           value={value.snapshotId ?? ''}
           disabled={snapshots.length === 0}
           onChange={(e) => onChange({ connectionId, snapshotId: e.target.value || null })}
-          className="max-w-full min-w-0 flex-1 sm:flex-none rounded-md border border-slate-300 bg-white px-3 py-2 sm:py-1.5 text-sm disabled:bg-slate-100"
+          className="max-w-full min-w-0 flex-1 sm:flex-none rounded-md px-3 py-2 sm:py-1.5 text-sm"
         >
           {snapshots.length === 0 && (
             <option value="">
@@ -77,7 +78,7 @@ export function SnapshotPicker({ idPrefix, value, onChange }: SnapshotPickerProp
               {s.snapshot_key}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
     </div>
   );
