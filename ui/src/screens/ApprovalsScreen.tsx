@@ -13,6 +13,7 @@ import { errorMessage } from '../api/client';
 import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
 import { Checkbox, TextArea } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
@@ -63,7 +64,7 @@ export function ApprovalsScreen({
     next.add(selectedPolicyId);
     return next;
   }, [decidedPolicyIds, selectedPolicyId]);
-  const { entries, isLoading, error } = useApprovalQueue({
+  const { entries, isLoading, isFetching, error, refetch } = useApprovalQueue({
     showAll: showAll || Boolean(selectedVersionId && !selectedPolicyId),
     includePolicyIds: includedPolicyIds,
   });
@@ -153,11 +154,14 @@ export function ApprovalsScreen({
         </LoadingStatus>
       )}
       {error && (
-        <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-800">
-          {errorMessage(error)}
-        </div>
+        <QueryErrorBanner
+          error={error}
+          title="Unable to load approval queue."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+        />
       )}
-      {!isLoading && visible.length === 0 && (
+      {!isLoading && !error && visible.length === 0 && (
         <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
           No policy versions are waiting for review.
         </div>

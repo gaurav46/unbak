@@ -21,6 +21,7 @@ import { OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { SESSION_RUNS_KEY } from '../context/RealtimeContext';
 import { useSession } from '../context/SessionContext';
@@ -147,9 +148,12 @@ export function PipelinesRunsScreen({
           </div>
         )}
         {pipelinesQuery.error && (
-          <div role="alert" className="text-sm text-rose-700">
-            {errorMessage(pipelinesQuery.error)}
-          </div>
+          <QueryErrorBanner
+            error={pipelinesQuery.error}
+            title="Unable to load pipelines."
+            onRetry={() => void pipelinesQuery.refetch()}
+            isRetrying={pipelinesQuery.isFetching}
+          />
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -427,9 +431,13 @@ function RunDetail({ runId }: { runId: string }) {
   }
   if (runQuery.error || !run) {
     return (
-      <div role="alert" className="text-sm text-rose-700">
-        {errorMessage(runQuery.error, 'Run not found.')}
-      </div>
+      <QueryErrorBanner
+        error={runQuery.error}
+        title="Unable to load run details."
+        fallback="Run not found."
+        onRetry={() => void runQuery.refetch()}
+        isRetrying={runQuery.isFetching}
+      />
     );
   }
 

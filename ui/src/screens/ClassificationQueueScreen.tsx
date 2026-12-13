@@ -17,6 +17,7 @@ import {
   type LiveStatusTone,
 } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -614,9 +615,12 @@ export function ClassificationQueueScreen({
           </LoadingStatus>
         )}
         {suggestionsQuery.error && (
-          <div role="alert" className="rounded-lg bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {errorMessage(suggestionsQuery.error)}
-          </div>
+          <QueryErrorBanner
+            error={suggestionsQuery.error}
+            title="Unable to load classification suggestions."
+            onRetry={() => void suggestionsQuery.refetch()}
+            isRetrying={suggestionsQuery.isFetching}
+          />
         )}
         {suggestionsQuery.isSuccess && suggestions.length === 0 && (
           <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">

@@ -37,7 +37,7 @@ pub use auth::{
     hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
     secret_string, verify_password, verify_password_async, verify_pqc_bearer_token_decoded,
 };
-pub use error::{ErrorBody, ErrorEnvelope, Result, ServerError};
+pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
     BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
     DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL,

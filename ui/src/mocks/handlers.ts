@@ -530,6 +530,8 @@ function authenticate(request: Request): UserProfile {
 }
 
 /** Register a handler for a route the server serves; the result type is the server's. */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 function route<R extends ApiRoute, M extends MethodOf<R>>(
   method: M,
   apiRoute: R,
@@ -539,13 +541,18 @@ function route<R extends ApiRoute, M extends MethodOf<R>>(
   options: RouteOptions = {},
 ): HttpHandler {
   const mswPath = `${API_BASE}${apiRoute.replace(/\{([^}]+)\}/g, ':$1')}`;
+  const expectsUuidId = apiRoute.includes('{id}');
   return http[method](mswPath, async ({ request, params }) => {
     try {
       const caller = options.public ? (undefined as unknown as UserProfile) : authenticate(request);
+      const stringParams = params as Record<string, string>;
+      if (expectsUuidId && !UUID_RE.test(stringParams.id ?? '')) {
+        throw validation('invalid path parameter format');
+      }
       const body = await resolver({
         request,
         url: new URL(request.url),
-        params: params as Record<string, string>,
+        params: stringParams,
         caller,
       });
       return HttpResponse.json(body as object, { status: options.status ?? 200 });
@@ -565,7 +572,7 @@ async function jsonBody<T>(request: Request): Promise<T> {
   try {
     return (await request.json()) as T;
   } catch {
-    throw validation('request body must be valid JSON');
+    throw validation('request body contains malformed JSON');
   }
 }
 

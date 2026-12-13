@@ -57,6 +57,7 @@ import type {
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
@@ -374,12 +375,13 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
   }
   if (usersQuery.error) {
     return (
-      <div
-        role="alert"
-        className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-      >
-        {errorMessage(usersQuery.error, 'Could not load users.')}
-      </div>
+      <QueryErrorBanner
+        error={usersQuery.error}
+        title="Unable to load users."
+        fallback="Could not load users."
+        onRetry={() => void usersQuery.refetch()}
+        isRetrying={usersQuery.isFetching}
+      />
     );
   }
 
@@ -1455,12 +1457,13 @@ function RolesTab({ permissions }: RolesTabProps) {
   }
   if (rolesQuery.error) {
     return (
-      <div
-        role="alert"
-        className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-      >
-        {errorMessage(rolesQuery.error, 'Could not load roles.')}
-      </div>
+      <QueryErrorBanner
+        error={rolesQuery.error}
+        title="Unable to load roles."
+        fallback="Could not load roles."
+        onRetry={() => void rolesQuery.refetch()}
+        isRetrying={rolesQuery.isFetching}
+      />
     );
   }
 
@@ -2414,12 +2417,13 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
           {auditQuery.isLoading ? (
             <p className="text-sm text-slate-600">Loading audit log…</p>
           ) : auditQuery.error ? (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800"
-            >
-              {errorMessage(auditQuery.error, 'Could not load audit log.')}
-            </div>
+            <QueryErrorBanner
+              error={auditQuery.error}
+              title="Unable to load audit log."
+              fallback="Could not load audit log."
+              onRetry={() => void auditQuery.refetch()}
+              isRetrying={auditQuery.isFetching}
+            />
           ) : (
             <>
               <div className="space-y-2">

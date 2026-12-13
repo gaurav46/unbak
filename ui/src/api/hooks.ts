@@ -281,10 +281,22 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
     });
   }
 
+  const refetch = async () => {
+    const tasks: Promise<unknown>[] = [policiesQuery.refetch()];
+    for (const q of versionQueries) {
+      if (q.error || q.isError) {
+        tasks.push(q.refetch());
+      }
+    }
+    await Promise.all(tasks);
+  };
+
   return {
     entries,
     isLoading: policiesQuery.isLoading || versionQueries.some((q) => q.isLoading),
+    isFetching: policiesQuery.isFetching || versionQueries.some((q) => q.isFetching),
     error: policiesQuery.error ?? versionQueries.find((q) => q.error)?.error ?? null,
+    refetch,
   };
 }
 

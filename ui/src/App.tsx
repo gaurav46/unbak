@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { errorMessage } from './api/client';
 import { AppShell, NAV_ITEMS, type ScreenId } from './components/AppShell';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import type { SnapshotSelection } from './components/SnapshotPicker';
 import { UnsavedChangesDialog } from './components/UnsavedChangesDialog';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
@@ -9,6 +10,7 @@ import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
 import { RealtimeProvider } from './context/RealtimeContext';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
+import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
 import {
   parseRoute,
   resolveInitialRoute,
@@ -71,7 +73,8 @@ export function App({ initialScreen = 'connections', initialSession }: AppProps)
       new QueryClient({
         defaultOptions: {
           queries: {
-            retry: false,
+            retry: shouldRetryQuery,
+            retryDelay: queryRetryDelay,
             refetchOnWindowFocus: false,
           },
         },
@@ -374,51 +377,57 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       onNavigate={navigate}
       hrefForScreen={hrefForScreen}
     >
-      <Suspense fallback={<ScreenLoadingFallback />}>
-        {activeScreen === 'connections' && (
-          <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
-        )}
-        {activeScreen === 'catalog' && (
-          <CatalogExplorerScreen
-            selection={snapshotSelection}
-            onChangeSelection={handleChangeSnapshot}
-          />
-        )}
-        {activeScreen === 'classifications' && (
-          <ClassificationQueueScreen
-            selection={snapshotSelection}
-            onChangeSelection={handleChangeSnapshot}
-          />
-        )}
-        {activeScreen === 'policies' && (
-          <PolicyEditorScreen
-            selectedPolicyId={route.params.policyId ?? null}
-            selectedTable={route.params.table ?? null}
-            onSelectPolicy={handleSelectPolicy}
-            onSelectTable={handleSelectPolicyTable}
-            onRegisterDirtyGuard={registerDirtyGuard}
-            onRequestNavigation={requestNavigation}
-          />
-        )}
-        {activeScreen === 'approvals' && (
-          <ApprovalsScreen
-            selectedPolicyId={route.params.policyId ?? null}
-            selectedVersionId={route.params.versionId ?? null}
-          />
-        )}
-        {activeScreen === 'pipelines' && (
-          <PipelinesRunsScreen
-            selectedRunId={route.params.runId ?? null}
-            onSelectRun={handleSelectRun}
-          />
-        )}
-        {activeScreen === 'users' && (
-          <UserManagementScreen
-            selectedTab={route.params.tab ?? null}
-            onSelectTab={handleSelectAccessTab}
-          />
-        )}
-      </Suspense>
+      <ErrorBoundary
+        key={activeScreen}
+        title={`Unable to display ${activeNav.label}.`}
+        description="Your session is still active. Click Try again or choose another screen from the navigation rail."
+      >
+        <Suspense fallback={<ScreenLoadingFallback />}>
+          {activeScreen === 'connections' && (
+            <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
+          )}
+          {activeScreen === 'catalog' && (
+            <CatalogExplorerScreen
+              selection={snapshotSelection}
+              onChangeSelection={handleChangeSnapshot}
+            />
+          )}
+          {activeScreen === 'classifications' && (
+            <ClassificationQueueScreen
+              selection={snapshotSelection}
+              onChangeSelection={handleChangeSnapshot}
+            />
+          )}
+          {activeScreen === 'policies' && (
+            <PolicyEditorScreen
+              selectedPolicyId={route.params.policyId ?? null}
+              selectedTable={route.params.table ?? null}
+              onSelectPolicy={handleSelectPolicy}
+              onSelectTable={handleSelectPolicyTable}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
+            />
+          )}
+          {activeScreen === 'approvals' && (
+            <ApprovalsScreen
+              selectedPolicyId={route.params.policyId ?? null}
+              selectedVersionId={route.params.versionId ?? null}
+            />
+          )}
+          {activeScreen === 'pipelines' && (
+            <PipelinesRunsScreen
+              selectedRunId={route.params.runId ?? null}
+              onSelectRun={handleSelectRun}
+            />
+          )}
+          {activeScreen === 'users' && (
+            <UserManagementScreen
+              selectedTab={route.params.tab ?? null}
+              onSelectTab={handleSelectAccessTab}
+            />
+          )}
+        </Suspense>
+      </ErrorBoundary>
 
       <UnsavedChangesDialog
         open={pendingNav !== null}
