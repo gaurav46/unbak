@@ -1940,6 +1940,223 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
 }
 
 #[tokio::test]
+async fn pipeline_creation_enforces_parent_policy_bindings() {
+    let h = setup_harness().await;
+
+    // 1. Operator registers two connections and two sinks (prod vs lower-env).
+    let (st, prod_conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "prod-clinic-bak", "kind": "mssql-bak" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let prod_conn_id: Uuid = serde_json::from_value(prod_conn["id"].clone()).expect("prod conn id");
+
+    let (st, other_conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "other-clinic-bak", "kind": "mssql-bak" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let other_conn_id: Uuid =
+        serde_json::from_value(other_conn["id"].clone()).expect("other conn id");
+
+    let (st, prod_sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "prod-clickhouse", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let prod_sink_id: Uuid = serde_json::from_value(prod_sink["id"].clone()).expect("prod sink id");
+
+    let (st, dev_sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "dev-iceberg",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-dev-lake/warehouse"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let dev_sink_id: Uuid = serde_json::from_value(dev_sink["id"].clone()).expect("dev sink id");
+
+    // 2. Steward creates and submits a prod-analytics policy bound to (prod_conn, prod_sink, "raw")
+    //    with a phi.direct column using action "keep", and Approver approves v1.
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "prod-analytics-raw",
+            "description": "Prod analytics raw extraction",
+            "connection_id": prod_conn_id,
+            "sink_id": prod_sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "mrn",
+                        "classification": "phi.direct",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "approved for prod analytics" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 3. Mismatched connection_id, sink_id, and target_mode (all three and each individually) -> 422.
+    let mismatch_cases = [
+        (
+            "mismatched-all",
+            other_conn_id,
+            dev_sink_id,
+            "lake",
+            "connection_id",
+        ),
+        (
+            "mismatched-conn",
+            other_conn_id,
+            prod_sink_id,
+            "raw",
+            "connection_id",
+        ),
+        (
+            "mismatched-sink",
+            prod_conn_id,
+            dev_sink_id,
+            "raw",
+            "sink_id",
+        ),
+        (
+            "mismatched-mode",
+            prod_conn_id,
+            prod_sink_id,
+            "lake",
+            "target_mode",
+        ),
+    ];
+
+    for (name, conn_id, sink_id, target_mode, expected_field) in mismatch_cases {
+        let (st, body) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/pipelines",
+            Some(&h.operator_tok),
+            Some(json!({
+                "name": name,
+                "connection_id": conn_id,
+                "sink_id": sink_id,
+                "policy_id": policy_id,
+                "policy_version": 1,
+                "target_mode": target_mode
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {name}, got {st}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "validation_error");
+        let msg = body["error"]["message"].as_str().expect("error message");
+        assert!(
+            msg.contains(expected_field),
+            "expected error message for {name} to mention `{expected_field}`, got `{msg}`"
+        );
+    }
+
+    // 4. Matching (prod_conn_id, prod_sink_id, "raw") succeeds with HTTP 201 and allows dry-run + run.
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "matched-prod-pipeline",
+            "connection_id": prod_conn_id,
+            "sink_id": prod_sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "expected 201, got {st}: {created}");
+    let pipe_id: Uuid = serde_json::from_value(created["id"].clone()).expect("pipe id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/dry-run"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+}
+
+#[tokio::test]
 async fn approve_policy_version_rejects_catalog_classification_drift() {
     let h = setup_harness().await;
 
@@ -2253,4 +2470,235 @@ async fn create_sink_rejects_embedded_url_credentials_queries_and_fragments() {
         StatusCode::CREATED,
         "unexpected response: {created}"
     );
+}
+
+#[tokio::test]
+async fn get_run_lineage_deduplicates_multi_partition_edges_with_stable_schema() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({"name": "lin-src", "kind": "mssql-bak", "config": {}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "lin-lake",
+            "kind": "iceberg",
+            "object_store_url": "s3://bucket/lin-lake",
+            "config": {}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, pol) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "lin-policy",
+            "description": "multi-partition lineage",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = pol["id"].as_str().expect("policy id");
+
+    let (st, pv) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [
+                        {"column": "patient_id", "classification": "phi.direct", "action": "tokenize", "entity_type": "patient", "key_name": "tok-key"},
+                        {"column": "zip3", "classification": "public", "action": "keep"},
+                        {"column": "status", "classification": "public", "action": "keep"}
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let version = pv["version"].as_u64().expect("version");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/{version}/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/{version}/approve"),
+        Some(&h.approver_tok),
+        Some(json!({"comment": "approved"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "lin-pipe",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": version,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id = pipe["id"].as_str().expect("pipe id");
+
+    let (st, run) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({"partition_count": 4})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_id = run["id"].as_str().expect("run id");
+
+    let reported_edges = vec![
+        json!({
+            "source_table": "dbo.patients",
+            "source_column": "zip3",
+            "rule": "keep",
+            "dest_table": "dbo.patients",
+            "dest_column": "zip3"
+        }),
+        json!({
+            "source_table": "dbo.patients",
+            "source_column": "patient_id",
+            "rule": "tokenize",
+            "dest_table": "dbo.patients",
+            "dest_column": "patient_id"
+        }),
+        json!({
+            "source_table": "dbo.patients",
+            "source_column": "status",
+            "rule": "keep",
+            "dest_table": "dbo.patients",
+            "dest_column": "status"
+        }),
+    ];
+
+    for idx in 0..4usize {
+        let (st, lease_resp) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&h.operator_tok),
+            Some(json!({
+                "worker_id": format!("worker-{idx}"),
+                "run_id": run_id,
+                "lease_ttl_secs": 60
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let part = &lease_resp["partition"];
+        let part_id = part["id"].as_str().expect("part id");
+        let partition_id = part["partition_id"].as_str().expect("partition_id");
+
+        let mut rotated = reported_edges.clone();
+        rotated.rotate_left(idx % reported_edges.len());
+
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/worker/partitions/{part_id}/complete"),
+            Some(&h.operator_tok),
+            Some(json!({
+                "worker_id": format!("worker-{idx}"),
+                "write_manifest": {
+                    "partition_id": partition_id,
+                    "rows_in": 25,
+                    "rows_out": 25,
+                    "bytes_written": 512,
+                    "artifact_ids": [format!("part-{idx}.parquet")]
+                },
+                "lineage_edges": rotated
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, lineage) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/lineage"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let arr = lineage.as_array().expect("lineage array");
+    assert_eq!(
+        arr.len(),
+        3,
+        "expected 3 deduplicated lineage edges: {lineage}"
+    );
+
+    let cols: Vec<&str> = arr
+        .iter()
+        .map(|item| item["source_column"].as_str().expect("source_column"))
+        .collect();
+    assert_eq!(cols, vec!["patient_id", "status", "zip3"]);
+
+    for item in arr {
+        let obj = item.as_object().expect("edge object");
+        for field in [
+            "id",
+            "run_id",
+            "policy_version_id",
+            "source_table",
+            "source_column",
+            "rule",
+            "dest_table",
+            "dest_column",
+            "created_at",
+        ] {
+            assert!(obj.contains_key(field), "missing expected field `{field}`");
+        }
+        assert_eq!(obj.len(), 9, "unexpected extra fields in LineageEdge JSON");
+        assert_eq!(item["run_id"].as_str(), Some(run_id));
+    }
 }
