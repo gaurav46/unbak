@@ -1,0 +1,139 @@
+import { expect, test, type Page } from '@playwright/test';
+
+const PASSWORD = 'demo-password';
+
+const EXPECTED_SCREENS = [
+  { button: /connections & snapshots/i, title: 'Connections & Snapshots - unbak' },
+  { button: /catalog explorer/i, title: 'Catalog Explorer - unbak' },
+  { button: /classification queue/i, title: 'Classification Queue - unbak' },
+  { button: /policy editor/i, title: 'Policy Editor - unbak' },
+  { button: /approvals \(four-eyes\)/i, title: 'Approvals (Four-Eyes) - unbak' },
+  { button: /pipelines & runs/i, title: 'Pipelines & Runs - unbak' },
+  { button: /users & access/i, title: 'Users & Access - unbak' },
+] as const;
+
+async function signIn(page: Page, username: string) {
+  await page.getByLabel('Username').fill(username);
+  await page.getByLabel('Password').fill(PASSWORD);
+  await page.getByRole('button', { name: /^sign in$/i }).click();
+  await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(username);
+}
+
+test.describe('Accessibility: skip link, document titles, landmarks, and live announcements', () => {
+  test('skip link moves focus to main#main-content across screens and hides outline on mouse click', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await expect(page).toHaveTitle('Sign in - unbak');
+
+    await signIn(page, 'alex.steward');
+
+    for (const screenSpec of EXPECTED_SCREENS) {
+      await page
+        .getByRole('navigation', { name: 'Primary navigation' })
+        .getByRole('button', {
+          name: screenSpec.button,
+        })
+        .click();
+      await expect(page).toHaveTitle(screenSpec.title);
+
+      // Focus skip link via keyboard and press Enter.
+      const skipLink = page.locator('a[href="#main-content"]');
+      await skipLink.focus();
+      await page.keyboard.press('Enter');
+
+      const focusState = await page.evaluate(() => {
+        const el = document.activeElement as HTMLElement | null;
+        const style = el ? window.getComputedStyle(el) : null;
+        return {
+          tagName: el?.tagName,
+          id: el?.id,
+          tabIndex: el?.tabIndex,
+          matchesFocusVisible: el?.matches(':focus-visible') ?? false,
+          outlineStyle: style?.outlineStyle,
+        };
+      });
+      expect(focusState).toEqual({
+        tagName: 'MAIN',
+        id: 'main-content',
+        tabIndex: -1,
+        matchesFocusVisible: true,
+        outlineStyle: 'solid',
+      });
+    }
+
+    // Move focus away, then click inside main: mouse click must not show a focus ring.
+    await page.locator('header').click({ position: { x: 8, y: 8 } });
+    await page.locator('main#main-content').click({ position: { x: 8, y: 8 } });
+    const mouseState = await page.locator('main#main-content').evaluate((el) => ({
+      matchesFocusVisible: el.matches(':focus-visible'),
+      outlineStyle: window.getComputedStyle(el).outlineStyle,
+    }));
+    expect(mouseState).toEqual({
+      matchesFocusVisible: false,
+      outlineStyle: 'none',
+    });
+  });
+
+  test('landmarks on Catalog Explorer and Policy Editor have no unlabeled complementary regions', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'alex.steward');
+
+    for (const target of [
+      { button: /catalog explorer/i, expectedAside: 'Schema and table tree' },
+      { button: /policy editor/i, expectedAside: 'Policies' },
+    ]) {
+      await page
+        .getByRole('navigation', { name: 'Primary navigation' })
+        .getByRole('button', {
+          name: target.button,
+        })
+        .click();
+
+      const navs = page.getByRole('navigation');
+      await expect(navs).toHaveCount(1);
+      await expect(navs.first()).toHaveAttribute('aria-label', 'Primary navigation');
+
+      const asides = page.getByRole('complementary');
+      await expect(asides).toHaveCount(1);
+      await expect(asides.first()).toHaveAttribute('aria-label', target.expectedAside);
+    }
+  });
+
+  test('Catalog Explorer announces debounced filter counts without stealing focus or announcing scroll', async ({
+    page,
+  }) => {
+    await page.goto('/');
+    await signIn(page, 'alex.steward');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('button', { name: /catalog explorer/i })
+      .click();
+    await page.getByRole('button', { name: /WideClinicalRegistry/ }).click();
+    await expect(page.getByText(/showing 1,040 of 1,040 columns/i)).toBeVisible();
+
+    const filterInput = page.getByLabel(/filter columns by name, type, or label/i);
+    await filterInput.fill('col_001');
+    await expect(filterInput).toBeFocused();
+
+    const announcer = page.getByTestId('live-announcer');
+    await expect(announcer).toContainText(/showing \d+ of 1,040 columns/i);
+    const announcedText = await announcer.textContent();
+    expect(announcedText).not.toMatch(/DOM rendered/i);
+    await expect(filterInput).toBeFocused();
+
+    // Clear filter and scroll the virtualized grid; scroll must not announce DOM rendered counts.
+    await filterInput.fill('');
+    await expect(announcer).toContainText('Showing 1,040 of 1,040 columns');
+    const beforeScroll = await announcer.textContent();
+    await page.getByTestId('virtualized-column-grid').evaluate((el) => {
+      el.scrollTop = 1200;
+      el.dispatchEvent(new Event('scroll'));
+    });
+    await page.waitForTimeout(450);
+    expect(await announcer.textContent()).toBe(beforeScroll);
+  });
+});
