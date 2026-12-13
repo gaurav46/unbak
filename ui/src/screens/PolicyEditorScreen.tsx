@@ -154,9 +154,8 @@ export function PolicyEditorScreen({
         {showCreate && (
           <CreatePolicyForm
             onCreated={(created) => {
-              setLocalPolicyId(created.id);
-              onSelectPolicy?.(created.id);
               setShowCreate(false);
+              handleSelectPolicy(created.id);
             }}
           />
         )}

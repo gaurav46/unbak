@@ -226,4 +226,175 @@ describe('navigation and Connections screen', () => {
     });
     expect(card).toHaveAttribute('data-highlighted', 'true');
   });
+
+  it('preserves initial reload deep-links on sign-in and announces the target screen label', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/policies');
+    render(<App />);
+
+    await user.type(screen.getByLabelText(/username/i), 'alex.steward');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    expect(await screen.findByText(/table allow-list \(deny-by-default\)/i)).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/policies');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/navigated to policy editor/i);
+  });
+
+  it('resets route, URL, snapshot selection, and open guard modal on sign-out and user switch', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+
+    // Navigate to Catalog with an explicit snapshot selection, then to /users.
+    await user.click(
+      await screen.findByRole('button', {
+        name: /inspect catalog of claims@2026-12-05T02:00:00Z/i,
+      }),
+    );
+    expect(await screen.findByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/catalog');
+    expect(new URLSearchParams(window.location.search).get('connectionId')).toBe(CONN_CLAIMS);
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+    expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/users');
+
+    // Sign out as admin and sign in as non-admin viewer.
+    const userPanel = screen.getByRole('region', { name: /signed-in user/i });
+    await user.click(within(userPanel).getByRole('button', { name: /sign out/i }));
+    expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+    expect(window.location.search).toBe('');
+
+    await user.type(screen.getByLabelText(/username/i), 'pat.viewer');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+
+    // Viewer lands on Connections (not /users) and does not inherit admin's savedSnapshot.
+    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+    await user.click(screen.getByRole('link', { name: /catalog explorer/i }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(new URLSearchParams(window.location.search).get('connectionId')).not.toBe(CONN_CLAIMS);
+  });
+
+  it('clears an open UnsavedChangesDialog when session is revoked so it does not leak to the next user', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'REVOKE01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // Trigger the UnsavedChangesDialog.
+    await user.click(screen.getByRole('link', { name: /approvals/i }));
+    expect(screen.getByRole('dialog', { name: /unsaved policy changes/i })).toBeInTheDocument();
+
+    // Revoke session while dialog is open.
+    const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    const admin = MOCK_USERS.find((u) => u.username === 'casey.admin')!;
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000779',
+          seq: 101,
+          occurred_at: '2026-12-07T15:35:00Z',
+          kind: 'user_sessions_revoked',
+          screen: 'users',
+          actor_id: admin.id,
+          actor_username: admin.username,
+          actor_role: 'admin',
+          resource_kind: 'user',
+          resource_id: alex.id,
+          parent_id: null,
+          summary: 'casey.admin revoked active sessions for alex.steward',
+          affected_user_ids: [alex.id],
+          severity: 'warning',
+        },
+        revokedUserIds: [alex.id],
+      });
+    });
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/policies');
+
+    // Sign in as another user -> no leaked dialog.
+    await user.type(screen.getByLabelText(/username/i), 'pat.viewer');
+    await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
+    await user.click(screen.getByRole('button', { name: /^sign in$/i }));
+    expect(await screen.findByRole('region', { name: /signed-in user/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('closes the Live Activity popover on guarded jump and dismisses toast once deferred navigation completes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+    expect(await screen.findByLabelText(/live sync status: connected/i)).toBeInTheDocument();
+
+    // Make policy dirty.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'NOTIF01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    const approver = MOCK_USERS.find((u) => u.username === 'morgan.approver')!;
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const versionId = '00000000-0000-4000-8009-000000000003';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000778',
+          seq: 102,
+          occurred_at: '2026-12-07T15:40:00Z',
+          kind: 'policy_version_submitted',
+          screen: 'approvals',
+          actor_id: approver.id,
+          actor_username: approver.username,
+          actor_role: 'approver',
+          resource_kind: 'policy_version',
+          resource_id: versionId,
+          parent_id: policyId,
+          summary: 'morgan.approver updated approval queue for Lower-Env Clinical De-ID v3',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    // Open Live Activity popover and click Open Approvals -> popover closes immediately while guard modal opens.
+    await user.click(screen.getByRole('button', { name: /live notifications/i }));
+    const popover = screen.getByRole('dialog', { name: /live activity notifications/i });
+    await user.click(within(popover).getByRole('button', { name: /open approvals/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    const guardDialog = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(guardDialog).getByRole('button', { name: /^stay$/i }));
+
+    // Now trigger navigation from the toast -> toast remains until Discard changes executes, then dismisses.
+    const toast = screen.getByRole('region', {
+      name: /live update: morgan\.approver updated approval queue/i,
+    });
+    await user.click(within(toast).getByRole('button', { name: /view in approvals/i }));
+    const toastGuard = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    expect(toast).toBeInTheDocument();
+
+    await user.click(within(toastGuard).getByRole('button', { name: /discard changes/i }));
+    expect(window.location.pathname).toBe('/approvals');
+    expect(
+      screen.queryByRole('region', {
+        name: /live update: morgan\.approver updated approval queue/i,
+      }),
+    ).not.toBeInTheDocument();
+  });
 });

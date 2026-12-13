@@ -80,10 +80,15 @@ export const NAV_ITEMS: readonly NavItem[] = [
   },
 ] as const;
 
+export interface NavigateOptions {
+  replace?: boolean;
+  onComplete?: () => void;
+}
+
 interface AppShellProps {
   activeScreen: ScreenId;
   onSelectScreen: (screen: ScreenId) => void;
-  onNavigate?: (route: AppRoute) => boolean | void;
+  onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
   hrefForScreen?: (screen: ScreenId) => string;
   children: ReactNode;
 }
@@ -99,9 +104,10 @@ export function AppShell({
   hrefForScreen,
   children,
 }: AppShellProps) {
-  const handleRouteNavigate = (route: AppRoute): boolean | void => {
-    if (onNavigate) return onNavigate(route);
+  const handleRouteNavigate = (route: AppRoute, options?: NavigateOptions): boolean | void => {
+    if (onNavigate) return onNavigate(route, options);
     onSelectScreen(route.screen);
+    options?.onComplete?.();
     return true;
   };
   const user = useCurrentUser();

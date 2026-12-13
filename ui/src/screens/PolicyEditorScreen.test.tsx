@@ -335,4 +335,37 @@ describe('PolicyEditorScreen', () => {
     expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
   });
+
+  it('guards switching to a newly created policy when the current policy has unsaved edits', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'CREATEGUARD01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Create a new policy while the current policy has an active unsaved draft.
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+    const form = screen.getByRole('form', { name: /create policy/i });
+    await within(form).findByRole('option', { name: 'claims-postgres' });
+    await user.type(within(form).getByLabelText(/^name$/i), 'Guarded New Policy');
+    await user.click(within(form).getByRole('button', { name: /^create policy$/i }));
+
+    // Guard modal opens instead of silently abandoning the active draft.
+    const dialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(dialog).getByRole('button', { name: /^stay$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'CREATEGUARD01'/i)).toBeInTheDocument();
+
+    // The newly created policy is available in the sidebar list and switching discards on confirmation.
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /guarded new policy/i }));
+    const confirmDialog = screen.getByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(confirmDialog).getByRole('button', { name: /discard changes/i }));
+    expect(await screen.findByRole('heading', { name: 'Guarded New Policy' })).toBeInTheDocument();
+  });
 });

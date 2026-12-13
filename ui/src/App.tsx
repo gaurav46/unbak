@@ -112,6 +112,21 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   const [guardSaving, setGuardSaving] = useState(false);
   const [guardError, setGuardError] = useState<string | null>(null);
 
+  const nextUserId = user?.id ?? null;
+  const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
+  if (trackedUserId !== nextUserId) {
+    setTrackedUserId(nextUserId);
+    // Reset cross-session navigation, snapshot selection, and guard modal state when leaving a
+    // signed-in session (preserving initial reload deep-links when trackedUserId === null).
+    if (trackedUserId !== null) {
+      setRoute({ screen: initialScreen, params: {} });
+      setSavedSnapshot({ connectionId: null, snapshotId: null });
+      setPendingNav(null);
+      setGuardSaving(false);
+      setGuardError(null);
+    }
+  }
+
   const dirtyGuardRef = useRef<PolicyDirtyGuard | null>(null);
   const routeRef = useRef(route);
   useEffect(() => {
@@ -165,11 +180,15 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   }, []);
 
   const navigate = useCallback(
-    (nextRoute: AppRoute, options?: { replace?: boolean }): boolean => {
+    (nextRoute: AppRoute, options?: { replace?: boolean; onComplete?: () => void }): boolean => {
       if (routesEqual(nextRoute, routeRef.current)) {
+        options?.onComplete?.();
         return true;
       }
-      return requestNavigation(() => commitRoute(nextRoute, options));
+      return requestNavigation(() => {
+        commitRoute(nextRoute, options);
+        options?.onComplete?.();
+      });
     },
     [commitRoute, requestNavigation],
   );
@@ -206,17 +225,23 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     return () => window.removeEventListener('popstate', handlePopState);
   }, [commitRoute, initialScreen]);
 
-  // Clear in-memory guard state and previous user's sessionStorage drafts on sign-out or user switch.
-  const prevUserIdRef = useRef<string | null>(user?.id ?? null);
+  // Clear in-memory guard state, URL, and previous user's sessionStorage drafts on sign-out or user switch.
+  const prevUserIdRef = useRef<string | null>(nextUserId);
   useEffect(() => {
-    const nextUserId = user?.id ?? null;
     const prevUserId = prevUserIdRef.current;
-    if (prevUserId && prevUserId !== nextUserId) {
+    if (prevUserId !== null && prevUserId !== nextUserId) {
       clearAllPolicyDrafts(prevUserId);
       dirtyGuardRef.current = null;
+      const defaultRoute: AppRoute = { screen: initialScreen, params: {} };
+      routeRef.current = defaultRoute;
+      const nextUrl = serializeRoute(defaultRoute);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (nextUrl !== currentUrl) {
+        window.history.replaceState(null, '', nextUrl);
+      }
     }
     prevUserIdRef.current = nextUserId;
-  }, [user?.id]);
+  }, [nextUserId, initialScreen]);
 
   const registerDirtyGuard = useCallback((guard: PolicyDirtyGuard | null) => {
     dirtyGuardRef.current = guard;
@@ -417,17 +442,20 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           const guard = dirtyGuardRef.current;
           const pending = pendingNav;
           if (!guard || !pending) return;
+          const sessionUserId = user.id;
           setGuardSaving(true);
           setGuardError(null);
           void guard
             .save()
             .then(() => {
+              if (prevUserIdRef.current !== sessionUserId) return;
               dirtyGuardRef.current = null;
               setGuardSaving(false);
               setPendingNav(null);
               pending.execute();
             })
             .catch((err: unknown) => {
+              if (prevUserIdRef.current !== sessionUserId) return;
               setGuardSaving(false);
               setGuardError(errorMessage(err));
             });

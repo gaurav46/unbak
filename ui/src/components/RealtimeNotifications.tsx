@@ -16,7 +16,7 @@ import { useRealtime } from '../context/RealtimeContext';
 import { formatTimestamp } from '../lib/format';
 import type { RealtimeTransportKind } from '../lib/realtime/types';
 import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
-import type { ScreenId } from './AppShell';
+import type { NavigateOptions, ScreenId } from './AppShell';
 
 const VALID_SCREENS = new Set<ScreenId>([
   'connections',
@@ -96,7 +96,7 @@ function severityStyles(severity: EventSeverity): {
 }
 
 interface RealtimeHeaderControlsProps {
-  onNavigate: (route: AppRoute) => boolean | void;
+  onNavigate: (route: AppRoute, options?: NavigateOptions) => boolean | void;
 }
 
 /**
@@ -154,10 +154,17 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
   const handleJump = (event: RealtimeEvent) => {
     const targetRoute = routeFromRealtimeEvent(event);
     if (targetRoute) {
-      const navigated = onNavigate(targetRoute);
-      if (navigated !== false) {
-        setOpen(false);
+      setOpen(false);
+      bellButtonRef.current?.focus();
+      let completed = false;
+      const finish = () => {
+        if (completed) return;
+        completed = true;
         focusMainContent();
+      };
+      const navigated = onNavigate(targetRoute, { onComplete: finish });
+      if (navigated !== false) {
+        finish();
       }
     }
   };
@@ -327,7 +334,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
 }
 
 interface RealtimeToastStackProps {
-  onNavigate: (route: AppRoute) => boolean | void;
+  onNavigate: (route: AppRoute, options?: NavigateOptions) => boolean | void;
 }
 
 /**
@@ -415,11 +422,17 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
                   onClick={() => {
                     const targetRoute = routeFromRealtimeEvent(event);
                     if (!targetRoute) return;
-                    const navigated = onNavigate(targetRoute);
-                    if (navigated !== false) {
+                    let completed = false;
+                    const finish = () => {
+                      if (completed) return;
+                      completed = true;
                       hoveredToastIdsRef.current.delete(event.id);
                       dismissToast(event.id);
                       focusMainContent();
+                    };
+                    const navigated = onNavigate(targetRoute, { onComplete: finish });
+                    if (navigated !== false) {
+                      finish();
                     }
                   }}
                   className="inline-flex items-center gap-0.5 font-semibold underline underline-offset-2"
