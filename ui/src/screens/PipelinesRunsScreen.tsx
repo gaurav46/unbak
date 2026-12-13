@@ -18,6 +18,7 @@ import {
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, TargetMode } from '../api/types';
 import { OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
 import { RunStatusBadge } from '../components/StatusBadge';
@@ -109,22 +110,33 @@ export function PipelinesRunsScreen({
   return (
     <div className="space-y-6">
       <section aria-labelledby="pipelines-heading" className="space-y-3">
-        <div className="flex items-center justify-between">
-          <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
-            Pipelines
-          </h2>
-          <button
-            type="button"
-            disabled={!canCreate}
-            onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            New Pipeline
-          </button>
-        </div>
+        <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
+          {({ open, triggerProps, panelProps, toggle }) => (
+            <>
+              <div className="flex items-center justify-between">
+                <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
+                  Pipelines
+                </h2>
+                <button
+                  {...triggerProps}
+                  type="button"
+                  disabled={!canCreate}
+                  onClick={toggle}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  New Pipeline
+                </button>
+              </div>
 
-        {showCreate && <CreatePipelineForm onDone={() => setShowCreate(false)} />}
+              {open && (
+                <div {...panelProps}>
+                  <CreatePipelineForm onDone={() => setShowCreate(false)} />
+                </div>
+              )}
+            </>
+          )}
+        </InlineDisclosure>
 
         {actionError && (
           <div

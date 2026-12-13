@@ -148,11 +148,16 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
             init?.method ?? (input instanceof Request ? input.method : 'GET')
           ).toUpperCase();
           const res = await origFetch(input, init);
-          if (method === 'GET' && url.endsWith('/api/audit')) {
+          const pathname = new URL(url, window.location.origin).pathname;
+          if (method === 'GET' && pathname.endsWith('/api/audit')) {
             const json = (await res.clone().json()) as {
               entries: Array<Record<string, unknown>>;
               chain_valid: boolean;
               pqc_verified: boolean;
+              total?: number;
+              limit?: number;
+              offset?: number;
+              has_more?: boolean;
             };
             const template = json.entries[0];
             if (template) {
@@ -161,11 +166,21 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
                 id: `bench-audit-${idx + 1}`,
                 seq: idx + 1,
               }));
-              return new Response(JSON.stringify({ ...json, entries: expanded }), {
-                status: res.status,
-                statusText: res.statusText,
-                headers: { 'Content-Type': 'application/json' },
-              });
+              return new Response(
+                JSON.stringify({
+                  ...json,
+                  entries: expanded,
+                  total: count,
+                  limit: count,
+                  offset: 0,
+                  has_more: false,
+                }),
+                {
+                  status: res.status,
+                  statusText: res.statusText,
+                  headers: { 'Content-Type': 'application/json' },
+                },
+              );
             }
           }
           return res;

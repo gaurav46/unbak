@@ -37,6 +37,7 @@ import type {
   TargetMode,
 } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useCurrentUser, useSession } from '../context/SessionContext';
@@ -139,26 +140,35 @@ export function PolicyEditorScreen({
         aria-label="Policies"
         className="lg:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden self-start"
       >
-        <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
-          <button
-            type="button"
-            disabled={!canAuthor}
-            onClick={() => setShowCreate((v) => !v)}
-            className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
-          >
-            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-            New Policy
-          </button>
-        </div>
-        {showCreate && (
-          <CreatePolicyForm
-            onCreated={(created) => {
-              setShowCreate(false);
-              handleSelectPolicy(created.id);
-            }}
-          />
-        )}
+        <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
+          {({ open, triggerProps, panelProps, toggle }) => (
+            <>
+              <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-slate-900">Policies</h2>
+                <button
+                  {...triggerProps}
+                  type="button"
+                  disabled={!canAuthor}
+                  onClick={toggle}
+                  className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white whitespace-nowrap shrink-0 disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  New Policy
+                </button>
+              </div>
+              {open && (
+                <div {...panelProps}>
+                  <CreatePolicyForm
+                    onCreated={(created) => {
+                      setShowCreate(false);
+                      handleSelectPolicy(created.id);
+                    }}
+                  />
+                </div>
+              )}
+            </>
+          )}
+        </InlineDisclosure>
         {policiesQuery.isLoading && (
           <LoadingStatus className="p-4 text-xs text-slate-500">Loading…</LoadingStatus>
         )}
