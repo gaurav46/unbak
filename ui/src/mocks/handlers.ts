@@ -31,6 +31,7 @@ import type {
   LoginRequest,
   Permission,
   PermissionOverride,
+  PolicyVersionState,
   PqcEncryptedEnvelope,
   RealtimeEvent,
   RealtimeEventKind,
@@ -2076,6 +2077,25 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('get', '/policies/{id}/versions', ({ params, url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const policy = findPolicy(params.id ?? '');
+    const rawState = url.searchParams.get('state');
+    const validStates: readonly PolicyVersionState[] = [
+      'draft',
+      'in_review',
+      'approved',
+      'retired',
+      'rejected',
+    ];
+    if (rawState !== null && !validStates.includes(rawState as PolicyVersionState)) {
+      throw validation(`invalid policy version state \`${rawState}\``);
+    }
+    const filterState = rawState as PolicyVersionState | null;
+    return state.policyVersions
+      .filter((pv) => pv.policy_id === policy.id && (!filterState || pv.state === filterState))
+      .sort((a, b) => b.version - a.version);
+  }),
   route(
     'post',
     '/policies/{id}/versions',

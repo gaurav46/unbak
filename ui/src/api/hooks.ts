@@ -20,6 +20,7 @@ import type {
   Policy,
   PolicyDefinition,
   PolicyExport,
+  PolicyVersionState,
   ResetPasswordRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
@@ -237,6 +238,20 @@ function policyExportQuery(policyId: string, version: number) {
         signal,
       }),
   };
+}
+
+/** List immutable versions of a policy sorted descending, optionally filtered by state. */
+export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
+    enabled: Boolean(policyId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/versions', {
+        path: { id: policyId ?? '' },
+        query: state ? { state } : undefined,
+        signal,
+      }),
+  });
 }
 
 /** A policy version with its policy and recorded approvals (`GET /policies/{id}/export`). */

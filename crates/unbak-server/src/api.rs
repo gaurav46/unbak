@@ -39,7 +39,7 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
     LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PqcChallengeResponse,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
@@ -269,7 +269,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}/versions", post(create_policy_version))
+        .route(
+            "/api/policies/{id}/versions",
+            get(list_policy_versions).post(create_policy_version),
+        )
         .route(
             "/api/policies/{id}/versions/{v}/submit",
             post(submit_policy_version),
@@ -975,6 +978,26 @@ async fn create_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListPolicyVersionsQuery {
+    state: Option<PolicyVersionState>,
+}
+
+async fn list_policy_versions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListPolicyVersionsQuery>,
+) -> Result<Json<Vec<PolicyVersion>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_policy_versions(policy_id, query.state)
+            .await?,
+    ))
 }
 
 async fn create_policy_version(
