@@ -89,8 +89,16 @@ const EVENT_CHANNEL_CAPACITY: usize = 512;
 pub enum RealtimeEventKind {
     /// A new source connection was registered.
     ConnectionCreated,
+    /// An existing source connection was updated.
+    ConnectionUpdated,
+    /// An existing source connection was deleted.
+    ConnectionDeleted,
     /// A new target sink was registered.
     SinkCreated,
+    /// An existing target sink was updated.
+    SinkUpdated,
+    /// An existing target sink was deleted.
+    SinkDeleted,
     /// A new source snapshot was discovered.
     SnapshotDiscovered,
     /// Catalog documentation was created or updated.
@@ -147,7 +155,13 @@ impl RealtimeEventKind {
     /// Target Governance UI screen ID associated with this event.
     pub const fn default_screen(self) -> &'static str {
         match self {
-            Self::ConnectionCreated | Self::SinkCreated | Self::SnapshotDiscovered => "connections",
+            Self::ConnectionCreated
+            | Self::ConnectionUpdated
+            | Self::ConnectionDeleted
+            | Self::SinkCreated
+            | Self::SinkUpdated
+            | Self::SinkDeleted
+            | Self::SnapshotDiscovered => "connections",
             Self::CatalogDocUpdated => "catalog",
             Self::ClassificationReviewed | Self::SampleUnmasked => "classifications",
             Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
@@ -699,7 +713,11 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
             Permission::AuditRead,
         ]),
         RealtimeEventKind::ConnectionCreated
+        | RealtimeEventKind::ConnectionUpdated
+        | RealtimeEventKind::ConnectionDeleted
         | RealtimeEventKind::SinkCreated
+        | RealtimeEventKind::SinkUpdated
+        | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
