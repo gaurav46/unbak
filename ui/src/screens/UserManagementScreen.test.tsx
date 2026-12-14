@@ -775,4 +775,70 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
       await screen.findByRole('region', { name: /post-quantum transport status/i }),
     ).toBeInTheDocument();
   });
+
+  it('filters audit entries, shows filtered verification scope banner, resets filters, and exports CSV/JSON', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-audit-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      renderAppAs('casey.admin', 'users');
+
+      await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+
+      await within(auditSection).findByText(/intact & pqc-signed/i);
+
+      // Filter by action = policy.approve and actor role = approver.
+      await user.selectOptions(within(auditSection).getByLabelText(/^action$/i), 'policy.approve');
+      await user.selectOptions(within(auditSection).getByLabelText(/^actor role$/i), 'approver');
+
+      // Filtered verification scope banner must warn that client-side verification covers only visible filtered entries.
+      expect(
+        await within(auditSection).findByText(
+          /client-side ml-dsa-65 verification covers only the visible filtered entries/i,
+        ),
+      ).toBeInTheDocument();
+      expect(within(auditSection).getByText(/matching entr/i)).toBeInTheDocument();
+
+      // Export CSV and JSON trigger blob downloads.
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      await waitFor(() => {
+        expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      });
+      await user.click(within(auditSection).getByRole('button', { name: /export json/i }));
+      await waitFor(() => {
+        expect(createObjectUrlSpy).toHaveBeenCalledTimes(2);
+      });
+
+      // Invalid date range shows clear alert.
+      await user.type(within(auditSection).getByLabelText(/start date/i), '2026-12-20');
+      await user.type(within(auditSection).getByLabelText(/end date/i), '2026-12-01');
+      expect(await within(auditSection).findByRole('alert')).toHaveTextContent(
+        /start date must be on or before end date/i,
+      );
+
+      // Reset filters clears all filter controls and restores the unfiltered audit log including audit.export entries.
+      await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+      expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^actor role$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/start date/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/end date/i)).toHaveValue('');
+      expect(
+        await within(auditSection).findAllByText('audit.export', { selector: 'span' }),
+      ).toHaveLength(2);
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
 });

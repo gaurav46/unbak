@@ -613,4 +613,106 @@ describe('PipelinesRunsScreen', () => {
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newPipelineBtn).toHaveFocus();
   });
+
+  it('exports committed run compliance report (CSV/JSON/Print PDF) and column lineage (CSV/JSON)', async () => {
+    const user = userEvent.setup();
+    const committedRunId = '00000000-0000-4000-800d-000000000888';
+    const downloadedBlobs: Blob[] = [];
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj) => {
+      if (obj instanceof Blob) downloadedBlobs.push(obj);
+      return `blob:mock-report-${downloadedBlobs.length}`;
+    });
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+    const printSpy = vi.spyOn(window, 'print').mockImplementation(() => {});
+
+    const committedRun = {
+      id: committedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'committed',
+      read_mode: 'full',
+      partitions: [],
+      rows_in: 120,
+      rows_out: 118,
+      bytes_written: 8192,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T00:00:00Z',
+      finished_at: '2026-12-06T00:01:00Z',
+      commit_id: 'commit-888',
+      stage_id: 'stage-888',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([committedRun])),
+      http.get(`${API_BASE}/runs/${committedRunId}`, () => HttpResponse.json(committedRun)),
+      http.get(`${API_BASE}/runs/${committedRunId}/compliance-report`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-800e-000000000888',
+          run_id: committedRunId,
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          approver_ids: ['00000000-0000-4000-8001-000000000003'],
+          column_summary: [
+            { table: 'dbo.Patients', column: 'patient_id', rule: 'keep', classification: 'public' },
+            { table: 'dbo.Patients', column: '=ssn', rule: 'tokenize', classification: 'phi' },
+          ],
+          row_rule_hits: { drop_test_records: 2 },
+          key_versions: { hmac: 3 },
+          rows_in: 120,
+          rows_out: 118,
+          leak_scan_passed: true,
+          fuzzy_pages_measured: 1,
+          snapshot_hash: 'sha256:snap888',
+          report_hash: 'sha256:rep888',
+          created_at: '2026-12-06T00:01:00Z',
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${committedRunId}/lineage`, () =>
+        HttpResponse.json([
+          {
+            source_table: 'dbo.Patients',
+            source_column: '=ssn',
+            target_table: 'clinical_lowerenv.patients',
+            target_column: 'ssn_tok',
+            transform: 'tokenize',
+            classification: 'phi',
+          },
+        ]),
+      ),
+    );
+
+    try {
+      // Viewer has CatalogRead permission and can export compliance reports & lineage.
+      renderAppAs('pat.viewer', 'pipelines');
+
+      const complianceSection = (
+        await screen.findByRole('heading', { name: /compliance report/i })
+      ).closest('section')!;
+      const lineageSection = (
+        await screen.findByRole('heading', { name: /column lineage/i })
+      ).closest('section')!;
+
+      await user.click(within(complianceSection).getByRole('button', { name: /export csv/i }));
+      await user.click(within(complianceSection).getByRole('button', { name: /export json/i }));
+      await user.click(within(complianceSection).getByRole('button', { name: /print pdf/i }));
+      await user.click(within(lineageSection).getByRole('button', { name: /export csv/i }));
+      await user.click(within(lineageSection).getByRole('button', { name: /export json/i }));
+
+      expect(printSpy).toHaveBeenCalledTimes(1);
+      expect(downloadedBlobs).toHaveLength(4);
+      expect(downloadedBlobs[0]?.type).toContain('text/csv');
+      expect(downloadedBlobs[1]?.type).toContain('application/json');
+      expect(downloadedBlobs[2]?.type).toContain('text/csv');
+      expect(downloadedBlobs[3]?.type).toContain('application/json');
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+      printSpy.mockRestore();
+    }
+  });
 });

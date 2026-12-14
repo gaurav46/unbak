@@ -29,7 +29,7 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditListResponse, AuditVerifyResponse,
+    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
     ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
@@ -47,7 +47,10 @@ use crate::models::{
     UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::store::{AuditListParams, MetadataStore, RunListParams, validate_password_strength};
+use crate::store::{
+    AuditListParams, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
+    validate_password_strength,
+};
 
 const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
@@ -322,6 +325,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
+        .route("/api/audit/export", get(export_audit))
         .route("/api/audit/verify", get(verify_audit))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
@@ -1504,6 +1508,12 @@ async fn get_lake_duckdb_views(
 struct AuditListQuery {
     limit: Option<usize>,
     offset: Option<usize>,
+    actor_id: Option<Uuid>,
+    actor_role: Option<String>,
+    action: Option<String>,
+    resource_kind: Option<String>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
 }
 
 async fn list_audit(
@@ -1518,9 +1528,182 @@ async fn list_audit(
             .list_audit(AuditListParams {
                 limit: query.limit,
                 offset: query.offset,
+                actor_id: query.actor_id,
+                actor_role: query.actor_role,
+                action: query.action,
+                resource_kind: query.resource_kind,
+                from: query.from,
+                to: query.to,
             })
             .await?,
     ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditExportQuery {
+    format: Option<String>,
+    limit: Option<usize>,
+    actor_id: Option<Uuid>,
+    actor_role: Option<String>,
+    action: Option<String>,
+    resource_kind: Option<String>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+}
+
+/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR) and apply RFC 4180 CSV
+/// quoting when needed.
+fn sanitize_csv_cell(value: &str) -> String {
+    let neutralized = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{value}")
+    } else {
+        value.to_owned()
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
+    }
+}
+
+fn render_audit_csv(entries: &[AuditEntry]) -> String {
+    let mut out = String::from(
+        "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n",
+    );
+    for entry in entries {
+        let seq = entry.seq.to_string();
+        let id = entry.id.to_string();
+        let occurred_at = entry.occurred_at.to_string();
+        let actor_id = entry.actor_id.map(|u| u.to_string()).unwrap_or_default();
+        let metadata = serde_json::to_string(&entry.metadata).unwrap_or_else(|_| "{}".to_owned());
+        let pqc_key_id = entry.pqc_key_id.as_deref().unwrap_or_default();
+        let pqc_algorithm = entry.pqc_algorithm.as_deref().unwrap_or_default();
+        let pqc_signature_b64 = entry.pqc_signature_b64.as_deref().unwrap_or_default();
+        let fields = [
+            seq.as_str(),
+            id.as_str(),
+            occurred_at.as_str(),
+            actor_id.as_str(),
+            entry.actor_role.as_str(),
+            entry.action.as_str(),
+            entry.resource_kind.as_str(),
+            entry.resource_id.as_str(),
+            metadata.as_str(),
+            entry.prev_hash.as_str(),
+            entry.entry_hash.as_str(),
+            pqc_key_id,
+            pqc_algorithm,
+            pqc_signature_b64,
+        ];
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&sanitize_csv_cell(field));
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+async fn export_audit(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<AuditExportQuery>,
+) -> Result<Response> {
+    user.require_permission(Permission::AuditRead)?;
+
+    let format_raw = query.format.as_deref().unwrap_or("csv").trim();
+    let format = match format_raw.to_ascii_lowercase().as_str() {
+        "csv" => "csv",
+        "json" => "json",
+        _ => {
+            return Err(ServerError::BadRequest(
+                "unsupported audit export format; expected `csv` or `json`".to_owned(),
+            ));
+        }
+    };
+
+    let params = AuditListParams {
+        limit: query.limit,
+        offset: Some(0),
+        actor_id: query.actor_id,
+        actor_role: query.actor_role,
+        action: query.action,
+        resource_kind: query.resource_kind,
+        from: query.from,
+        to: query.to,
+    }
+    .normalized()?;
+
+    let max_rows = params
+        .limit
+        .unwrap_or(MAX_AUDIT_EXPORT_LIMIT)
+        .clamp(1, MAX_AUDIT_EXPORT_LIMIT);
+    let exported = state
+        .store
+        .list_audit_export(params.clone(), max_rows)
+        .await?;
+
+    state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: Some(user.id()),
+            actor_role: user.primary_role_label(),
+            action: "audit.export".to_owned(),
+            resource_kind: "audit_log".to_owned(),
+            resource_id: format.to_owned(),
+            metadata: json!({
+                "format": format,
+                "exported_count": exported.entries.len(),
+                "total_matching": exported.total_matching,
+                "truncated": exported.truncated,
+                "actor_id": params.actor_id,
+                "actor_role": params.actor_role,
+                "action": params.action,
+                "resource_kind": params.resource_kind,
+                "from": params.from.map(|t| t.to_string()),
+                "to": params.to.map(|t| t.to_string()),
+            }),
+        })
+        .await?;
+
+    let (content_type, disposition, body) = if format == "json" {
+        let json_body = serde_json::to_string_pretty(&exported.entries)
+            .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
+        (
+            HeaderValue::from_static("application/json; charset=utf-8"),
+            HeaderValue::from_static("attachment; filename=\"unbak-audit-log.json\""),
+            json_body,
+        )
+    } else {
+        (
+            HeaderValue::from_static("text/csv; charset=utf-8"),
+            HeaderValue::from_static("attachment; filename=\"unbak-audit-log.csv\""),
+            render_audit_csv(&exported.entries),
+        )
+    };
+
+    let truncated_header = if exported.truncated {
+        HeaderValue::from_static("true")
+    } else {
+        HeaderValue::from_static("false")
+    };
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::HeaderName::from_static("x-audit-export-truncated"),
+                truncated_header,
+            ),
+        ],
+        body,
+    )
+        .into_response())
 }
 
 async fn verify_audit(
@@ -1529,4 +1712,23 @@ async fn verify_audit(
 ) -> Result<Json<AuditVerifyResponse>> {
     user.require_permission(Permission::AuditRead)?;
     Ok(Json(state.store.verify_audit_log().await?))
+}
+
+#[cfg(test)]
+mod audit_export_tests {
+    use super::sanitize_csv_cell;
+
+    #[test]
+    fn csv_formula_injection_cells_are_neutralized_and_quoted() {
+        assert_eq!(sanitize_csv_cell("=SUM(A1:A2)"), "'=SUM(A1:A2)");
+        assert_eq!(
+            sanitize_csv_cell("+cmd|' /C calc'!A0"),
+            "'+cmd|' /C calc'!A0"
+        );
+        assert_eq!(sanitize_csv_cell("-2+3"), "'-2+3");
+        assert_eq!(sanitize_csv_cell("@SUM(1+1)"), "'@SUM(1+1)");
+        assert_eq!(sanitize_csv_cell("=1+1,2"), "\"'=1+1,2\"");
+        assert_eq!(sanitize_csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(sanitize_csv_cell("policy.approve"), "policy.approve");
+    }
 }

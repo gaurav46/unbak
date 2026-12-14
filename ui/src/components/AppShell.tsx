@@ -150,13 +150,13 @@ export function AppShell({
       <a
         href="#main-content"
         onClick={() => mainRef.current?.focus()}
-        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-primary"
+        className="sr-only print:hidden focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-50 focus:rounded-full focus:bg-primary focus:px-4 focus:py-2 focus:text-sm focus:font-semibold focus:text-on-primary"
       >
         Skip to main content
       </a>
 
       {/* Material 3 navigation rail (a scrolling bar on narrow screens). */}
-      <div className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200">
+      <div className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200 print:hidden">
         <div className="flex lg:flex-col items-center gap-2 lg:gap-6 px-3 py-2 lg:px-0 lg:py-5 lg:sticky lg:top-0 lg:h-screen">
           <div
             className="flex shrink-0 flex-col items-center gap-1 px-1 lg:px-2"
@@ -224,7 +224,7 @@ export function AppShell({
       <div className="flex-1 flex flex-col min-w-0">
         <header
           ref={headerRef}
-          className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3"
+          className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3 print:hidden"
         >
           <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
             <div className="min-w-0">

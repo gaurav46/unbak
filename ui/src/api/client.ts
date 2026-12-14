@@ -201,6 +201,55 @@ export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
   return (await response.json()) as SuccessBody<Operation<R, M>>;
 }
 
+export interface ApiDownloadResult {
+  blob: Blob;
+  filename: string | null;
+  contentType: string;
+}
+
+function parseContentDispositionFilename(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const match = /filename="([^"]+)"/i.exec(headerValue);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Download a non-JSON attachment from a control-plane endpoint (such as `GET /api/audit/export`)
+ * with typed route/query validation and bearer authentication.
+ */
+export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
+  method: M,
+  route: R,
+  options: ApiCallOptions<Operation<R, M>> & { accept?: string } = {},
+): Promise<ApiDownloadResult> {
+  const url = buildApiUrl(route, options.path, options.query);
+
+  const headers = new Headers();
+  if (options.accept) headers.set('Accept', options.accept);
+  if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
+
+  const response = await fetch(url, {
+    method: method.toUpperCase(),
+    headers,
+    credentials: 'same-origin',
+    signal: options.signal,
+  });
+
+  if (!response.ok) {
+    if (response.status === 401 && bearerToken) {
+      unauthorizedListener?.();
+    }
+    throw await toClientError(response);
+  }
+
+  const blob = await response.blob();
+  return {
+    blob,
+    filename: parseContentDispositionFilename(response.headers.get('Content-Disposition')),
+    contentType: response.headers.get('Content-Type') ?? 'application/octet-stream',
+  };
+}
+
 export function errorMessage(error: unknown, fallback = 'Request failed.'): string {
   return error instanceof Error && error.message ? error.message : fallback;
 }
