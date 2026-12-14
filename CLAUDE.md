@@ -21,7 +21,8 @@ How to set up, build, run and test: `docs/DEVELOPMENT.md`. CI: `docs/ci.md`.
 - **Nothing internal** (ADR 0009): this repo is public. Never add company or customer names, internal system
   names, hostnames, real backups or real schemas, in code, docs, tests, commit messages or PRs.
 - **Keys and secrets** (ADR 0008): never store, log or return plaintext. Use envelope encryption in the
-  metadata DB, with the KEK only from `UNBAK_KEK_FILE`, unwrapped into zeroizing, mlocked buffers.
+  metadata DB, with the KEK only from `UNBAK_KEK_FILE`, unwrapped into zeroizing `SecretBytes` buffers
+  (`unbak-keys` enforces `#![forbid(unsafe_code)]`; hardened worker deployments handle process-level memory locking).
 - **Deny by default** (ADR 0006): never decode or emit a column or row that the approved policy doesn't allow.
 - **No `unsafe`** anywhere (workspace `forbid`). Use checked arithmetic and validate every length read from a file.
 - **No `std::env::var` in library code** (`clippy.toml`). Binaries take flags; secrets come from files, never flag values.
@@ -34,23 +35,12 @@ How to set up, build, run and test: `docs/DEVELOPMENT.md`. CI: `docs/ci.md`.
 
 ## Checks before every PR
 
-PR titles use Conventional Commits (CI checks this).
+PR titles use Conventional Commits (CI checks this). Before pushing, run the canonical CI-enforced
+checks in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
+(Rust fmt/clippy/test/doc, `cargo deny`, UI checks including Playwright E2E, Helm render
+verification, deck build, and offline `lychee` link checks).
 
-```
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo fmt --manifest-path fuzz/Cargo.toml --all --check
-cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
-cargo test --workspace --all-features --locked
-cargo deny check
-cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
-docker build --target unbak-server -t unbak-server:local .
-docker build --target unbak-worker -t unbak-worker:local .
-(cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
-python3 docs/deck/build.py                                 # if docs/deck/source/ changed
-```
-
-Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace -- --ignored smoke_`.
+Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
 Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml` to publish cross-platform binaries, multi-arch GHCR distroless images (`ghcr.io/gaurav46/unbak-server` and `unbak-worker`), `SHA256SUMS`, SBOMs, keyless `cosign` signatures, and SLSA build provenance.
 Commits are signed off (`git commit -s`).
 

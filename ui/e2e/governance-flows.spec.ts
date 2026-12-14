@@ -95,15 +95,17 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
   }) => {
     await signIn(page, 'riley.operator');
 
-    // Register source connection with invalid JSON first, then valid JSON.
+    // Register source connection with invalid Advanced JSON first, then valid typed fields.
     await page.getByRole('button', { name: /add source/i }).click();
     const connForm = page.getByRole('form', { name: /register source connection/i });
     await connForm.getByLabel(/connection name/i).fill('gcs-synthetic-archive');
-    await connForm.getByLabel(/config \(json/i).fill('{ invalid json');
+    await connForm.getByLabel(/backup uri/i).fill('gs://synthetic-backups/clinical/');
+    await connForm.getByRole('button', { name: /advanced json \(optional, no secrets\)/i }).click();
+    await connForm.getByLabel(/advanced json \(optional, no secrets\)/i).fill('{ invalid json');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
     await expect(connForm.getByRole('alert')).toContainText(/valid json/i);
 
-    await connForm.getByLabel(/config \(json/i).fill('{"uri": "gs://synthetic-backups/clinical/"}');
+    await connForm.getByLabel(/advanced json \(optional, no secrets\)/i).fill('');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
     await expect(page.getByText('gcs-synthetic-archive').first()).toBeVisible();
 
@@ -113,7 +115,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await sinkForm.getByLabel(/sink name/i).fill('iceberg-qa-lake');
     await sinkForm.getByLabel(/sink engine/i).selectOption('iceberg');
     await sinkForm.getByLabel(/object store url/i).fill('s3://synthetic-qa/iceberg/');
-    await sinkForm.getByLabel(/sink config/i).fill('{"namespace": "qa_lake"}');
+    await sinkForm.getByLabel(/^namespace$/i).fill('qa_lake');
     await sinkForm.getByRole('button', { name: /save sink/i }).click();
     await expect(page.getByText('iceberg-qa-lake')).toBeVisible();
 
@@ -275,10 +277,10 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await expect(abortInput).toBeVisible();
     await abortInput.fill('Maintenance window started.');
     await page.getByRole('button', { name: /abort run/i }).click();
-    await expect(page.getByText('Aborted', { exact: true })).toBeVisible();
+    const runArticle = page.locator('article[aria-label^="Run "]');
+    await expect(runArticle.getByText('Aborted', { exact: true })).toBeVisible();
 
     // Capture the run ID and re-open it using the lookup form.
-    const runArticle = page.locator('article[aria-label^="Run "]');
     const runLabel = await runArticle.getAttribute('aria-label');
     const runId = (runLabel ?? '').replace(/^Run /, '');
     expect(runId.length).toBeGreaterThan(0);

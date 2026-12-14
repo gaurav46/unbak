@@ -42,19 +42,10 @@ running the CLI, server, worker and UI, and running every kind of test. In short
 1. Fork the repository and create a branch from `main` (`feat/…`, `fix/…`, `docs/…`).
 2. Keep each PR focused on one change. Small PRs get reviewed faster.
 3. Write tests. Bug fixes need a regression test, and decoder fixes need a fuzz corpus entry or an oracle case.
-4. Run the checks locally before pushing:
-
-   ```bash
-   cargo fmt --all --check
-   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-   cargo fmt --manifest-path fuzz/Cargo.toml --all --check
-   cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
-   cargo test --workspace --all-features --locked
-   cargo deny check
-   cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
-   (cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
-   python3 docs/deck/build.py                                   # if docs/deck/source/ changed
-   ```
+4. Run the canonical CI-enforced checks locally before pushing: see
+   [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands) (Rust
+   fmt/clippy/test/doc, `cargo deny`, UI checks including Playwright E2E, Helm render verification,
+   deck build, and offline `lychee` link checks).
 
 5. **Sign off every commit** (Developer Certificate of Origin, below): `git commit -s`.
 6. Use [Conventional Commits](https://www.conventionalcommits.org/) for the PR title, for example
@@ -66,7 +57,7 @@ running the CLI, server, worker and UI, and running every kind of test. In short
 - Every PR needs one maintainer approval and green CI.
 - PRs that touch **security-critical paths** need a second maintainer approval, and CODEOWNERS
   enforces it. The paths are decoders (`crates/source-*`), keys (`crates/unbak-keys`), de-identification
-  and policy (`crates/unbak-deid`, `crates/unbak-policy`), auth (`crates/unbak-server/src/auth`) and
+  and policy (`crates/unbak-deid`, `crates/unbak-policy`), auth (`crates/unbak-server/src/auth.rs`) and
   CI/release workflows.
 - Reviewers check for correctness, tests, deny-by-default, no sensitive values in logs or errors,
   and the coding guidelines.

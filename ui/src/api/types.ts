@@ -13,6 +13,8 @@ export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];
 export type SinkRecord = Schemas['SinkRecord'];
 export type CreateSinkRequest = Schemas['CreateSinkRequest'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
+export type DiscoveryJob = Schemas['DiscoveryJob'];
+export type DiscoveryJobStatus = Schemas['DiscoveryJobStatus'];
 
 export type CatalogResponse = Schemas['CatalogResponse'];
 export type CatalogTable = Schemas['CatalogTableDto'];
@@ -81,6 +83,10 @@ export type PqcKeyPurpose = Schemas['PqcKeyPurpose'];
 export type PqcKeySummary = Schemas['PqcKeySummary'];
 export type PqcPublicKeysResponse = Schemas['PqcPublicKeysResponse'];
 export type RotatePqcKeysRequest = Schemas['RotatePqcKeysRequest'];
+
+export type SecretRef = Schemas['SecretRef'];
+export type CreateSecretRequest = Schemas['CreateSecretRequest'];
+export type RotateSecretRequest = Schemas['RotateSecretRequest'];
 
 export type AuditEntry = Schemas['AuditEntry'];
 export type AuditListResponse = Schemas['AuditListResponse'];
