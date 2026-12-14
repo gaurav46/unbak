@@ -7,6 +7,7 @@ import {
   FileCheck,
   KeyRound,
   Link2,
+  Pencil,
   Play,
   PlayCircle,
   Plus,
@@ -14,6 +15,7 @@ import {
   RotateCcw,
   ScanSearch,
   ShieldCheck,
+  Trash2,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -22,6 +24,7 @@ import {
   useComplianceReport,
   useConnections,
   useCreatePipeline,
+  useDeletePipeline,
   useDryRunPipeline,
   usePipelines,
   usePolicies,
@@ -31,10 +34,12 @@ import {
   useRuns,
   useSinks,
   useStartRun,
+  useUpdatePipeline,
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
+import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -115,6 +120,7 @@ export function PipelinesRunsScreen({
   const connections = useConnections().data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
+  const deletePipeline = useDeletePipeline();
   const announce = useLiveAnnounce();
   const { copiedValue: copiedId, copy } = useCopyFeedback();
   const copyRunId = (value: string) => {
@@ -123,6 +129,9 @@ export function PipelinesRunsScreen({
   };
 
   const [showCreate, setShowCreate] = useState(false);
+  const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingDryRunIds, setPendingDryRunIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -159,6 +168,27 @@ export function PipelinesRunsScreen({
 
   const nameOf = (list: { id: string; name: string }[], id: string) =>
     list.find((x) => x.id === id)?.name ?? id.slice(-8);
+
+  const pipelineNameForRun = (run: Run) =>
+    (run.pipeline_id ? pipelines.find((p) => p.id === run.pipeline_id)?.name : undefined) ??
+    run.pipeline_name ??
+    (run.pipeline_id ? run.pipeline_id.slice(-8) : 'Deleted pipeline');
+
+  const handleConfirmDeletePipeline = () => {
+    if (!deleteTarget) return;
+    setDeleteError(null);
+    const targetId = deleteTarget.id;
+    deletePipeline.mutate(targetId, {
+      onSuccess: () => {
+        setDeleteTarget(null);
+        setDeleteError(null);
+        setEditingPipelineId((current) => (current === targetId ? null : current));
+        setPipelineFilter((current) => (current === targetId ? '' : current));
+        setPlan((current) => (current?.pipeline_id === targetId ? null : current));
+      },
+      onError: (err) => setDeleteError(errorMessage(err)),
+    });
+  };
 
   const selectRun = (runId: string | null) => {
     if (onSelectRun) {
@@ -294,31 +324,63 @@ export function PipelinesRunsScreen({
             />
           }
         >
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
             {pipelines.map((pipe) => {
               const isPlanning = pendingDryRunIds.has(pipe.id);
               const isStarting = pendingStartIds.has(pipe.id);
+              const isEditing = editingPipelineId === pipe.id;
               return (
                 <div
                   key={pipe.id}
                   className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
                 >
-                  <div>
-                    <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                      {pipe.name}
-                    </h3>
-                    <p className="text-xs text-slate-600 mt-0.5">
-                      {nameOf(connections, pipe.connection_id)} → policy{' '}
-                      <strong>
-                        {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
-                      </strong>{' '}
-                      → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
-                    </p>
-                    {pipe.schedule_cron && (
-                      <p className="text-xs text-slate-500 font-mono">
-                        schedule {pipe.schedule_cron}
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                        {pipe.name}
+                      </h3>
+                      <p className="text-xs text-slate-600 mt-0.5">
+                        {nameOf(connections, pipe.connection_id)} → policy{' '}
+                        <strong>
+                          {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
+                        </strong>{' '}
+                        → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
                       </p>
-                    )}
+                      {pipe.schedule_cron && (
+                        <p className="text-xs text-slate-500 font-mono">
+                          schedule {pipe.schedule_cron}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <OutlinedButton
+                        disabled={!canCreate}
+                        onClick={() => {
+                          setActionError(null);
+                          setEditingPipelineId(isEditing ? null : pipe.id);
+                        }}
+                        aria-label={`Edit ${pipe.name}`}
+                        aria-expanded={isEditing}
+                        className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
+                          isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                        }`}
+                      >
+                        <Pencil className="h-3 w-3" aria-hidden="true" />
+                        Edit
+                      </OutlinedButton>
+                      <OutlinedButton
+                        tone="danger"
+                        disabled={!canCreate}
+                        onClick={() => {
+                          setDeleteError(null);
+                          setDeleteTarget({ id: pipe.id, name: pipe.name });
+                        }}
+                        aria-label={`Delete ${pipe.name}`}
+                        className="inline-flex items-center justify-center rounded-full p-1.5"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </OutlinedButton>
+                    </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <ActionButton
@@ -349,6 +411,13 @@ export function PipelinesRunsScreen({
                       Start Run
                     </ActionButton>
                   </div>
+                  {isEditing && (
+                    <EditPipelineForm
+                      key={pipe.id}
+                      pipeline={pipe}
+                      onDone={() => setEditingPipelineId(null)}
+                    />
+                  )}
                 </div>
               );
             })}
@@ -559,7 +628,7 @@ export function PipelinesRunsScreen({
                         </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                        {nameOf(pipelines, run.pipeline_id)}
+                        {pipelineNameForRun(run)}
                       </td>
                       <td className="px-4 py-2.5 whitespace-nowrap">
                         <RunStatusBadge status={run.status} />
@@ -596,7 +665,173 @@ export function PipelinesRunsScreen({
           />
         )}
       </section>
+
+      <DeleteResourceDialog
+        key={deleteTarget?.id ?? 'closed'}
+        open={deleteTarget !== null}
+        resourceLabel="pipeline"
+        resourceName={deleteTarget?.name ?? ''}
+        description={
+          deleteTarget ? (
+            <>
+              This will permanently remove pipeline{' '}
+              <strong className="font-mono text-slate-900">{deleteTarget.name}</strong>. Deletion is
+              blocked while any run is active. Historical runs, compliance reports, and column
+              lineage records remain preserved.
+            </>
+          ) : undefined
+        }
+        deleting={deletePipeline.isPending}
+        error={deleteError}
+        onCancel={() => {
+          setDeleteTarget(null);
+          setDeleteError(null);
+        }}
+        onConfirm={handleConfirmDeletePipeline}
+      />
     </div>
+  );
+}
+
+function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: () => void }) {
+  const update = useUpdatePipeline();
+  const approvedVersionsQuery = usePolicyVersions(pipeline.policy_id, 'approved');
+  const approvedVersions = approvedVersionsQuery.data ?? [];
+
+  const [name, setName] = useState(pipeline.name);
+  const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
+  const [targetMode, setTargetMode] = useState<TargetMode>(pipeline.target_mode);
+  const [scheduleCron, setScheduleCron] = useState(pipeline.schedule_cron ?? '');
+  const [error, setError] = useState<string | null>(null);
+
+  const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
+    ? approvedVersions
+    : [
+        ...approvedVersions,
+        {
+          id: `${pipeline.policy_id}-v${pipeline.policy_version}`,
+          version: pipeline.policy_version,
+        },
+      ];
+
+  const submit = (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    update.mutate(
+      {
+        pipelineId: pipeline.id,
+        body: {
+          name: name.trim(),
+          policy_version: policyVersion,
+          target_mode: targetMode,
+          schedule_cron: scheduleCron.trim() || null,
+        },
+      },
+      {
+        onSuccess: onDone,
+        onError: (err) => setError(errorMessage(err)),
+      },
+    );
+  };
+
+  return (
+    <form
+      onSubmit={submit}
+      aria-label={`Edit pipeline ${pipeline.name}`}
+      className="rounded-xl border border-slate-200 bg-slate-50/90 p-4 space-y-3 text-xs"
+    >
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label className="block">
+          <span className="font-medium text-slate-700">Pipeline name</span>
+          <TextInput
+            required
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          />
+        </label>
+        <label className="block">
+          <span className="font-medium text-slate-700">Policy version (approved)</span>
+          <Select
+            value={String(policyVersion)}
+            disabled={approvedVersionsQuery.isLoading}
+            onChange={(e) => {
+              const parsed = Number.parseInt(e.target.value, 10);
+              if (Number.isFinite(parsed)) setPolicyVersion(parsed);
+            }}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          >
+            {approvedVersionsQuery.isLoading ? (
+              <option value={String(pipeline.policy_version)}>Loading approved versions…</option>
+            ) : (
+              versionOptions.map((pv) => (
+                <option key={pv.id} value={String(pv.version)}>
+                  v{pv.version} (Approved)
+                </option>
+              ))
+            )}
+          </Select>
+        </label>
+        <label className="block">
+          <span className="font-medium text-slate-700">Target mode</span>
+          <Select
+            value={targetMode}
+            onChange={(e) => setTargetMode(e.target.value as TargetMode)}
+            className="mt-1 w-full rounded-md px-2 py-1"
+          >
+            <option value="raw">raw</option>
+            <option value="lake">lake</option>
+          </Select>
+        </label>
+        <label className="block">
+          <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
+          <TextInput
+            value={scheduleCron}
+            onChange={(e) => setScheduleCron(e.target.value)}
+            placeholder="0 3 * * *"
+            className="mt-1 w-full rounded-md px-2 py-1 font-mono"
+          />
+        </label>
+      </div>
+
+      <p className="text-[11px] text-slate-500">
+        Active runs block edits. Historical runs keep their original policy version.
+      </p>
+
+      {approvedVersionsQuery.error && (
+        <div role="alert" className="text-rose-700">
+          Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
+        </div>
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+        >
+          {error}
+        </div>
+      )}
+
+      <div className="flex items-center justify-end gap-2">
+        <OutlinedButton
+          disabled={update.isPending}
+          onClick={onDone}
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+        >
+          Cancel
+        </OutlinedButton>
+        <ActionButton
+          type="submit"
+          disabled={approvedVersionsQuery.isLoading || !name.trim()}
+          pending={update.isPending}
+          pendingLabel="Saving…"
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+        >
+          Save Changes
+        </ActionButton>
+      </div>
+    </form>
   );
 }
 
@@ -814,6 +1049,7 @@ function RunDetail({
   const isLinkCopied = copiedId === runLinkUrl;
 
   const handleRerun = () => {
+    if (!run.pipeline_id) return;
     setRerunError(null);
     rerun.mutate(
       {
@@ -893,10 +1129,15 @@ function RunDetail({
             </span>
             {canRerunStatus && (
               <ActionButton
-                disabled={!canExecute}
+                disabled={!canExecute || !run.pipeline_id}
                 pending={rerun.isPending}
                 pendingLabel="Starting…"
                 onClick={handleRerun}
+                title={
+                  !run.pipeline_id
+                    ? 'Cannot re-run because the parent pipeline was deleted.'
+                    : undefined
+                }
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >

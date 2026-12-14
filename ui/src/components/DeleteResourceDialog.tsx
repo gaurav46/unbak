@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { Trash2 } from 'lucide-react';
 import { OutlinedButton, TextInput } from './FormControls';
 
@@ -6,6 +6,7 @@ export interface DeleteResourceDialogProps {
   open: boolean;
   resourceLabel: string;
   resourceName: string;
+  description?: ReactNode;
   deleting: boolean;
   error: string | null;
   onCancel: () => void;
@@ -19,6 +20,7 @@ export function DeleteResourceDialog({
   open,
   resourceLabel,
   resourceName,
+  description,
   deleting,
   error,
   onCancel,
@@ -127,10 +129,14 @@ export function DeleteResourceDialog({
               Delete {resourceLabel}
             </h2>
             <p id={descriptionId} className="text-sm text-slate-600">
-              This will permanently remove{' '}
-              <strong className="font-mono text-slate-900">{resourceName}</strong>. Deletion is
-              blocked if snapshots, policies, pipelines, or active discovery jobs still reference
-              it.
+              {description ?? (
+                <>
+                  This will permanently remove{' '}
+                  <strong className="font-mono text-slate-900">{resourceName}</strong>. Deletion is
+                  blocked if snapshots, policies, pipelines, or active discovery jobs still
+                  reference it.
+                </>
+              )}
             </p>
           </div>
         </div>
