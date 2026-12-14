@@ -64,6 +64,16 @@ const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 /// bounding unauthenticated request memory.
 pub const LOGIN_MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
+///
+/// The endpoint takes no request body; this cap prevents unauthenticated callers from sending
+/// oversized payloads while leaving headroom for empty/trivial bodies.
+pub const PQC_CHALLENGE_MAX_BODY_BYTES: usize = 1024;
+
+/// Default maximum simultaneous in-flight `POST /api/crypto/pqc-challenge` requests before load
+/// shedding with HTTP 429.
+pub const DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT: usize = 64;
+
 /// Default end-to-end request timeout applied to `POST /api/auth/login`.
 pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -88,6 +98,10 @@ pub struct AppState {
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
     pub login_concurrency_limit: usize,
     login_semaphore: Arc<Semaphore>,
+    /// Maximum simultaneous in-flight `POST /api/crypto/pqc-challenge` requests before load
+    /// shedding.
+    pub pqc_challenge_concurrency_limit: usize,
+    pqc_challenge_semaphore: Arc<Semaphore>,
     /// Maximum simultaneous in-flight `GET /api/audit/export` requests before load shedding.
     pub audit_export_concurrency_limit: usize,
     audit_export_semaphore: Arc<Semaphore>,
@@ -119,6 +133,10 @@ impl AppState {
             events: EventHub::new(),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
+            pqc_challenge_concurrency_limit: DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
+            pqc_challenge_semaphore: Arc::new(Semaphore::new(
+                DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
+            )),
             audit_export_concurrency_limit,
             audit_export_semaphore: Arc::new(Semaphore::new(audit_export_concurrency_limit)),
             audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
@@ -161,6 +179,16 @@ impl AppState {
         let cap = limit.max(1);
         self.login_concurrency_limit = cap;
         self.login_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Override the maximum number of simultaneous in-flight `POST /api/crypto/pqc-challenge`
+    /// requests allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[must_use]
+    pub fn with_pqc_challenge_concurrency_limit(mut self, limit: usize) -> Self {
+        let cap = limit.max(1);
+        self.pqc_challenge_concurrency_limit = cap;
+        self.pqc_challenge_semaphore = Arc::new(Semaphore::new(cap));
         self
     }
 
@@ -289,10 +317,23 @@ pub fn build_router(mut state: AppState) -> Router {
     state.login_concurrency_limit = login_cap;
     state.login_semaphore = Arc::new(Semaphore::new(login_cap));
 
+    let pqc_challenge_cap = state.pqc_challenge_concurrency_limit.max(1);
+    state.pqc_challenge_concurrency_limit = pqc_challenge_cap;
+    state.pqc_challenge_semaphore = Arc::new(Semaphore::new(pqc_challenge_cap));
+
     let login_route = Router::new()
         .route("/api/auth/login", post(login))
         .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.login_request_timeout,
+        ));
+
+    let pqc_challenge_route = Router::new()
+        .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
+        .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PQC_CHALLENGE_MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.login_request_timeout,
@@ -304,7 +345,6 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
-        .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
         .route("/api/permissions", get(list_permissions))
@@ -417,6 +457,7 @@ pub fn build_router(mut state: AppState) -> Router {
 
     Router::new()
         .merge(login_route)
+        .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
         .layer(cors)
@@ -471,7 +512,15 @@ async fn get_pqc_keys(State(state): State<AppState>) -> Result<Json<PqcPublicKey
     Ok(Json(state.store.pqc_public_keys().await?))
 }
 
-async fn issue_pqc_challenge(State(state): State<AppState>) -> Result<Json<PqcChallengeResponse>> {
+async fn issue_pqc_challenge(
+    State(state): State<AppState>,
+    _body: axum::body::Bytes,
+) -> Result<Json<PqcChallengeResponse>> {
+    let Ok(_permit) = Arc::clone(&state.pqc_challenge_semaphore).try_acquire_owned() else {
+        return Err(ServerError::TooManyRequests(
+            "PQC challenge concurrency limit exceeded; retry shortly".to_owned(),
+        ));
+    };
     Ok(Json(state.store.issue_pqc_challenge().await?))
 }
 

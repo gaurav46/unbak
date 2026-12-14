@@ -22,6 +22,12 @@ pub enum WorkerError {
     #[error("invalid worker configuration: {0}")]
     InvalidConfig(String),
 
+    /// Local backup source could not be confined, resolved, or accessed within the configured
+    /// backup root. Internal detail is for worker logs only and is collapsed to a uniform
+    /// message by [`crate::discovery::sanitize_discovery_error`].
+    #[error("local backup source unavailable: {0}")]
+    LocalSourceUnavailable(String),
+
     /// Background worker task panicked or exited unexpectedly.
     #[error("worker task join failure: {0}")]
     TaskJoin(String),
@@ -33,7 +39,7 @@ impl WorkerError {
         match self {
             Self::Core(e) => e.is_retryable(),
             Self::ControlPlaneHttp { .. } => true,
-            Self::InvalidConfig(_) | Self::TaskJoin(_) => false,
+            Self::InvalidConfig(_) | Self::LocalSourceUnavailable(_) | Self::TaskJoin(_) => false,
         }
     }
 
@@ -46,7 +52,7 @@ impl WorkerError {
                 unbak_core::ErrorKind::Bug => "bug",
             },
             Self::ControlPlaneHttp { .. } => "transient",
-            Self::InvalidConfig(_) => "data",
+            Self::InvalidConfig(_) | Self::LocalSourceUnavailable(_) => "data",
             Self::TaskJoin(_) => "bug",
         }
     }

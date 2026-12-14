@@ -2341,6 +2341,7 @@ dependencies = [
  "cipher",
  "ctr",
  "futures",
+ "libc",
  "ruzstd",
  "thiserror",
  "tokio",
