@@ -293,7 +293,10 @@ fn build_paths() -> Value {
     add(
         "/api/connections/test",
         json!({
-            "post": op("testConnectionDraft", "connections", "Run a bounded synchronous test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse"))
+            "post": with_429_response(
+                op("testConnectionDraft", "connections", "Run a bounded synchronous test probe for a draft source connection (connections:manage)", true, json!([]), Some(req_body("TestConnectionRequest")), "200", ref_schema("ConnectionTestResponse")),
+                "Synchronous test probe concurrency limit reached; retry shortly"
+            )
         }),
     );
     add(
@@ -306,7 +309,10 @@ fn build_paths() -> Value {
     add(
         "/api/connections/{id}/test",
         json!({
-            "post": op("testConnection", "connections", "Run a bounded synchronous test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse"))
+            "post": with_429_response(
+                op("testConnection", "connections", "Run a bounded synchronous test probe for a registered source connection (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
+                "Synchronous test probe concurrency limit reached; retry shortly"
+            )
         }),
     );
     add(
@@ -319,7 +325,10 @@ fn build_paths() -> Value {
     add(
         "/api/sinks/test",
         json!({
-            "post": op("testSinkDraft", "sinks", "Run a bounded synchronous test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse"))
+            "post": with_429_response(
+                op("testSinkDraft", "sinks", "Run a bounded synchronous test probe for a draft target sink (connections:manage)", true, json!([]), Some(req_body("TestSinkRequest")), "200", ref_schema("ConnectionTestResponse")),
+                "Synchronous test probe concurrency limit reached; retry shortly"
+            )
         }),
     );
     add(
@@ -332,7 +341,10 @@ fn build_paths() -> Value {
     add(
         "/api/sinks/{id}/test",
         json!({
-            "post": op("testSink", "sinks", "Run a bounded synchronous test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse"))
+            "post": with_429_response(
+                op("testSink", "sinks", "Run a bounded synchronous test probe for a registered target sink (connections:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("ConnectionTestResponse")),
+                "Synchronous test probe concurrency limit reached; retry shortly"
+            )
         }),
     );
     add(

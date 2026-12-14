@@ -1668,8 +1668,18 @@ impl MetadataStore for InMemoryStore {
                         resource: "connection",
                         id: connection_id.to_string(),
                     })?;
-                let next_name = req.name.unwrap_or_else(|| existing.name.clone());
-                let next_kind = req.kind.unwrap_or_else(|| existing.kind.clone());
+                let next_name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| existing.name.clone());
+                let next_kind = req
+                    .kind
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| existing.kind.clone());
                 let next_config = req.config.unwrap_or_else(|| existing.config.clone());
                 let next_secret_id = match req.secret_id {
                     Some(opt) => opt,
@@ -1755,6 +1765,34 @@ impl MetadataStore for InMemoryStore {
                     return Err(ServerError::Conflict(format!(
                         "connection `{}` is referenced by {} pipeline(s) and cannot be deleted",
                         existing.name, pipeline_refs
+                    )));
+                }
+                let policy_refs = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .count();
+                if policy_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` is referenced by {} policy(ies) and cannot be deleted",
+                        existing.name, policy_refs
+                    )));
+                }
+                let active_discovery_refs = guard
+                    .discovery_jobs
+                    .values()
+                    .filter(|j| {
+                        j.connection_id == connection_id
+                            && matches!(
+                                j.status,
+                                DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                            )
+                    })
+                    .count();
+                if active_discovery_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` has {} active discovery job(s) and cannot be deleted",
+                        existing.name, active_discovery_refs
                     )));
                 }
                 guard.connections.remove(&connection_id);
@@ -1890,8 +1928,18 @@ impl MetadataStore for InMemoryStore {
                             id: sink_id.to_string(),
                         }
                     })?;
-                    let next_name = req.name.unwrap_or_else(|| existing.name.clone());
-                    let next_kind = req.kind.unwrap_or_else(|| existing.kind.clone());
+                    let next_name = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| existing.name.clone());
+                    let next_kind = req
+                        .kind
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| existing.kind.clone());
                     let next_object_store_url = match req.object_store_url {
                         Some(opt) => opt,
                         None => existing.object_store_url.clone(),
@@ -1966,6 +2014,17 @@ impl MetadataStore for InMemoryStore {
                         return Err(ServerError::Conflict(format!(
                             "sink `{}` is referenced by {} pipeline(s) and cannot be deleted",
                             existing.name, pipeline_refs
+                        )));
+                    }
+                    let policy_refs = guard
+                        .policies
+                        .values()
+                        .filter(|p| p.sink_id == sink_id)
+                        .count();
+                    if policy_refs > 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "sink `{}` is referenced by {} policy(ies) and cannot be deleted",
+                            existing.name, policy_refs
                         )));
                     }
                     guard.sinks.remove(&sink_id);

@@ -17,7 +17,7 @@ use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_server::models::Role;
 use unbak_server::{
-    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, build_router,
+    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router,
     dummy_password_hash_async, secret_string,
 };
 
@@ -54,6 +54,11 @@ struct ServerArgs {
     /// Path to a file containing the bootstrap approver password.
     #[arg(long, requires = "bootstrap_approver_user")]
     bootstrap_approver_password_file: Option<std::path::PathBuf>,
+
+    /// Allow synchronous connection/sink test probes to connect to RFC 1918, CGNAT, and IPv6 ULA
+    /// private networks. Loopback, link-local, and cloud metadata addresses remain blocked.
+    #[arg(long, default_value_t = false)]
+    probe_allow_private_networks: bool,
 }
 
 async fn bootstrap_account(
@@ -123,7 +128,11 @@ async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Re
         AppState::new(store)
             .with_argon2_limiter(argon2_limiter)
             .with_events(EventHub::new().with_shutdown_token(shutdown))
-            .with_allowed_origins(args.cors_origins.clone()),
+            .with_allowed_origins(args.cors_origins.clone())
+            .with_probe_policy(ProbePolicy {
+                allow_private_networks: args.probe_allow_private_networks,
+                allow_loopback: false,
+            }),
     ))
 }
 

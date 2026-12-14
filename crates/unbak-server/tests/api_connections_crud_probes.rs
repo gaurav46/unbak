@@ -16,15 +16,17 @@ use unbak_server::models::{
     Connection, ConnectionTestResponse, DeleteConnectionResponse, DeleteSinkResponse,
     LoginResponse, PolicyEnvironment, ProbeStepStatus, Role, SecretRef, SinkRecord, TargetMode,
 };
+use unbak_server::probes::validate_probe_ip;
 use unbak_server::{
-    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
-    hash_password_async, secret_string,
+    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, ProbePolicy, RealtimeEventKind,
+    build_router, hash_password_async, secret_string,
 };
 use uuid::Uuid;
 
 struct Harness {
     store: Arc<InMemoryStore>,
     events: EventHub,
+    state: AppState,
     app: Router,
     admin_token: String,
     operator_token: String,
@@ -32,6 +34,10 @@ struct Harness {
 }
 
 async fn setup() -> Harness {
+    setup_with(|state| state).await
+}
+
+async fn setup_with(configure: impl FnOnce(AppState) -> AppState) -> Harness {
     let store = Arc::new(InMemoryStore::new());
     let users = [
         ("crud-admin", "Synthetic Admin", vec![Role::Admin]),
@@ -53,9 +59,9 @@ async fn setup() -> Harness {
             .expect("create user");
     }
 
-    let state = AppState::new(store.clone());
+    let state = configure(AppState::new(store.clone()));
     let events = state.events.clone();
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     let admin_token = login(&app, "crud-admin").await;
     let operator_token = login(&app, "crud-operator").await;
@@ -64,6 +70,7 @@ async fn setup() -> Harness {
     Harness {
         store,
         events,
+        state,
         app,
         admin_token,
         operator_token,
@@ -592,13 +599,14 @@ async fn delete_blocks_with_409_when_referenced_by_snapshots_or_pipelines() {
 
 #[tokio::test]
 async fn synchronous_test_probes_validate_config_secrets_and_reachability_within_timeout() {
-    let h = setup().await;
+    // Explicitly opt into loopback probing for the ephemeral 127.0.0.1 test listener.
+    let h = setup_with(|s| s.with_probe_policy(ProbePolicy::allow_loopback_for_tests())).await;
 
-    // Spin up a local ephemeral TCP listener to simulate a reachable Postgres / ClickHouse port.
+    // Spin up a local ephemeral TCP listener to simulate a reachable Postgres / ClickHouse / S3 port.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let port = listener.local_addr().expect("addr").port();
     let accept_task = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..8 {
             let _ = listener.accept().await;
         }
     });
@@ -754,5 +762,424 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     assert!(ice_probe.ok);
     assert_eq!(ice_probe.status, ProbeStepStatus::Warning);
 
+    // 6. mssql-bak custom `endpoint_url` is honored during reachability probe.
+    let (status, bak_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {
+                "uri": "s3://synthetic-bucket/bak/",
+                "endpoint_url": format!("http://127.0.0.1:{port}")
+            },
+            "secret_id": secret.id
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{bak_val}");
+    let bak: ConnectionTestResponse = serde_json::from_value(bak_val).expect("bak probe");
+    assert!(
+        bak.ok,
+        "expected mssql-bak custom endpoint_url probe to pass: {bak:?}"
+    );
+    assert_eq!(bak.status, ProbeStepStatus::Pass);
+
     accept_task.abort();
+}
+
+#[tokio::test]
+async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence() {
+    // Default strict policy: blocks loopback, metadata, link-local, RFC 1918, CGNAT, ULA, etc.
+    let h = setup().await;
+
+    let blocked_hosts = [
+        "169.254.169.254",
+        "169.254.1.1",
+        "127.0.0.1",
+        "localhost",
+        "::1",
+        "fd00:ec2::254",
+        "metadata.google.internal",
+        "::ffff:169.254.169.254",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "0.0.0.0",
+        "::",
+        "224.0.0.1",
+        "255.255.255.255",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "fc00::1",
+    ];
+
+    for host in blocked_hosts {
+        let (status, resp_val) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&h.operator_token),
+            Some(json!({
+                "kind": "postgres",
+                "config": {"host": host, "port": 5432, "database": "claims"}
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "host={host}: {resp_val}");
+        let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
+        assert!(!resp.ok, "SSRF host `{host}` must be blocked");
+        assert_eq!(resp.status, ProbeStepStatus::Fatal, "host={host}");
+        let net_step = resp.steps.last().expect("reachability step");
+        assert!(
+            net_step.message.contains("blocked by SSRF policy")
+                || net_step.message.contains("blocked address"),
+            "expected SSRF policy message for `{host}`, got: {:?}",
+            net_step.message
+        );
+    }
+
+    // Also verify sink probes block SSRF targets (e.g., ClickHouse pointing to IMDS).
+    let (status, sink_ssrf_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://169.254.169.254:80", "database": "claims"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sink_ssrf_val}");
+    let sink_ssrf: ConnectionTestResponse =
+        serde_json::from_value(sink_ssrf_val).expect("parse sink probe");
+    assert!(!sink_ssrf.ok);
+    assert_eq!(sink_ssrf.status, ProbeStepStatus::Fatal);
+
+    // Verify allow_private_networks opt-in allows RFC1918/CGNAT/ULA while keeping metadata/loopback/link-local blocked.
+    let private_ok = ProbePolicy {
+        allow_private_networks: true,
+        allow_loopback: false,
+    };
+    for ip_str in [
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "fc00::1",
+    ] {
+        let ip: std::net::IpAddr = ip_str.parse().unwrap();
+        assert!(
+            validate_probe_ip(ip, private_ok).is_ok(),
+            "expected {ip_str} allowed when allow_private_networks=true"
+        );
+    }
+    for always_blocked in [
+        "169.254.169.254",
+        "fd00:ec2::254",
+        "127.0.0.1",
+        "::1",
+        "::ffff:169.254.169.254",
+        "::ffff:127.0.0.1",
+        "fe80::1",
+        "0.0.0.0",
+        "255.255.255.255",
+    ] {
+        let ip: std::net::IpAddr = always_blocked.parse().unwrap();
+        assert!(
+            validate_probe_ip(ip, private_ok).is_err(),
+            "expected {always_blocked} to remain unconditionally blocked"
+        );
+    }
+
+    // Verify file:// URIs never probe the control-plane filesystem (no existence oracle).
+    let (_, existing_file_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file:///etc/hosts"}
+        })),
+    )
+    .await;
+    let (_, missing_file_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file:///nonexistent-unbak-control-plane-path-12345"}
+        })),
+    )
+    .await;
+    let existing_probe: ConnectionTestResponse =
+        serde_json::from_value(existing_file_val).expect("existing file probe");
+    let missing_probe: ConnectionTestResponse =
+        serde_json::from_value(missing_file_val).expect("missing file probe");
+    assert_eq!(existing_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(missing_probe.status, ProbeStepStatus::Warning);
+    assert_eq!(
+        existing_probe.steps.last().unwrap().status,
+        ProbeStepStatus::Warning
+    );
+    assert_eq!(
+        existing_probe.steps.last().unwrap().message,
+        missing_probe.steps.last().unwrap().message,
+        "file:// probe must not expose an existence oracle"
+    );
+}
+
+#[tokio::test]
+async fn probe_endpoints_return_429_when_concurrency_semaphore_is_saturated() {
+    let h = setup_with(|s| s.with_probe_concurrency_limit(1)).await;
+
+    // Hold the sole probe permit so incoming probe requests hit backpressure.
+    let sem = h.state.probe_semaphore();
+    let _held = sem.acquire_owned().await.expect("acquire permit");
+
+    let (status, err_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "s3://synthetic-bucket/bak/"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{err_val}");
+    assert_eq!(err_val["error"]["code"], "too_many_requests");
+
+    let (status, sink_err_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-warehouse/iceberg/",
+            "config": {"namespace": "claims_lake"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{sink_err_val}");
+    assert_eq!(sink_err_val["error"]["code"], "too_many_requests");
+}
+
+#[tokio::test]
+async fn delete_blocks_with_409_when_referenced_by_policies_or_active_discovery_jobs() {
+    let h = setup().await;
+
+    // Create a connection + sink and bind a policy (without creating any pipeline or snapshot).
+    let (_, conn_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "policy-ref-conn",
+            "kind": "mssql-bak",
+            "config": {"uri": "s3://synthetic-bucket/bak/"}
+        })),
+    )
+    .await;
+    let conn: Connection = serde_json::from_value(conn_val).expect("conn");
+
+    let (_, sink_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "policy-ref-sink",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-warehouse/iceberg/",
+            "config": {"namespace": "claims_lake"}
+        })),
+    )
+    .await;
+    let sink: SinkRecord = serde_json::from_value(sink_val).expect("sink");
+
+    let (status, pol_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "fk-policy",
+            "connection_id": conn.id,
+            "sink_id": sink.id,
+            "environment": PolicyEnvironment::ProdAnalytics,
+            "target_mode": TargetMode::Lake
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{pol_val}");
+
+    // Both connection and sink must be blocked from deletion due to policy FK references.
+    let (status, err_conn) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/connections/{}", conn.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err_conn}");
+    assert!(
+        err_conn["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy")
+    );
+
+    let (status, err_sink) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/sinks/{}", sink.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err_sink}");
+    assert!(
+        err_sink["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("policy")
+    );
+
+    // Create a second connection and enqueue an active discovery job -> delete must return 409.
+    let (_, disc_conn_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "discovery-ref-conn",
+            "kind": "mssql-bak",
+            "config": {"uri": "s3://synthetic-bucket/bak2/"}
+        })),
+    )
+    .await;
+    let disc_conn: Connection = serde_json::from_value(disc_conn_val).expect("disc_conn");
+
+    let (status, job_val) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{}/discover", disc_conn.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job_val}");
+
+    let (status, err_disc) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/connections/{}", disc_conn.id),
+        Some(&h.operator_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{err_disc}");
+    assert!(
+        err_disc["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("discovery job")
+    );
+}
+
+#[tokio::test]
+async fn patch_trims_name_and_kind_before_uniqueness_check_and_persistence() {
+    let h = setup().await;
+
+    let (_, c1_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "alpha-conn",
+            "kind": "postgres",
+            "config": {"host": "pg1.example.com", "port": 5432, "database": "db1"}
+        })),
+    )
+    .await;
+    let c1: Connection = serde_json::from_value(c1_val).expect("c1");
+
+    let (_, c2_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "beta-conn",
+            "kind": "postgres",
+            "config": {"host": "pg2.example.com", "port": 5432, "database": "db2"}
+        })),
+    )
+    .await;
+    let c2: Connection = serde_json::from_value(c2_val).expect("c2");
+
+    // Renaming c2 to "  alpha-conn  " must collide with c1 after trimming.
+    let (status, dup_val) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", c2.id),
+        Some(&h.operator_token),
+        Some(json!({"name": "  alpha-conn  "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{dup_val}");
+
+    // Renaming c1 with surrounding whitespace trims both name and kind.
+    let (status, trimmed_val) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/connections/{}", c1.id),
+        Some(&h.operator_token),
+        Some(json!({"name": "  alpha-trimmed  ", "kind": "  postgres  "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{trimmed_val}");
+    let trimmed: Connection = serde_json::from_value(trimmed_val).expect("trimmed");
+    assert_eq!(trimmed.name, "alpha-trimmed");
+    assert_eq!(trimmed.kind, "postgres");
+
+    // Same trimming behavior for sinks.
+    let (_, s1_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "sink-one",
+            "kind": "clickhouse",
+            "config": {"endpoint": "http://ch1.example.com:8123", "database": "db1"}
+        })),
+    )
+    .await;
+    let s1: SinkRecord = serde_json::from_value(s1_val).expect("s1");
+
+    let (status, s_trimmed_val) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/sinks/{}", s1.id),
+        Some(&h.operator_token),
+        Some(json!({"name": "  sink-one-trimmed  ", "kind": "  clickhouse  "})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{s_trimmed_val}");
+    let s_trimmed: SinkRecord = serde_json::from_value(s_trimmed_val).expect("s_trimmed");
+    assert_eq!(s_trimmed.name, "sink-one-trimmed");
+    assert_eq!(s_trimmed.kind, "clickhouse");
 }

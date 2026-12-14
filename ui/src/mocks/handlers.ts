@@ -612,22 +612,32 @@ async function jsonBody<T>(request: Request): Promise<T> {
   }
 }
 
-const FORBIDDEN_CREDENTIAL_KEYS = new Set([
+const FORBIDDEN_CREDENTIAL_TOKENS = [
   'password',
+  'passwd',
   'secret',
   'token',
-  'api_key',
-  'access_key',
-  'secret_access_key',
   'private_key',
+  'sas_token',
+  'access_key',
+  'api_key',
   'connection_string',
-]);
+] as const;
+
+function urlStringHasEmbeddedCredentials(value: string): boolean {
+  const schemeIdx = value.indexOf('://');
+  if (schemeIdx === -1) return false;
+  const afterScheme = value.slice(schemeIdx + 3);
+  const authority = afterScheme.split(/[/?#]/, 1)[0] ?? '';
+  return authority.includes('@');
+}
 
 function findForbiddenCredentialKey(value: unknown, path = ''): string | null {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const next = path ? `${path}.${k}` : k;
-      if (FORBIDDEN_CREDENTIAL_KEYS.has(k.toLowerCase())) {
+      const normalized = k.toLowerCase().replace(/-/g, '_');
+      if (FORBIDDEN_CREDENTIAL_TOKENS.some((tok) => normalized.includes(tok))) {
         return next;
       }
       const nested = findForbiddenCredentialKey(v, next);
@@ -638,6 +648,8 @@ function findForbiddenCredentialKey(value: unknown, path = ''): string | null {
       const nested = findForbiddenCredentialKey(value[i], `${path}[${i}]`);
       if (nested) return nested;
     }
+  } else if (typeof value === 'string' && urlStringHasEmbeddedCredentials(value)) {
+    return path || 'config';
   }
   return null;
 }
@@ -646,18 +658,18 @@ function assertNoInlineCredentials(config: unknown): void {
   const forbidden = findForbiddenCredentialKey(config);
   if (forbidden) {
     throw validation(
-      `config must not contain inline credential field \`${forbidden}\`; store credentials in Keys and reference via secret_id`,
+      `config must not contain inline credential field or embedded URL credentials at \`${forbidden}\`; store credentials in Keys and reference via secret_id (ADR 0008)`,
     );
   }
 }
 
-function probeSecretStep(secretId: string | null): ProbeStepResult {
+function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResult {
   if (!secretId) {
     return {
       name: 'Secret reference',
-      status: 'pass',
-      message: 'Using ambient runtime credentials (no Secret Key attached)',
-      hint: null,
+      status: 'warning',
+      message: kind ? `No Secret Key attached for \`${kind}\`` : 'No Secret Key attached',
+      hint: 'Attach an envelope-encrypted Secret Key if this endpoint requires credentials or pinned TLS certificates.',
       latency_ms: 1,
     };
   }
@@ -783,7 +795,7 @@ function runMockConnectionProbe(
     });
   }
 
-  steps.push(probeSecretStep(secretId));
+  steps.push(probeSecretStep(secretId, kind));
 
   if (steps[0]?.status === 'pass') {
     if (kind === 'postgres') {
@@ -908,7 +920,7 @@ function runMockSinkProbe(
     });
   }
 
-  steps.push(probeSecretStep(secretId));
+  steps.push(probeSecretStep(secretId, kind));
 
   if (steps[0]?.status === 'pass') {
     if (kind === 'clickhouse') {
@@ -1903,6 +1915,20 @@ export const handlers: HttpHandler[] = [
         `connection \`${conn.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
+    const policyCount = state.policies.filter((p) => p.connection_id === id).length;
+    if (policyCount > 0) {
+      throw conflict(
+        `connection \`${conn.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
+      );
+    }
+    const activeDiscoveryCount = state.discoveryJobs.filter(
+      (j) => j.connection_id === id && (j.status === 'pending' || j.status === 'leased'),
+    ).length;
+    if (activeDiscoveryCount > 0) {
+      throw conflict(
+        `connection \`${conn.name}\` cannot be deleted while ${activeDiscoveryCount} active discovery job(s) reference it`,
+      );
+    }
     state.connections.splice(idx, 1);
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -2056,6 +2082,12 @@ export const handlers: HttpHandler[] = [
     if (pipeCount > 0) {
       throw conflict(
         `sink \`${sink.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
+      );
+    }
+    const policyCount = state.policies.filter((p) => p.sink_id === id).length;
+    if (policyCount > 0) {
+      throw conflict(
+        `sink \`${sink.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
       );
     }
     state.sinks.splice(idx, 1);

@@ -9,9 +9,10 @@
 //! 3. **Network / storage reachability** — performs a bounded TCP handshake (or local path / URI
 //!    verification for object-store URIs) within the remaining timeout budget.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 use uuid::Uuid;
 
@@ -24,16 +25,71 @@ use crate::store::{MetadataStore, reject_credential_keys_in_config, validate_obj
 /// Hard upper bound on total wall-clock execution time for any synchronous test probe (5 seconds).
 pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum duration allocated to a single TCP connect attempt within a probe.
+/// Maximum duration allocated to DNS resolution + TCP connect attempts within a probe.
 const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Run a bounded synchronous multi-step test probe for a source connection configuration.
+/// Network policy governing synchronous probe targets (SSRF and DNS-rebinding defense).
+///
+/// By default, all loopback, link-local, cloud metadata, unspecified, multicast, broadcast,
+/// reserved, and private/internal network addresses (RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA
+/// `fc00::/7`, plus IPv4-mapped/compatible IPv6 equivalents) are denied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbePolicy {
+    /// Allow probing RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT
+    /// (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`, except cloud metadata `fd00:ec2::254`)
+    /// addresses when explicitly enabled by server configuration.
+    ///
+    /// Loopback, link-local, cloud metadata, unspecified, multicast, broadcast, and reserved
+    /// addresses remain strictly blocked.
+    pub allow_private_networks: bool,
+    /// Allow probing loopback addresses (`127.0.0.0/8`, `::1`).
+    ///
+    /// Intended strictly for integration tests binding ephemeral localhost listeners; never
+    /// exposed as a production server CLI flag.
+    pub allow_loopback: bool,
+}
+
+impl ProbePolicy {
+    /// Strict production default: blocks all private, loopback, link-local, cloud metadata,
+    /// unspecified, multicast, broadcast, and reserved addresses.
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            allow_private_networks: false,
+            allow_loopback: false,
+        }
+    }
+
+    /// Explicit test-only policy allowing loopback targets (for ephemeral `127.0.0.1` listeners
+    /// in integration tests) while keeping link-local, cloud metadata, and RFC 1918 networks
+    /// blocked.
+    #[must_use]
+    pub const fn allow_loopback_for_tests() -> Self {
+        Self {
+            allow_private_networks: false,
+            allow_loopback: true,
+        }
+    }
+}
+
+/// Run a bounded synchronous multi-step test probe for a source connection configuration using the
+/// strict default [`ProbePolicy`].
 pub async fn probe_connection(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
 ) -> ConnectionTestResponse {
+    probe_connection_with_policy(store, req, ProbePolicy::strict()).await
+}
+
+/// Run a bounded synchronous multi-step test probe for a source connection configuration under an
+/// explicit [`ProbePolicy`].
+pub async fn probe_connection_with_policy(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+) -> ConnectionTestResponse {
     let started = Instant::now();
-    let probe_future = run_connection_probe_steps(store, req, started);
+    let probe_future = run_connection_probe_steps(store, req, policy, started);
     match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
         Ok(steps) => finalize_response(steps, started),
         Err(_) => {
@@ -58,13 +114,24 @@ pub async fn probe_connection(
     }
 }
 
-/// Run a bounded synchronous multi-step test probe for a target sink configuration.
+/// Run a bounded synchronous multi-step test probe for a target sink configuration using the
+/// strict default [`ProbePolicy`].
 pub async fn probe_sink(
     store: &dyn MetadataStore,
     req: &TestSinkRequest,
 ) -> ConnectionTestResponse {
+    probe_sink_with_policy(store, req, ProbePolicy::strict()).await
+}
+
+/// Run a bounded synchronous multi-step test probe for a target sink configuration under an
+/// explicit [`ProbePolicy`].
+pub async fn probe_sink_with_policy(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+    policy: ProbePolicy,
+) -> ConnectionTestResponse {
     let started = Instant::now();
-    let probe_future = run_sink_probe_steps(store, req, started);
+    let probe_future = run_sink_probe_steps(store, req, policy, started);
     match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
         Ok(steps) => finalize_response(steps, started),
         Err(_) => {
@@ -91,6 +158,7 @@ pub async fn probe_sink(
 async fn run_connection_probe_steps(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
+    policy: ProbePolicy,
     started: Instant,
 ) -> Vec<ProbeStepResult> {
     let mut steps = Vec::with_capacity(3);
@@ -117,7 +185,7 @@ async fn run_connection_probe_steps(
             latency_ms: Some(0),
         }
     } else if let Some(target) = target {
-        probe_target(target, remaining_budget(started)).await
+        probe_target(target, policy, remaining_budget(started)).await
     } else {
         ProbeStepResult {
             name: "Network reachable".to_owned(),
@@ -135,6 +203,7 @@ async fn run_connection_probe_steps(
 async fn run_sink_probe_steps(
     store: &dyn MetadataStore,
     req: &TestSinkRequest,
+    policy: ProbePolicy,
     started: Instant,
 ) -> Vec<ProbeStepResult> {
     let mut steps = Vec::with_capacity(3);
@@ -162,7 +231,7 @@ async fn run_sink_probe_steps(
             latency_ms: Some(0),
         }
     } else if let Some(target) = target {
-        probe_target(target, remaining_budget(started)).await
+        probe_target(target, policy, remaining_budget(started)).await
     } else {
         ProbeStepResult {
             name: "Network reachable".to_owned(),
@@ -183,9 +252,7 @@ enum ProbeTarget {
         port: u16,
         label: String,
     },
-    LocalFile {
-        path: String,
-    },
+    LocalFile,
     CloudUri {
         scheme: String,
         bucket: String,
@@ -341,13 +408,13 @@ fn validate_connection_config(
                     None,
                 );
             }
-            let target = if let Some(endpoint) = obj
-                .get("endpoint")
+            let target = if let Some(endpoint_url) = obj
+                .get("endpoint_url")
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                match parse_http_host_port(endpoint) {
+                match parse_http_host_port(endpoint_url) {
                     Some((host, port)) => Some(ProbeTarget::Tcp {
                         label: format!("{host}:{port}"),
                         host,
@@ -358,10 +425,10 @@ fn validate_connection_config(
                             ProbeStepResult {
                                 name: "Configuration valid".to_owned(),
                                 status: ProbeStepStatus::Fatal,
-                                message: "Custom `endpoint` must be a valid http:// or https:// URL"
+                                message: "Custom `endpoint_url` must be a valid http:// or https:// URL"
                                     .to_owned(),
                                 hint: Some(
-                                    "Specify an endpoint like https://s3.example.internal:9000 or leave blank for default cloud endpoints."
+                                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
                                         .to_owned(),
                                 ),
                                 latency_ms: Some(0),
@@ -472,7 +539,7 @@ fn validate_sink_config(
                         status: ProbeStepStatus::Fatal,
                         message: "ClickHouse sink requires a non-empty `endpoint` URL".to_owned(),
                         hint: Some(
-                            "Enter the ClickHouse HTTP(S) endpoint (for example http://clickhouse.internal:8123)."
+                            "Enter the ClickHouse HTTP(S) endpoint (for example http://clickhouse.example.com:8123)."
                                 .to_owned(),
                         ),
                         latency_ms: Some(0),
@@ -685,12 +752,152 @@ async fn check_secret_reference(
     }
 }
 
-async fn probe_target(target: ProbeTarget, budget: Duration) -> ProbeStepResult {
+/// Validate a single resolved IP address against the SSRF [`ProbePolicy`].
+///
+/// Always denies unspecified (`0.0.0.0/8`, `::`), link-local and cloud metadata
+/// (`169.254.0.0/16`, `fe80::/10`, `fec0::/10`, `fd00:ec2::254`), multicast, broadcast, and
+/// reserved ranges (including IPv4-mapped and IPv4-compatible IPv6 equivalents). Denies loopback
+/// unless `policy.allow_loopback` is set, and denies RFC 1918 / CGNAT (`100.64.0.0/10`) / IPv6
+/// ULA (`fc00::/7`) unless `policy.allow_private_networks` is set.
+pub fn validate_probe_ip(ip: IpAddr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    match ip {
+        IpAddr::V4(v4) => validate_ipv4(v4, policy),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_ipv4(mapped, policy);
+            }
+            if !v6.is_unspecified()
+                && !v6.is_loopback()
+                && let Some(compat) = v6.to_ipv4()
+            {
+                return validate_ipv4(compat, policy);
+            }
+            validate_ipv6(v6, policy)
+        }
+    }
+}
+
+fn validate_ipv4(v4: Ipv4Addr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    let octets = v4.octets();
+    if v4.is_unspecified() || octets[0] == 0 {
+        return Err("unspecified address (0.0.0.0/8)");
+    }
+    if v4.is_loopback() {
+        if policy.allow_loopback {
+            return Ok(());
+        }
+        return Err("loopback address (127.0.0.0/8)");
+    }
+    if v4.is_link_local() {
+        return Err("link-local or cloud metadata address (169.254.0.0/16)");
+    }
+    if v4.is_multicast() {
+        return Err("multicast address (224.0.0.0/4)");
+    }
+    if v4.is_broadcast() {
+        return Err("broadcast address (255.255.255.255)");
+    }
+    if octets[0] >= 240 {
+        return Err("reserved address (240.0.0.0/4)");
+    }
+    if v4.is_private() {
+        if policy.allow_private_networks {
+            return Ok(());
+        }
+        return Err("private RFC 1918 network address");
+    }
+    // RFC 6598 Shared Address Space / CGNAT: 100.64.0.0/10
+    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+        if policy.allow_private_networks {
+            return Ok(());
+        }
+        return Err("shared CGNAT network address (100.64.0.0/10)");
+    }
+    Ok(())
+}
+
+fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    let segments = v6.segments();
+    if v6.is_unspecified() {
+        return Err("unspecified IPv6 address (::)");
+    }
+    if v6.is_loopback() {
+        if policy.allow_loopback {
+            return Ok(());
+        }
+        return Err("loopback IPv6 address (::1)");
+    }
+    // AWS EC2 IPv6 IMDS endpoint: fd00:ec2::254 (unconditionally blocked even if ULA is allowed)
+    if segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+        return Err("cloud metadata IPv6 address (fd00:ec2::254)");
+    }
+    // Link-local fe80::/10
+    if (segments[0] & 0xffc0) == 0xfe80 {
+        return Err("link-local IPv6 address (fe80::/10)");
+    }
+    // Deprecated site-local fec0::/10
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return Err("site-local IPv6 address (fec0::/10)");
+    }
+    if v6.is_multicast() {
+        return Err("multicast IPv6 address (ff00::/8)");
+    }
+    // Unique Local Address fc00::/7
+    if (segments[0] & 0xfe00) == 0xfc00 {
+        if policy.allow_private_networks {
+            return Ok(());
+        }
+        return Err("unique-local IPv6 address (fc00::/7)");
+    }
+    Ok(())
+}
+
+fn validate_probe_hostname(
+    host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<(), &'static str> {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("empty target hostname");
+    }
+    if normalized == "metadata.google.internal"
+        || normalized.ends_with(".metadata.google.internal")
+        || normalized == "metadata.goog"
+        || normalized.ends_with(".metadata.goog")
+    {
+        return Err("cloud metadata hostname");
+    }
+    if !policy.allow_loopback && (normalized == "localhost" || normalized.ends_with(".localhost")) {
+        return Err("loopback hostname (localhost)");
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        validate_probe_ip(ip, policy)?;
+    }
+    Ok(())
+}
+
+async fn probe_target(
+    target: ProbeTarget,
+    policy: ProbePolicy,
+    budget: Duration,
+) -> ProbeStepResult {
     let step_start = Instant::now();
     let connect_budget = budget.min(PROBE_CONNECT_TIMEOUT);
 
     match target {
         ProbeTarget::Tcp { host, port, label } => {
+            if let Err(reason) = validate_probe_hostname(&host, policy) {
+                return ProbeStepResult {
+                    name: "Network reachable".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
+                    hint: Some(
+                        "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by control-plane security policy."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                };
+            }
             if connect_budget.is_zero() {
                 return ProbeStepResult {
                     name: "Network reachable".to_owned(),
@@ -702,28 +909,107 @@ async fn probe_target(target: ProbeTarget, budget: Duration) -> ProbeStepResult 
                     latency_ms: Some(elapsed_ms(step_start)),
                 };
             }
-            match timeout(connect_budget, TcpStream::connect((host.as_str(), port))).await {
-                Ok(Ok(_stream)) => ProbeStepResult {
-                    name: "Network reachable".to_owned(),
-                    status: ProbeStepStatus::Pass,
-                    message: format!(
-                        "TCP handshake to `{label}` succeeded in {} ms",
-                        elapsed_ms(step_start)
-                    ),
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(step_start)),
-                },
-                Ok(Err(io_err)) => ProbeStepResult {
+
+            // Resolve DNS first within the probe timeout budget, validate every resolved IP, and
+            // connect directly to a validated SocketAddr so DNS rebinding cannot redirect the TCP
+            // handshake to an internal or cloud-metadata address.
+            let resolved_addrs: Vec<SocketAddr> =
+                match timeout(connect_budget, lookup_host((host.as_str(), port))).await {
+                    Ok(Ok(addrs)) => addrs.collect(),
+                    Ok(Err(io_err)) => {
+                        return ProbeStepResult {
+                            name: "Network reachable".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: format!(
+                                "DNS resolution for `{label}` failed ({})",
+                                io_err.kind()
+                            ),
+                            hint: Some(
+                                "Verify the hostname spelling and control-plane DNS configuration."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                    Err(_) => {
+                        return ProbeStepResult {
+                            name: "Network reachable".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: format!(
+                                "DNS resolution for `{label}` timed out after {} ms",
+                                elapsed_ms(step_start)
+                            ),
+                            hint: Some(
+                                "Verify DNS responsiveness from the control-plane network."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                };
+
+            if resolved_addrs.is_empty() {
+                return ProbeStepResult {
                     name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,
-                    message: format!("TCP connection to `{label}` failed ({})", io_err.kind()),
+                    message: format!("DNS resolution for `{label}` returned no addresses"),
                     hint: Some(
-                        "Verify the hostname, port, DNS resolution, and firewall/security-group rules."
-                            .to_owned(),
+                        "Verify the hostname has a valid A or AAAA DNS record.".to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(step_start)),
-                },
-                Err(_) => ProbeStepResult {
+                };
+            }
+
+            for addr in &resolved_addrs {
+                if let Err(reason) = validate_probe_ip(addr.ip(), policy) {
+                    return ProbeStepResult {
+                        name: "Network reachable".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "Target `{label}` resolved to a blocked address ({reason})"
+                        ),
+                        hint: Some(
+                            "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by control-plane security policy."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(elapsed_ms(step_start)),
+                    };
+                }
+            }
+
+            let mut last_err_kind: Option<std::io::ErrorKind> = None;
+            let mut timed_out = false;
+            for addr in resolved_addrs {
+                let remaining = connect_budget.saturating_sub(step_start.elapsed());
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                match timeout(remaining, TcpStream::connect(addr)).await {
+                    Ok(Ok(_stream)) => {
+                        return ProbeStepResult {
+                            name: "Network reachable".to_owned(),
+                            status: ProbeStepStatus::Pass,
+                            message: format!(
+                                "TCP handshake to `{label}` succeeded in {} ms",
+                                elapsed_ms(step_start)
+                            ),
+                            hint: None,
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                    Ok(Err(io_err)) => {
+                        last_err_kind = Some(io_err.kind());
+                    }
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+
+            if timed_out {
+                ProbeStepResult {
                     name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,
                     message: format!(
@@ -735,44 +1021,35 @@ async fn probe_target(target: ProbeTarget, budget: Duration) -> ProbeStepResult 
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(step_start)),
-                },
-            }
-        }
-        ProbeTarget::LocalFile { path } => {
-            let path_for_fs = path.clone();
-            let meta_res = tokio::task::spawn_blocking(move || std::fs::metadata(&path_for_fs)).await;
-            match meta_res {
-                Ok(Ok(_)) => ProbeStepResult {
-                    name: "Storage reachable".to_owned(),
-                    status: ProbeStepStatus::Pass,
-                    message: format!("Local storage path `{path}` is accessible"),
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(step_start)),
-                },
-                Ok(Err(io_err)) => ProbeStepResult {
-                    name: "Storage reachable".to_owned(),
+                }
+            } else {
+                ProbeStepResult {
+                    name: "Network reachable".to_owned(),
                     status: ProbeStepStatus::Fatal,
                     message: format!(
-                        "Local storage path `{path}` is not accessible ({})",
-                        io_err.kind()
+                        "TCP connection to `{label}` failed ({})",
+                        last_err_kind.unwrap_or(std::io::ErrorKind::Other)
                     ),
                     hint: Some(
-                        "Verify the file:// path exists and is readable by the control-plane/worker process."
+                        "Verify the hostname, port, DNS resolution, and firewall/security-group rules."
                             .to_owned(),
                     ),
                     latency_ms: Some(elapsed_ms(step_start)),
-                },
-                Err(_) => ProbeStepResult {
-                    name: "Storage reachable".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!("Failed to inspect local storage path `{path}`"),
-                    hint: Some(
-                        "Retry the test or verify control-plane filesystem permissions.".to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                },
+                }
             }
         }
+        ProbeTarget::LocalFile => ProbeStepResult {
+            name: "Storage reachable".to_owned(),
+            status: ProbeStepStatus::Warning,
+            message:
+                "Local file:// URI parsed; local paths are verified by workers at execution time"
+                    .to_owned(),
+            hint: Some(
+                "Ensure worker nodes have read/write permissions for this path; the control plane does not probe local filesystems."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        },
         ProbeTarget::CloudUri { scheme, bucket } => ProbeStepResult {
             name: "Storage reachable".to_owned(),
             status: ProbeStepStatus::Warning,
@@ -857,10 +1134,8 @@ fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
 
 fn parse_uri_probe_target(uri: &str) -> Option<ProbeTarget> {
     let trimmed = uri.trim();
-    if let Some(path) = trimmed.strip_prefix("file://") {
-        return Some(ProbeTarget::LocalFile {
-            path: path.to_owned(),
-        });
+    if trimmed.strip_prefix("file://").is_some() {
+        return Some(ProbeTarget::LocalFile);
     }
     if let Some((host, port)) = parse_http_host_port(trimmed) {
         return Some(ProbeTarget::Tcp {

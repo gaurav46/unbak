@@ -16,6 +16,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Source connection form (mssql-bak default): invalid Backup URI scheme rejected locally.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const connForm = screen.getByRole('form', { name: /register source connection/i });
+    expect(within(connForm).getByLabelText(/database filter/i)).toBeInTheDocument();
     await user.type(within(connForm).getByLabelText(/connection name/i), 'bad-uri-conn');
     await user.type(within(connForm).getByLabelText(/backup uri/i), 'http://invalid-scheme/bak/');
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
@@ -23,10 +24,11 @@ describe('ConnectionsSnapshotsScreen', () => {
       /backup uri must start with/i,
     );
 
-    // Valid Backup URI + non-object Advanced JSON rejected locally.
+    // Valid Backup URI + optional Database Filter + non-object Advanced JSON rejected locally.
     const backupUri = within(connForm).getByLabelText(/backup uri/i);
     await user.clear(backupUri);
     await user.type(backupUri, 'gs://synthetic-backups/clinical/');
+    await user.type(within(connForm).getByLabelText(/database filter/i), 'ClaimsDB');
     await user.click(
       within(connForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
     );
@@ -80,6 +82,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(reopenedConnForm).getByLabelText(/^host$/i)).toBeInTheDocument();
     expect(within(reopenedConnForm).getByLabelText(/^port$/i)).toHaveValue('5432');
     expect(within(reopenedConnForm).getByLabelText(/^database$/i)).toBeInTheDocument();
+    expect(within(reopenedConnForm).getByLabelText(/ssl mode/i)).toHaveValue('require');
     await user.click(within(reopenedConnForm).getByRole('button', { name: /^cancel$/i }));
     expect(
       screen.queryByRole('form', { name: /register source connection/i }),

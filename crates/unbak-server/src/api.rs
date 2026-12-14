@@ -49,7 +49,7 @@ use crate::models::{
     UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
-use crate::probes::{probe_connection, probe_sink};
+use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
 use crate::store::{AuditListParams, MetadataStore, RunListParams, validate_password_strength};
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -66,6 +66,9 @@ pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default end-to-end request timeout applied to non-WebSocket HTTP routes.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default maximum number of simultaneous in-flight synchronous test probes per server instance.
+pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -85,6 +88,11 @@ pub struct AppState {
     pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
+    /// Network SSRF policy enforced by synchronous connection/sink test probes.
+    pub probe_policy: ProbePolicy,
+    /// Maximum simultaneous in-flight synchronous test probes before returning HTTP 429.
+    pub probe_concurrency_limit: usize,
+    probe_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -92,6 +100,7 @@ impl AppState {
     /// origins allowed by default) and a fresh [`EventHub`].
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
         let login_concurrency_limit = default_login_concurrency_limit().max(1);
+        let probe_concurrency_limit = DEFAULT_PROBE_MAX_CONCURRENCY;
         Self {
             store,
             allowed_origins: Vec::new(),
@@ -101,7 +110,33 @@ impl AppState {
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
+            probe_policy: ProbePolicy::strict(),
+            probe_concurrency_limit,
+            probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
         }
+    }
+
+    /// Override the SSRF network policy applied to synchronous connection/sink test probes.
+    #[must_use]
+    pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
+        self.probe_policy = policy;
+        self
+    }
+
+    /// Override the maximum number of simultaneous in-flight synchronous test probes allowed
+    /// before excess requests are rejected with HTTP 429 (`too_many_requests`).
+    #[must_use]
+    pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
+        let cap = limit.max(1);
+        self.probe_concurrency_limit = cap;
+        self.probe_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Access the synchronous test probe concurrency semaphore (for diagnostics and tests).
+    #[must_use]
+    pub fn probe_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.probe_semaphore)
     }
 
     /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
@@ -823,7 +858,18 @@ async fn test_connection_draft(
     ApiJson(req): ApiJson<TestConnectionRequest>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    Ok(Json(probe_connection(state.store.as_ref(), &req).await))
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    Ok(Json(
+        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
 }
 
 async fn test_connection_by_id(
@@ -832,6 +878,15 @@ async fn test_connection_by_id(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
     let conn = state.store.get_connection(connection_id).await?;
     let req = TestConnectionRequest {
         name: Some(conn.name),
@@ -839,7 +894,9 @@ async fn test_connection_by_id(
         config: conn.config,
         secret_id: conn.secret_id,
     };
-    Ok(Json(probe_connection(state.store.as_ref(), &req).await))
+    Ok(Json(
+        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
 }
 
 async fn list_sinks(
@@ -926,7 +983,18 @@ async fn test_sink_draft(
     ApiJson(req): ApiJson<TestSinkRequest>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    Ok(Json(probe_sink(state.store.as_ref(), &req).await))
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    Ok(Json(
+        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
 }
 
 async fn test_sink_by_id(
@@ -935,6 +1003,15 @@ async fn test_sink_by_id(
     ApiPath(sink_id): ApiPath<Uuid>,
 ) -> Result<Json<ConnectionTestResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
     let sink = state.store.get_sink(sink_id).await?;
     let req = TestSinkRequest {
         name: Some(sink.name),
@@ -943,7 +1020,9 @@ async fn test_sink_by_id(
         config: sink.config,
         secret_id: sink.secret_id,
     };
-    Ok(Json(probe_sink(state.store.as_ref(), &req).await))
+    Ok(Json(
+        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
 }
 
 async fn list_snapshots(

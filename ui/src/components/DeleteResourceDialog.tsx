@@ -129,7 +129,8 @@ export function DeleteResourceDialog({
             <p id={descriptionId} className="text-sm text-slate-600">
               This will permanently remove{' '}
               <strong className="font-mono text-slate-900">{resourceName}</strong>. Deletion is
-              blocked if snapshots or pipelines still reference it.
+              blocked if snapshots, policies, pipelines, or active discovery jobs still reference
+              it.
             </p>
           </div>
         </div>

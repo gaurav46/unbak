@@ -23,8 +23,8 @@ pub mod store;
 pub mod store_memory;
 
 pub use api::{
-    AppState, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_LOGIN_REQUEST_TIMEOUT, LOGIN_MAX_BODY_BYTES,
-    build_router,
+    AppState, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_LOGIN_REQUEST_TIMEOUT,
+    DEFAULT_PROBE_MAX_CONCURRENCY, LOGIN_MAX_BODY_BYTES, build_router,
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
@@ -48,6 +48,7 @@ pub use events::{
     WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
+pub use probes::ProbePolicy;
 pub use store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
     MAX_ERROR_DETAIL_CHARS, MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,
