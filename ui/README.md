@@ -4,25 +4,28 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 
 ## Screens
 
+Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) provides **9 authenticated screens**:
+
 1. **Connections & Snapshots**: register source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks; list the snapshots discovered for each source.
 2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
 3. **Classification Queue**: detector evidence and score, accept / reject / override (one at a time or for a selection), server-masked samples, and `samples:unmask`-gated audited unmask.
 4. **Policy Editor**: deny-by-default table/column allow-list built from the source's latest catalog, per-column action and classification, entity binding, row rules. Saving creates a new draft version (versions are immutable); the server validates it.
 5. **Approvals (Four-Eyes)**: in-review versions with a diff against the previous version; approve / reject.
 6. **Pipelines & Runs**: create pipelines, dry-run plan, start runs, follow a run's partitions to commit, abort, compliance report and column lineage (with automatic live discovery of runs started concurrently by other operators).
-7. **Users & Access**: three-tab administration & security console:
+7. **Keys & Secrets** (`src/screens/KeysSecretsScreen.tsx`, `keys:read` / `keys:manage`): inspect envelope-encrypted tokenization, date-shift, fake-seed, and connector-credential DEKs, provision secrets sealed client-side with `ML-KEM-768`, and rotate keys.
+8. **Users & Access** (`src/screens/UserManagementScreen.tsx`): two-tab identity & RBAC administration console:
    - **Users** (`users:manage`): search/filter users, provision accounts with **ML-KEM-768** encrypted credentials, assign built-in or custom roles, configure per-user `grant` / `deny` permission overrides with live effective-permissions preview, reset passwords via ML-KEM-768, revoke sessions, deactivate/reactivate, and delete accounts (with self-lockout, last-admin, and high-risk confirmation guardrails).
    - **Roles & Permissions** (`roles:manage`): create, customize, and delete custom roles across the grouped 16-permission matrix with high-risk and session-revocation warnings.
-   - **Post-Quantum Security & Audit** (`audit:read` / `keys:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`, offloaded by `src/lib/pqcVerifyClient.ts` to the `src/lib/pqcVerify.worker.ts` Web Worker with a chunked fallback when Web Workers are unavailable) alongside server-side chain verification (`GET /api/audit/verify`).
+9. **Security & Audit** (`src/screens/SecurityAuditScreen.tsx`, `audit:read` / `keys:manage`): inspect active & retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, rotate PQC keys (`keys:manage`), filter and export the audit log (`audit:read`), and run **independent client-side ML-DSA-65 verification** directly in the browser (`@noble/post-quantum`, offloaded by `src/lib/pqcVerifyClient.ts` to the `src/lib/pqcVerify.worker.ts` Web Worker with a chunked fallback when Web Workers are unavailable) alongside server-side chain verification (`GET /api/audit/verify`).
 
 ## Real-Time Updates (`SharedWorker` WebSocket & Live Notifications)
 
-All seven screens stay automatically synchronized across concurrent users and open browser tabs ([ADR 0013](../docs/adr/0013-realtime-websockets-sharedworker.md)):
+All 9 authenticated screens stay automatically synchronized across concurrent users and open browser tabs ([ADR 0013](../docs/adr/0013-realtime-websockets-sharedworker.md)):
 
 - **Session-keyed `SharedWorker` multiplexer (`src/lib/realtime/sharedWorker.ts`, `workerCore.ts`):** Against a live `unbak-server`, the console upgrades `GET /api/events/ws` inside a Vite module `SharedWorker` and authenticates via an in-band first-frame `ML-DSA-65` bearer token (**zero tokens in URL query strings**). Multiple tabs signed in as the same user share **1** WebSocket; tabs signed in as different users keep isolated RBAC-scoped sockets.
 - **Direct WebSocket fallback (`src/lib/realtime/client.ts`):** On browsers without `SharedWorker` (such as iPhone/iPad Safari WebKit) or restricted private contexts, the client automatically runs the identical multiplexer state machine over a per-tab WebSocket.
 - **Standalone MSW + `BroadcastChannel` parity (`src/lib/realtime/mockRealtimeBus.ts`):** In mock mode (`npm run dev`), Vitest, and multi-tab Playwright tests, mutations broadcast events and state snapshots over `BroadcastChannel('unbak-mock-realtime-v1')` with an exact mirror of server-side RBAC filtering.
-- **Automatic UI sync & notifications (`src/context/RealtimeContext.tsx`, `src/components/RealtimeNotifications.tsx`):** Every incoming event invalidates the affected TanStack Query caches across all 7 screens, surfaces accessible auto-dismissing toast alerts (`aria-live="polite"`) and an interactive **Live Activity** bell & popover in the header, applies live permission expansions (`profile_updated`) without logout, and immediately signs out tabs on remote revocation/deactivation (`session_revoked` / close `4401`).
+- **Automatic UI sync & notifications (`src/context/RealtimeContext.tsx`, `src/components/RealtimeNotifications.tsx`):** Every incoming event invalidates the affected TanStack Query caches across all 9 authenticated screens via `resolveRealtimeInvalidations`, surfaces accessible auto-dismissing toast alerts (`aria-live="polite"`) and an interactive **Live Activity** bell & popover in the header, applies live permission expansions (`profile_updated`) without logout, and immediately signs out tabs on remote revocation/deactivation (`session_revoked` / close `4401`).
 
 ## Theme
 
@@ -47,11 +50,11 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
   Never edit `src/api/generated/schema.ts` by hand. `src/api/contract.test.ts` fails if `src/api/openapi.json` differs from `docs/api/openapi.json`.
 - `API_BASE` in `src/api/client.ts` is the only place the `/api` prefix appears (a test enforces it), including `buildWsUrl('/events/ws')`.
 - Every REST call goes through `apiCall(method, route, …)`. The route, method, path/query parameters, request body and response are typed from the generated schema, so calling an endpoint the server does not serve does not compile. The MSW handlers in `src/mocks/handlers.ts` are registered the same way and execute real `@noble/post-quantum` ML-KEM-768 decapsulation and ML-DSA-65 signing in mock mode.
-- Where the server has no endpoint for a view, the UI composes existing ones: snapshots per connection, the approval queue from `GET /api/policies` plus `GET /api/policies/{id}/export?version=N`, bulk review as one review call per suggestion, and runs discovered in the current session (including live `run_started` WebSocket events).
+- `useRuns` calls `GET /api/runs` directly and `usePolicyVersions` calls `GET /api/policies/{id}/versions` directly (`src/api/hooks.ts`). Where the server has no single composite endpoint for a view, the UI composes existing ones: snapshots per connection, the approval queue from `GET /api/policies` plus `GET /api/policies/{id}/export?version=N`, and bulk review as one review call per suggestion.
 
 ## Sign-in & Post-Quantum Transport
 
-Before transmitting any password (`POST /api/auth/login`, `POST /api/users`, or `POST /api/users/{id}/reset-password`), `src/lib/pqcKem.ts` (using shared helpers in `src/lib/pqcCommon.ts`) fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys` and encapsulates the credential using `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` bound to operation and principal AAD. Zero plaintext passwords leave the browser.
+Before transmitting any password or browser-uploaded secret (`POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, or `POST /api/keys`), the UI (`src/lib/pqcKem.ts`, `src/lib/pqcCommon.ts`, `src/lib/secretEnvelope.ts`) fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys`, requests a single-use challenge from `POST /api/crypto/pqc-challenge`, and seals the credential or secret via `encapsulateChallengedPassword` (`ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`), binding operation, principal, and challenge into AAD as `${aadPrefix}:${challenge}` (e.g., `auth.login:${username}:${challenge}`, `users.create:${username}:${challenge}`, `users.reset-password:${userId}:${challenge}`, `keys.create:${name}:${purpose}:${challenge}`). Zero plaintext passwords or secrets leave the browser.
 
 The server responds with an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`) plus the user's effective `permissions` list. The token is kept in memory only, so a reload signs the user out, and a 401 or `session_revoked` WebSocket event returns immediately to the login screen.
 
@@ -70,7 +73,7 @@ npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y)
 npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
 npm test              # Vitest + Testing Library + MSW single run
 npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
-npm run test:e2e      # Playwright E2E suites (smoke, governance-flows, user-management-pqc, realtime-sync multi-tab, 7-device responsive matrix, a11y-navigation, catalog-a11y, contrast, focus-scroll-padding, review-focus-status)
+npm run test:e2e      # 13 Playwright E2E suites in e2e/ (a11y-navigation.spec.ts, catalog-a11y.spec.ts, contrast.spec.ts, focus-scroll-padding.spec.ts, governance-flows.spec.ts, modal-focus-trap.spec.ts, realtime-sync.spec.ts, responsive.spec.ts, review-focus-status.spec.ts, router-and-drafts.spec.ts, scrollable-region-a11y.spec.ts, smoke.spec.ts, user-management-pqc.spec.ts)
 ```
 
 Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):
