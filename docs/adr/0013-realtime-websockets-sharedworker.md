@@ -54,3 +54,13 @@ Without real-time server push:
 - **Positive:** Every governance screen updates automatically across concurrent sessions with minimal server socket overhead, immediate remote revocation enforcement, live permission expansion, zero tokens in URLs, and full iOS Safari compatibility.
 - **Trade-offs:** `EventHub` uses an in-process `tokio::sync::broadcast` channel matching the current single-replica `InMemoryStore`.
 - **Future multi-replica path:** When horizontal `unbak-server` replicas are deployed behind a load balancer with Postgres persistence, `EventHub` can bridge through Postgres `LISTEN`/`NOTIFY` (or an external pub/sub broker) with zero changes to the `/api/events/ws` wire schema or browser `SharedWorker` client.
+
+## Implementation Updates (2026-12-13)
+
+Subsequent WebSocket hardening in `crates/unbak-server/src/events.rs` extends the accepted design above:
+
+- **`Origin` header validation (`403 Forbidden`):** During the `GET /api/events/ws` upgrade handshake, `ws_events_handler` validates the `Origin` header via `is_allowed_ws_origin` against the configured `allowed_origins` list or the request `Host` header. Duplicate, malformed, non-HTTP(S), `null`, or disallowed origins are rejected with HTTP `403 Forbidden`, while non-browser clients omitting `Origin` remain permitted.
+- **Isolated pre-auth handshake slots, per-user socket cap, and RFC 6455 close code `1013`:**
+  - Unauthenticated upgrades awaiting the first-frame `auth` payload are bounded separately to `64` concurrent slots (`DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS = 64`), returning HTTP `429 Too Many Requests` when saturated so unauthenticated handshakes cannot starve live authenticated sockets.
+  - Once authenticated, the pre-auth permit is released and the connection promotes into both the global authenticated cap (`DEFAULT_MAX_WS_CONNECTIONS = 1024`) and a `16` per-user authenticated socket cap (`DEFAULT_MAX_WS_CONNECTIONS_PER_USER = 16`). Exceeding either cap sends a `too_many_requests` error frame and closes the socket with RFC 6455 close code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
+- **`30 s` `Ping` PQC verification cooldown:** Client `Ping` frames enforce a minimum `30 s` cooldown (`DEFAULT_WS_PING_PQC_COOLDOWN = Duration::from_secs(30)`) between full `ML-DSA-65` signature re-verifications while still performing O(1) SHA-256 hash revocation, expiry, and live permission checks on every `Ping`.

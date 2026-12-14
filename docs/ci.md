@@ -5,30 +5,105 @@
 | Workflow | Trigger | What it does | Active now? |
 |---|---|---|---|
 | `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`) so CI stays green on a docs-only tree | Yes |
-| `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings`, `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.0`) | Yes |
+| `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.0`) | Yes |
 | `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip) | Yes |
-| `ci.yml` · **deny** | same | `cargo-deny`: licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
+| `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke** | same | Every `cargo-fuzz` target for 60 s (`--target x86_64-unknown-linux-gnu`); crash inputs uploaded as artifacts | Yes |
-| `ci.yml` · **ui** | same | `npm ci`, lint, typecheck, test, build | When `ui/` lands |
+| `ci.yml` · **ui** | same | `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), pushes multi-arch GHCR distroless images (`linux/amd64`, `linux/arm64`), generates `SHA256SUMS` + SBOMs (`cargo-cyclonedx`, `syft`), signs with keyless `cosign`, attaches SLSA provenance | Yes |
-| `nightly.yml` | daily, manual | New advisories, the full Docker integration and factory matrix, a 10-minute fuzz campaign per target (`--target x86_64-unknown-linux-gnu`) | Yes |
+| `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix, a 10-minute fuzz campaign per target (`--target x86_64-unknown-linux-gnu`) | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
-| `dependabot.yml` | weekly | Grouped updates for Cargo, npm (`/ui`) and GitHub Actions | Yes (Cargo/npm once their manifests exist) |
+| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`) and GitHub Actions | Yes |
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
 IDs. Keep it in any new workflow, or checkout fails with "couldn't find remote ref".
 
-All workflows default to `permissions: contents: read`, check out with `persist-credentials: false`,
-and pass untrusted values (PR titles, SHAs) through `env`, never interpolated into scripts.
+**Job timeouts.** Every job across `.github/workflows/*.yml` must declare an explicit positive
+integer `timeout-minutes` so hung steps cannot stall runners for GitHub's 360-minute default
+(PR jobs are capped at 5–30 minutes; `ui/playwright.config.ts` also sets a 10-minute CI
+`globalTimeout` inside the 20-minute `ui` job so `playwright-report/` still uploads on hangs).
+Verify locally before pushing:
+
+```bash
+python3 .github/scripts/check_workflow_timeouts.py
+```
+
+All workflows default to top-level `permissions: contents: read` (granting narrower job-level
+permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
+publishing in `release.yml`), check out with `persist-credentials: false`, and pass untrusted
+values (PR titles, SHAs) through `env`, never interpolated into scripts.
+
+## Pre-PR verification commands
+
+These are the exact commands enforced by `.github/workflows/ci.yml`. Run the sections relevant to
+your change before pushing a branch or opening a pull request.
+
+### Rust (`rust` and `deny` jobs)
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --manifest-path fuzz/Cargo.toml --all --check
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --workspace --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+cargo deny --all-features --locked check
+cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
+```
+
+### UI (`ui` job)
+
+```bash
+cd ui
+npm ci
+npm run format:check
+npm run lint
+npm run typecheck
+npm test
+npm run build
+npx playwright install --with-deps chromium   # once per machine
+npm run test:e2e
+```
+
+### Helm (`helm` job)
+
+```bash
+python3 deploy/helm/verify_render.py
+```
+
+### Workflows (`workflows` job)
+
+```bash
+python3 .github/scripts/check_workflow_timeouts.py
+python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+### Docs and deck (`docs` job)
+
+```bash
+python3 docs/deck/build.py
+git diff --exit-code -- docs/deck/unbak-plan.html
+lychee --offline --no-progress './**/*.md'
+```
+
+### Docker-backed smoke tests and container builds (`integration-smoke` and `containers` jobs)
+
+```bash
+cargo test --workspace --all-features --locked -- --ignored smoke_
+```
+
+See [Release workflow and local container builds](#release-workflow-and-local-container-builds)
+below for the local `docker build` commands for `unbak-server` and `unbak-worker`.
 
 ## One-time repository settings
 
@@ -90,7 +165,7 @@ gh attestation verify oci://ghcr.io/gaurav46/unbak-server:0.1.0 --owner gaurav46
 - **release-please** to generate the changelog and version bumps from Conventional Commit titles.
 - **Pin actions to commit SHAs** (Scorecard flags tags). Dependabot keeps SHA pins up to date and
   rewrites the version comments. `pinact` or `ratchet` can do the first pass.
-- **MSRV job** once `rust-version` is set in `Cargo.toml` (`cargo +<msrv> check --workspace`).
+- **MSRV job** (`cargo +<msrv> check --workspace`) — `Cargo.toml` already sets `rust-version = "1.100.0"`, so only adding a dedicated MSRV check job remains.
 - **Coverage** with `cargo-llvm-cov`, uploaded as an artifact; a coverage floor on the decoder and de-id crates.
 - **Scale tests** on a credentialed, maintainer-triggered workflow running on self-hosted or larger
   runners (1 TB nightly, 10 TB monthly), never on fork PRs.

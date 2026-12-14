@@ -6,18 +6,23 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::PartitionWriteManifest;
-use unbak_worker::{HttpLeaseClient, WorkerConfig, WorkerRunner};
+use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "unbak-worker",
     version,
-    about = "unbak stateless partition worker (ADR 0010)"
+    about = "unbak stateless partition worker (ADR 0010)",
+    group(
+        ArgGroup::new("auth")
+            .required(true)
+            .args(["token_file", "username"])
+    )
 )]
 struct WorkerArgs {
     /// Control-plane server base URL.
@@ -28,9 +33,17 @@ struct WorkerArgs {
     #[arg(long, default_value = "worker-local-1")]
     worker_id: String,
 
-    /// Path to a file containing the worker bearer token.
-    #[arg(long)]
-    token_file: PathBuf,
+    /// Path to a file containing an externally minted worker bearer token.
+    #[arg(long, conflicts_with_all = ["username", "password_file"])]
+    token_file: Option<PathBuf>,
+
+    /// Control-plane username for `POST /api/auth/login` credential exchange.
+    #[arg(long, requires = "password_file", conflicts_with = "token_file")]
+    username: Option<String>,
+
+    /// Path to a file containing the worker account password for `POST /api/auth/login`.
+    #[arg(long, requires = "username", conflicts_with = "token_file")]
+    password_file: Option<PathBuf>,
 
     /// Per-worker ByteBudget memory limit in bytes.
     #[arg(long, default_value_t = 64 * 1024 * 1024)]
@@ -46,11 +59,36 @@ async fn run_worker(
     cancel: CancellationToken,
     max_idle_polls: Option<usize>,
 ) -> anyhow::Result<usize> {
-    let raw_token = std::fs::read_to_string(&args.token_file)
-        .with_context(|| format!("failed to read token file `{}`", args.token_file.display()))?;
-    let token = Sensitive::new(Zeroizing::new(raw_token.trim().to_owned()));
-
-    let client = HttpLeaseClient::new(args.server_url, token)?;
+    let client = match (args.token_file, args.username, args.password_file) {
+        (Some(token_file), None, None) => {
+            let raw_token =
+                Zeroizing::new(std::fs::read_to_string(&token_file).with_context(|| {
+                    format!("failed to read token file `{}`", token_file.display())
+                })?);
+            let token = Sensitive::new(Zeroizing::new(raw_token.trim().to_owned()));
+            HttpLeaseClient::new(args.server_url, token)?
+        }
+        (None, Some(username), Some(password_file)) => {
+            let raw_password =
+                Zeroizing::new(std::fs::read_to_string(&password_file).with_context(|| {
+                    format!("failed to read password file `{}`", password_file.display())
+                })?);
+            let trimmed = raw_password.trim_end_matches(&['\r', '\n'][..]);
+            if trimmed.is_empty() {
+                anyhow::bail!("password file `{}` is empty", password_file.display());
+            }
+            let password = Sensitive::new(Zeroizing::new(trimmed.to_owned()));
+            HttpLeaseClient::with_credentials_and_policy(
+                args.server_url,
+                username,
+                password,
+                LoginRetryPolicy::default(),
+                cancel.clone(),
+            )
+            .await?
+        }
+        _ => anyhow::bail!("specify either --token-file or both --username and --password-file"),
+    };
     let mut cfg = WorkerConfig::new(args.worker_id.clone());
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
@@ -217,6 +255,157 @@ mod tests {
         let completed = run_worker(args, CancellationToken::new(), Some(1))
             .await
             .expect("run_worker");
+        assert_eq!(completed, 1);
+        server_task.await.expect("server join");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_args_requires_auth_mode_and_enforces_mutual_exclusion() {
+        // Missing auth mode fails.
+        assert!(WorkerArgs::try_parse_from(["unbak-worker"]).is_err());
+        // Unpaired --username or --password-file fails.
+        assert!(WorkerArgs::try_parse_from(["unbak-worker", "--username", "admin"]).is_err());
+        assert!(
+            WorkerArgs::try_parse_from(["unbak-worker", "--password-file", "/tmp/pw"]).is_err()
+        );
+        // Mixing --token-file with credentials fails.
+        assert!(
+            WorkerArgs::try_parse_from([
+                "unbak-worker",
+                "--token-file",
+                "/tmp/tok",
+                "--username",
+                "admin",
+                "--password-file",
+                "/tmp/pw",
+            ])
+            .is_err()
+        );
+        // Valid token-file mode.
+        assert!(WorkerArgs::try_parse_from(["unbak-worker", "--token-file", "/tmp/tok"]).is_ok());
+        // Valid credentials mode.
+        assert!(
+            WorkerArgs::try_parse_from([
+                "unbak-worker",
+                "--username",
+                "admin",
+                "--password-file",
+                "/tmp/pw",
+            ])
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn run_worker_exchanges_credentials_and_executes_leased_partition() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-cred-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+
+        // Empty password file is rejected cleanly.
+        let empty_pw = tmp_dir.join("empty.pw");
+        std::fs::write(&empty_pw, "\r\n").expect("write empty");
+        let empty_args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--username",
+            "worker-svc",
+            "--password-file",
+            empty_pw.to_str().expect("str"),
+        ])
+        .expect("parse args");
+        assert!(
+            run_worker(empty_args, CancellationToken::new(), Some(1))
+                .await
+                .is_err()
+        );
+
+        let pw_path = tmp_dir.join("worker.pw");
+        std::fs::write(&pw_path, "synthetic-worker-cli-pass\n").expect("write pw");
+
+        let row_id = Uuid::new_v4();
+        let part = RunPartition {
+            id: row_id,
+            run_id: Uuid::new_v4(),
+            partition_id: "part-cred-1".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Leased,
+            lease_owner: Some("w-cred".to_owned()),
+            lease_expires_at: None,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+        };
+        let mut done_part = part.clone();
+        done_part.status = PartitionStatus::Completed;
+
+        let discovery_empty = http_json(r#"{"lease":null}"#);
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            http_json(r#"{"access_token":"unbak_pqt_cli_minted"}"#),
+            http_json(
+                &serde_json::to_string(&LeasePartitionResponse {
+                    partition: Some(part.clone()),
+                })
+                .expect("json"),
+            ),
+            http_json(&serde_json::to_string(&part).expect("json")),
+            http_json(&serde_json::to_string(&done_part).expect("json")),
+            http_json(
+                &serde_json::to_string(&LeasePartitionResponse { partition: None }).expect("json"),
+            ),
+        ])));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            loop {
+                if responses.lock().expect("lock").is_empty() {
+                    break;
+                }
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let resp = if req.contains("POST /api/worker/discovery/lease ") {
+                    discovery_empty.clone()
+                } else {
+                    let Some(next) = responses.lock().expect("lock").pop_front() else {
+                        break;
+                    };
+                    next
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--server-url",
+            &format!("http://{addr}"),
+            "--worker-id",
+            "w-cred",
+            "--username",
+            "worker-svc",
+            "--password-file",
+            pw_path.to_str().expect("str"),
+            "--memory-limit-bytes",
+            "1048576",
+            "--poll-interval-ms",
+            "5",
+        ])
+        .expect("parse args");
+
+        let completed = run_worker(args, CancellationToken::new(), Some(1))
+            .await
+            .expect("run_worker with credentials");
         assert_eq!(completed, 1);
         server_task.await.expect("server join");
 

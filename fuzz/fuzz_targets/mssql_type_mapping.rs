@@ -1,3 +1,5 @@
+//! Fuzz target for MSSQL native-to-logical type mapping and Arrow field round-tripping.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -53,10 +55,10 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let mapper = MssqlTypeMapper;
-    if let Ok(logical) = mapper.to_logical(&native) {
-        if let Ok(field) = logical.to_arrow_field("col", nullable) {
-            let roundtrip = LogicalType::from_arrow_field(&field);
-            assert_eq!(roundtrip.ok(), Some(logical));
-        }
+    if let Ok(logical) = mapper.to_logical(&native)
+        && let Ok(field) = logical.to_arrow_field("col", nullable)
+    {
+        let roundtrip = LogicalType::from_arrow_field(&field);
+        assert_eq!(roundtrip.ok(), Some(logical));
     }
 });
