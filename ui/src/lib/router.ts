@@ -31,6 +31,7 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
   keys: '/keys',
   users: '/users',
   security: '/security',
+  account: '/account',
 };
 
 const PATH_TO_SCREEN: Record<string, ScreenId> = {
@@ -44,6 +45,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/keys': 'keys',
   '/users': 'users',
   '/security': 'security',
+  '/account': 'account',
 };
 
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
@@ -56,6 +58,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   keys: [],
   users: ['tab', 'userId', 'roleId'],
   security: [],
+  account: [],
 };
 
 const VALID_SCREENS = new Set<ScreenId>([
@@ -68,6 +71,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'keys',
   'users',
   'security',
+  'account',
 ]);
 
 const VALID_TABS = new Set<AccessTab>(['users', 'roles']);
@@ -262,5 +266,8 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
 
     case 'security':
       return { screen: 'security', params: {} };
+
+    case 'account':
+      return { screen: 'account', params: {} };
   }
 }

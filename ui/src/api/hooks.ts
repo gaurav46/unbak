@@ -10,6 +10,7 @@ import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  CreateApiTokenRequest,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -860,5 +861,39 @@ export function useExportAuditLog() {
 export function useVerifyAuditLog() {
   return useMutation({
     mutationFn: () => apiCall('get', '/audit/verify'),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Personal API tokens (Account Settings)
+// ---------------------------------------------------------------------------------------------
+
+export function useApiTokens() {
+  return useQuery({
+    queryKey: ['auth', 'tokens'],
+    queryFn: ({ signal }) => apiCall('get', '/auth/tokens', { signal }),
+  });
+}
+
+export function useCreateApiToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateApiTokenRequest) => apiCall('post', '/auth/tokens', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeApiToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tokenId: string) =>
+      apiCall('delete', '/auth/tokens/{id}', { path: { id: tokenId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }

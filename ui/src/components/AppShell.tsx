@@ -38,7 +38,25 @@ export type ScreenId =
   | 'pipelines'
   | 'keys'
   | 'users'
-  | 'security';
+  | 'security'
+  | 'account';
+
+export interface ScreenMeta {
+  id: ScreenId;
+  label: string;
+  description: string;
+}
+
+export const ACCOUNT_SCREEN_META: ScreenMeta = {
+  id: 'account',
+  label: 'Account Settings',
+  description: 'Personal profile and ML-DSA-65 API tokens for workers and automation',
+};
+
+export function getScreenMeta(screen: ScreenId): ScreenMeta {
+  if (screen === 'account') return ACCOUNT_SCREEN_META;
+  return NAV_ITEMS.find((item) => item.id === screen) ?? NAV_ITEMS[0]!;
+}
 
 export interface NavItem {
   id: ScreenId;
@@ -148,7 +166,10 @@ export function AppShell({
   const user = useCurrentUser();
   const { logout } = useSession();
   const mainRef = useRef<HTMLElement | null>(null);
-  const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
+  const activeNav = getScreenMeta(activeScreen);
+  const accountHref = hrefForScreen
+    ? hrefForScreen('account')
+    : serializeRoute({ screen: 'account', params: {} });
   const headerRef = useRef<HTMLElement | null>(null);
   const navRef = useRef<HTMLElement | null>(null);
   const [navScrollState, setNavScrollState] = useState({
@@ -401,25 +422,40 @@ export function AppShell({
                 className="relative flex items-center gap-2"
               >
                 <div className="hidden sm:flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-2 text-sm text-on-surface">
+                  <a
+                    href={accountHref}
+                    aria-current={activeScreen === 'account' ? 'page' : undefined}
+                    aria-label={`${user.username} — Account & API Tokens`}
+                    title="Account & API Tokens"
+                    onClick={(event) => {
+                      if (isModifiedClick(event)) return;
+                      event.preventDefault();
+                      onSelectScreen('account');
+                    }}
+                    className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-sm text-on-surface transition-colors ${
+                      activeScreen === 'account'
+                        ? 'border-primary bg-indigo-50 ring-2 ring-indigo-100'
+                        : 'border-transparent hover:border-outline-variant hover:bg-surface-container-low'
+                    }`}
+                  >
                     <span
                       aria-hidden="true"
-                      className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                      className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
                     >
                       {initials(user.username)}
                     </span>
                     <span className="font-medium">{user.username}</span>
-                  </div>
-                  <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
-                    {user.roles.map((role) => (
-                      <li
-                        key={role}
-                        className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
-                      >
-                        {formatRoleLabel(role)}
-                      </li>
-                    ))}
-                  </ul>
+                    <span className="flex flex-wrap items-center gap-1">
+                      {user.roles.map((role) => (
+                        <span
+                          key={role}
+                          className="rounded-lg border border-outline-variant bg-surface px-2 py-0.5 text-xs font-medium text-on-surface-variant"
+                        >
+                          {formatRoleLabel(role)}
+                        </span>
+                      ))}
+                    </span>
+                  </a>
                   <button
                     type="button"
                     onClick={logout}
@@ -478,6 +514,27 @@ export function AppShell({
                           </li>
                         ))}
                       </ul>
+                    </div>
+
+                    <div className="border-b border-slate-200 pb-2.5">
+                      <a
+                        href={accountHref}
+                        aria-current={activeScreen === 'account' ? 'page' : undefined}
+                        onClick={(event) => {
+                          if (isModifiedClick(event)) return;
+                          event.preventDefault();
+                          setMobileMenuOpen(false);
+                          onSelectScreen('account');
+                        }}
+                        className={`w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                          activeScreen === 'account'
+                            ? 'bg-indigo-50 text-primary'
+                            : 'text-on-surface hover:bg-surface-container-low'
+                        }`}
+                      >
+                        <KeyRound className="h-4 w-4 text-primary" aria-hidden="true" />
+                        Account &amp; API Tokens
+                      </a>
                     </div>
 
                     <div className="space-y-1.5 border-b border-slate-200 pb-2.5">

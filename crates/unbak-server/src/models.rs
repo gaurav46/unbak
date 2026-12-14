@@ -744,6 +744,85 @@ impl fmt::Debug for LoginResponse {
     }
 }
 
+/// Lifecycle status of a personal API token returned by `GET /api/auth/tokens`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiTokenStatus {
+    /// Unrevoked and unexpired token accepted for authentication.
+    Active,
+    /// Explicitly revoked token (never accepted again).
+    Revoked,
+    /// Unrevoked token whose `expires_at` timestamp has passed.
+    Expired,
+}
+
+/// Request body for `POST /api/auth/tokens`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateApiTokenRequest {
+    /// Human-readable token name (1..=80 characters, e.g. `"worker-local-1"`).
+    pub name: String,
+    /// Expiration duration in days from the allowed preset list (`7`, `30`, `90`, `180`, `365`).
+    pub expires_in_days: u16,
+}
+
+/// Metadata summary for a personal API token (never contains the cleartext secret or SHA-256 hash).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApiTokenSummary {
+    /// Unique token identifier.
+    pub id: Uuid,
+    /// Human-readable token name.
+    pub name: String,
+    /// Active `ML-DSA-65` signing key identifier used when minting this token.
+    pub pqc_key_id: Option<String>,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Expiration timestamp in UTC.
+    pub expires_at: Timestamp,
+    /// Revocation timestamp in UTC, if revoked.
+    pub revoked_at: Option<Timestamp>,
+    /// Derived lifecycle status (`active`, `revoked`, or `expired`).
+    pub status: ApiTokenStatus,
+}
+
+/// One-time response returned by `POST /api/auth/tokens`.
+///
+/// Custom [`fmt::Debug`] redacts `access_token` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateApiTokenResponse {
+    /// Persisted token metadata record.
+    pub token: ApiTokenSummary,
+    /// Cleartext `ML-DSA-65` signed bearer token (`unbak_pqt_...`), returned once on creation.
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
+    pub token_signature_algorithm: String,
+}
+
+impl fmt::Debug for CreateApiTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateApiTokenResponse")
+            .field("token", &self.token)
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("token_signature_algorithm", &self.token_signature_algorithm)
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /api/auth/tokens/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeApiTokenResponse {
+    /// Revoked token ID.
+    pub id: Uuid,
+    /// Token name.
+    pub name: String,
+    /// UTC timestamp when the token was revoked.
+    pub revoked_at: Timestamp,
+    /// Updated lifecycle status (`revoked`).
+    pub status: ApiTokenStatus,
+}
+
 /// Envelope-encrypted secret reference returned by APIs (ADR 0008 — NEVER contains plaintext).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretRef {

@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -29,24 +29,24 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionTestResponse, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
-    LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, CatalogResponse, ClassificationRecord, ClassificationSuggestion,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, ComplianceReport, Connection, ConnectionTestResponse,
+    CreateApiTokenRequest, CreateApiTokenResponse, CreateConnectionRequest, CreatePipelineRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, Permission, PermissionInfo,
+    Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -359,6 +359,11 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
+        .route(
+            "/api/auth/tokens",
+            get(list_api_tokens).post(create_api_token),
+        )
+        .route("/api/auth/tokens/{id}", delete(revoke_api_token))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
@@ -622,6 +627,48 @@ async fn login(
 
 async fn get_me(user: AuthUser) -> Json<UserProfile> {
     Json(user.profile)
+}
+
+async fn list_api_tokens(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ApiTokenSummary>>> {
+    Ok(Json(state.store.list_personal_api_tokens(user.id()).await?))
+}
+
+async fn create_api_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateApiTokenRequest>,
+) -> Result<(StatusCode, Json<CreateApiTokenResponse>)> {
+    let created = state.store.create_personal_api_token(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn revoke_api_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(token_id): ApiPath<Uuid>,
+) -> Result<Json<RevokeApiTokenResponse>> {
+    let revoked = state
+        .store
+        .revoke_personal_api_token(&user, token_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "api_token",
+        revoked.id.to_string(),
+        Some(user.id().to_string()),
+        format!(
+            "{} revoked personal API token {}",
+            user.profile.username, revoked.name
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(revoked))
 }
 
 async fn list_permissions(_user: AuthUser) -> Json<Vec<PermissionInfo>> {

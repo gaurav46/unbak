@@ -254,6 +254,50 @@ WHERE user_id = $1
 RETURNING id;
 "#;
 
+/// Persist a newly minted bearer or personal API token with its SHA-256 digest and `ML-DSA-65`
+/// signing metadata.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `user_id` (`UUID`)
+/// - `$3`: `name` (`TEXT`)
+/// - `$4`: `token_hash` (`BYTEA`, 32-byte SHA-256 digest)
+/// - `$5`: `expires_at` (`TIMESTAMPTZ`)
+/// - `$6`: `created_at` (`TIMESTAMPTZ`)
+/// - `$7`: `pqc_key_id` (`TEXT`, nullable)
+/// - `$8`: `pqc_signature_b64` (`TEXT`, nullable)
+pub const INSERT_API_TOKEN_SQL: &str = r#"
+INSERT INTO api_tokens (
+    id, user_id, name, token_hash, expires_at, created_at, pqc_key_id, pqc_signature_b64
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+RETURNING id, user_id, name, pqc_key_id, created_at, expires_at, revoked_at;
+"#;
+
+/// List a user's API token metadata ordered newest first (never returns secrets or hashes).
+///
+/// Parameters:
+/// - `$1`: `user_id` (`UUID`)
+pub const LIST_USER_API_TOKENS_SQL: &str = r#"
+SELECT id, name, pqc_key_id, created_at, expires_at, revoked_at
+FROM api_tokens
+WHERE user_id = $1
+ORDER BY created_at DESC, id DESC;
+"#;
+
+/// Revoke a single active API token owned by `user_id`.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `user_id` (`UUID`)
+pub const REVOKE_USER_API_TOKEN_BY_ID_SQL: &str = r#"
+UPDATE api_tokens
+SET revoked_at = now()
+WHERE id = $1
+  AND user_id = $2
+  AND revoked_at IS NULL
+RETURNING id, name, revoked_at;
+"#;
+
 /// Register a public Post-Quantum Cryptography key metadata row (`ML-KEM-768` or `ML-DSA-65`).
 pub const INSERT_PQC_KEY_SQL: &str = r#"
 INSERT INTO pqc_keys (

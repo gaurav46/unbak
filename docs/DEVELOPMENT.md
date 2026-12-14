@@ -179,11 +179,23 @@ Logging is controlled by `RUST_LOG`.
 ### 5.3 A worker
 
 Workers lease partitions from the server with a bearer token of a user holding the `runs:execute`
-permission (`Operator` or `Admin` role). Locally, use the bootstrap admin's token (it expires; log in again when it does):
+permission (`Operator` or `Admin` role).
+
+**Recommended (personal API token):** Sign in to the console, click your username in the top bar
+to open **Account Settings** (`/account`), and click **Create API Token** (choose a name such as
+`worker-local-1` and an expiration preset of `7`, `30`, `90`, `180`, or `365` days). You can also
+mint one via `POST /api/auth/tokens` using an existing session token:
 
 ```bash
-jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
+SESSION_TOKEN=$(jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token)
+curl -fsS -H "authorization: Bearer ${SESSION_TOKEN}" -H 'content-type: application/json' \
+  -d '{"name":"worker-local-1","expires_in_days":90}' \
+  http://127.0.0.1:8080/api/auth/tokens | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
 ```
+
+Personal API tokens are `ML-DSA-65`-signed (`unbak_pqt_...`), inherit your live effective RBAC
+permissions, can be listed with `GET /api/auth/tokens`, and can be individually revoked with
+`DELETE /api/auth/tokens/{id}` without signing out of your browser session.
 
 ```bash
 RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
