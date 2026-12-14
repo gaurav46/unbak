@@ -13,6 +13,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: codeql-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # This repository uses SHA-256 object IDs. actions/checkout runs `git init` with Git's default
   # (SHA-1), which cannot parse 64-character commit IDs; make every `git init` use SHA-256.
