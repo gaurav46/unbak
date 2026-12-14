@@ -850,7 +850,7 @@ pub fn validate_policy_definition(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
 ) -> Result<()> {
-    validate_policy_definition_with_catalog(environment, definition, &BTreeMap::new())
+    validate_policy_definition_with_lookup(environment, definition, |_, _, _| None)
 }
 
 /// Validate a declarative [`PolicyDefinition`] with optional reviewed catalog classifications
@@ -866,6 +866,26 @@ pub fn validate_policy_definition_with_catalog(
     environment: PolicyEnvironment,
     definition: &PolicyDefinition,
     catalog_classifications: &BTreeMap<(String, String, String), ClassificationLabel>,
+) -> Result<()> {
+    validate_policy_definition_with_lookup(environment, definition, |schema, table, column| {
+        catalog_classifications
+            .get(&(schema.to_owned(), table.to_owned(), column.to_owned()))
+            .copied()
+    })
+}
+
+/// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed
+/// catalog classifications.
+///
+/// The `catalog_lookup` closure is invoked only for [`PolicyEnvironment::LowerEnv`] policies.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] for all [`validate_policy_definition`] failures and when a
+/// `lower-env` column's supplied classification conflicts with its reviewed catalog classification.
+pub(crate) fn validate_policy_definition_with_lookup(
+    environment: PolicyEnvironment,
+    definition: &PolicyDefinition,
+    catalog_lookup: impl Fn(&str, &str, &str) -> Option<ClassificationLabel>,
 ) -> Result<()> {
     if definition.tables.is_empty() {
         return Err(ServerError::Validation(
@@ -909,13 +929,11 @@ pub fn validate_policy_definition_with_catalog(
             }
 
             let effective_label = if environment == PolicyEnvironment::LowerEnv {
-                let catalog_label = catalog_classifications
-                    .get(&(
-                        table.schema_name.clone(),
-                        table.table_name.clone(),
-                        col.column.clone(),
-                    ))
-                    .copied();
+                let catalog_label = catalog_lookup(
+                    table.schema_name.as_str(),
+                    table.table_name.as_str(),
+                    col.column.as_str(),
+                );
                 if let (Some(supplied), Some(expected)) = (col.classification, catalog_label)
                     && supplied != expected
                 {
@@ -2017,6 +2035,61 @@ mod tests {
         let public_keep = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
         validate_policy_definition(PolicyEnvironment::LowerEnv, &public_keep)
             .expect("public keep allowed");
+    }
+
+    #[test]
+    fn validate_policy_definition_with_lookup_skips_prod_analytics_and_checks_lower_env() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let prod_calls = AtomicUsize::new(0);
+        let prod_policy = single_col_policy(None, ColumnAction::Keep);
+        validate_policy_definition_with_lookup(
+            PolicyEnvironment::ProdAnalytics,
+            &prod_policy,
+            |_, _, _| {
+                prod_calls.fetch_add(1, Ordering::Relaxed);
+                Some(ClassificationLabel::PhiDirect)
+            },
+        )
+        .expect("prod-analytics allows unclassified keep without consulting catalog");
+        assert_eq!(
+            prod_calls.load(Ordering::Relaxed),
+            0,
+            "ProdAnalytics must never invoke catalog_lookup"
+        );
+
+        let lower_calls = AtomicUsize::new(0);
+        let conflict_policy =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        assert!(matches!(
+            validate_policy_definition_with_lookup(
+                PolicyEnvironment::LowerEnv,
+                &conflict_policy,
+                |schema, table, col| {
+                    lower_calls.fetch_add(1, Ordering::Relaxed);
+                    assert_eq!((schema, table, col), ("dbo", "patients", "col_a"));
+                    Some(ClassificationLabel::PhiDirect)
+                },
+            ),
+            Err(ServerError::Validation(_))
+        ));
+        assert_eq!(lower_calls.load(Ordering::Relaxed), 1);
+
+        let omitted_tokenize = single_col_policy(None, ColumnAction::Tokenize);
+        validate_policy_definition_with_lookup(
+            PolicyEnvironment::LowerEnv,
+            &omitted_tokenize,
+            |schema, table, col| {
+                lower_calls.fetch_add(1, Ordering::Relaxed);
+                if (schema, table, col) == ("dbo", "patients", "col_a") {
+                    Some(ClassificationLabel::PhiDirect)
+                } else {
+                    None
+                }
+            },
+        )
+        .expect("borrowed lookup resolves omitted classification");
+        assert_eq!(lower_calls.load(Ordering::Relaxed), 2);
     }
 
     #[test]
