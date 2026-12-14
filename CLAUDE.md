@@ -35,20 +35,12 @@ How to set up, build, run and test: `docs/DEVELOPMENT.md`. CI: `docs/ci.md`.
 
 ## Checks before every PR
 
-PR titles use Conventional Commits (CI checks this).
+PR titles use Conventional Commits (CI checks this). Before pushing, run the canonical CI-enforced
+checks in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
+(Rust fmt/clippy/test/doc, `cargo deny`, UI checks including Playwright E2E, Helm render
+verification, deck build, and offline `lychee` link checks).
 
-```
-cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-cargo test --workspace --all-features --locked
-cargo deny check
-docker build --target unbak-server -t unbak-server:local .
-docker build --target unbak-worker -t unbak-worker:local .
-(cd ui && npm run lint && npm run typecheck && npm test)   # if ui/ changed
-python3 docs/deck/build.py                                 # if docs/deck/source/ changed
-```
-
-Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace -- --ignored smoke_`.
+Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
 Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml` to publish cross-platform binaries, multi-arch GHCR distroless images (`ghcr.io/gaurav46/unbak-server` and `unbak-worker`), `SHA256SUMS`, SBOMs, keyless `cosign` signatures, and SLSA build provenance.
 Commits are signed off (`git commit -s`).
 
