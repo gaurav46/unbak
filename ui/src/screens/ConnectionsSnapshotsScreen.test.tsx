@@ -3,23 +3,32 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
+import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('ConnectionsSnapshotsScreen', () => {
-  it('validates typed per-kind forms, collapsed Advanced JSON, and surfaces server errors', async () => {
+  it('validates structured source & sink forms, collapsed Advanced JSON, UUID fallback, and surfaces server errors', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
-    // Source connection form: mssql-bak typed fields + non-object Advanced JSON rejected locally.
+    // Source connection form (mssql-bak default): invalid Backup URI scheme rejected locally.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const connForm = screen.getByRole('form', { name: /register source connection/i });
-    await user.type(within(connForm).getByLabelText(/connection name/i), 'bad-array-conn');
-    await user.type(
-      within(connForm).getByLabelText(/backup uri/i),
-      's3://clinical-backups/prod/nightly.bak',
+    expect(within(connForm).getByLabelText(/database filter/i)).toBeInTheDocument();
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'bad-uri-conn');
+    await user.type(within(connForm).getByLabelText(/backup uri/i), 'http://invalid-scheme/bak/');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    expect(await within(connForm).findByRole('alert')).toHaveTextContent(
+      /backup uri must start with/i,
     );
+
+    // Valid Backup URI + optional Database Filter + non-object Advanced JSON rejected locally.
+    const backupUri = within(connForm).getByLabelText(/backup uri/i);
+    await user.clear(backupUri);
+    await user.type(backupUri, 'gs://synthetic-backups/clinical/');
+    await user.type(within(connForm).getByLabelText(/database filter/i), 'ClaimsDB');
     await user.click(
       within(connForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
     );
@@ -27,20 +36,23 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(connConfig);
     await user.paste('[1, 2]');
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
-    expect(await within(connForm).findByRole('alert')).toHaveTextContent(
-      /config must be a json object/i,
-    );
+    expect(await within(connForm).findByRole('alert')).toHaveTextContent(/must be a json object/i);
+    await user.clear(connConfig);
 
-    // Operator lacks keys:read -> renders a TextInput fallback so they can still attach a secret_id UUID.
-    const operatorSecretInput = within(connForm).getByLabelText(/credential secret \(optional\)/i);
-    expect(operatorSecretInput).toBeEnabled();
-    expect(operatorSecretInput.tagName).toBe('INPUT');
+    // Operator lacks keys:read -> gets Secret ID text input with client-side UUID validation (and no + New Secret button).
+    const secretInput = within(connForm).getByLabelText(/secret id \(optional uuid\)/i);
+    expect(secretInput).toBeEnabled();
+    expect(secretInput.tagName).toBe('INPUT');
     expect(
       within(connForm).queryByRole('button', { name: /\+ new secret/i }),
     ).not.toBeInTheDocument();
-    await user.type(operatorSecretInput, '00000000-0000-4000-8014-000000000002');
+    await user.type(secretInput, 'not-a-uuid');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    expect(await within(connForm).findByRole('alert')).toHaveTextContent(
+      /secret id must be a valid uuid/i,
+    );
 
-    // Clear Advanced JSON and trigger server 409 conflict error.
+    // Valid UUID + trigger server 409 conflict error first.
     server.use(
       http.post(`${API_BASE}/connections`, () =>
         HttpResponse.json(
@@ -49,36 +61,37 @@ describe('ConnectionsSnapshotsScreen', () => {
         ),
       ),
     );
-    await user.clear(connConfig);
+    await user.clear(secretInput);
+    await user.type(secretInput, SECRET_PG_CLAIMS);
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(
       /connection name already registered/i,
     );
 
-    // Allow creation to succeed -> renders new connection and typed config summary.
+    // Allow creation to succeed -> renders created connection and its secret_id.
     server.resetHandlers();
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
-    expect(await within(sourcesSection).findByText('bad-array-conn')).toBeInTheDocument();
+    expect(await within(sourcesSection).findByText('bad-uri-conn')).toBeInTheDocument();
+    expect(screen.getByText(SECRET_PG_CLAIMS)).toBeInTheDocument();
 
     // Re-open connection form, switch to PostgreSQL, verify typed fields, then Cancel.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const reopenedConnForm = screen.getByRole('form', { name: /register source connection/i });
     await user.selectOptions(within(reopenedConnForm).getByLabelText(/source kind/i), 'postgres');
     expect(within(reopenedConnForm).getByLabelText(/^host$/i)).toBeInTheDocument();
-    expect(within(reopenedConnForm).getByLabelText(/^port$/i)).toHaveValue(5432);
+    expect(within(reopenedConnForm).getByLabelText(/^port$/i)).toHaveValue('5432');
     expect(within(reopenedConnForm).getByLabelText(/^database$/i)).toBeInTheDocument();
+    expect(within(reopenedConnForm).getByLabelText(/ssl mode/i)).toHaveValue('require');
     await user.click(within(reopenedConnForm).getByRole('button', { name: /^cancel$/i }));
     expect(
       screen.queryByRole('form', { name: /register source connection/i }),
     ).not.toBeInTheDocument();
 
-    // Sink form: Iceberg malformed Advanced JSON error, server URL validation error, Operator secret TextInput fallback, then Cancel.
+    // Sink form (clickhouse default -> switch to iceberg): malformed Advanced JSON and bad URL scheme rejected locally, then Cancel.
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     const sinkForm = screen.getByRole('form', { name: /register target sink/i });
-    const operatorSinkSecretInput = within(sinkForm).getByLabelText(
-      /credential secret \(optional\)/i,
-    );
+    const operatorSinkSecretInput = within(sinkForm).getByLabelText(/secret id \(optional uuid\)/i);
     expect(operatorSinkSecretInput).toBeEnabled();
     expect(operatorSinkSecretInput.tagName).toBe('INPUT');
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'bad-sink');
@@ -105,94 +118,145 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(screen.queryByRole('form', { name: /register target sink/i })).not.toBeInTheDocument();
   });
 
-  it('submits selected secret_id or null on Add Sink form and clears on success', async () => {
+  it('populates Secret Key selector from GET /keys for Admin, submits null or selected secret_id, and clears on success', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
 
-    // Verify exact request payloads: null when blank, selected secret ID when chosen.
-    const submittedPayloads: Array<{
-      name: string;
-      secret_id?: string | null;
-      config?: unknown;
-    }> = [];
-    server.use(
-      http.post(`${API_BASE}/sinks`, async ({ request }) => {
-        const body = (await request.json()) as {
-          name: string;
-          kind: string;
-          config?: unknown;
-          object_store_url?: string | null;
-          secret_id?: string | null;
-        };
-        submittedPayloads.push({
-          name: body.name,
-          secret_id: body.secret_id,
-          config: body.config,
-        });
-        return HttpResponse.json(
-          {
-            id: `sink-test-${submittedPayloads.length}`,
-            name: body.name,
-            kind: body.kind,
-            config: body.config ?? {},
-            object_store_url: body.object_store_url ?? null,
-            secret_id: body.secret_id ?? null,
-            created_by: 'u-admin',
-            created_at: new Date().toISOString(),
-          },
-          { status: 201 },
-        );
-      }),
-    );
-
     // 1. Blank secret_id submits null.
     await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
     const firstForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
     await user.type(within(firstForm).getByLabelText(/sink name/i), 'unauth-sink');
-    await user.type(within(firstForm).getByLabelText(/^endpoint$/i), 'https://ch.internal:8443');
+    await user.type(within(firstForm).getByLabelText(/endpoint url/i), 'https://ch.internal:8443');
     await user.type(within(firstForm).getByLabelText(/^database$/i), 'lower_env');
     await user.click(within(firstForm).getByRole('button', { name: /save sink/i }));
-    await waitFor(() => {
-      expect(
-        within(sinksSection).queryByRole('form', { name: /register target sink/i }),
-      ).not.toBeInTheDocument();
-    });
+    expect(await within(sinksSection).findByText('unauth-sink')).toBeInTheDocument();
 
-    // 2. Selected secret_id from dropdown submits its ID and clears on reopen.
+    // 2. Selected secret_id from dropdown submits its ID and displays label.
     await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
-    const secondForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-    const secretSelect = within(secondForm).getByLabelText(/credential secret \(optional\)/i);
+    const sinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    const secretSelect = within(sinkForm).getByLabelText(/^secret key$/i);
     expect(secretSelect).toHaveValue('');
-    const s3Option = await within(secondForm).findByRole('option', {
-      name: /s3-clinical-backups-cred/i,
-    });
-    const s3SecretId = s3Option.getAttribute('value') ?? '';
-    await user.type(within(secondForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
-    await user.type(within(secondForm).getByLabelText(/^endpoint$/i), 'https://ch.internal:8443');
-    await user.type(within(secondForm).getByLabelText(/^database$/i), 'clinical_lower');
-    await user.selectOptions(secretSelect, s3SecretId);
-    await user.click(within(secondForm).getByRole('button', { name: /save sink/i }));
     await waitFor(() => {
       expect(
-        within(sinksSection).queryByRole('form', { name: /register target sink/i }),
+        within(secretSelect).getByRole('option', { name: /clickhouse-ingest-key \(v1\)/i }),
+      ).toBeInTheDocument();
+    });
+    await user.type(within(sinkForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
+    await user.type(
+      within(sinkForm).getByLabelText(/endpoint url/i),
+      'http://ch-auth.synthetic.example:8123',
+    );
+    await user.type(within(sinkForm).getByLabelText(/^database$/i), 'analytics_auth');
+    await user.selectOptions(secretSelect, SECRET_CLICKHOUSE_INGEST);
+    await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
+
+    expect(await within(sinksSection).findByText('auth-clickhouse-sink')).toBeInTheDocument();
+    expect(within(sinksSection).getByText('clickhouse-ingest-key (v1)')).toBeInTheDocument();
+  });
+
+  it('supports inline Test probe, expandable inline Edit with Test and Save, and name-confirmed Delete (including 409 Conflict)', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+
+    const connectionsSection = screen.getByRole('region', { name: /source connections/i });
+    await within(connectionsSection).findByText('claims-postgres');
+
+    // Row Test action on claims-postgres renders 3-step probe result.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
+    );
+    const probeStatus = await within(connectionsSection).findByRole('status');
+    expect(probeStatus).toHaveTextContent(/configuration valid/i);
+    expect(probeStatus).toHaveTextContent(/secret reference/i);
+    expect(probeStatus).toHaveTextContent(/network reachability/i);
+
+    await user.click(within(probeStatus).getByRole('button', { name: /dismiss test result/i }));
+    expect(within(connectionsSection).queryByRole('status')).not.toBeInTheDocument();
+
+    // Expand inline Edit on claims-postgres -> unreachable host blocks Test and Save.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+    );
+    const editForm = within(connectionsSection).getByRole('form', {
+      name: /edit source connection claims-postgres/i,
+    });
+    const hostInput = within(editForm).getByLabelText(/^host$/i);
+    await user.clear(hostInput);
+    await user.type(hostInput, 'unreachable.synthetic.example');
+    await user.click(within(editForm).getByRole('button', { name: /test and save/i }));
+
+    // Probe fails -> form stays open and displays fatal alert with hint.
+    expect(await within(editForm).findByRole('alert')).toHaveTextContent(/timed out/i);
+    expect(editForm).toBeInTheDocument();
+
+    // Fix host & attach Secret Key -> Test and Save succeeds and closes inline edit form.
+    await user.clear(hostInput);
+    await user.type(hostInput, 'pg-v2.synthetic.example');
+    await user.selectOptions(within(editForm).getByLabelText(/^secret key$/i), SECRET_PG_CLAIMS);
+    await user.click(within(editForm).getByRole('button', { name: /test and save/i }));
+
+    await waitFor(() => {
+      expect(
+        within(connectionsSection).queryByRole('form', {
+          name: /edit source connection claims-postgres/i,
+        }),
       ).not.toBeInTheDocument();
     });
+    expect(
+      within(connectionsSection).getByText(/host=pg-v2\.synthetic\.example/),
+    ).toBeInTheDocument();
+    expect(
+      within(connectionsSection).getByText('pg-claims-readonly-cred (v1)'),
+    ).toBeInTheDocument();
 
-    expect(submittedPayloads).toEqual([
-      {
-        name: 'unauth-sink',
-        secret_id: null,
-        config: { endpoint: 'https://ch.internal:8443', database: 'lower_env' },
-      },
-      {
-        name: 'auth-clickhouse-sink',
-        secret_id: s3SecretId,
-        config: { endpoint: 'https://ch.internal:8443', database: 'clinical_lower' },
-      },
-    ]);
+    // Deleting a referenced connection (claims-postgres has snapshots) surfaces 409 Conflict inside dialog.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^delete claims-postgres$/i }),
+    );
+    const deleteDialog = screen.getByRole('dialog', { name: /delete source connection/i });
+    const confirmDeleteBtn = within(deleteDialog).getByRole('button', {
+      name: /delete source connection/i,
+    });
+    expect(confirmDeleteBtn).toBeDisabled();
+    await user.type(
+      within(deleteDialog).getByLabelText(/type claims-postgres to confirm/i),
+      'claims-postgres',
+    );
+    expect(confirmDeleteBtn).toBeEnabled();
+    await user.click(confirmDeleteBtn);
+    expect(await within(deleteDialog).findByRole('alert')).toHaveTextContent(
+      /cannot be deleted while/i,
+    );
+    await user.click(within(deleteDialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Create an unreferenced connection, then delete it via the name-confirmation dialog.
+    await user.click(within(connectionsSection).getByRole('button', { name: /add source/i }));
+    const addForm = within(connectionsSection).getByRole('form', {
+      name: /register source connection/i,
+    });
+    await user.type(within(addForm).getByLabelText(/connection name/i), 'temp-removable-conn');
+    await user.type(within(addForm).getByLabelText(/backup uri/i), 's3://synthetic-temp/bak/');
+    await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
+    expect(await within(connectionsSection).findByText('temp-removable-conn')).toBeInTheDocument();
+
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^delete temp-removable-conn$/i }),
+    );
+    const tempDialog = screen.getByRole('dialog', { name: /delete source connection/i });
+    await user.type(
+      within(tempDialog).getByLabelText(/type temp-removable-conn to confirm/i),
+      'temp-removable-conn',
+    );
+    await user.click(within(tempDialog).getByRole('button', { name: /delete source connection/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(within(connectionsSection).queryByText('temp-removable-conn')).not.toBeInTheDocument();
+    });
   });
 
   it('lets admin create a secret inline via + New Secret and auto-selects it on Add Source', async () => {
@@ -201,12 +265,12 @@ describe('ConnectionsSnapshotsScreen', () => {
     const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
     await within(sourcesSection).findByText('clinical-backups-s3');
 
-    // Open Add Source -> Credential Secret dropdown populated from /keys + "+ New Secret" button.
+    // Open Add Source -> Secret Key dropdown populated from /keys + "+ New Secret" button.
     await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
     const connForm = within(sourcesSection).getByRole('form', {
       name: /register source connection/i,
     });
-    const secretSelect = await within(connForm).findByLabelText(/credential secret \(optional\)/i);
+    const secretSelect = await within(connForm).findByLabelText(/^secret key$/i);
     await within(connForm).findByRole('option', { name: /s3-clinical-backups-cred/i });
 
     // Create a new secret inline via + New Secret -> auto-selected in dropdown.

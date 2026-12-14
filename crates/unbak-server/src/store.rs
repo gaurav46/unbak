@@ -19,15 +19,16 @@ use crate::models::{
     CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
     CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteRoleResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
-    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission,
-    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
+    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
+    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
 };
 
@@ -60,13 +61,77 @@ pub const DEFAULT_AUDIT_PAGE_LIMIT: usize = 100;
 /// Maximum number of audit entries returned by a single `GET /api/audit` page request.
 pub const MAX_AUDIT_PAGE_LIMIT: usize = 500;
 
-/// Pagination parameters for [`MetadataStore::list_audit`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Maximum number of audit entries returned by a single `GET /api/audit/export` request.
+pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
+
+/// Maximum response payload size (16 MiB) returned by a single `GET /api/audit/export` request.
+///
+/// Each signed `AuditEntry` is ~5.5 KB (including base64 `ML-DSA-65` signatures); capping the
+/// serialized response body prevents excessive per-request memory allocation alongside the
+/// per-server export concurrency semaphore.
+pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Filter and pagination parameters for [`MetadataStore::list_audit`] and
+/// [`MetadataStore::list_audit_export`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditListParams {
-    /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT`).
+    /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT` for listing).
     pub limit: Option<usize>,
     /// Zero-based starting offset into the ordered audit log.
     pub offset: Option<usize>,
+    /// Optional exact actor user UUID filter.
+    pub actor_id: Option<Uuid>,
+    /// Optional case-insensitive actor role filter (e.g. `"admin"`, `"approver"`).
+    pub actor_role: Option<String>,
+    /// Optional action prefix filter (e.g. `"policy."` or `"policy.version.approve"`).
+    pub action: Option<String>,
+    /// Optional case-insensitive resource kind filter (e.g. `"policy"`, `"run"`).
+    pub resource_kind: Option<String>,
+    /// Optional inclusive lower bound on `occurred_at` (UTC timestamp).
+    pub from: Option<Timestamp>,
+    /// Optional inclusive upper bound on `occurred_at` (UTC timestamp).
+    pub to: Option<Timestamp>,
+}
+
+impl AuditListParams {
+    /// Validate filter invariants (such as `from <= to`) and return a normalized copy with
+    /// whitespace-only string filters collapsed to `None`.
+    pub fn normalized(&self) -> Result<Self> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(ServerError::BadRequest(
+                "`from` timestamp must be less than or equal to `to` timestamp".to_owned(),
+            ));
+        }
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            limit: self.limit,
+            offset: self.offset,
+            actor_id: self.actor_id,
+            actor_role: clean(&self.actor_role),
+            action: clean(&self.action),
+            resource_kind: clean(&self.resource_kind),
+            from: self.from,
+            to: self.to,
+        })
+    }
+}
+
+/// Bounded result returned by [`MetadataStore::list_audit_export`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditExportResult {
+    /// Matching audit entries in canonical `seq` ascending order (capped at `max_rows`).
+    pub entries: Vec<AuditEntry>,
+    /// Total number of matching audit entries prior to capping at `max_rows`.
+    pub total_matching: u64,
+    /// Whether additional matching entries existed beyond `entries.len()`.
+    pub truncated: bool,
 }
 
 /// Default number of runs returned by `GET /api/runs` when `limit` is omitted.
@@ -158,6 +223,9 @@ pub trait MetadataStore: Send + Sync {
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
 
+    /// Fetch a single source connection by ID.
+    async fn get_connection(&self, connection_id: Uuid) -> Result<Connection>;
+
     /// Create a new source connection and append an audit entry.
     async fn create_connection(
         &self,
@@ -165,11 +233,44 @@ pub trait MetadataStore: Send + Sync {
         req: CreateConnectionRequest,
     ) -> Result<Connection>;
 
+    /// Update an existing source connection and append an audit entry.
+    async fn update_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+        req: UpdateConnectionRequest,
+    ) -> Result<Connection>;
+
+    /// Delete an unused source connection and append an audit entry.
+    ///
+    /// Returns [`ServerError::Conflict`] if referenced by snapshots or pipelines.
+    async fn delete_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DeleteConnectionResponse>;
+
     /// List all registered sinks.
     async fn list_sinks(&self) -> Result<Vec<SinkRecord>>;
 
+    /// Fetch a single target sink by ID.
+    async fn get_sink(&self, sink_id: Uuid) -> Result<SinkRecord>;
+
     /// Create a new sink and append an audit entry.
     async fn create_sink(&self, actor: &AuthUser, req: CreateSinkRequest) -> Result<SinkRecord>;
+
+    /// Update an existing target sink and append an audit entry.
+    async fn update_sink(
+        &self,
+        actor: &AuthUser,
+        sink_id: Uuid,
+        req: UpdateSinkRequest,
+    ) -> Result<SinkRecord>;
+
+    /// Delete an unused target sink and append an audit entry.
+    ///
+    /// Returns [`ServerError::Conflict`] if referenced by pipelines.
+    async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
 
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
@@ -410,6 +511,14 @@ pub trait MetadataStore: Send + Sync {
     /// verification status.
     async fn list_audit(&self, params: AuditListParams) -> Result<AuditListResponse>;
 
+    /// Return up to `max_rows` (capped at [`MAX_AUDIT_EXPORT_LIMIT`]) filtered audit entries in
+    /// sequence order for `GET /api/audit/export`.
+    async fn list_audit_export(
+        &self,
+        params: AuditListParams,
+        max_rows: usize,
+    ) -> Result<AuditExportResult>;
+
     /// Perform full SHA-256 hash-chain + NIST FIPS 204 `ML-DSA-65` signature verification across
     /// the audit log.
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse>;
@@ -469,8 +578,12 @@ pub trait MetadataStore: Send + Sync {
     /// # Security invariants
     /// Implementations must enforce the privilege-subset check atomically with the mutation
     /// (inside the store write lock / transaction): the new user's effective permissions must be a
-    /// subset of `actor`'s current effective permissions (`granted_permissions ⊆ actor.permissions`),
-    /// returning [`ServerError::Forbidden`] naming any unauthorized permissions.
+    /// subset of `actor`'s delegable permissions (`granted_permissions ⊆ delegable_permissions(actor)`),
+    /// where `delegable_permissions(actor)` is `actor.permissions ∪ {samples:unmask, policies:approve}`
+    /// when `actor` is an active full administrator holding both `users:manage` and `roles:manage`,
+    /// and `actor.permissions` otherwise (narrow `users:manage`-only callers receive no delegation).
+    /// Returns [`ServerError::Forbidden`] naming any unauthorized permissions and records
+    /// `high_risk: true` in the signed audit log whenever high-risk or approver permissions are granted.
     #[allow(clippy::too_many_arguments)]
     async fn create_user_admin(
         &self,
@@ -492,12 +605,17 @@ pub trait MetadataStore: Send + Sync {
     /// Implementations must enforce all of the following atomically with the mutation (inside the
     /// store write lock / transaction), returning [`ServerError::Forbidden`] on violation:
     /// - **Non-self-escalation:** When `user_id == actor.id()`, `next_perms` must not add any
-    ///   permission absent from `prev_perms`.
-    /// - **Target-dominance:** When `user_id != actor.id()`, the target user's current effective
-    ///   permissions must be a subset of `actor`'s current effective permissions
-    ///   (`target_prev_perms ⊆ actor.permissions`).
-    /// - **Privilege-subset:** The target user's resulting effective permissions must be a subset
-    ///   of `actor`'s current effective permissions (`next_perms ⊆ actor.permissions`).
+    ///   permission absent from `prev_perms` and must satisfy `next_perms ⊆ actor.permissions`
+    ///   (scoped approver delegation never applies to the caller's own account).
+    /// - **Target-dominance (with scoped approver delegation for full admins):** When
+    ///   `user_id != actor.id()`, the target user's current effective permissions must be a subset
+    ///   of `delegable_permissions(actor)` (`target_prev_perms ⊆ delegable_permissions(actor)`),
+    ///   where `delegable_permissions(actor)` extends `actor.permissions` with
+    ///   `{samples:unmask, policies:approve}` only when `actor` holds both `users:manage` and
+    ///   `roles:manage`.
+    /// - **Privilege-subset:** When `user_id != actor.id()`, the target user's resulting effective
+    ///   permissions must satisfy `next_perms ⊆ delegable_permissions(actor)`. Mutations touching
+    ///   approver permissions must record `high_risk: true` in the signed audit log.
     async fn update_user(
         &self,
         actor: &AuthUser,
@@ -508,10 +626,18 @@ pub trait MetadataStore: Send + Sync {
     /// Replace a user's Argon2id password hash and immediately revoke all active sessions.
     ///
     /// # Security invariants
-    /// Implementations must enforce target-dominance atomically with the mutation: the target
-    /// user's current effective permissions must be a subset of `actor`'s current effective
-    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
-    /// if the target holds any permission `actor` lacks.
+    /// Implementations must enforce target-dominance atomically with the mutation:
+    /// - For self (`user_id == actor.id()`): `target_prev_perms ⊆ actor.permissions`.
+    /// - For other accounts (`user_id != actor.id()`): `target_prev_perms ⊆ delegable_permissions(actor)`,
+    ///   where `delegable_permissions(actor)` adds `{samples:unmask, policies:approve}` only for
+    ///   active full administrators holding both `users:manage` and `roles:manage`.
+    ///
+    /// **Local-auth trade-off (ADR 0012):** Because local accounts have no external IdP recovery
+    /// path, this scoped exception permits a full administrator to reset another local approver's
+    /// password (an intentional exception to unconditional `#64` target-dominance). It is mitigated
+    /// by mandatory `high_risk: true` `ML-DSA-65`-signed audit logging, immediate session revocation,
+    /// strict non-self-escalation, and unconditional four-eyes policy enforcement (`author_id != approver_id`).
+    /// Returns [`ServerError::Forbidden`] if the target holds any permission outside the allowed set.
     async fn reset_user_password(
         &self,
         actor: &AuthUser,
@@ -525,10 +651,12 @@ pub trait MetadataStore: Send + Sync {
     /// # Security invariants
     /// Implementations must re-verify `actor` atomically under the write lock / transaction
     /// (failing closed with [`ServerError::Unauthorized`] if deleted/inactive and
-    /// [`ServerError::Forbidden`] if lacking `users:manage`) and enforce target-dominance: the
-    /// target user's current effective permissions must be a subset of `actor`'s current effective
-    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
-    /// if the target holds any permission `actor` lacks.
+    /// [`ServerError::Forbidden`] if lacking `users:manage`) and enforce target-dominance:
+    /// `target_prev_perms ⊆ actor.permissions` for self, or
+    /// `target_prev_perms ⊆ delegable_permissions(actor)` for other accounts (allowing full
+    /// administrators holding both `users:manage` and `roles:manage` to revoke sessions on other
+    /// approver accounts, with `high_risk: true` recorded in the signed audit log). Returns
+    /// [`ServerError::Forbidden`] if the target holds any permission outside the allowed set.
     async fn revoke_user_sessions(
         &self,
         actor: &AuthUser,
@@ -538,10 +666,12 @@ pub trait MetadataStore: Send + Sync {
     /// Permanently delete a local user account (rejects self-deletion and last-active-admin deletion).
     ///
     /// # Security invariants
-    /// Implementations must enforce cross-user target-dominance atomically with the mutation: the
-    /// target user's current effective permissions must be a subset of `actor`'s current effective
-    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
-    /// if the target holds any permission `actor` lacks.
+    /// Implementations must enforce cross-user target-dominance atomically with the mutation:
+    /// `target_prev_perms ⊆ delegable_permissions(actor)`, where `delegable_permissions(actor)`
+    /// adds `{samples:unmask, policies:approve}` only when `actor` is an active full administrator
+    /// holding both `users:manage` and `roles:manage` (documenting the scoped local-auth lifecycle
+    /// exception in ADR 0012, audited with `high_risk: true`). Returns [`ServerError::Forbidden`]
+    /// if the target holds any permission outside the allowed set.
     async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse>;
 
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.

@@ -10,8 +10,17 @@ export type ErrorEnvelope = Schemas['ErrorEnvelope'];
 
 export type Connection = Schemas['Connection'];
 export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];
+export type UpdateConnectionRequest = Schemas['UpdateConnectionRequest'];
+export type DeleteConnectionResponse = Schemas['DeleteConnectionResponse'];
+export type TestConnectionRequest = Schemas['TestConnectionRequest'];
 export type SinkRecord = Schemas['SinkRecord'];
 export type CreateSinkRequest = Schemas['CreateSinkRequest'];
+export type UpdateSinkRequest = Schemas['UpdateSinkRequest'];
+export type DeleteSinkResponse = Schemas['DeleteSinkResponse'];
+export type TestSinkRequest = Schemas['TestSinkRequest'];
+export type ProbeStepStatus = Schemas['ProbeStepStatus'];
+export type ProbeStepResult = Schemas['ProbeStepResult'];
+export type ConnectionTestResponse = Schemas['ConnectionTestResponse'];
 export type SourceSnapshot = Schemas['SourceSnapshot'];
 export type DiscoveryJob = Schemas['DiscoveryJob'];
 export type DiscoveryJobStatus = Schemas['DiscoveryJobStatus'];
