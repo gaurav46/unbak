@@ -2188,3 +2188,277 @@ async fn users_manage_only_actor_cannot_delegate_approver_permissions() {
         "users:manage-only actor must not delete approver-only user: {body}"
     );
 }
+
+#[tokio::test]
+async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
+    use axum::body::to_bytes;
+    use axum::http::header;
+    use jiff::{SignedDuration, Timestamp};
+    use unbak_server::AuditEvent;
+    use unbak_server::models::{AuditEntry, AuditListResponse};
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin = bootstrap_admin(&store, "audit.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+    let (st, login_val) = pqc_login(&app, &keys, "audit.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_value(login_val).expect("admin login");
+
+    // Create a viewer (who lacks audit:read) to verify RBAC enforcement on /api/audit/export.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_login.access_token),
+        Some(json!({
+            "username": "audit.viewer",
+            "display_name": "Audit Viewer",
+            "password": "Synthetic-Viewer-Pass-1!",
+            "roles": ["viewer"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, viewer_login_val) =
+        pqc_login(&app, &keys, "audit.viewer", "Synthetic-Viewer-Pass-1!").await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_login: LoginResponse =
+        serde_json::from_value(viewer_login_val).expect("viewer login");
+
+    // Append a controlled audit entry containing a spreadsheet formula payload.
+    let formula_entry = store
+        .append_audit(AuditEvent {
+            actor_id: Some(admin.id),
+            actor_role: "admin".to_owned(),
+            action: "policy.approve".to_owned(),
+            resource_kind: "policy".to_owned(),
+            resource_id: "=HYPERLINK(\"http://evil.invalid\")".to_owned(),
+            metadata: json!({"note": "+cmd|' /C calc'!A0"}),
+        })
+        .await
+        .expect("append formula entry");
+
+    // 1. RBAC: viewer without audit:read gets 403 on /api/audit/export.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv")
+        .header(
+            "Authorization",
+            format!("Bearer {}", viewer_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build viewer export request");
+    let resp = app.clone().oneshot(req).await.expect("viewer export");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Invalid date range (from > to) returns 400 on both /api/audit and /api/audit/export.
+    let future_ts = Timestamp::now() + SignedDuration::from_hours(2);
+    let past_ts = Timestamp::now() - SignedDuration::from_hours(2);
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/audit?from={future_ts}&to={past_ts}"),
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/audit/export?format=csv&from={future_ts}&to={past_ts}"
+        ))
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build invalid range export request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("invalid range export");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid format returns 400.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=xml")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build invalid format request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("invalid format export");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Filtered GET /api/audit returns exact matching entries and preserves global chain status.
+    let (st, filtered_val) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/audit?actor_id={}&actor_role=admin&action=policy.&resource_kind=policy&from={past_ts}&to={future_ts}",
+            admin.id
+        ),
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let filtered: AuditListResponse =
+        serde_json::from_value(filtered_val).expect("parse filtered audit list");
+    assert!(filtered.chain_valid);
+    assert!(filtered.pqc_verified);
+    assert_eq!(filtered.total, 1);
+    assert!(!filtered.has_more);
+    assert_eq!(filtered.entries[0].id, formula_entry.id);
+
+    // 4. GET /api/audit/export?format=csv downloads escaped CSV and records audit.export.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv&action=policy.approve&resource_kind=policy")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build csv export request");
+    let resp = app.clone().oneshot(req).await.expect("csv export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("attachment") && v.contains(".csv"))
+    );
+    let csv_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect csv body");
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).expect("utf8 csv");
+    assert!(csv_text.starts_with("seq,id,occurred_at,actor_id,"));
+    assert!(
+        csv_text.contains("\"'=HYPERLINK(\"\"http://evil.invalid\"\")\""),
+        "formula cell must be prefixed with single quote and RFC 4180 escaped: {csv_text}"
+    );
+
+    // 5. GET /api/audit/export?format=json downloads JSON array and records another audit.export.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=json&action=policy.approve")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build json export request");
+    let resp = app.clone().oneshot(req).await.expect("json export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("attachment") && v.contains(".json"))
+    );
+    let json_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect json body");
+    let json_text = String::from_utf8(json_bytes.to_vec()).expect("utf8 json");
+    assert!(
+        !json_text.contains('\n'),
+        "JSON audit export must be compact without pretty-print newlines"
+    );
+    let exported_entries: Vec<AuditEntry> =
+        serde_json::from_slice(&json_bytes).expect("parse exported json entries");
+    assert_eq!(exported_entries.len(), 1);
+    assert_eq!(exported_entries[0].id, formula_entry.id);
+
+    // 6. Malformed timestamp returns 422 Unprocessable Entity on both /api/audit and /api/audit/export.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?from=not-a-timestamp",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv&from=not-a-timestamp")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build malformed timestamp export request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("malformed timestamp export");
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Byte-bounded export sets X-Audit-Export-Truncated: true when capped below total matches.
+    let capped_app = build_router(AppState::new(store.clone()).with_audit_export_max_bytes(512));
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=json")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build byte-capped export request");
+    let resp = capped_app.oneshot(req).await.expect("byte-capped export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-audit-export-truncated")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let capped_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect capped json body");
+    let capped_entries: Vec<AuditEntry> =
+        serde_json::from_slice(&capped_bytes).expect("parse capped json entries");
+    assert_eq!(capped_entries.len(), 1);
+
+    // Verify all three audit.export entries were appended to the audit log.
+    let (st, export_events_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=audit.export",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let export_events: AuditListResponse =
+        serde_json::from_value(export_events_val).expect("parse audit.export events");
+    assert_eq!(export_events.total, 3);
+    assert!(export_events.chain_valid);
+    assert!(export_events.pqc_verified);
+}

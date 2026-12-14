@@ -43,6 +43,14 @@ pub const MIGRATION_0005_UP: &str = include_str!("../../../migrations/0005_disco
 pub const MIGRATION_0005_DOWN: &str =
     include_str!("../../../migrations/0005_discovery_jobs.down.sql");
 
+/// Embedded SQL for `migrations/0006_audit_log_filter_indexes.up.sql`.
+pub const MIGRATION_0006_UP: &str =
+    include_str!("../../../migrations/0006_audit_log_filter_indexes.up.sql");
+
+/// Embedded SQL for `migrations/0006_audit_log_filter_indexes.down.sql`.
+pub const MIGRATION_0006_DOWN: &str =
+    include_str!("../../../migrations/0006_audit_log_filter_indexes.down.sql");
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -170,6 +178,45 @@ INSERT INTO audit_log (
 RETURNING seq, id, occurred_at, actor_id, actor_role, action,
           resource_kind, resource_id, metadata, prev_hash, entry_hash,
           pqc_key_id, pqc_algorithm, pqc_signature_b64;
+"#;
+
+/// List filtered audit log entries in canonical `seq ASC` order with `LIMIT`/`OFFSET` pagination.
+///
+/// Parameters:
+/// - `$1`: optional `actor_id` (`UUID`, nullable)
+/// - `$2`: optional `actor_role` (`TEXT`, nullable, case-insensitive exact match)
+/// - `$3`: optional `action` prefix (`TEXT`, nullable, matched via `starts_with(action, $3)`)
+/// - `$4`: optional `resource_kind` (`TEXT`, nullable, case-insensitive exact match)
+/// - `$5`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
+/// - `$6`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
+/// - `$7`: `limit` (`BIGINT`)
+/// - `$8`: `offset` (`BIGINT`)
+pub const LIST_AUDIT_LOG_SQL: &str = r#"
+SELECT seq, id, occurred_at, actor_id, actor_role, action,
+       resource_kind, resource_id, metadata, prev_hash, entry_hash,
+       pqc_key_id, pqc_algorithm, pqc_signature_b64
+FROM audit_log
+WHERE ($1::uuid IS NULL OR actor_id = $1)
+  AND ($2::text IS NULL OR lower(actor_role) = lower($2))
+  AND ($3::text IS NULL OR starts_with(action, $3))
+  AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
+  AND ($5::timestamptz IS NULL OR occurred_at >= $5)
+  AND ($6::timestamptz IS NULL OR occurred_at <= $6)
+ORDER BY seq ASC
+LIMIT $7
+OFFSET $8;
+"#;
+
+/// Count audit log entries matching the same optional filter predicates as [`LIST_AUDIT_LOG_SQL`].
+pub const COUNT_AUDIT_LOG_SQL: &str = r#"
+SELECT COUNT(*) AS total
+FROM audit_log
+WHERE ($1::uuid IS NULL OR actor_id = $1)
+  AND ($2::text IS NULL OR lower(actor_role) = lower($2))
+  AND ($3::text IS NULL OR starts_with(action, $3))
+  AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
+  AND ($5::timestamptz IS NULL OR occurred_at >= $5)
+  AND ($6::timestamptz IS NULL OR occurred_at <= $6);
 "#;
 
 /// Resolve effective permissions for a user in PostgreSQL (`(role_permissions U grants) \ denies`).
@@ -476,6 +523,33 @@ mod tests {
         assert!(HEARTBEAT_DISCOVERY_JOB_SQL.contains("lease_expires_at"));
         assert!(COMPLETE_DISCOVERY_JOB_SQL.contains("status = 'completed'"));
         assert!(FAIL_DISCOVERY_JOB_SQL.contains("status = 'failed'"));
+
+        // Migration 0006: audit_log filter indexes and filtered audit SQL queries.
+        assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_occurred_at_seq"));
+        assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_action_seq"));
+        assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_resource_kind_seq"));
+        assert!(MIGRATION_0006_UP.contains("ON audit_log (lower(resource_kind), seq)"));
+        assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_actor_role_seq"));
+        assert!(MIGRATION_0006_UP.contains("ON audit_log (lower(actor_role), seq)"));
+        assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_actor_id_seq"));
+        assert!(
+            MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_occurred_at_seq;")
+        );
+        assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_action_seq;"));
+        assert!(
+            MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_resource_kind_seq;")
+        );
+        assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_actor_role_seq;"));
+        assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_actor_id_seq;"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("FROM audit_log"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(!LIST_AUDIT_LOG_SQL.contains("LIKE"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("ORDER BY seq ASC"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $7"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $8"));
+        assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
+        assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
     }
 
     #[test]
