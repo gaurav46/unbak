@@ -38,7 +38,7 @@ crates/
   unbak-keys/          envelope encryption (AES-256-GCM + ML-KEM-768/ML-DSA-65 PQC): file KEK provider, DEK wrap/unwrap, safe zeroizing SecretBytes (#![forbid(unsafe_code)])
   unbak-classify/      name/type rules, value profilers (regex, Luhn, NPI, SSN, MRN, DOB…), scoring
   source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, encryption, pages, records, catalog, LOB, diff, PAGE, columnstore
-  source-postgres/     PostgreSQL PGCOPY binary codec, projection/predicate pushdown, key-range partitioning
+  source-postgres/     PostgreSQL streaming PGCOPY binary codec (`PgCopyStreamDecoder`), projection/predicate pushdown, key-range partitioning
   sink-clickhouse/     Native format encoder, HTTP/TCP insert, stage + swap, dedup tokens, shard-aware writers
   sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer, LakeCatalog SQL catalog in unbak's Postgres, coordinator commit
   unbak-server/        Axum API, auth (local → OIDC), RBAC, run planner + partition queue (SKIP LOCKED leases), audit
@@ -46,7 +46,7 @@ crates/
   unbak-cli/           catalog, classify, plan (dry run), run, verify, lake views; JSON output for embedding
   unbak-testkit/       backup factory driver, oracle diff, synthetic PHI generator, leak scanner
 ui/                    React + TS + Vite
-deploy/                docker-compose.yml (dev), helm/ (prod)
+deploy/                docker-compose.yml (dev), helm/ (prod, bootstrap secrets & worker login exchange)
 fuzz/                  cargo-fuzz targets per decoder
 ```
 

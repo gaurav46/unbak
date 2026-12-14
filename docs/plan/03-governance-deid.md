@@ -97,11 +97,11 @@ as an opt-in.
 
 The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShell.tsx`) wires eight screens:
 
-1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): register backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
+1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): create, edit, delete, and probe backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
 2. **Catalog Explorer** (`CatalogExplorerScreen`): a tree of schemas and tables, and a virtualized column grid (TanStack Table + TanStack Virtual) with types, size, classification, docs, and "unsupported" flags.
 3. **Classification Queue** (`ClassificationQueueScreen`): suggestions with evidence, bulk accept/reject, and an audited masked sample peek.
 4. **Policy Editor** (`PolicyEditorScreen`): select tables and columns, choose a rule per column, a row-rule builder with expression validation, an entity-key picker, and a **masked preview** of N rows run through the policy.
 5. **Approvals (Four-Eyes)** (`ApprovalsScreen`): a diff between policy versions, an approve/reject decision with a comment, and four-eyes enforcement.
 6. **Pipelines & Runs** (`PipelinesRunsScreen`): dry-run plan (read mode, bytes to read, estimated time, warnings), run progress (byte budget, queue depth, rows/s), history, lineage, and the compliance report.
 7. **Keys & Secrets** (`KeysSecretsScreen`): envelope-encrypted tokenization keys (refs only) and connector credentials.
-8. **Users & Access** (`UserManagementScreen`): users, custom roles, granular permissions, and post-quantum security & audit verification.
+8. **Users & Access** (`UserManagementScreen`): users, custom roles, granular permissions (including scoped approver delegation), and post-quantum security, audit filtering, report exports, & signature verification.
