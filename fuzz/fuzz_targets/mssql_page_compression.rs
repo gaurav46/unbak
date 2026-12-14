@@ -1,3 +1,5 @@
+//! Fuzz target for MSSQL PAGE compression, DCM pages, ZSTD decoding, and columnstore segments.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -39,7 +41,7 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // 3. Fuzz full 8 KiB PAGE-compressed pages (slot 0 CI + slots 1..N) and DCM pages.
-    for page_bytes in data.chunks_exact(PAGE_SIZE).take(4) {
+    for page_bytes in data.as_chunks::<PAGE_SIZE>().0.iter().take(4) {
         if let Ok(page) = Page::parse(page_bytes) {
             let _ = DiffMapPage::parse(&page);
             if let Ok(ci) = PageCompressionInfo::parse(&page, &bit_mask) {

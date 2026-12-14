@@ -12,12 +12,24 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 {{- else }}
    - Static replicas: {{ .Values.worker.replicaCount }}
 {{- end }}
-   - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --token-file, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) }}
+{{- if eq .Values.worker.auth.mode "credentials" }}
+   - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --username={{ .Values.worker.auth.username }}, --password-file={{ clean .Values.worker.auth.mountPath }}, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) }}
+   - Auth mode: credentials (exchanges password via POST /api/auth/login for an in-memory ML-DSA-65 bearer token and re-authenticates automatically on HTTP 401)
+{{- else }}
+   - Active worker flags: --server-url, --worker-id=$(UNBAK_WORKER_ID), --token-file={{ clean .Values.worker.auth.mountPath }}, --memory-limit-bytes={{ printf "%d" (int64 .Values.worker.byteBudgetBytes) }}, --poll-interval-ms={{ printf "%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) }}
+   - Auth mode: tokenFile (externally minted ML-DSA-65 bearer token)
+{{- end }}
    - Ephemeral scratch mount: {{ .Values.worker.ephemeralScratch.sizeLimit }} at {{ .Values.worker.ephemeralScratch.mountPath }}
    - Sibling read-only Secret mounts (no subPath, atomic rotation preserved):
      * KEK Secret "{{ .Values.kek.existingSecretName }}" mounted at {{ dir (clean .Values.kek.mountPath) }} (file {{ clean .Values.kek.mountPath }})
+{{- if .Values.server.bootstrap.admin.existingSecretName }}
+     * Bootstrap admin Secret "{{ .Values.server.bootstrap.admin.existingSecretName }}" mounted at {{ dir (clean .Values.server.bootstrap.admin.mountPath) }} (file {{ clean .Values.server.bootstrap.admin.mountPath }}, user "{{ .Values.server.bootstrap.admin.user }}")
+{{- end }}
+{{- if .Values.server.bootstrap.approver.existingSecretName }}
+     * Bootstrap approver Secret "{{ .Values.server.bootstrap.approver.existingSecretName }}" mounted at {{ dir (clean .Values.server.bootstrap.approver.mountPath) }} (file {{ clean .Values.server.bootstrap.approver.mountPath }}, user "{{ .Values.server.bootstrap.approver.user }}")
+{{- end }}
      * Worker auth Secret "{{ .Values.worker.auth.existingSecretName }}" mounted at {{ dir (clean .Values.worker.auth.mountPath) }} (file {{ clean .Values.worker.auth.mountPath }})
-   - Enforce CNI/service-mesh mTLS (Cilium/Istio/Linkerd) or TLS on unbak-server for worker-to-server bearer token traffic.
+   - Enforce CNI/service-mesh mTLS (Cilium/Istio/Linkerd) or TLS on unbak-server for worker-to-server credential and bearer token traffic.
 
 3. CURRENT RUNTIME LIMITS:
    - Container images: Multi-arch ghcr.io/gaurav46/unbak-server:{{ .Chart.AppVersion }} and
@@ -26,14 +38,17 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      `.github/workflows/ci.yml`). Until a `v{{ .Chart.AppVersion }}` release tag is published, build
      locally via `docker build --target unbak-server` / `docker build --target unbak-worker`, push to
      your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`).
-   - Control plane (unbak-server): Initializes InMemoryStore (state is ephemeral and not shared across
-     replicas or pod restarts) and serves /healthz, /api/events/ws, and /api/* only.
+   - Control plane (unbak-server): Initializes InMemoryStore (state and ML-DSA-65 sessions are ephemeral
+     and not shared across replicas or pod restarts; keep server.replicaCount=1 until Postgres persistence
+     ships) and serves /healthz, /api/events/ws, and /api/* only.
      Supported CLI flags (6): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
      optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
      --bootstrap-admin-password-file, --bootstrap-approver-user, and --bootstrap-approver-password-file
-     (bootstrap flags are not passed by this chart).
+     (wired from `server.bootstrap.admin` and optional `server.bootstrap.approver`).
    - Worker pool (unbak-worker): Currently runs a no-op lease loop returning rows_in=0, rows_out=0,
-     bytes_written=0, and artifact_ids=["noop-<id>"].
+     bytes_written=0, and artifact_ids=["noop-<id>"]. In `credentials` mode (default), workers mint
+     ML-DSA-65 `unbak_pqt_` tokens via POST /api/auth/login and automatically re-authenticate on HTTP 401
+     after 12-hour token expiry or server pod restarts.
    - Environment variables: Both binaries read ONLY RUST_LOG (plain-text logs) and ignore every other
      injected variable (DATABASE_URL, UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only
      substituted by Kubernetes into --worker-id).

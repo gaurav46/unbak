@@ -88,7 +88,7 @@ async function assertNoHorizontalOverflow(page: Page, context: string) {
 
 test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', () => {
   for (const device of DEVICES) {
-    test(`${device.name}: zero overflow across login and all 7 screens`, async ({ page }) => {
+    test(`${device.name}: zero overflow across login and all 8 screens`, async ({ page }) => {
       await page.setViewportSize({ width: device.width, height: device.height });
       await page.goto('/');
 
@@ -159,7 +159,9 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
 
     await page.getByRole('link', { name: /pipelines & runs/i }).click();
     await page.getByRole('button', { name: /start run claims-to-iceberg-lake/i }).click();
-    await expect(page.getByText('Committed', { exact: true })).toBeVisible({ timeout: 30_000 });
+    await expect(
+      page.locator('article[aria-label^="Run "]').getByText('Committed', { exact: true }),
+    ).toBeVisible({ timeout: 30_000 });
     await expect(page.getByRole('heading', { name: /compliance report/i })).toBeVisible();
 
     await assertNoHorizontalOverflow(page, 'iPhone 390x844 Dark Committed Run');

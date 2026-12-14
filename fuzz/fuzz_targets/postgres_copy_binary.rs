@@ -1,3 +1,5 @@
+//! Fuzz target for PostgreSQL `COPY BINARY` decoding, numeric parsing, quoting, and type mapping.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
