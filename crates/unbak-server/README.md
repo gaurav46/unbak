@@ -195,6 +195,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
   control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
   and credential key-value pairs).
+- **Local `mssql-bak` connection path validation (`--allowed-backup-dir`):** `POST /api/connections`
+  and `PATCH /api/connections/{id}` validate `mssql-bak` `config.uri` and `config.path` via
+  [`store::validate_connection_config`], rejecting parent-directory traversal (`..`, `%2e%2e`),
+  backslashes, NUL/control bytes, malformed `file:` URIs, and unexpected URI schemes (HTTP `422`).
+  Relative paths are accepted for resolution inside the worker's backup root; absolute host paths
+  are rejected unless `--allowed-backup-dir` is configured on `unbak-server` and the normalized path
+  falls strictly inside that prefix. Local discovery fails closed on the worker unless the worker is
+  also started with `--allowed-backup-dir`.
 - **Connection & sink CRUD and SSRF-hardened synchronous test probes:**
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
