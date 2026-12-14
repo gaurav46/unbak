@@ -716,4 +716,65 @@ describe('PolicyEditorScreen', () => {
     expect(overrideColumn).toHaveValue('');
     expect(within(overrideColumn).queryByRole('option', { name: 'mrn' })).not.toBeInTheDocument();
   });
+
+  it('shows retryable error state when policy version fails to load and Submitting… while submitting for approval', async () => {
+    const user = userEvent.setup();
+    let failVersion = true;
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, () => {
+        if (failVersion) {
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Policy version service offline' } },
+            { status: 403 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load policy version/i);
+    expect(alert).toHaveTextContent(/policy version service offline/i);
+    expect(screen.queryByText(/no policies yet/i)).not.toBeInTheDocument();
+
+    failVersion = false;
+    server.resetHandlers();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('v3')).toBeInTheDocument();
+
+    // Switch to Analytics Prod Export (draft v1) and verify Submitting… pending state.
+    let resolveSubmit!: () => void;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions/:version/submit`, async () => {
+        await new Promise<void>((r) => {
+          resolveSubmit = r;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000099',
+          policy_id: '00000000-0000-4000-8008-000000000002',
+          version: 1,
+          status: 'in_review',
+          spec: { version: 1, mode: 'prod-analytics', default_action: 'drop', tables: {} },
+          created_by: '00000000-0000-4000-8001-000000000002',
+          created_at: '2026-12-01T00:00:00Z',
+        });
+      }),
+    );
+
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
+    const submitBtn = await screen.findByRole('button', { name: /submit v1 for approval/i });
+    await user.click(submitBtn);
+
+    const submittingBtn = await screen.findByRole('button', { name: /submitting…/i });
+    expect(submittingBtn).toBeDisabled();
+    expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveSubmit();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /submitting…/i })).not.toBeInTheDocument(),
+    );
+  });
 });

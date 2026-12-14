@@ -28,9 +28,16 @@ import {
 } from '../api/hooks';
 import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
-import { OutlinedButton, Select, TextArea, TextInput } from '../components/FormControls';
+import { AsyncSection } from '../components/AsyncSection';
+import { EmptyState } from '../components/EmptyState';
+import {
+  ActionButton,
+  OutlinedButton,
+  Select,
+  TextArea,
+  TextInput,
+} from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
@@ -554,13 +561,14 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                         >
                           Cancel
                         </OutlinedButton>
-                        <button
+                        <ActionButton
                           type="submit"
-                          disabled={createConnection.isPending}
-                          className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                          pending={createConnection.isPending}
+                          pendingLabel="Saving…"
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                         >
                           Save Source Connection
-                        </button>
+                        </ActionButton>
                       </div>
                     </form>
                   </div>
@@ -570,38 +578,58 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </InlineDisclosure>
 
           <div className="divide-y divide-slate-100">
-            {connectionsQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading connections…</div>
-            )}
-            {connectionsQuery.error && (
-              <div className="p-5">
-                <QueryErrorBanner
-                  error={connectionsQuery.error}
-                  title="Unable to load source connections."
-                  onRetry={() => void connectionsQuery.refetch()}
-                  isRetrying={connectionsQuery.isFetching}
-                />
-              </div>
-            )}
-            {(connectionsQuery.data ?? []).map((conn) => (
-              <div key={conn.id} className="px-5 py-3.5">
-                <div className="flex items-center gap-2">
-                  <HardDrive className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                  <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
-                  <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                    {conn.kind}
-                  </span>
+            <AsyncSection
+              isLoading={connectionsQuery.isLoading}
+              error={connectionsQuery.error}
+              isEmpty={(connectionsQuery.data ?? []).length === 0}
+              onRetry={() => void connectionsQuery.refetch()}
+              isRetrying={connectionsQuery.isFetching}
+              loadingLabel="Loading connections…"
+              loadingClassName="px-5 py-6"
+              errorTitle="Unable to load source connections."
+              errorClassName="p-5"
+              empty={
+                <div className="p-5">
+                  <EmptyState
+                    compact
+                    icon={<Cloud className="h-4 w-4" />}
+                    title="No source connections yet"
+                    description="Register a SQL Server backup (.bak) location or PostgreSQL database to discover schemas and snapshots."
+                    action={
+                      canRegister ? (
+                        <ActionButton
+                          onClick={() => setShowConnForm(true)}
+                          icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                        >
+                          Add Source
+                        </ActionButton>
+                      ) : undefined
+                    }
+                  />
                 </div>
-                <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                  {configSummary(conn.config)}
-                </div>
-                {conn.secret_id && (
-                  <div className="mt-1 text-xs text-slate-500">
-                    Secret: <span className="font-mono">{conn.secret_id}</span>
+              }
+            >
+              {(connectionsQuery.data ?? []).map((conn) => (
+                <div key={conn.id} className="px-5 py-3.5">
+                  <div className="flex items-center gap-2">
+                    <HardDrive className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                      {conn.kind}
+                    </span>
                   </div>
-                )}
-              </div>
-            ))}
+                  <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                    {configSummary(conn.config)}
+                  </div>
+                  {conn.secret_id && (
+                    <div className="mt-1 text-xs text-slate-500">
+                      Secret: <span className="font-mono">{conn.secret_id}</span>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </AsyncSection>
           </div>
         </section>
 
@@ -856,13 +884,14 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                         >
                           Cancel
                         </OutlinedButton>
-                        <button
+                        <ActionButton
                           type="submit"
-                          disabled={createSink.isPending}
-                          className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                          pending={createSink.isPending}
+                          pendingLabel="Saving…"
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                         >
                           Save Sink
-                        </button>
+                        </ActionButton>
                       </div>
                     </form>
                   </div>
@@ -872,43 +901,63 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </InlineDisclosure>
 
           <div className="divide-y divide-slate-100">
-            {sinksQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading sinks…</div>
-            )}
-            {sinksQuery.error && (
-              <div className="p-5">
-                <QueryErrorBanner
-                  error={sinksQuery.error}
-                  title="Unable to load target sinks."
-                  onRetry={() => void sinksQuery.refetch()}
-                  isRetrying={sinksQuery.isFetching}
-                />
-              </div>
-            )}
-            {(sinksQuery.data ?? []).map((sink) => (
-              <div key={sink.id} className="px-5 py-3.5">
-                <div className="flex items-center gap-2">
-                  <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                  <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
-                  <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
-                    {sink.kind}
-                  </span>
+            <AsyncSection
+              isLoading={sinksQuery.isLoading}
+              error={sinksQuery.error}
+              isEmpty={(sinksQuery.data ?? []).length === 0}
+              onRetry={() => void sinksQuery.refetch()}
+              isRetrying={sinksQuery.isFetching}
+              loadingLabel="Loading sinks…"
+              loadingClassName="px-5 py-6"
+              errorTitle="Unable to load target sinks."
+              errorClassName="p-5"
+              empty={
+                <div className="p-5">
+                  <EmptyState
+                    compact
+                    icon={<Server className="h-4 w-4" />}
+                    title="No target sinks yet"
+                    description="Register a ClickHouse or Apache Iceberg destination for approved pipeline runs."
+                    action={
+                      canRegister ? (
+                        <ActionButton
+                          onClick={() => setShowSinkForm(true)}
+                          icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                        >
+                          Add Sink
+                        </ActionButton>
+                      ) : undefined
+                    }
+                  />
                 </div>
-                {sink.object_store_url && (
-                  <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                    {sink.object_store_url}
+              }
+            >
+              {(sinksQuery.data ?? []).map((sink) => (
+                <div key={sink.id} className="px-5 py-3.5">
+                  <div className="flex items-center gap-2">
+                    <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+                    <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
+                    <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
+                      {sink.kind}
+                    </span>
                   </div>
-                )}
-                <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-                  {configSummary(sink.config)}
+                  {sink.object_store_url && (
+                    <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                      {sink.object_store_url}
+                    </div>
+                  )}
+                  <div className="mt-1 text-xs font-mono text-slate-500 truncate">
+                    {configSummary(sink.config)}
+                  </div>
+                  {sink.secret_id && (
+                    <div className="mt-1 text-xs text-slate-500">
+                      Secret: <span className="font-mono">{sink.secret_id}</span>
+                    </div>
+                  )}
                 </div>
-                {sink.secret_id && (
-                  <div className="mt-1 text-xs text-slate-500">
-                    Secret: <span className="font-mono">{sink.secret_id}</span>
-                  </div>
-                )}
-              </div>
-            ))}
+              ))}
+            </AsyncSection>
           </div>
         </section>
       </div>
@@ -927,14 +976,46 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </div>
         </div>
         <div className="p-4 sm:p-5 space-y-4">
-          {(connectionsQuery.data ?? []).map((conn) => (
-            <ConnectionSnapshots
-              key={conn.id}
-              connection={conn}
-              canScan={canRegister}
-              onInspect={onInspectSnapshot}
-            />
-          ))}
+          <AsyncSection
+            isLoading={connectionsQuery.isLoading}
+            error={connectionsQuery.error}
+            isEmpty={(connectionsQuery.data ?? []).length === 0}
+            loadingLabel="Loading discovered snapshots…"
+            loadingClassName="py-4"
+            errorContent={
+              <p className="text-xs text-slate-500">
+                Snapshots will appear once source connections load.
+              </p>
+            }
+            empty={
+              <EmptyState
+                compact
+                icon={<GitBranch className="h-4 w-4" />}
+                title="No discovered snapshots yet"
+                description="Register a source connection above, then scan it to discover database snapshots and catalog tables."
+                action={
+                  canRegister ? (
+                    <ActionButton
+                      onClick={() => setShowConnForm(true)}
+                      icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                    >
+                      Add Source
+                    </ActionButton>
+                  ) : undefined
+                }
+              />
+            }
+          >
+            {(connectionsQuery.data ?? []).map((conn) => (
+              <ConnectionSnapshots
+                key={conn.id}
+                connection={conn}
+                canScan={canRegister}
+                onInspect={onInspectSnapshot}
+              />
+            ))}
+          </AsyncSection>
         </div>
       </section>
 
@@ -1058,15 +1139,16 @@ function DiscoveryStatusStrip({
           {job.error_detail ?? 'Worker reported an error while scanning this source.'}
         </span>
         {canScan && (
-          <OutlinedButton
-            tone="danger"
-            disabled={isTriggering}
+          <ActionButton
+            tone="outlined-danger"
+            pending={isTriggering}
+            pendingLabel="Retrying…"
             onClick={onRetry}
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
+            icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
           >
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
             Retry Scan
-          </OutlinedButton>
+          </ActionButton>
         )}
       </div>
     );
@@ -1164,19 +1246,17 @@ function ConnectionSnapshots({
             ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
           </span>
         </div>
-        <button
-          type="button"
-          disabled={!canScan || isActiveJob || triggerDiscovery.isPending}
+        <ActionButton
+          disabled={!canScan}
+          pending={isActiveJob || triggerDiscovery.isPending}
+          pendingLabel="Scanning…"
           onClick={() => triggerDiscovery.mutate()}
           title={!canScan ? 'Scanning sources requires the Operator or Admin role.' : undefined}
           aria-label={`Scan for snapshots on ${connection.name}`}
-          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
         >
-          {(isActiveJob || triggerDiscovery.isPending) && (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-          )}
-          {isActiveJob || triggerDiscovery.isPending ? 'Scanning…' : 'Scan for Snapshots'}
-        </button>
+          Scan for Snapshots
+        </ActionButton>
       </div>
       {triggerDiscovery.error && (
         <div role="alert" className="mb-3 text-xs text-rose-700">
@@ -1192,58 +1272,68 @@ function ConnectionSnapshots({
           onRetry={() => triggerDiscovery.mutate()}
         />
       )}
-      {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
-      {snapshotsQuery.error && (
-        <QueryErrorBanner
-          error={snapshotsQuery.error}
-          title="Unable to load snapshots."
-          onRetry={() => void snapshotsQuery.refetch()}
-          isRetrying={snapshotsQuery.isFetching}
-          className="mb-2"
-        />
-      )}
-      {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 && (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-xs text-slate-500">
-          No snapshots discovered yet. Click <strong>Scan for Snapshots</strong> to inspect this
-          source with <code className="font-mono">unbak-worker</code>.
-        </div>
-      )}
-      <ul className="space-y-2">
-        {snapshots.map((snap) => (
-          <li
-            key={snap.id}
-            className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
-          >
-            <div className="space-y-1 min-w-0">
-              <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
-                {snap.snapshot_key}
-              </div>
-              <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
-                {snap.database_name && (
-                  <span>
-                    Database: <strong>{snap.database_name}</strong>
-                  </span>
-                )}
-                {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
-                {snap.content_hash && (
-                  <span className="font-mono text-slate-500">
-                    Hash: {formatShortHash(snap.content_hash)}
-                  </span>
-                )}
-                <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
-              </div>
-            </div>
-            <OutlinedButton
-              onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
-              aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+      <AsyncSection
+        isLoading={snapshotsQuery.isLoading}
+        error={snapshotsQuery.error}
+        isEmpty={snapshots.length === 0}
+        onRetry={() => void snapshotsQuery.refetch()}
+        isRetrying={snapshotsQuery.isFetching}
+        loadingLabel="Loading snapshots…"
+        loadingClassName="py-3 text-xs"
+        errorTitle="Unable to load snapshots."
+        errorClassName="mb-2"
+        empty={
+          <EmptyState
+            compact
+            icon={<Database className="h-4 w-4" />}
+            title="No snapshots discovered yet"
+            description={
+              <>
+                Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
+                <code className="font-mono">unbak-worker</code>.
+              </>
+            }
+            className="border-dashed bg-white/70"
+          />
+        }
+      >
+        <ul className="space-y-2">
+          {snapshots.map((snap) => (
+            <li
+              key={snap.id}
+              className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
             >
-              Inspect Catalog
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </OutlinedButton>
-          </li>
-        ))}
-      </ul>
+              <div className="space-y-1 min-w-0">
+                <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
+                  {snap.snapshot_key}
+                </div>
+                <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                  {snap.database_name && (
+                    <span>
+                      Database: <strong>{snap.database_name}</strong>
+                    </span>
+                  )}
+                  {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
+                  {snap.content_hash && (
+                    <span className="font-mono text-slate-500">
+                      Hash: {formatShortHash(snap.content_hash)}
+                    </span>
+                  )}
+                  <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
+                </div>
+              </div>
+              <OutlinedButton
+                onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+                aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                Inspect Catalog
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </OutlinedButton>
+            </li>
+          ))}
+        </ul>
+      </AsyncSection>
     </div>
   );
 }

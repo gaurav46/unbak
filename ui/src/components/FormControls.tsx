@@ -1,4 +1,5 @@
-import type { ComponentPropsWithRef } from 'react';
+import type { ComponentPropsWithRef, ReactNode } from 'react';
+import { Loader2 } from 'lucide-react';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
@@ -102,5 +103,74 @@ export function OutlinedButton({
       type={type}
       className={cx(OUTLINED_BUTTON_TONES[tone], 'disabled:opacity-50', className)}
     />
+  );
+}
+
+export type ActionButtonTone =
+  | 'primary'
+  | 'success'
+  | 'danger'
+  | 'outlined'
+  | 'outlined-primary'
+  | 'outlined-danger'
+  | 'soft-success'
+  | 'soft-danger';
+
+export interface ActionButtonProps extends ComponentPropsWithRef<'button'> {
+  /** Visual tone for the action button. Defaults to `'primary'`. */
+  tone?: ActionButtonTone;
+  /** True while the mutation or async action triggered by this button is in flight. */
+  pending?: boolean;
+  /** Replacement label shown alongside the spinner while `pending` is true. */
+  pendingLabel?: string;
+  /** Optional leading icon rendered when not pending. */
+  icon?: ReactNode;
+}
+
+const ACTION_BUTTON_TONES: Record<ActionButtonTone, string> = {
+  primary: 'bg-indigo-600 text-white hover:bg-indigo-700',
+  success: 'bg-emerald-600 text-white hover:bg-emerald-700',
+  danger: 'bg-rose-600 text-white hover:bg-rose-700',
+  outlined: OUTLINED_BUTTON_TONES.neutral,
+  'outlined-primary': OUTLINED_BUTTON_TONES.primary,
+  'outlined-danger': OUTLINED_BUTTON_TONES.danger,
+  'soft-success': 'border border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100',
+  'soft-danger': 'border border-rose-600 bg-rose-50 text-rose-800 hover:bg-rose-100',
+};
+
+/**
+ * Shared mutation/action button with built-in pending spinner, `pendingLabel`, `aria-busy`,
+ * consistent disabled opacity/cursor classes, and >= 3:1 contrast across solid and outlined tones.
+ */
+export function ActionButton({
+  tone = 'primary',
+  type = 'button',
+  pending = false,
+  pendingLabel,
+  icon,
+  disabled,
+  children,
+  className,
+  ...props
+}: ActionButtonProps) {
+  return (
+    <button
+      {...props}
+      type={type}
+      disabled={Boolean(disabled || pending)}
+      aria-busy={pending ? true : undefined}
+      className={cx(
+        'inline-flex items-center justify-center gap-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+        ACTION_BUTTON_TONES[tone],
+        className,
+      )}
+    >
+      {pending ? (
+        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+      ) : (
+        icon
+      )}
+      <span>{pending && pendingLabel ? pendingLabel : children}</span>
+    </button>
   );
 }

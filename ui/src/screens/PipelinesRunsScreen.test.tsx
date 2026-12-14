@@ -667,4 +667,56 @@ describe('PipelinesRunsScreen', () => {
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newPipelineBtn).toHaveFocus();
   });
+
+  it('scopes Starting… pending feedback to the clicked pipeline card while keeping sibling cards interactive and shows No run selected yet', async () => {
+    const user = userEvent.setup();
+    let resolveStart!: () => void;
+    const startGate = new Promise<void>((r) => {
+      resolveStart = r;
+    });
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async () => {
+        await startGate;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // Runs section shows the structured empty state before any run is started/selected.
+    expect(screen.getByText(/no run selected yet/i)).toBeInTheDocument();
+
+    const clinicalCard = screen
+      .getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' })
+      .closest('div.rounded-xl') as HTMLElement;
+    const claimsCard = screen
+      .getByRole('heading', { name: 'claims-to-iceberg-lake' })
+      .closest('div.rounded-xl') as HTMLElement;
+
+    await user.click(within(clinicalCard).getByRole('button', { name: /start run/i }));
+
+    // Triggered card shows Starting… with aria-busy; sibling card stays interactive.
+    const startingBtn = await within(clinicalCard).findByRole('button', {
+      name: /starting run clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(startingBtn).toHaveTextContent('Starting…');
+    expect(startingBtn).toBeDisabled();
+    expect(startingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(within(claimsCard).getByRole('button', { name: /start run/i })).toBeEnabled();
+    expect(within(claimsCard).getByRole('button', { name: /dry run/i })).toBeEnabled();
+
+    resolveStart();
+    await waitFor(() =>
+      expect(within(clinicalCard).getByRole('button', { name: /start run/i })).toBeEnabled(),
+    );
+  });
+
+  it('renders structured empty state when no pipelines exist', async () => {
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(await screen.findByText(/no pipelines configured yet/i)).toBeInTheDocument();
+  });
 });

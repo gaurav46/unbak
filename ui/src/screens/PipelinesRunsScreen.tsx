@@ -29,7 +29,9 @@ import {
   useStartRun,
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
-import { OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { AsyncSection } from '../components/AsyncSection';
+import { EmptyState } from '../components/EmptyState';
+import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
@@ -123,6 +125,8 @@ export function PipelinesRunsScreen({
   const [showCreate, setShowCreate] = useState(false);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [pendingDryRunIds, setPendingDryRunIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingStartIds, setPendingStartIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pipelineFilter, setPipelineFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
   const [lookupId, setLookupId] = useState('');
@@ -176,14 +180,23 @@ export function PipelinesRunsScreen({
 
   const handleDryRun = (pipeline: Pipeline) => {
     setActionError(null);
+    setPendingDryRunIds((prev) => new Set(prev).add(pipeline.id));
     dryRun.mutate(pipeline.id, {
       onSuccess: setPlan,
       onError: (err) => setActionError(errorMessage(err)),
+      onSettled: () => {
+        setPendingDryRunIds((prev) => {
+          const next = new Set(prev);
+          next.delete(pipeline.id);
+          return next;
+        });
+      },
     });
   };
 
   const handleStart = (pipeline: Pipeline) => {
     setActionError(null);
+    setPendingStartIds((prev) => new Set(prev).add(pipeline.id));
     startRun.mutate(
       { pipelineId: pipeline.id, body: {} },
       {
@@ -191,6 +204,13 @@ export function PipelinesRunsScreen({
           selectNewRun(run.id);
         },
         onError: (err) => setActionError(errorMessage(err)),
+        onSettled: () => {
+          setPendingStartIds((prev) => {
+            const next = new Set(prev);
+            next.delete(pipeline.id);
+            return next;
+          });
+        },
       },
     );
   };
@@ -234,60 +254,93 @@ export function PipelinesRunsScreen({
             {actionError}
           </div>
         )}
-        {pipelinesQuery.error && (
-          <QueryErrorBanner
-            error={pipelinesQuery.error}
-            title="Unable to load pipelines."
-            onRetry={() => void pipelinesQuery.refetch()}
-            isRetrying={pipelinesQuery.isFetching}
-          />
-        )}
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {pipelines.map((pipe) => (
-            <div
-              key={pipe.id}
-              className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
-            >
-              <div>
-                <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                  {pipe.name}
-                </h3>
-                <p className="text-xs text-slate-600 mt-0.5">
-                  {nameOf(connections, pipe.connection_id)} → policy{' '}
-                  <strong>
-                    {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
-                  </strong>{' '}
-                  → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
-                </p>
-                {pipe.schedule_cron && (
-                  <p className="text-xs text-slate-500 font-mono">schedule {pipe.schedule_cron}</p>
-                )}
-              </div>
-              <div className="flex flex-wrap gap-2">
-                <OutlinedButton
-                  disabled={!canDryRun || dryRun.isPending}
-                  onClick={() => handleDryRun(pipe)}
-                  aria-label={`Dry run (plan) ${pipe.name}`}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+        <AsyncSection
+          isLoading={pipelinesQuery.isLoading}
+          error={pipelinesQuery.error}
+          isEmpty={pipelines.length === 0}
+          onRetry={() => void pipelinesQuery.refetch()}
+          isRetrying={pipelinesQuery.isFetching}
+          loadingLabel="Loading pipelines…"
+          errorTitle="Unable to load pipelines."
+          empty={
+            <EmptyState
+              icon={<Play className="h-5 w-5" />}
+              title="No pipelines configured yet"
+              description="Create a pipeline to connect an approved policy version to a source connection and target sink."
+              action={
+                canCreate ? (
+                  <ActionButton
+                    onClick={() => setShowCreate(true)}
+                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    New Pipeline
+                  </ActionButton>
+                ) : undefined
+              }
+            />
+          }
+        >
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            {pipelines.map((pipe) => {
+              const isPlanning = pendingDryRunIds.has(pipe.id);
+              const isStarting = pendingStartIds.has(pipe.id);
+              return (
+                <div
+                  key={pipe.id}
+                  className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
                 >
-                  <ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />
-                  Dry Run (Plan)
-                </OutlinedButton>
-                <button
-                  type="button"
-                  disabled={!canStart || startRun.isPending}
-                  onClick={() => handleStart(pipe)}
-                  aria-label={`Start run ${pipe.name}`}
-                  className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                  Start Run
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
+                  <div>
+                    <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                      {pipe.name}
+                    </h3>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {nameOf(connections, pipe.connection_id)} → policy{' '}
+                      <strong>
+                        {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
+                      </strong>{' '}
+                      → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
+                    </p>
+                    {pipe.schedule_cron && (
+                      <p className="text-xs text-slate-500 font-mono">
+                        schedule {pipe.schedule_cron}
+                      </p>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <ActionButton
+                      tone="outlined"
+                      disabled={!canDryRun}
+                      pending={isPlanning}
+                      pendingLabel="Planning…"
+                      onClick={() => handleDryRun(pipe)}
+                      aria-label={
+                        isPlanning ? `Planning dry run ${pipe.name}` : `Dry run (plan) ${pipe.name}`
+                      }
+                      icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                    >
+                      Dry Run (Plan)
+                    </ActionButton>
+                    <ActionButton
+                      disabled={!canStart}
+                      pending={isStarting}
+                      pendingLabel="Starting…"
+                      onClick={() => handleStart(pipe)}
+                      aria-label={
+                        isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
+                      }
+                      icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                    >
+                      Start Run
+                    </ActionButton>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </AsyncSection>
       </section>
 
       {plan && (
@@ -394,20 +447,26 @@ export function PipelinesRunsScreen({
           </div>
         </div>
 
-        {runsQuery.error && (
-          <QueryErrorBanner
-            error={runsQuery.error}
-            title="Unable to load runs."
-            onRetry={() => void runsQuery.refetch()}
-            isRetrying={runsQuery.isFetching}
-          />
-        )}
-
-        {runsQuery.isLoading ? (
-          <LoadingStatus as="p" className="text-sm text-slate-500">
-            Loading runs…
-          </LoadingStatus>
-        ) : visibleRuns.length > 0 ? (
+        <AsyncSection
+          isLoading={runsQuery.isLoading}
+          error={runsQuery.error}
+          isEmpty={visibleRuns.length === 0}
+          onRetry={() => void runsQuery.refetch()}
+          isRetrying={runsQuery.isFetching}
+          loadingLabel="Loading runs…"
+          errorTitle="Unable to load runs."
+          empty={
+            <EmptyState
+              icon={<Activity className="h-5 w-5" />}
+              title={hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'}
+              description={
+                hasActiveFilters
+                  ? 'Clear or adjust the pipeline, status, or run ID filters above to view runs.'
+                  : 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+              }
+            />
+          }
+        >
           <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
             <table className="min-w-full text-left text-xs" aria-label="Run history">
               <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
@@ -507,13 +566,7 @@ export function PipelinesRunsScreen({
               </tbody>
             </table>
           </div>
-        ) : (
-          <p className="text-sm text-slate-500">
-            {hasActiveFilters
-              ? 'No runs match the current filters.'
-              : 'Start a run, or open one by ID, to see its progress and compliance report.'}
-          </p>
-        )}
+        </AsyncSection>
 
         {activeRunId && (
           <RunDetail
@@ -669,18 +722,15 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         </div>
       )}
       <div className="sm:col-span-2">
-        <button
+        <ActionButton
           type="submit"
-          disabled={
-            create.isPending ||
-            !policy ||
-            approvedVersionsQuery.isLoading ||
-            effectiveVersion === null
-          }
-          className="rounded-full bg-indigo-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50"
+          disabled={!policy || approvedVersionsQuery.isLoading || effectiveVersion === null}
+          pending={create.isPending}
+          pendingLabel="Creating…"
+          className="rounded-full px-3 py-1.5 text-xs font-semibold"
         >
           Create Pipeline
-        </button>
+        </ActionButton>
       </div>
     </form>
   );
@@ -789,15 +839,16 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
               )}
             </span>
             {canRerunStatus && (
-              <button
-                type="button"
-                disabled={!canExecute || rerun.isPending}
+              <ActionButton
+                disabled={!canExecute}
+                pending={rerun.isPending}
+                pendingLabel="Starting…"
                 onClick={handleRerun}
-                className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                 Re-run Pipeline
-              </button>
+              </ActionButton>
             )}
           </div>
         </div>
@@ -904,19 +955,21 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
               onChange={(e) => setAbortReason(e.target.value)}
               className="min-w-0 flex-1 w-full sm:w-auto sm:min-w-[200px] rounded-md px-2 py-1"
             />
-            <button
-              type="button"
-              disabled={!abortReason.trim() || abort.isPending}
+            <ActionButton
+              tone="danger"
+              disabled={!abortReason.trim()}
+              pending={abort.isPending}
+              pendingLabel="Aborting…"
               onClick={() =>
                 abort.mutate(
                   { runId: run.id, body: { reason: abortReason.trim() } },
                   { onError: (err) => setAbortError(errorMessage(err)) },
                 )
               }
-              className="rounded-full bg-rose-600 px-2.5 py-1 font-semibold text-white disabled:opacity-50"
+              className="rounded-full px-2.5 py-1 text-xs font-semibold"
             >
               Abort Run
-            </button>
+            </ActionButton>
             {abortError && (
               <span role="alert" className="text-rose-700">
                 {abortError}
@@ -926,7 +979,7 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
         )}
       </article>
 
-      {committed && report && (
+      {committed && (
         <section
           aria-labelledby="compliance-heading"
           className="rounded-xl border border-emerald-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
@@ -938,86 +991,128 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
             <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
             Compliance report
           </h3>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
-            <div className="flex items-center gap-1.5">
-              <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
-              Canary leak scan: <strong>{report.leak_scan_passed ? 'passed' : 'FAILED'}</strong>
-            </div>
-            <div>
-              Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
-            </div>
-            <div>
-              Rows: <strong>{formatNumber(report.rows_in)}</strong> in →{' '}
-              <strong>{formatNumber(report.rows_out)}</strong> out
-            </div>
-            <div className="font-mono">Report hash {formatShortHash(report.report_hash)}</div>
-            <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
-              <KeyRound className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
-              Key versions:{' '}
-              {Object.entries(report.key_versions).map(([k, v]) => (
-                <span key={k} className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
-                  {k} v{v}
-                </span>
-              ))}
-              {Object.keys(report.key_versions).length === 0 && '—'}
-            </div>
-            {Object.keys(report.row_rule_hits).length > 0 && (
-              <div className="sm:col-span-2">
-                Row-rule hits:{' '}
-                {Object.entries(report.row_rule_hits)
-                  .map(([rule, hits]) => `${rule}: ${formatNumber(hits)}`)
-                  .join(' · ')}
-              </div>
+          <AsyncSection
+            isLoading={reportQuery.isLoading}
+            error={reportQuery.error}
+            isEmpty={!report}
+            onRetry={() => void reportQuery.refetch()}
+            isRetrying={reportQuery.isFetching}
+            loadingLabel="Loading compliance report…"
+            loadingClassName="py-2 text-xs"
+            errorTitle="Unable to load compliance report."
+            empty={
+              <EmptyState
+                compact
+                icon={<FileCheck className="h-4 w-4" />}
+                title="No compliance report available"
+                description="No compliance report was returned for this committed run."
+              />
+            }
+          >
+            {report && (
+              <>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
+                  <div className="flex items-center gap-1.5">
+                    <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                    Canary leak scan:{' '}
+                    <strong>{report.leak_scan_passed ? 'passed' : 'FAILED'}</strong>
+                  </div>
+                  <div>
+                    Fuzzy pages measured: <strong>{report.fuzzy_pages_measured}</strong>
+                  </div>
+                  <div>
+                    Rows: <strong>{formatNumber(report.rows_in)}</strong> in →{' '}
+                    <strong>{formatNumber(report.rows_out)}</strong> out
+                  </div>
+                  <div className="font-mono">Report hash {formatShortHash(report.report_hash)}</div>
+                  <div className="sm:col-span-2 flex flex-wrap items-center gap-2">
+                    <KeyRound className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                    Key versions:{' '}
+                    {Object.entries(report.key_versions).map(([k, v]) => (
+                      <span key={k} className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
+                        {k} v{v}
+                      </span>
+                    ))}
+                    {Object.keys(report.key_versions).length === 0 && '—'}
+                  </div>
+                  {Object.keys(report.row_rule_hits).length > 0 && (
+                    <div className="sm:col-span-2">
+                      Row-rule hits:{' '}
+                      {Object.entries(report.row_rule_hits)
+                        .map(([rule, hits]) => `${rule}: ${formatNumber(hits)}`)
+                        .join(' · ')}
+                    </div>
+                  )}
+                </div>
+                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                  <table className="min-w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
+                      <tr>
+                        <th scope="col" className="px-3 py-1.5">
+                          Table
+                        </th>
+                        <th scope="col" className="px-3 py-1.5">
+                          Column
+                        </th>
+                        <th scope="col" className="px-3 py-1.5">
+                          Classification
+                        </th>
+                        <th scope="col" className="px-3 py-1.5">
+                          Rule
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {report.column_summary.map((c) => (
+                        <tr key={`${c.table}.${c.column}`}>
+                          <td className="px-3 py-1 font-mono">{c.table}</td>
+                          <td className="px-3 py-1 font-mono">{c.column}</td>
+                          <td className="px-3 py-1">{c.classification}</td>
+                          <td className="px-3 py-1 font-mono">{c.rule}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
-          </div>
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
-            <table className="min-w-full text-left text-xs">
-              <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
-                <tr>
-                  <th scope="col" className="px-3 py-1.5">
-                    Table
-                  </th>
-                  <th scope="col" className="px-3 py-1.5">
-                    Column
-                  </th>
-                  <th scope="col" className="px-3 py-1.5">
-                    Classification
-                  </th>
-                  <th scope="col" className="px-3 py-1.5">
-                    Rule
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {report.column_summary.map((c) => (
-                  <tr key={`${c.table}.${c.column}`}>
-                    <td className="px-3 py-1 font-mono">{c.table}</td>
-                    <td className="px-3 py-1 font-mono">{c.column}</td>
-                    <td className="px-3 py-1">{c.classification}</td>
-                    <td className="px-3 py-1 font-mono">{c.rule}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          </AsyncSection>
         </section>
       )}
 
-      {committed && (lineageQuery.data?.length ?? 0) > 0 && (
+      {committed && (
         <section
           aria-labelledby="lineage-heading"
-          className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs"
+          className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-2"
         >
-          <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900 mb-2">
+          <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900">
             Column lineage
           </h3>
-          <ul className="space-y-1 text-xs font-mono text-slate-700">
-            {lineageQuery.data?.map((e) => (
-              <li key={e.id} className="break-all sm:break-normal">
-                {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
-              </li>
-            ))}
-          </ul>
+          <AsyncSection
+            isLoading={lineageQuery.isLoading}
+            error={lineageQuery.error}
+            isEmpty={(lineageQuery.data?.length ?? 0) === 0}
+            onRetry={() => void lineageQuery.refetch()}
+            isRetrying={lineageQuery.isFetching}
+            loadingLabel="Loading column lineage…"
+            loadingClassName="py-2 text-xs"
+            errorTitle="Unable to load column lineage."
+            empty={
+              <EmptyState
+                compact
+                title="No column lineage recorded"
+                description="No column-level lineage entries were recorded for this committed run."
+              />
+            }
+          >
+            <ul className="space-y-1 text-xs font-mono text-slate-700">
+              {lineageQuery.data?.map((e) => (
+                <li key={e.id} className="break-all sm:break-normal">
+                  {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
+                </li>
+              ))}
+            </ul>
+          </AsyncSection>
         </section>
       )}
     </div>
