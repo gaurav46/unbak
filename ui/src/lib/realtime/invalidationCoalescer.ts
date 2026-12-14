@@ -3,10 +3,10 @@ import type { PolicyExport, RealtimeEvent } from '../../api/types';
 
 export type CoalesceLane = 'operational' | 'audit';
 
-export const OPERATIONAL_TRAILING_MS = 200;
-export const OPERATIONAL_MAX_WAIT_MS = 500;
-export const AUDIT_TRAILING_MS = 1_500;
-export const AUDIT_MAX_WAIT_MS = 3_000;
+const OPERATIONAL_TRAILING_MS = 200;
+const OPERATIONAL_MAX_WAIT_MS = 500;
+const AUDIT_TRAILING_MS = 1_500;
+const AUDIT_MAX_WAIT_MS = 3_000;
 
 export interface InvalidationTarget {
   readonly lane: CoalesceLane;

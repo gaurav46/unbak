@@ -39,7 +39,7 @@ import {
 } from '../lib/pqcMock';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
-export function mockId(kind: number, n: number): string {
+function mockId(kind: number, n: number): string {
   return `00000000-0000-4000-8${kind.toString(16).padStart(3, '0')}-${n.toString(16).padStart(12, '0')}`;
 }
 
@@ -205,7 +205,7 @@ const PERMISSION_ORDER = new Map<Permission, number>(
   PERMISSION_CATALOG.map((info, idx) => [info.permission, idx]),
 );
 
-export function createInitialRoles(): RoleRecord[] {
+function createInitialRoles(): RoleRecord[] {
   const created = '2026-11-01T09:00:00Z';
   return [
     {
@@ -366,7 +366,7 @@ export const MOCK_USERS: readonly MockUser[] = [
   seedUser(6, 'casey.admin', 'Casey Morales', ['admin']),
 ];
 
-export function mockUserByUsername(username: string): MockUser {
+function mockUserByUsername(username: string): MockUser {
   const found = MOCK_USERS.find((u) => u.username === username);
   if (!found) throw new Error(`unknown mock user ${username}`);
   return found;
@@ -604,17 +604,17 @@ const OPERATOR = mockUserByUsername('riley.operator').id;
 // Connections, sinks, snapshots
 // ---------------------------------------------------------------------------------------------
 
-export const CONN_CLINICAL = mockId(ID.connection, 1);
+const CONN_CLINICAL = mockId(ID.connection, 1);
 export const CONN_CLAIMS = mockId(ID.connection, 2);
-export const SINK_CLICKHOUSE = mockId(ID.sink, 1);
+const SINK_CLICKHOUSE = mockId(ID.sink, 1);
 export const SINK_ICEBERG = mockId(ID.sink, 2);
 export const SNAP_CLINICAL_FULL = mockId(ID.snapshot, 1);
-export const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
-export const SNAP_CLAIMS = mockId(ID.snapshot, 3);
-export const SECRET_PATIENT_TOKEN = mockId(ID.secret, 1);
-export const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
-export const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
-export const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
+const SNAP_CLINICAL_DIFF = mockId(ID.snapshot, 2);
+const SNAP_CLAIMS = mockId(ID.snapshot, 3);
+const SECRET_PATIENT_TOKEN = mockId(ID.secret, 1);
+const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
+const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
+const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
 
 function initialSecrets(): SecretRef[] {
   const adminId = mockUserByUsername('casey.admin').id;
@@ -881,7 +881,7 @@ const CLAIMS_TABLES: TableSeed[] = [
   },
 ];
 
-export interface MockCatalog {
+interface MockCatalog {
   snapshotId: string;
   tables: CatalogTable[];
 }
@@ -1056,7 +1056,7 @@ function buildSuggestions(
 // ---------------------------------------------------------------------------------------------
 
 export const POLICY_CLINICAL = mockId(ID.policy, 1);
-export const POLICY_CLAIMS = mockId(ID.policy, 2);
+const POLICY_CLAIMS = mockId(ID.policy, 2);
 export const POLICY_PROD = mockId(ID.policy, 3);
 
 const CLINICAL_V2: PolicyDefinition = {

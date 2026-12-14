@@ -1,19 +1,9 @@
 import type { ReactNode } from 'react';
 import {
   useDisclosureFocus,
-  type DisclosurePanelProps,
-  type DisclosureTriggerProps,
   type UseDisclosureFocusOptions,
   type UseDisclosureFocusResult,
 } from './useDisclosureFocus';
-
-export {
-  useDisclosureFocus,
-  type DisclosurePanelProps,
-  type DisclosureTriggerProps,
-  type UseDisclosureFocusOptions,
-  type UseDisclosureFocusResult,
-};
 
 export interface InlineDisclosureProps extends UseDisclosureFocusOptions {
   children: (disclosure: UseDisclosureFocusResult) => ReactNode;
