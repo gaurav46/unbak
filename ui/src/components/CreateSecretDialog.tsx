@@ -6,7 +6,7 @@ import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 
-export const SECRET_PURPOSES = [
+const SECRET_PURPOSES = [
   {
     value: 'tokenization',
     label: 'Tokenization key (server-generated 256-bit)',

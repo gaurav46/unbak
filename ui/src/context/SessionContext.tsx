@@ -12,7 +12,7 @@ import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client'
 import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
 import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
 
-export const ROLE_LABELS: Record<Role, string> = {
+const ROLE_LABELS: Record<Role, string> = {
   viewer: 'Viewer',
   data_steward: 'Data Steward',
   approver: 'Approver',

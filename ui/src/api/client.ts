@@ -18,7 +18,7 @@ export type ApiRoute = SpecPath extends infer P
     : never
   : never;
 
-export type HttpMethod = 'get' | 'post' | 'put' | 'patch' | 'delete';
+type HttpMethod = 'get' | 'post' | 'put' | 'patch' | 'delete';
 
 type PathItem<R extends ApiRoute> = paths[`${typeof API_BASE}${R}`];
 
@@ -132,7 +132,7 @@ function isHtmlBody(text: string, contentType: string | null): boolean {
   return /^<(?:!doctype|html|head|body)\b/i.test(text);
 }
 
-export async function toClientError(response: Response): Promise<ApiClientError> {
+async function toClientError(response: Response): Promise<ApiClientError> {
   let code = 'HTTP_ERROR';
   let message = `Request failed with status ${response.status}`;
   let rawText: string;
