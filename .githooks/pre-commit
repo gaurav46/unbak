@@ -113,15 +113,11 @@ if [ "$check_deploy_dev" -eq 1 ]; then
 fi
 
 if [ "${#staged_md[@]}" -gt 0 ]; then
-    if command -v lychee >/dev/null 2>&1; then
-        echo "pre-commit: checking offline Markdown links..."
-        if ! lychee --offline --no-progress "${staged_md[@]}"; then
-            echo "pre-commit: broken offline Markdown link(s) detected." >&2
-            echo "Re-run with: lychee --offline --no-progress ${staged_md[*]}" >&2
-            exit 1
-        fi
-    else
-        echo "pre-commit: warning: lychee is not installed; skipping offline Markdown link check." >&2
-        echo "Install lychee (and cargo-deny) by running: bash .agents/install.sh" >&2
+    require_cmd lychee "Install lychee (and cargo-deny) by running: bash .agents/install.sh"
+    echo "pre-commit: checking offline Markdown links..."
+    if ! lychee --offline --no-progress "${staged_md[@]}"; then
+        echo "pre-commit: broken offline Markdown link(s) detected." >&2
+        echo "Re-run with: lychee --offline --no-progress ${staged_md[*]}" >&2
+        exit 1
     fi
 fi
