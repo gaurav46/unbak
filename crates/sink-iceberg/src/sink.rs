@@ -12,6 +12,7 @@ use futures::StreamExt;
 use unbak_core::{
     CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId, PartitionWrite, Result,
     SendableBatchStream, Sink, StageHandle, TableId, TargetSchema, TypeMapper, WriteMode,
+    validate_commit_writes,
 };
 use unbak_types::LOGICAL_TYPE_METADATA_KEY;
 
@@ -578,28 +579,7 @@ impl Sink for IcebergSink {
         handle: StageHandle,
         mut writes: Vec<PartitionWrite>,
     ) -> Result<CommitInfo> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-
-        let mut seen: BTreeSet<PartitionId> = BTreeSet::new();
-        let mut total_rows: u64 = 0;
-        let mut total_bytes: u64 = 0;
-        for write in &writes {
-            if !seen.insert(write.partition_id) {
-                return Err(Error::DuplicatePartition {
-                    partition_id: write.partition_id.to_hex(),
-                });
-            }
-            total_rows = total_rows
-                .checked_add(write.rows_written)
-                .ok_or_else(|| Error::data("IcebergSink::commit", "total_rows counter overflow"))?;
-            total_bytes = total_bytes
-                .checked_add(write.bytes_written)
-                .ok_or_else(|| {
-                    Error::data("IcebergSink::commit", "total_bytes counter overflow")
-                })?;
-        }
+        let tally = validate_commit_writes(ctx, &writes, "IcebergSink::commit")?;
 
         // Order partition writes deterministically by PartitionId so parallel worker completion
         // order never changes manifest ordering or deterministic snapshot IDs.
@@ -656,17 +636,17 @@ impl Sink for IcebergSink {
             namespace = %stage.namespace,
             table = %stage.table,
             snapshot_id,
-            partitions = writes.len(),
-            total_rows,
-            total_bytes,
+            partitions = tally.partitions_committed,
+            total_rows = tally.total_rows,
+            total_bytes = tally.total_bytes,
             "committed Iceberg v2 snapshot via catalog CAS"
         );
 
         Ok(CommitInfo {
             commit_id: format!("iceberg-snap-{snapshot_id}"),
-            partitions_committed: writes.len(),
-            total_rows,
-            total_bytes,
+            partitions_committed: tally.partitions_committed,
+            total_rows: tally.total_rows,
+            total_bytes: tally.total_bytes,
         })
     }
 
