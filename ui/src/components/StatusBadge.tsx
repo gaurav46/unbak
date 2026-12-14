@@ -18,6 +18,7 @@ import type {
   RunStatus,
   SuggestionStatus,
 } from '../api/types';
+import { formatClassificationLabel } from '../lib/presentation';
 
 type Tone = 'emerald' | 'amber' | 'rose' | 'indigo' | 'slate' | 'sky';
 
@@ -58,10 +59,11 @@ function isKnownLabel(label: string): label is ClassificationLabel {
 
 /** Accepts any string because catalog columns carry the label as free text. */
 export function ClassificationBadge({ label }: { label: string | null | undefined }) {
+  const displayLabel = formatClassificationLabel(label);
   if (!label) {
     return (
       <Badge tone="slate" icon={FileWarning}>
-        unclassified
+        {displayLabel}
       </Badge>
     );
   }
@@ -70,7 +72,7 @@ export function ClassificationBadge({ label }: { label: string | null | undefine
     : (['slate', Lock] as const);
   return (
     <Badge tone={tone} icon={icon}>
-      {label}
+      {displayLabel}
     </Badge>
   );
 }

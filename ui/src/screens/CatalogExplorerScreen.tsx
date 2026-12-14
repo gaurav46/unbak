@@ -20,6 +20,7 @@ import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPi
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
+import { formatClassificationLabel } from '../lib/presentation';
 import { isModifiedClick, serializeRoute } from '../lib/router';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
@@ -80,6 +81,7 @@ export function CatalogExplorerScreen({
         col.logical_type,
         col.native_type,
         col.classification_label,
+        formatClassificationLabel(col.classification_label),
         col.description,
       ]
         .filter((v): v is string => typeof v === 'string')
@@ -169,7 +171,7 @@ export function CatalogExplorerScreen({
             <a
               href={href}
               title={`Review ${activeTableRef}.${row.original.name} in Classification Queue`}
-              aria-label={`${label ?? 'unclassified'}: review ${row.original.name} classification`}
+              aria-label={`${formatClassificationLabel(label)}: review ${row.original.name} classification`}
               onClick={(event) => {
                 if (isModifiedClick(event)) return;
                 if (!onInspectClassification) return;
@@ -433,7 +435,7 @@ export function CatalogExplorerScreen({
 
               <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
                 Showing {formatNumber(filteredColumns.length)} of{' '}
-                {formatNumber(activeColumns.length)} columns (DOM rendered: {virtualRows.length})
+                {formatNumber(activeColumns.length)} columns
               </div>
             </div>
 

@@ -37,6 +37,21 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
     expect(observe).toHaveBeenCalled();
+    expect(
+      screen.getByText('Browse schemas, tables, and column classifications'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
+    expect(screen.queryByText(/DOM rendered/i)).not.toBeInTheDocument();
+    expect(screen.getAllByText('Direct PHI').length).toBeGreaterThan(0);
+
+    // Column filter matches both human-readable classification label and raw classification key.
+    const patientsFilterInput = screen.getByLabelText(/filter columns by name, type, or label/i);
+    await user.type(patientsFilterInput, 'Direct PHI');
+    expect(screen.getByText(/showing 2 of 9 columns/i)).toBeInTheDocument();
+    await user.clear(patientsFilterInput);
+    await user.type(patientsFilterInput, 'phi.direct');
+    expect(screen.getByText(/showing 2 of 9 columns/i)).toBeInTheDocument();
+    await user.clear(patientsFilterInput);
 
     // Select dbo.Encounters to render foreign keys.
     await user.click(screen.getByRole('button', { name: /Encounters/ }));

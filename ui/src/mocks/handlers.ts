@@ -1069,6 +1069,34 @@ function findRun(id: string): Run {
   return run;
 }
 
+function resolveMockActor(userId: string): {
+  displayName: string | null;
+  username: string | null;
+} {
+  const found = state.users.find((u) => u.id === userId);
+  return found
+    ? { displayName: found.display_name, username: found.username }
+    : { displayName: null, username: null };
+}
+
+function enrichMockPolicyVersion<T extends { author_id: string }>(pv: T) {
+  const actor = resolveMockActor(pv.author_id);
+  return {
+    ...pv,
+    ...(actor.displayName !== null ? { author_display_name: actor.displayName } : {}),
+    ...(actor.username !== null ? { author_username: actor.username } : {}),
+  };
+}
+
+function enrichMockApprovalRecord<T extends { approver_id: string }>(approval: T) {
+  const actor = resolveMockActor(approval.approver_id);
+  return {
+    ...approval,
+    ...(actor.displayName !== null ? { approver_display_name: actor.displayName } : {}),
+    ...(actor.username !== null ? { approver_username: actor.username } : {}),
+  };
+}
+
 async function decide(
   ctx: ResolverContext,
   decision: 'approved' | 'rejected',
@@ -1125,7 +1153,10 @@ async function decide(
     summary: `${ctx.caller.username} ${decision} policy v${pv.version}`,
     severity: decision === 'approved' ? 'success' : 'warning',
   });
-  return { approval, policy_version: pv };
+  return {
+    approval: enrichMockApprovalRecord(approval),
+    policy_version: enrichMockPolicyVersion(pv),
+  };
 }
 
 /** Advance a mock run one step per poll, standing in for workers and the commit step. */
@@ -2863,7 +2894,8 @@ export const handlers: HttpHandler[] = [
     const filterState = rawState as PolicyVersionState | null;
     return state.policyVersions
       .filter((pv) => pv.policy_id === policy.id && (!filterState || pv.state === filterState))
-      .sort((a, b) => b.version - a.version);
+      .sort((a, b) => b.version - a.version)
+      .map(enrichMockPolicyVersion);
   }),
   route(
     'post',
@@ -2897,7 +2929,7 @@ export const handlers: HttpHandler[] = [
         summary: `${caller.username} saved draft ${policy.name} v${created.version}`,
         severity: 'info',
       });
-      return created;
+      return enrichMockPolicyVersion(created);
     },
     { status: 201 },
   ),
@@ -2922,7 +2954,7 @@ export const handlers: HttpHandler[] = [
       summary: `${caller.username} submitted ${policy.name} v${pv.version} for four-eyes approval`,
       severity: 'info',
     });
-    return pv;
+    return enrichMockPolicyVersion(pv);
   }),
   route('post', '/policies/{id}/versions/{v}/approve', async (ctx) =>
     decide(ctx, 'approved', await jsonBody<ApprovalDecisionRequest>(ctx.request)),
@@ -2947,8 +2979,10 @@ export const handlers: HttpHandler[] = [
     return {
       export_version: '1',
       policy,
-      version: pv,
-      approvals: state.approvals.filter((a) => a.policy_version_id === pv.id),
+      version: enrichMockPolicyVersion(pv),
+      approvals: state.approvals
+        .filter((a) => a.policy_version_id === pv.id)
+        .map(enrichMockApprovalRecord),
     };
   }),
   route('post', '/policies/{id}/preview', async ({ params, request, caller }) => {

@@ -32,6 +32,7 @@ import { ClassificationBadge, SuggestionStatusBadge } from '../components/Status
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
+import { formatClassificationLabel } from '../lib/presentation';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 type StatusFilter = 'all' | SuggestionStatus;
@@ -553,7 +554,7 @@ export function ClassificationQueueScreen({
                 >
                   {ALL_LABELS.map((l) => (
                     <option key={l} value={l}>
-                      {l}
+                      {formatClassificationLabel(l)}
                     </option>
                   ))}
                 </Select>
@@ -615,7 +616,7 @@ export function ClassificationQueueScreen({
                 <option value="">All labels</option>
                 {ALL_LABELS.map((l) => (
                   <option key={l} value={l}>
-                    {l}
+                    {formatClassificationLabel(l)}
                   </option>
                 ))}
               </Select>
@@ -897,7 +898,7 @@ function SuggestionCard({
           >
             {ALL_LABELS.map((l) => (
               <option key={l} value={l}>
-                {l}
+                {formatClassificationLabel(l)}
               </option>
             ))}
           </Select>

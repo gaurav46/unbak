@@ -99,23 +99,15 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(within(createForm).getByRole('button', { name: /add override/i }));
 
     await user.click(within(createForm).getByLabelText(/^approver$/i));
-    await user.click(
-      within(createForm).getByRole('button', { name: /create user \(ml-kem-768\)/i }),
-    );
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
     expect(
       await within(createForm).findByText(/confirm granting high-risk permissions/i),
     ).toBeInTheDocument();
 
     await user.click(within(createForm).getByLabelText(/i confirm granting these high-risk/i));
-    await user.click(
-      within(createForm).getByRole('button', { name: /create user \(ml-kem-768\)/i }),
-    );
+    await user.click(within(createForm).getByRole('button', { name: /^create user$/i }));
 
-    expect(
-      await screen.findByText(
-        /created user taylor\.auditor with ml-kem-768 protected credentials/i,
-      ),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/created user taylor\.auditor\./i)).toBeInTheDocument();
 
     // Edit taylor.auditor's access: add a deny override on samples:unmask.
     const taylorCard = screen.getByRole('article', { name: /user taylor\.auditor/i });
@@ -143,11 +135,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       within(resetForm).getByLabelText(/new password for taylor\.auditor/i),
       'synthetic-rotated-99',
     );
-    await user.click(
-      within(resetForm).getByRole('button', { name: /set password \(ml-kem-768\)/i }),
-    );
+    await user.click(within(resetForm).getByRole('button', { name: /^set password$/i }));
     expect(
-      await screen.findByText(/reset password for taylor\.auditor via ml-kem-768/i),
+      await screen.findByText(/reset password for taylor\.auditor and revoked 0 active session/i),
     ).toBeInTheDocument();
 
     // Revoke sessions requires explicit confirmation.
@@ -592,10 +582,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('renders Post-quantum transport status on LoginScreen as a semantic region', async () => {
+  it('renders Sign-in security status on LoginScreen as a semantic region', async () => {
     render(<App />);
     expect(
-      await screen.findByRole('region', { name: /post-quantum transport status/i }),
+      await screen.findByRole('region', { name: /sign-in security status/i }),
     ).toBeInTheDocument();
   });
 

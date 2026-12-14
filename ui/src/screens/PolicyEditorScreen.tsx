@@ -66,6 +66,7 @@ import {
   savePolicyDraft,
   type PolicyDraftState,
 } from '../lib/policyDraftStorage';
+import { formatClassificationLabel } from '../lib/presentation';
 
 const COLUMN_ACTIONS: readonly ColumnAction[] = [
   'keep',
@@ -1414,10 +1415,10 @@ function TableRuleEditor({
               className="rounded-md px-2 py-1 text-xs"
             >
               <option value="">All classifications</option>
-              <option value={UNCLASSIFIED_FILTER}>unclassified</option>
+              <option value={UNCLASSIFIED_FILTER}>Unclassified</option>
               {LABELS.map((l) => (
                 <option key={l} value={l}>
-                  {l}
+                  {formatClassificationLabel(l)}
                 </option>
               ))}
             </Select>
@@ -1506,10 +1507,10 @@ function TableRuleEditor({
               className="rounded-md px-2 py-1 text-xs"
             >
               <option value={UNCHANGED}>Keep classification</option>
-              <option value="">unclassified</option>
+              <option value="">Unclassified</option>
               {LABELS.map((l) => (
                 <option key={l} value={l}>
-                  {l}
+                  {formatClassificationLabel(l)}
                 </option>
               ))}
             </Select>
@@ -1697,10 +1698,10 @@ function TableRuleEditor({
                             }
                             className="w-full rounded-md px-2 py-1 text-xs"
                           >
-                            <option value="">unclassified</option>
+                            <option value="">Unclassified</option>
                             {LABELS.map((l) => (
                               <option key={l} value={l}>
-                                {l}
+                                {formatClassificationLabel(l)}
                               </option>
                             ))}
                           </Select>
