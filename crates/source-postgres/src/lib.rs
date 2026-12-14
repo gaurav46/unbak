@@ -23,17 +23,18 @@ pub mod type_mapper;
 pub use copy_binary::{
     CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, MAX_HEADER_EXTENSION_BYTES,
     MAX_NUMERIC_DIGITS, MAX_PG_TIME_MICROS, MAX_ROWS_PER_STREAM, PG_EPOCH_UNIX_DAYS,
-    PG_EPOCH_UNIX_MICROS, PGCOPY_HEADER_LEN, PGCOPY_SIGNATURE, decode_copy_binary,
-    decode_copy_binary_budgeted, decode_pg_numeric, encode_copy_binary, encode_copy_binary_batch,
-    encode_pg_numeric,
+    PG_EPOCH_UNIX_MICROS, PGCOPY_HEADER_LEN, PGCOPY_SIGNATURE, PgCopyStreamDecoder,
+    decode_copy_binary, decode_copy_binary_budgeted, decode_pg_numeric, encode_copy_binary,
+    encode_copy_binary_batch, encode_pg_numeric,
 };
 pub use error::{PgResult, PgSourceError};
 pub use query::{
     CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query, quote_ident, quote_literal,
 };
 pub use source::{
-    CopyRequest, DEFAULT_TARGET_PARTITIONS, InMemoryPostgresBackend, KeyBounds, PostgresBackend,
-    PostgresConfig, PostgresSource,
+    CopyRequest, DEFAULT_COPY_CHUNK_BYTES, DEFAULT_STREAM_CHANNEL_CAPACITY,
+    DEFAULT_TARGET_PARTITIONS, InMemoryPostgresBackend, KeyBounds, PgCopyByteStream,
+    PostgresBackend, PostgresConfig, PostgresSource,
 };
 pub use type_mapper::{
     DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, MAX_PG_TEMPORAL_SCALE, PostgresTypeMapper,
