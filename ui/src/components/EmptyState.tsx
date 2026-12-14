@@ -1,5 +1,5 @@
-import type { ComponentType, ReactNode } from 'react';
-import { OutlinedButton } from './FormControls';
+import { isValidElement, type ComponentType, type ReactNode, type Ref } from 'react';
+import { ActionButton } from './FormControls';
 
 export interface EmptyStateAction {
   label: string;
@@ -10,88 +10,181 @@ export interface EmptyStateAction {
   variant?: 'primary' | 'outlined';
 }
 
-export interface EmptyStateProps {
-  icon: ComponentType<{ className?: string; 'aria-hidden'?: boolean }>;
-  title: string;
-  description: ReactNode;
-  headingLevel?: 'h2' | 'h3';
-  headingRef?: (node: HTMLElement | null) => void;
-  action?: EmptyStateAction;
-  compact?: boolean;
+export type EmptyStateSurface = 'card' | 'plain';
+
+export type EmptyStateIconComponent = ComponentType<{
   className?: string;
+  'aria-hidden'?: boolean;
+}>;
+
+export interface EmptyStateProps {
+  /** Optional icon element or icon component rendered inside a decorative badge above the title. */
+  icon?: ReactNode | EmptyStateIconComponent;
+  /** Concise plain-language heading for the empty state. */
+  title: ReactNode;
+  /** Optional guidance explaining why the section is empty and what to do next. */
+  description?: ReactNode;
+  /** Optional primary call-to-action control (structured `EmptyStateAction` or custom JSX such as `ActionButton`). */
+  action?: ReactNode | EmptyStateAction;
+  /** Heading element to render for `title`. Defaults to `'h3'`. */
+  headingAs?: 'h2' | 'h3' | 'p';
+  /** Alias for `headingAs` (`'h2' | 'h3'`). */
+  headingLevel?: 'h2' | 'h3';
+  /** Optional ref forwarded to the title element (used by focus handoff targets). */
+  headingRef?: Ref<HTMLHeadingElement & HTMLParagraphElement>;
+  /** Optional `tabIndex` forwarded to the title element (defaults to `-1` when `headingRef` is provided). */
+  headingTabIndex?: number;
+  /** Uses tighter padding suitable for sidebars and nested panels. */
+  compact?: boolean;
+  /** Outer surface style. Defaults to `'card'`; use `'plain'` when nested flush inside an already-bordered card. */
+  surface?: EmptyStateSurface;
+  /** Optional extra classes for the outer container. */
+  className?: string;
+  /** Optional `data-testid` for targeted testing. */
+  testId?: string;
 }
 
-const PRIMARY_ACTION_CLASS =
-  'mt-4 inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 transition-colors disabled:cursor-not-allowed disabled:opacity-50';
+const STRUCTURED_ACTION_CLASS = 'rounded-full px-5 py-2 text-xs font-semibold';
 
-const OUTLINED_ACTION_CLASS =
-  'mt-4 inline-flex items-center gap-1.5 rounded-full px-5 py-2 text-xs font-semibold transition-colors disabled:cursor-not-allowed';
+function isEmptyStateAction(action: ReactNode | EmptyStateAction): action is EmptyStateAction {
+  return (
+    typeof action === 'object' &&
+    action !== null &&
+    !isValidElement(action) &&
+    'label' in action &&
+    typeof action.label === 'string'
+  );
+}
 
-/**
- * Shared centered empty-state block used across panels and screens when a collection or
- * prerequisite selection is empty. Never render alongside a `QueryErrorBanner`.
- */
-export function EmptyState({
-  icon: Icon,
-  title,
-  description,
-  headingLevel = 'h3',
-  headingRef,
-  action,
-  compact = false,
-  className = '',
-}: EmptyStateProps) {
-  const Heading = headingLevel;
-  const paddingClass = compact ? 'px-4 py-6' : 'px-6 py-10';
-  const variant = action?.variant ?? 'primary';
+function isIconComponent(
+  icon: ReactNode | EmptyStateIconComponent,
+): icon is EmptyStateIconComponent {
+  if (typeof icon === 'function') {
+    return true;
+  }
+  if (typeof icon === 'object' && icon !== null && !isValidElement(icon)) {
+    return typeof (icon as { $$typeof?: symbol }).$$typeof === 'symbol';
+  }
+  return false;
+}
+
+function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode {
+  if (!isEmptyStateAction(action)) {
+    return action;
+  }
+
+  const variant = action.variant ?? 'primary';
+
+  if (action.href && !action.disabled) {
+    return (
+      <a
+        href={action.href}
+        onClick={action.onClick}
+        title={action.title}
+        className={`inline-flex items-center justify-center gap-1.5 transition-colors ${STRUCTURED_ACTION_CLASS} ${
+          variant === 'outlined'
+            ? 'border border-outline bg-white text-slate-700 hover:bg-slate-50'
+            : 'bg-indigo-600 text-white hover:bg-indigo-700'
+        }`}
+      >
+        {action.label}
+      </a>
+    );
+  }
 
   return (
-    <div className={`${paddingClass} flex flex-col items-center text-center ${className}`.trim()}>
-      <div className="mb-3 flex h-11 w-11 items-center justify-center rounded-full bg-slate-100 text-slate-500">
-        <Icon className="h-5 w-5" aria-hidden={true} />
-      </div>
-      <Heading
-        ref={headingRef}
-        tabIndex={headingRef ? -1 : undefined}
-        className="text-sm font-semibold text-slate-900"
-      >
+    <ActionButton
+      tone={variant === 'outlined' ? 'outlined' : 'primary'}
+      onClick={action.onClick}
+      disabled={action.disabled}
+      title={action.title}
+      className={STRUCTURED_ACTION_CLASS}
+    >
+      {action.label}
+    </ActionButton>
+  );
+}
+
+/**
+ * Shared structured empty-state surface aligned with the Material 3 console tokens.
+ * Gives operators plain-language guidance and an optional primary CTA instead of blank containers.
+ * Never render alongside a `QueryErrorBanner`.
+ */
+export function EmptyState({
+  icon,
+  title,
+  description,
+  action,
+  headingAs,
+  headingLevel,
+  headingRef,
+  headingTabIndex,
+  compact = false,
+  surface = 'card',
+  className,
+  testId,
+}: EmptyStateProps) {
+  const resolvedHeading = headingAs ?? headingLevel ?? 'h3';
+  const resolvedTabIndex = headingTabIndex ?? (headingRef ? -1 : undefined);
+
+  const headingClass = compact
+    ? 'rounded-sm text-sm font-semibold text-slate-900'
+    : 'rounded-sm text-sm font-bold text-slate-900';
+
+  const surfaceClass = surface === 'card' ? 'rounded-xl border border-slate-200 bg-white' : '';
+
+  const heading =
+    resolvedHeading === 'h2' ? (
+      <h2 ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
         {title}
-      </Heading>
-      <p className="mt-1 max-w-md text-xs text-slate-500">{description}</p>
-      {action &&
-        (action.href && !action.disabled ? (
-          <a
-            href={action.href}
-            onClick={action.onClick}
-            title={action.title}
-            className={
-              variant === 'outlined'
-                ? `${OUTLINED_ACTION_CLASS} border border-outline bg-white text-slate-700 hover:bg-slate-50`
-                : PRIMARY_ACTION_CLASS
-            }
-          >
-            {action.label}
-          </a>
-        ) : variant === 'outlined' ? (
-          <OutlinedButton
-            onClick={action.onClick}
-            disabled={action.disabled}
-            title={action.title}
-            className={OUTLINED_ACTION_CLASS}
-          >
-            {action.label}
-          </OutlinedButton>
-        ) : (
-          <button
-            type="button"
-            onClick={action.onClick}
-            disabled={action.disabled}
-            title={action.title}
-            className={PRIMARY_ACTION_CLASS}
-          >
-            {action.label}
-          </button>
-        ))}
+      </h2>
+    ) : resolvedHeading === 'p' ? (
+      <p ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
+        {title}
+      </p>
+    ) : (
+      <h3 ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
+        {title}
+      </h3>
+    );
+
+  const renderedIcon = icon
+    ? isIconComponent(icon)
+      ? (() => {
+          const Icon = icon;
+          return <Icon className="h-5 w-5" aria-hidden={true} />;
+        })()
+      : icon
+    : null;
+
+  return (
+    <div
+      data-testid={testId}
+      className={`${surfaceClass} flex flex-col items-center justify-center text-center ${
+        compact ? 'px-4 py-6' : 'px-6 py-10'
+      } ${className ?? ''}`.trim()}
+    >
+      {renderedIcon && (
+        <div
+          className={`${
+            compact ? 'h-9 w-9 mb-2.5' : 'h-10 w-10 mb-3'
+          } rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 shrink-0`}
+          aria-hidden="true"
+        >
+          {renderedIcon}
+        </div>
+      )}
+      {heading}
+      {description && (
+        <p
+          className={`${
+            compact ? 'mt-1 text-xs max-w-sm' : 'mt-1.5 text-xs sm:text-[13px] max-w-md'
+          } text-slate-500 leading-relaxed`}
+        >
+          {description}
+        </p>
+      )}
+      {action && <div className="mt-4">{renderEmptyStateAction(action)}</div>}
     </div>
   );
 }
