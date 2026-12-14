@@ -39,7 +39,14 @@ import {
   useUpdatePipeline,
   useUpdatePipelineSchedule,
 } from '../api/hooks';
-import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
+import type {
+  DriftPolicy,
+  DryRunResponse,
+  Pipeline,
+  Run,
+  RunStatus,
+  TargetMode,
+} from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
@@ -379,6 +386,16 @@ export function PipelinesRunsScreen({
                         → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
                       </p>
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                        <span
+                          data-testid={`pipeline-drift-policy-${pipe.id}`}
+                          className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                            pipe.drift_policy === 'warn'
+                              ? 'border-slate-300 bg-slate-50 text-slate-700'
+                              : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                          }`}
+                        >
+                          Drift gate: {formatDriftPolicy(pipe.drift_policy)}
+                        </span>
                         {pipe.schedule_cron ? (
                           <>
                             <span
@@ -1113,6 +1130,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
+  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [error, setError] = useState<string | null>(null);
 
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
@@ -1144,6 +1162,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
         target_mode: targetMode || policy.target_mode,
+        ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: trimmedCron || null,
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
@@ -1219,7 +1238,22 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           <option value="lake">lake</option>
         </Select>
       </label>
-      <label className="block sm:col-span-2">
+      <label className="block">
+        <span className="font-medium text-slate-700">Schema drift policy</span>
+        <Select
+          value={driftPolicy}
+          onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
+          className="mt-1 w-full rounded-md px-2 py-1"
+        >
+          <option value="">
+            environment default ({policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
+          </option>
+          <option value="warn">warn (allow run with warnings)</option>
+          <option value="block_breaking">block_breaking (block unresolved breaking drift)</option>
+          <option value="block_all">block_all (block any unresolved drift)</option>
+        </Select>
+      </label>
+      <label className="block">
         <span className="font-medium text-slate-700">Schedule (5-field UTC cron, optional)</span>
         <TextInput
           value={cron}
@@ -1784,4 +1818,15 @@ function RunDetail({
       )}
     </div>
   );
+}
+
+function formatDriftPolicy(policy: DriftPolicy): string {
+  switch (policy) {
+    case 'warn':
+      return 'Warn';
+    case 'block_breaking':
+      return 'Block breaking';
+    case 'block_all':
+      return 'Block all';
+  }
 }

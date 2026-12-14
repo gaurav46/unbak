@@ -35,6 +35,7 @@ import {
   useKeys,
   usePolicies,
   usePolicyVersion,
+  useSchemaChanges,
   useSinks,
   useSnapshots,
   useSubmitPolicyVersion,
@@ -49,6 +50,7 @@ import type {
   PolicyEnvironment,
   PolicyRowRule,
   PolicyTableRule,
+  SchemaChange,
   TargetMode,
 } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
@@ -64,6 +66,7 @@ import {
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { formatChangeKindLabel, SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -447,6 +450,20 @@ function PolicyVersionEditor({
   const snapshot = latestSnapshot(snapshotsQuery.data);
   const catalogQuery = useCatalog(snapshot?.id ?? null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
+  const unresolvedDriftQuery = useSchemaChanges({
+    connection_id: policy.connection_id,
+    status: 'unresolved',
+  });
+  const unresolvedDriftByTable = useMemo(() => {
+    const map = new Map<string, SchemaChange[]>();
+    for (const change of unresolvedDriftQuery.data ?? []) {
+      const key = `${change.schema_name}.${change.table_name}`;
+      const list = map.get(key) ?? [];
+      list.push(change);
+      map.set(key, list);
+    }
+    return map;
+  }, [unresolvedDriftQuery.data]);
 
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
@@ -997,6 +1014,8 @@ function PolicyVersionEditor({
             <ul className="p-2 space-y-1">
               {allTableKeys.map((key) => {
                 const included = draft.tables.some((t) => tableKey(t) === key);
+                const tableDrift = unresolvedDriftByTable.get(key) ?? [];
+                const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
                 return (
                   <li
                     key={key}
@@ -1018,6 +1037,18 @@ function PolicyVersionEditor({
                     >
                       {key}
                     </button>
+                    {tableDrift.length > 0 && (
+                      <span
+                        title={`${tableDrift.length} unresolved schema change(s)`}
+                        className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+                          hasBreakingDrift
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        {tableDrift.length}
+                      </span>
+                    )}
                   </li>
                 );
               })}
@@ -1031,6 +1062,7 @@ function PolicyVersionEditor({
               key={activeKey}
               rule={activeRule}
               catalog={activeCatalog}
+              unresolvedChanges={unresolvedDriftByTable.get(activeKey) ?? []}
               environment={policy.environment}
               editable={editable}
               canPreview={canPreview}
@@ -1068,6 +1100,7 @@ function PolicyVersionEditor({
 interface TableRuleEditorProps {
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
+  unresolvedChanges: readonly SchemaChange[];
   environment: PolicyEnvironment;
   editable: boolean;
   canPreview: boolean;
@@ -1139,6 +1172,7 @@ function filterColumnRows(
 function TableRuleEditor({
   rule,
   catalog,
+  unresolvedChanges,
   environment,
   editable,
   canPreview,
@@ -1433,6 +1467,20 @@ function TableRuleEditor({
     setRuleExpr('');
   };
 
+  const driftByColumn = useMemo(() => {
+    const map = new Map<string, SchemaChange>();
+    for (const change of unresolvedChanges) {
+      if (change.column_name) {
+        const key = change.column_name.toLowerCase();
+        const existing = map.get(key);
+        if (!existing || (existing.severity !== 'breaking' && change.severity === 'breaking')) {
+          map.set(key, change);
+        }
+      }
+    }
+    return map;
+  }, [unresolvedChanges]);
+
   // Keep visibleNameSet referenced for clarity when checking active selection membership.
   const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
 
@@ -1478,6 +1526,27 @@ function TableRuleEditor({
         aria-labelledby="column-rules-heading"
         className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
       >
+        {unresolvedChanges.length > 0 && (
+          <div
+            data-testid="policy-table-drift-banner"
+            className="border-b border-rose-200 bg-rose-50/70 px-4 py-2.5 text-xs text-rose-900 flex flex-wrap items-center gap-2"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+            <span className="font-semibold">
+              {unresolvedChanges.length} unresolved schema change
+              {unresolvedChanges.length === 1 ? '' : 's'} on {tableKey(rule)}:
+            </span>
+            <span className="text-rose-800">
+              {unresolvedChanges
+                .map((c) =>
+                  c.column_name
+                    ? `${c.column_name} (${formatChangeKindLabel(c.change_kind)})`
+                    : formatChangeKindLabel(c.change_kind),
+                )
+                .join(', ')}
+            </span>
+          </div>
+        )}
         <div className="border-b border-slate-200 px-4 py-3 space-y-3">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h3 id="column-rules-heading" className="text-sm font-semibold text-slate-900">
@@ -1786,11 +1855,17 @@ function TableRuleEditor({
                       <div
                         role="cell"
                         aria-colindex={3}
-                        className={`pr-2 min-w-0 font-mono truncate ${
+                        className={`pr-2 min-w-0 flex items-center gap-1.5 ${
                           isPreviewing ? 'font-semibold text-indigo-900' : ''
                         }`}
                       >
-                        {name}
+                        <span className="font-mono truncate" title={name}>
+                          {name}
+                        </span>
+                        {(() => {
+                          const drift = driftByColumn.get(name.toLowerCase());
+                          return drift ? <SchemaDriftInlineBadge change={drift} /> : null;
+                        })()}
                       </div>
                       <div role="cell" aria-colindex={4} className="pr-2 min-w-0">
                         {col ? (

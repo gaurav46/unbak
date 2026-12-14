@@ -7,21 +7,22 @@ import {
   type ColumnDef,
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
-import { useCatalog } from '../api/hooks';
+import { AlertTriangle, FolderTree, GitCompareArrows, Search, Table2 } from 'lucide-react';
+import { useCatalog, useSchemaChanges, useSnapshots } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
-import { isModifiedClick, serializeRoute } from '../lib/router';
+import { isModifiedClick, serializeRoute, type CatalogView } from '../lib/router';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -40,6 +41,9 @@ interface CatalogExplorerScreenProps {
     table: string;
     column: string;
   }) => void;
+  view?: CatalogView;
+  onChangeView?: (view: CatalogView) => void;
+  onOpenPolicy?: (policyId: string, tableKey?: string) => void;
 }
 
 export function CatalogExplorerScreen({
@@ -47,9 +51,45 @@ export function CatalogExplorerScreen({
   selectedTable = null,
   onChangeSelection,
   onInspectClassification,
+  view = 'tree',
+  onChangeView,
+  onOpenPolicy,
 }: CatalogExplorerScreenProps) {
   const catalogQuery = useCatalog(selection.snapshotId);
+  const snapshotsQuery = useSnapshots(selection.connectionId);
+  const snapshotChangesQuery = useSchemaChanges({
+    connection_id: selection.connectionId,
+    snapshot_id: selection.snapshotId,
+    enabled: Boolean(selection.connectionId || selection.snapshotId),
+  });
   const announce = useLiveAnnounce();
+
+  const [localView, setLocalView] = useState<CatalogView>(view);
+  const activeView = onChangeView ? view : localView;
+  const setActiveView = (next: CatalogView) => {
+    if (onChangeView) {
+      onChangeView(next);
+    } else {
+      setLocalView(next);
+    }
+  };
+
+  const unresolvedChangeCount = useMemo(
+    () => (snapshotChangesQuery.data ?? []).filter((c) => c.status === 'unresolved').length,
+    [snapshotChangesQuery.data],
+  );
+
+  const baselineSnapshot = useMemo(() => {
+    const prevId = snapshotChangesQuery.data?.[0]?.previous_snapshot_id;
+    const list = snapshotsQuery.data ?? [];
+    if (prevId) {
+      return list.find((s) => s.id === prevId) ?? null;
+    }
+    if (!selection.snapshotId || list.length < 2) return null;
+    const sorted = [...list].sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+    const idx = sorted.findIndex((s) => s.id === selection.snapshotId);
+    return idx >= 0 && idx + 1 < sorted.length ? sorted[idx + 1]! : null;
+  }, [snapshotChangesQuery.data, snapshotsQuery.data, selection.snapshotId]);
 
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [columnFilter, setColumnFilter] = useState('');
@@ -292,339 +332,407 @@ export function CatalogExplorerScreen({
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-        <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
+        <div className="flex flex-wrap items-center gap-3">
+          <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
+          {activeView === 'changes' && baselineSnapshot && (
+            <span
+              data-testid="baseline-snapshot-label"
+              className="inline-flex items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
+            >
+              Compared to{' '}
+              <span className="font-mono font-semibold text-slate-800">
+                {baselineSnapshot.snapshot_key}
+              </span>
+            </span>
+          )}
+        </div>
 
-        <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="tablist"
+            aria-label="Catalog view"
+            className="inline-flex rounded-full border border-outline bg-surface-container-low p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'tree'}
+              onClick={() => setActiveView('tree')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                activeView === 'tree'
+                  ? 'bg-secondary-container text-on-secondary-container shadow-xs'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <FolderTree className="h-3.5 w-3.5" aria-hidden="true" />
+              Catalog Tree
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'changes'}
+              onClick={() => setActiveView('changes')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                activeView === 'changes'
+                  ? 'bg-secondary-container text-on-secondary-container shadow-xs'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <GitCompareArrows className="h-3.5 w-3.5" aria-hidden="true" />
+              Schema Changes
+              {unresolvedChangeCount > 0 && (
+                <span
+                  data-testid="schema-changes-tab-count"
+                  className="inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-700 px-1.5 text-[10px] font-bold leading-none text-white"
+                >
+                  {unresolvedChangeCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {activeView === 'tree' && (
+            <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
+          )}
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* Schema / Table Tree */}
-        <aside
-          aria-label="Schema and table tree"
-          className="lg:col-span-4 xl:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
-        >
-          <div className="border-b border-slate-200 px-4 py-3 flex items-center gap-2">
-            <FolderTree className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h2 className="text-sm font-semibold text-slate-900">Schemas &amp; Tables</h2>
-          </div>
-
-          <div className="p-3 space-y-3">
-            {!selection.snapshotId ? (
-              <EmptyState
-                compact
-                icon={<FolderTree className="h-4 w-4" />}
-                title="Select a snapshot."
-                description="Choose a source connection and snapshot above to browse schemas and tables."
-              />
-            ) : (
-              <AsyncSection
-                isLoading={catalogQuery.isLoading}
-                error={catalogQuery.error}
-                isEmpty={tables.length === 0}
-                onRetry={() => void catalogQuery.refetch()}
-                isRetrying={catalogQuery.isFetching}
-                loadingLabel="Loading catalog tree…"
-                loadingClassName="px-2 py-4 text-xs"
-                errorTitle="Unable to load catalog."
-                empty={
-                  <EmptyState
-                    compact
-                    icon={<Table2 className="h-4 w-4" />}
-                    title="No tables in this snapshot"
-                    description="Discovery completed without cataloging any tables for this snapshot."
-                  />
-                }
-              >
-                {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
-                  <div key={schema}>
-                    <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                      {schema}
-                    </div>
-                    <ul className="mt-1 space-y-1">
-                      {schemaTables.map((tbl) => {
-                        const isSelected = activeTable?.id === tbl.id;
-                        return (
-                          <li key={tbl.id}>
-                            <button
-                              type="button"
-                              aria-pressed={isSelected}
-                              onClick={() => setSelectedTableId(tbl.id)}
-                              className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                                isSelected
-                                  ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                                  : 'hover:bg-slate-50 text-slate-800'
-                              }`}
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
-                                  <Table2
-                                    className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                                    aria-hidden="true"
-                                  />
-                                  <span className="truncate" title={tbl.table_name}>
-                                    {tbl.table_name}
-                                  </span>
-                                </span>
-                                <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                                  {formatNumber(tbl.columns.length)} cols
-                                </span>
-                              </div>
-                              <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                                <span>
-                                  {tbl.estimated_rows != null
-                                    ? `${formatNumber(tbl.estimated_rows)} rows`
-                                    : 'rows unknown'}
-                                </span>
-                                <span>
-                                  {tbl.estimated_bytes != null
-                                    ? formatBytes(tbl.estimated_bytes)
-                                    : ''}
-                                </span>
-                              </div>
-                              <UnsupportedCount table={tbl} />
-                            </button>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </div>
-                ))}
-              </AsyncSection>
-            )}
-          </div>
-        </aside>
-
-        {/* Virtualized Column Grid */}
-        <section
-          aria-labelledby="column-grid-heading"
-          className="lg:col-span-8 xl:col-span-9 rounded-xl border border-slate-200 bg-white shadow-xs flex flex-col overflow-hidden"
-        >
-          <div className="border-b border-slate-200 px-5 py-4 space-y-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div>
-                <h2 id="column-grid-heading" className="text-base font-semibold text-slate-900">
-                  {activeTable
-                    ? `${activeTable.schema_name}.${activeTable.table_name}`
-                    : 'Select a table'}
-                </h2>
-                {activeTable && (
-                  <p className="text-xs text-slate-600 mt-0.5">
-                    {activeTable.description ? `${activeTable.description} · ` : ''}PK:{' '}
-                    <span className="font-mono">
-                      {activeTable.primary_key.length > 0
-                        ? activeTable.primary_key.join(', ')
-                        : '—'}
-                    </span>
-                    {activeTable.foreign_keys.length > 0 && (
-                      <>
-                        {' '}
-                        · FKs:{' '}
-                        <span className="font-mono">
-                          {activeTable.foreign_keys
-                            .map(
-                              (fk) =>
-                                `${fk.columns.join(',')} → ${fk.referenced_schema}.${fk.referenced_table}`,
-                            )
-                            .join('; ')}
-                        </span>
-                      </>
-                    )}
-                  </p>
-                )}
-              </div>
-
-              <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
-                Showing {formatNumber(filteredColumns.length)} of{' '}
-                {formatNumber(activeColumns.length)} columns
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px]">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
-                  aria-hidden="true"
-                />
-                <TextInput
-                  type="search"
-                  aria-label="Filter columns by name, type, or label"
-                  value={columnFilter}
-                  onChange={(e) => {
-                    hasFilteredRef.current = true;
-                    setColumnFilter(e.target.value);
-                  }}
-                  placeholder="Filter columns by name, type, label, or docs…"
-                  className="w-full rounded-md pl-8 pr-3 py-1.5 text-sm"
-                />
-              </div>
-
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-                <Checkbox
-                  checked={unsupportedOnly}
-                  onChange={(e) => {
-                    hasFilteredRef.current = true;
-                    setUnsupportedOnly(e.target.checked);
-                  }}
-                />
-                Unsupported types only
-              </label>
-            </div>
-          </div>
-
-          <ScrollableRegion
-            ref={scrollContainerRef}
-            axis="both"
-            data-testid="virtualized-column-grid"
-            ariaLabel="Virtualized column catalog grid"
-            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] scroll-pt-14"
+      {activeView === 'changes' ? (
+        <SchemaChangesPanel
+          connectionId={selection.connectionId}
+          snapshotId={selection.snapshotId}
+          onOpenPolicy={onOpenPolicy}
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+          {/* Schema / Table Tree */}
+          <aside
+            aria-label="Schema and table tree"
+            className="lg:col-span-4 xl:col-span-3 rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
           >
-            <div
-              role="table"
-              aria-labelledby="column-grid-heading"
-              aria-rowcount={rows.length > 0 ? rows.length + 1 : 2}
-              aria-colcount={tableColumns.length}
-              className="min-w-[1040px]"
-            >
-              {/* Sticky header */}
-              <div role="rowgroup" className="sticky top-0 z-10">
-                <div
-                  role="row"
-                  aria-rowindex={1}
-                  className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
-                >
-                  {reactTable.getHeaderGroups()[0]?.headers.map((header, colIndex) => {
-                    const isStickyColumn = header.column.id === 'name';
-                    return (
-                      <div
-                        key={header.id}
-                        role="columnheader"
-                        aria-colindex={colIndex + 1}
-                        className={
-                          isStickyColumn
-                            ? 'sticky left-0 z-20 -my-2 -ml-3 py-2 pl-3 pr-2 bg-slate-50 shadow-[1px_0_0_0_var(--md-divider)]'
-                            : undefined
-                        }
-                      >
-                        {flexRender(header.column.columnDef.header, header.getContext())}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+            <div className="border-b border-slate-200 px-4 py-3 flex items-center gap-2">
+              <FolderTree className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-slate-900">Schemas &amp; Tables</h2>
+            </div>
 
-              {catalogQuery.isLoading ? (
-                <div role="rowgroup">
-                  <div role="row" aria-rowindex={2}>
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={tableColumns.length}
-                      className="px-5 py-8 text-sm text-slate-500"
-                    >
-                      <LoadingStatus>Loading columns…</LoadingStatus>
-                    </div>
-                  </div>
-                </div>
-              ) : catalogQuery.error ? (
-                <div role="rowgroup">
-                  <div role="row" aria-rowindex={2}>
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={tableColumns.length}
-                      className="px-5 py-8 text-sm text-rose-700"
-                    >
-                      Unable to display columns because the catalog failed to load. Use Retry in the
-                      schema panel to try again.
-                    </div>
-                  </div>
-                </div>
-              ) : !selection.snapshotId ? (
-                <div role="rowgroup">
-                  <div role="row" aria-rowindex={2}>
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={tableColumns.length}
-                      className="px-5 py-8 text-sm text-slate-500"
-                    >
-                      Select a snapshot to inspect its tables and columns.
-                    </div>
-                  </div>
-                </div>
-              ) : tables.length === 0 ? (
-                <div role="rowgroup">
-                  <div role="row" aria-rowindex={2}>
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={tableColumns.length}
-                      className="px-5 py-8 text-sm text-slate-500"
-                    >
-                      No tables were discovered in this snapshot.
-                    </div>
-                  </div>
-                </div>
-              ) : rows.length === 0 ? (
-                <div role="rowgroup">
-                  <div role="row" aria-rowindex={2}>
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={tableColumns.length}
-                      className="px-5 py-8 text-sm text-slate-500"
-                    >
-                      No columns match the current filter.
-                    </div>
-                  </div>
-                </div>
+            <div className="p-3 space-y-3">
+              {!selection.snapshotId ? (
+                <EmptyState
+                  compact
+                  icon={<FolderTree className="h-4 w-4" />}
+                  title="Select a snapshot."
+                  description="Choose a source connection and snapshot above to browse schemas and tables."
+                />
               ) : (
-                <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
-                  {virtualRows.map((virtualRow) => {
-                    const row = rows[virtualRow.index];
-                    if (!row) return null;
-                    return (
-                      <div
-                        key={row.id}
-                        role="row"
-                        aria-rowindex={virtualRow.index + 2}
-                        data-index={virtualRow.index}
-                        style={{
-                          position: 'absolute',
-                          top: 0,
-                          left: 0,
-                          width: '100%',
-                          height: `${virtualRow.size}px`,
-                          transform: `translateY(${virtualRow.start}px)`,
-                        }}
-                        className="group grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 bg-white px-4 hover:bg-slate-50"
-                      >
-                        {row.getAllCells().map((cell, cellIndex) => {
-                          const isStickyColumn = cell.column.id === 'name';
+                <AsyncSection
+                  isLoading={catalogQuery.isLoading}
+                  error={catalogQuery.error}
+                  isEmpty={tables.length === 0}
+                  onRetry={() => void catalogQuery.refetch()}
+                  isRetrying={catalogQuery.isFetching}
+                  loadingLabel="Loading catalog tree…"
+                  loadingClassName="px-2 py-4 text-xs"
+                  errorTitle="Unable to load catalog."
+                  empty={
+                    <EmptyState
+                      compact
+                      icon={<Table2 className="h-4 w-4" />}
+                      title="No tables in this snapshot"
+                      description="Discovery completed without cataloging any tables for this snapshot."
+                    />
+                  }
+                >
+                  {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
+                    <div key={schema}>
+                      <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        {schema}
+                      </div>
+                      <ul className="mt-1 space-y-1">
+                        {schemaTables.map((tbl) => {
+                          const isSelected = activeTable?.id === tbl.id;
                           return (
-                            <div
-                              key={cell.id}
-                              role="cell"
-                              aria-colindex={cellIndex + 1}
-                              className={
-                                isStickyColumn
-                                  ? 'sticky left-0 z-[1] -ml-3 flex h-full items-center bg-white group-hover:bg-slate-50 pl-3 pr-2 min-w-0 shadow-[1px_0_0_0_var(--md-divider)]'
-                                  : 'pr-2 min-w-0'
-                              }
-                            >
-                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                            </div>
+                            <li key={tbl.id}>
+                              <button
+                                type="button"
+                                aria-pressed={isSelected}
+                                onClick={() => setSelectedTableId(tbl.id)}
+                                className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                  isSelected
+                                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                                    : 'hover:bg-slate-50 text-slate-800'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
+                                    <Table2
+                                      className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                                      aria-hidden="true"
+                                    />
+                                    <span className="truncate" title={tbl.table_name}>
+                                      {tbl.table_name}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                                    {formatNumber(tbl.columns.length)} cols
+                                  </span>
+                                </div>
+                                <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                                  <span>
+                                    {tbl.estimated_rows != null
+                                      ? `${formatNumber(tbl.estimated_rows)} rows`
+                                      : 'rows unknown'}
+                                  </span>
+                                  <span>
+                                    {tbl.estimated_bytes != null
+                                      ? formatBytes(tbl.estimated_bytes)
+                                      : ''}
+                                  </span>
+                                </div>
+                                <UnsupportedCount table={tbl} />
+                              </button>
+                            </li>
                           );
                         })}
-                      </div>
-                    );
-                  })}
-                </div>
+                      </ul>
+                    </div>
+                  ))}
+                </AsyncSection>
               )}
             </div>
-          </ScrollableRegion>
-        </section>
-      </div>
+          </aside>
+
+          {/* Virtualized Column Grid */}
+          <section
+            aria-labelledby="column-grid-heading"
+            className="lg:col-span-8 xl:col-span-9 rounded-xl border border-slate-200 bg-white shadow-xs flex flex-col overflow-hidden"
+          >
+            <div className="border-b border-slate-200 px-5 py-4 space-y-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 id="column-grid-heading" className="text-base font-semibold text-slate-900">
+                    {activeTable
+                      ? `${activeTable.schema_name}.${activeTable.table_name}`
+                      : 'Select a table'}
+                  </h2>
+                  {activeTable && (
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      {activeTable.description ? `${activeTable.description} · ` : ''}PK:{' '}
+                      <span className="font-mono">
+                        {activeTable.primary_key.length > 0
+                          ? activeTable.primary_key.join(', ')
+                          : '—'}
+                      </span>
+                      {activeTable.foreign_keys.length > 0 && (
+                        <>
+                          {' '}
+                          · FKs:{' '}
+                          <span className="font-mono">
+                            {activeTable.foreign_keys
+                              .map(
+                                (fk) =>
+                                  `${fk.columns.join(',')} → ${fk.referenced_schema}.${fk.referenced_table}`,
+                              )
+                              .join('; ')}
+                          </span>
+                        </>
+                      )}
+                    </p>
+                  )}
+                </div>
+
+                <div className="text-xs font-medium text-slate-600 bg-slate-100 rounded-md px-2.5 py-1">
+                  Showing {formatNumber(filteredColumns.length)} of{' '}
+                  {formatNumber(activeColumns.length)} columns
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <div className="relative flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px]">
+                  <Search
+                    className="pointer-events-none absolute left-2.5 top-2.5 h-4 w-4 text-slate-400"
+                    aria-hidden="true"
+                  />
+                  <TextInput
+                    type="search"
+                    aria-label="Filter columns by name, type, or label"
+                    value={columnFilter}
+                    onChange={(e) => {
+                      hasFilteredRef.current = true;
+                      setColumnFilter(e.target.value);
+                    }}
+                    placeholder="Filter columns by name, type, label, or docs…"
+                    className="w-full rounded-md pl-8 pr-3 py-1.5 text-sm"
+                  />
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                  <Checkbox
+                    checked={unsupportedOnly}
+                    onChange={(e) => {
+                      hasFilteredRef.current = true;
+                      setUnsupportedOnly(e.target.checked);
+                    }}
+                  />
+                  Unsupported types only
+                </label>
+              </div>
+            </div>
+
+            <ScrollableRegion
+              ref={scrollContainerRef}
+              axis="both"
+              data-testid="virtualized-column-grid"
+              ariaLabel="Virtualized column catalog grid"
+              className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] scroll-pt-14"
+            >
+              <div
+                role="table"
+                aria-labelledby="column-grid-heading"
+                aria-rowcount={rows.length > 0 ? rows.length + 1 : 2}
+                aria-colcount={tableColumns.length}
+                className="min-w-[1040px]"
+              >
+                {/* Sticky header */}
+                <div role="rowgroup" className="sticky top-0 z-10">
+                  <div
+                    role="row"
+                    aria-rowindex={1}
+                    className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                  >
+                    {reactTable.getHeaderGroups()[0]?.headers.map((header, colIndex) => {
+                      const isStickyColumn = header.column.id === 'name';
+                      return (
+                        <div
+                          key={header.id}
+                          role="columnheader"
+                          aria-colindex={colIndex + 1}
+                          className={
+                            isStickyColumn
+                              ? 'sticky left-0 z-20 -my-2 -ml-3 py-2 pl-3 pr-2 bg-slate-50 shadow-[1px_0_0_0_var(--md-divider)]'
+                              : undefined
+                          }
+                        >
+                          {flexRender(header.column.columnDef.header, header.getContext())}
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {catalogQuery.isLoading ? (
+                  <div role="rowgroup">
+                    <div role="row" aria-rowindex={2}>
+                      <div
+                        role="cell"
+                        aria-colindex={1}
+                        aria-colspan={tableColumns.length}
+                        className="px-5 py-8 text-sm text-slate-500"
+                      >
+                        <LoadingStatus>Loading columns…</LoadingStatus>
+                      </div>
+                    </div>
+                  </div>
+                ) : catalogQuery.error ? (
+                  <div role="rowgroup">
+                    <div role="row" aria-rowindex={2}>
+                      <div
+                        role="cell"
+                        aria-colindex={1}
+                        aria-colspan={tableColumns.length}
+                        className="px-5 py-8 text-sm text-rose-700"
+                      >
+                        Unable to display columns because the catalog failed to load. Use Retry in
+                        the schema panel to try again.
+                      </div>
+                    </div>
+                  </div>
+                ) : !selection.snapshotId ? (
+                  <div role="rowgroup">
+                    <div role="row" aria-rowindex={2}>
+                      <div
+                        role="cell"
+                        aria-colindex={1}
+                        aria-colspan={tableColumns.length}
+                        className="px-5 py-8 text-sm text-slate-500"
+                      >
+                        Select a snapshot to inspect its tables and columns.
+                      </div>
+                    </div>
+                  </div>
+                ) : tables.length === 0 ? (
+                  <div role="rowgroup">
+                    <div role="row" aria-rowindex={2}>
+                      <div
+                        role="cell"
+                        aria-colindex={1}
+                        aria-colspan={tableColumns.length}
+                        className="px-5 py-8 text-sm text-slate-500"
+                      >
+                        No tables were discovered in this snapshot.
+                      </div>
+                    </div>
+                  </div>
+                ) : rows.length === 0 ? (
+                  <div role="rowgroup">
+                    <div role="row" aria-rowindex={2}>
+                      <div
+                        role="cell"
+                        aria-colindex={1}
+                        aria-colspan={tableColumns.length}
+                        className="px-5 py-8 text-sm text-slate-500"
+                      >
+                        No columns match the current filter.
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
+                    {virtualRows.map((virtualRow) => {
+                      const row = rows[virtualRow.index];
+                      if (!row) return null;
+                      return (
+                        <div
+                          key={row.id}
+                          role="row"
+                          aria-rowindex={virtualRow.index + 2}
+                          data-index={virtualRow.index}
+                          style={{
+                            position: 'absolute',
+                            top: 0,
+                            left: 0,
+                            width: '100%',
+                            height: `${virtualRow.size}px`,
+                            transform: `translateY(${virtualRow.start}px)`,
+                          }}
+                          className="group grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 bg-white px-4 hover:bg-slate-50"
+                        >
+                          {row.getAllCells().map((cell, cellIndex) => {
+                            const isStickyColumn = cell.column.id === 'name';
+                            return (
+                              <div
+                                key={cell.id}
+                                role="cell"
+                                aria-colindex={cellIndex + 1}
+                                className={
+                                  isStickyColumn
+                                    ? 'sticky left-0 z-[1] -ml-3 flex h-full items-center bg-white group-hover:bg-slate-50 pl-3 pr-2 min-w-0 shadow-[1px_0_0_0_var(--md-divider)]'
+                                    : 'pr-2 min-w-0'
+                                }
+                              >
+                                {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </ScrollableRegion>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

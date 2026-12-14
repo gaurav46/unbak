@@ -16,6 +16,7 @@ import {
   UserCog,
 } from 'lucide-react';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useSchemaChanges } from '../api/hooks';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
@@ -134,7 +135,13 @@ export function AppShell({
     return true;
   };
   const user = useCurrentUser();
-  const { logout } = useSession();
+  const { logout, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
+  const unresolvedDriftQuery = useSchemaChanges({
+    status: 'unresolved',
+    enabled: canReadCatalog,
+  });
+  const unresolvedDriftCount = unresolvedDriftQuery.data?.length ?? 0;
   const mainRef = useRef<HTMLElement | null>(null);
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
   const headerRef = useRef<HTMLElement | null>(null);
@@ -305,12 +312,18 @@ export function AppShell({
                 const href = hrefForScreen
                   ? hrefForScreen(item.id)
                   : serializeRoute({ screen: item.id, params: {} });
+                const showDriftBadge = item.id === 'catalog' && unresolvedDriftCount > 0;
+                const badgeCount = unresolvedDriftCount > 99 ? '99+' : String(unresolvedDriftCount);
                 return (
                   <a
                     key={item.id}
                     href={href}
                     aria-current={isActive ? 'page' : undefined}
-                    aria-label={item.label}
+                    aria-label={
+                      showDriftBadge
+                        ? `${item.label} (${unresolvedDriftCount} unresolved schema changes)`
+                        : item.label
+                    }
                     title={item.label}
                     onClick={(event) => {
                       if (isModifiedClick(event)) return;
@@ -324,13 +337,22 @@ export function AppShell({
                     }`}
                   >
                     <span
-                      className={`flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                      className={`relative flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
                         isActive
                           ? 'bg-secondary-container text-on-secondary-container'
                           : 'group-hover:bg-surface-container-high'
                       }`}
                     >
                       <Icon className="h-5 w-5" aria-hidden="true" />
+                      {showDriftBadge && (
+                        <span
+                          data-testid="catalog-drift-badge"
+                          aria-hidden="true"
+                          className="absolute -top-1 right-1.5 inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-700 px-1 text-[10px] font-bold leading-none text-white ring-2 ring-surface-container-low"
+                        >
+                          {badgeCount}
+                        </span>
+                      )}
                     </span>
                     {item.shortLabel}
                   </a>

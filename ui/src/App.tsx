@@ -18,6 +18,7 @@ import {
   serializeRoute,
   type AccessTab,
   type AppRoute,
+  type CatalogView,
 } from './lib/router';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
@@ -155,6 +156,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   );
 
   const commitRoute = useCallback((nextRoute: AppRoute, options?: { replace?: boolean }) => {
+    routeRef.current = nextRoute;
     setRoute(nextRoute);
     if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
       setSavedSnapshot((prev) => ({
@@ -313,6 +315,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             params: {
               ...(next.connectionId ? { connectionId: next.connectionId } : {}),
               ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+              ...(current.screen === 'catalog' && current.params.view
+                ? { view: current.params.view }
+                : {}),
               ...(preserveDeepLinkFilters && current.params.table
                 ? { table: current.params.table }
                 : {}),
@@ -378,6 +383,39 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
         params: {
           ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
           ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleSelectCatalogView = useCallback(
+    (view: CatalogView) => {
+      const current = routeRef.current;
+      commitRoute(
+        {
+          screen: 'catalog',
+          params: {
+            ...(snapshotSelection.connectionId
+              ? { connectionId: snapshotSelection.connectionId }
+              : {}),
+            ...(snapshotSelection.snapshotId ? { snapshotId: snapshotSelection.snapshotId } : {}),
+            ...(view === 'changes' ? { view: 'changes' } : {}),
+          },
+        },
+        { replace: current.screen === 'catalog' },
+      );
+    },
+    [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
+  );
+
+  const handleOpenPolicyFromDrift = useCallback(
+    (policyId: string, tableKey?: string) => {
+      navigate({
+        screen: 'policies',
+        params: {
+          policyId,
+          ...(tableKey ? { table: tableKey } : {}),
         },
       });
     },
@@ -452,6 +490,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               selectedTable={route.params.table ?? null}
               onChangeSelection={handleChangeSnapshot}
               onInspectClassification={handleInspectClassification}
+              view={route.params.view ?? 'tree'}
+              onChangeView={handleSelectCatalogView}
+              onOpenPolicy={handleOpenPolicyFromDrift}
             />
           )}
           {activeScreen === 'classifications' && (

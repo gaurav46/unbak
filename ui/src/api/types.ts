@@ -27,6 +27,14 @@ export type DiscoveryJob = Schemas['DiscoveryJob'];
 export type CatalogTable = Schemas['CatalogTableDto'];
 export type CatalogColumn = Schemas['CatalogColumnDto'];
 
+export type SchemaChangeKind = Schemas['SchemaChangeKind'];
+export type SchemaChangeSeverity = Schemas['SchemaChangeSeverity'];
+export type SchemaChangeStatus = Schemas['SchemaChangeStatus'];
+export type AffectedPolicyRef = Schemas['AffectedPolicyRef'];
+export type SchemaChange = Schemas['SchemaChange'];
+export type ResolveSchemaChangeRequest = Schemas['ResolveSchemaChangeRequest'];
+export type DriftPolicy = Schemas['DriftPolicy'];
+
 export type ClassificationLabel = Schemas['ClassificationLabel'];
 export type ClassificationSuggestion = Schemas['ClassificationSuggestion'];
 export type SuggestionStatus = Schemas['SuggestionStatus'];

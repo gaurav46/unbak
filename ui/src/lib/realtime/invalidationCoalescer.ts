@@ -83,9 +83,16 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       if (event.resource_id) {
         targets.push(opTarget(['snapshots', event.resource_id]));
       }
-      targets.push(auditTarget());
+      targets.push(opTarget(['schema-changes']), auditTarget());
       return targets;
     }
+    case 'schema_drift_detected':
+      return [
+        opTarget(['schema-changes']),
+        opTarget(['snapshots']),
+        opTarget(['connections']),
+        auditTarget(),
+      ];
     case 'catalog_doc_updated':
       return [
         {
@@ -128,6 +135,9 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
           },
         });
         targets.push(opTarget(['policies', event.parent_id, 'versions-list']));
+      }
+      if (event.kind === 'policy_version_approved') {
+        targets.push(opTarget(['schema-changes']));
       }
       targets.push(auditTarget());
       return targets;
