@@ -1,13 +1,35 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { RealtimeContext, type RealtimeContextValue } from '../context/RealtimeContext';
+import type { RealtimeEvent } from '../api/types';
+import {
+  RealtimeContext,
+  type LiveNotificationItem,
+  type RealtimeContextValue,
+} from '../context/RealtimeContext';
 import type { RealtimeConnectionState, RealtimeTransportKind } from '../lib/realtime/types';
 import { RealtimeHeaderControls } from './RealtimeNotifications';
+
+const SAMPLE_EVENT: RealtimeEvent = {
+  id: '00000000-0000-0000-0000-000000000001',
+  seq: 1,
+  kind: 'policy_version_approved',
+  severity: 'success',
+  summary: 'Policy v2 approved',
+  actor_id: '00000000-0000-0000-0000-000000000010',
+  actor_username: 'morgan.approver',
+  actor_role: 'approver',
+  resource_kind: 'policy',
+  resource_id: '00000000-0000-0000-0000-000000000020',
+  screen: 'approvals',
+  occurred_at: '2026-04-01T12:00:00Z',
+};
 
 function makeContextValue(
   connectionState: RealtimeConnectionState,
   transportKind: RealtimeTransportKind = 'shared-worker',
+  overrides: Partial<RealtimeContextValue> = {},
 ): RealtimeContextValue {
   return {
     connectionState,
@@ -22,6 +44,7 @@ function makeContextValue(
     resumeToast: vi.fn(),
     setPersistToasts: vi.fn(),
     clearFeed: vi.fn(),
+    ...overrides,
   };
 }
 
@@ -131,4 +154,130 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       }
     },
   );
+});
+
+describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
+  it('closes the popover when tabbing past the last control and leaves focus on the next header control', async () => {
+    const user = userEvent.setup();
+    render(
+      <RealtimeContext.Provider value={makeContextValue('connected')}>
+        <header>
+          <button type="button">Before notifications</button>
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+          <button type="button">Light</button>
+        </header>
+      </RealtimeContext.Provider>,
+    );
+
+    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+    const nextControl = screen.getByRole('button', { name: 'Light' });
+
+    await user.click(bell);
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    expect(dialog).toHaveFocus();
+
+    // Tab through controls inside the popover.
+    await user.tab();
+    expect(within(dialog).getByRole('button', { name: /keep toasts open/i })).toHaveFocus();
+    await user.tab();
+    expect(within(dialog).getByRole('button', { name: /close notifications/i })).toHaveFocus();
+
+    // Tabbing past the last popover button closes the dialog without stealing focus.
+    await user.tab();
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(bell).toHaveAttribute('aria-expanded', 'false');
+    expect(nextControl).toHaveFocus();
+  });
+
+  it('keeps the popover open on Shift+Tab onto the bell button and closes on the next Shift+Tab outside', async () => {
+    const user = userEvent.setup();
+    render(
+      <RealtimeContext.Provider value={makeContextValue('connected')}>
+        <header>
+          <button type="button">Before notifications</button>
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+          <button type="button">Light</button>
+        </header>
+      </RealtimeContext.Provider>,
+    );
+
+    const beforeControl = screen.getByRole('button', { name: 'Before notifications' });
+    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+
+    await user.click(bell);
+    expect(screen.getByRole('dialog', { name: /live activity notifications/i })).toHaveFocus();
+
+    // Shift+Tab onto bellButtonRef keeps the popover open because bellButtonRef is inside containerRef.
+    await user.tab({ shift: true });
+    expect(bell).toHaveFocus();
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+
+    // A second Shift+Tab leaves containerRef and closes the popover cleanly.
+    await user.tab({ shift: true });
+    expect(beforeControl).toHaveFocus();
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(bell).toHaveAttribute('aria-expanded', 'false');
+  });
+
+  it('preserves Escape, close button, and clear feed focus behavior', async () => {
+    const user = userEvent.setup();
+    const clearFeedSpy = vi.fn();
+
+    function StatefulHarness() {
+      const [feed, setFeed] = useState<readonly LiveNotificationItem[]>([
+        { event: SAMPLE_EVENT, read: false },
+      ]);
+      const clearFeed = () => {
+        clearFeedSpy();
+        setFeed([]);
+      };
+      return (
+        <RealtimeContext.Provider
+          value={makeContextValue('connected', 'shared-worker', { feed, clearFeed })}
+        >
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+        </RealtimeContext.Provider>
+      );
+    }
+
+    render(<StatefulHarness />);
+
+    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+
+    // Escape closes the popover and restores focus to the bell button.
+    await user.click(bell);
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(bell).toHaveFocus();
+
+    // Activating Clear activity keeps the popover open and moves focus to the Close button.
+    await user.click(bell);
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const clearButton = within(dialog).getByRole('button', { name: /clear live activity/i });
+    const closeButton = within(dialog).getByRole('button', { name: /close notifications/i });
+    await user.click(clearButton);
+    expect(clearFeedSpy).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+    expect(closeButton).toHaveFocus();
+
+    // Clicking Close closes the popover and restores focus to the bell button.
+    await user.click(closeButton);
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(bell).toHaveFocus();
+  });
 });
