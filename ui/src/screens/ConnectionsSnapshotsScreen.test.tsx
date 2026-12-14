@@ -592,6 +592,84 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(addSinkBtn).toHaveFocus();
   });
 
+  it('renders structured empty states with RBAC-gated registration CTAs and Saving… pending feedback', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    // Viewer lacks connections:manage -> sees empty states without enabled Add Source/Add Sink CTAs.
+    const { unmount } = renderAppAs('pat.viewer', 'connections');
+    const viewerSources = screen.getByRole('region', { name: /source connections/i });
+    const viewerSinks = screen.getByRole('region', { name: /target sinks/i });
+    expect(
+      await within(viewerSources).findByText(/no source connections yet/i),
+    ).toBeInTheDocument();
+    expect(await within(viewerSinks).findByText(/no target sinks yet/i)).toBeInTheDocument();
+    const viewerAddSources = within(viewerSources).getAllByRole('button', { name: /add source/i });
+    expect(viewerAddSources).toHaveLength(1);
+    expect(viewerAddSources[0]).toBeDisabled();
+    const viewerAddSinks = within(viewerSinks).getAllByRole('button', { name: /add sink/i });
+    expect(viewerAddSinks).toHaveLength(1);
+    expect(viewerAddSinks[0]).toBeDisabled();
+    unmount();
+
+    // Operator with connections:manage -> empty state CTA opens the form and shows Saving… while pending.
+    let resolveSave!: () => void;
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections`, async () => {
+        await new Promise<void>((r) => {
+          resolveSave = r;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8002-000000000090',
+            name: 'pending-source',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://synthetic-backups/nightly.bak' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(
+      await within(sourcesSection).findByText(/no source connections yet/i),
+    ).toBeInTheDocument();
+
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /register first source/i }),
+    );
+
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'pending-source');
+    await user.type(
+      within(connForm).getByLabelText(/backup uri/i),
+      's3://synthetic-backups/nightly.bak',
+    );
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+
+    const savingBtn = await within(connForm).findByRole('button', { name: /saving…/i });
+    expect(savingBtn).toBeDisabled();
+    expect(savingBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveSave();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('form', { name: /register source connection/i }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
   it('renders Getting Started checklist and EmptyState panels on a fresh server and allows dismissing', async () => {
     const user = userEvent.setup();
     server.use(
