@@ -192,7 +192,7 @@ struct OffsetLookup<'a> {
     max_days: u16,
     links: Option<&'a EntityLinkMap>,
     prefixes: Option<DateShiftPrefixes>,
-    cached_offsets: Option<&'a mut Vec<i32>>,
+    cached_offsets: Option<&'a mut [i32]>,
     #[cfg(test)]
     stats: Option<&'a mut DateShiftLookupStats>,
 }
@@ -322,7 +322,7 @@ pub(crate) fn date_shift_array_with_cache(
     generalize_over_89: bool,
     date_ref: DateShiftRef,
     links: Option<&EntityLinkMap>,
-    cached_offsets: Option<&mut Vec<i32>>,
+    cached_offsets: Option<&mut [i32]>,
     #[cfg(test)] stats: Option<&mut DateShiftLookupStats>,
 ) -> Result<ArrayRef> {
     let n = array.len();

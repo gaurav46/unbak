@@ -18,7 +18,7 @@ use arrow_schema::{DataType, TimeUnit};
 use unbak_core::Sensitive;
 use unbak_policy::GeneralizeMode;
 use unbak_types::LogicalType;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::date_shift::{MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days, days_from_civil};
 use crate::error::{DeidError, Result};
@@ -37,6 +37,10 @@ impl RedactedScratch {
 
     fn as_str(&self) -> &str {
         self.0.as_str()
+    }
+
+    fn clear_and_zeroize(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -120,6 +124,7 @@ pub fn redact_array(
                         scratch.as_mut_string(),
                     );
                     builder.append_value(scratch.as_str());
+                    scratch.clear_and_zeroize();
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -139,6 +144,7 @@ pub fn redact_array(
                         scratch.as_mut_string(),
                     );
                     builder.append_value(scratch.as_str());
+                    scratch.clear_and_zeroize();
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -508,6 +514,10 @@ mod tests {
         let dbg = format!("{scratch:?}");
         assert_eq!(dbg, "RedactedScratch(<redacted>)");
         assert!(!dbg.contains("secret-value"));
+        let cap_before = scratch.0.capacity();
+        scratch.clear_and_zeroize();
+        assert_eq!(scratch.as_str(), "");
+        assert_eq!(scratch.0.capacity(), cap_before);
     }
 
     #[test]

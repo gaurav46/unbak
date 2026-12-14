@@ -13,6 +13,7 @@ use arrow_select::zip::zip;
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType};
 use unbak_types::LogicalType;
+use zeroize::Zeroizing;
 
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
@@ -51,7 +52,7 @@ struct BatchDeidStats {
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
-    date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Vec<i32>>,
+    date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -445,7 +446,7 @@ impl DeidTransform {
                 let cached_offsets = ctx
                     .date_offsets
                     .entry(cache_key)
-                    .or_insert_with(|| vec![0_i32; batch_rows]);
+                    .or_insert_with(|| Zeroizing::new(vec![0_i32; batch_rows]));
                 date_shift_array_with_cache(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -457,7 +458,7 @@ impl DeidTransform {
                     *generalize_over_89,
                     self.date_ref,
                     self.entity_links.as_ref(),
-                    Some(cached_offsets),
+                    Some(cached_offsets.as_mut_slice()),
                     #[cfg(test)]
                     Some(&mut ctx.stats.date_shift),
                 )
