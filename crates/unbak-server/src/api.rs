@@ -32,21 +32,21 @@ use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionTestResponse, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
-    LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateUserRequest, DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, Permission, PermissionInfo,
+    Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest,
+    ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -373,6 +373,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/connections",
             get(list_connections).post(create_connection),
         )
+        .route("/api/connections/overview", get(list_connections_overview))
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
@@ -903,6 +904,14 @@ async fn list_connections(
     Ok(Json(state.store.list_connections().await?))
 }
 
+async fn list_connections_overview(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ConnectionOverview>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_connections_overview().await?))
+}
+
 async fn create_connection(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1168,6 +1177,17 @@ async fn enqueue_discovery_job(
         .store
         .enqueue_discovery_job(&user, connection_id)
         .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::DiscoveryJobUpdated,
+        "discovery_job",
+        job.id.to_string(),
+        Some(job.connection_id.to_string()),
+        format!("{} queued a snapshot discovery scan", user.profile.username),
+        None,
+        EventSeverity::Info,
+    );
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -1779,6 +1799,23 @@ async fn lease_discovery_job(
         .store
         .lease_next_discovery_job(req, Timestamp::now())
         .await?;
+    if let Some(ref leased) = lease {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::DiscoveryJobUpdated,
+            "discovery_job",
+            leased.job.id.to_string(),
+            Some(leased.job.connection_id.to_string()),
+            format!(
+                "Worker \"{}\" started snapshot discovery for \"{}\"",
+                leased.job.lease_owner.as_deref().unwrap_or("worker"),
+                leased.connection.name
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
     Ok(Json(LeaseDiscoveryJobResponse { lease }))
 }
 
@@ -1835,6 +1872,20 @@ async fn fail_discovery_job(
 ) -> Result<Json<DiscoveryJob>> {
     user.require_permission(Permission::RunsExecute)?;
     let job = state.store.fail_discovery_job(&user, job_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::DiscoveryJobUpdated,
+        "discovery_job",
+        job.id.to_string(),
+        Some(job.connection_id.to_string()),
+        format!(
+            "Snapshot discovery scan failed (worker: {})",
+            job.lease_owner.as_deref().unwrap_or("worker")
+        ),
+        None,
+        EventSeverity::Warning,
+    );
     Ok(Json(job))
 }
 

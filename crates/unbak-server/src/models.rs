@@ -836,6 +836,17 @@ pub struct Connection {
     pub created_at: Timestamp,
 }
 
+/// Source connection paired with its discovered snapshots and discovery jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionOverview {
+    /// Registered source connection descriptor.
+    pub connection: Connection,
+    /// Snapshots discovered for this connection.
+    pub snapshots: Vec<SourceSnapshot>,
+    /// Asynchronous discovery jobs for this connection, newest first.
+    pub discovery_jobs: Vec<DiscoveryJob>,
+}
+
 /// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`
 /// (`Some(None)`), and explicit values (`Some(Some(v))`).
 fn deserialize_double_option<'de, T, D>(

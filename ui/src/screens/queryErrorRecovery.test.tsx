@@ -10,7 +10,7 @@ describe('Inline query error recovery and automatic retries', () => {
   it('automatically retries transient 503 responses up to 2 times and recovers without user action', async () => {
     let attempts = 0;
     server.use(
-      http.get(`${API_BASE}/connections`, () => {
+      http.get(`${API_BASE}/connections/overview`, () => {
         attempts += 1;
         if (attempts <= 2) {
           return HttpResponse.json(
@@ -20,12 +20,16 @@ describe('Inline query error recovery and automatic retries', () => {
         }
         return HttpResponse.json([
           {
-            id: '00000000-0000-4000-8002-000000000099',
-            name: 'recovered-source',
-            kind: 'postgres',
-            config: { host: 'db.synthetic.example' },
-            secret_id: null,
-            created_at: '2026-12-01T00:00:00Z',
+            connection: {
+              id: '00000000-0000-4000-8002-000000000099',
+              name: 'recovered-source',
+              kind: 'postgres',
+              config: { host: 'db.synthetic.example' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
           },
         ]);
       }),
@@ -39,7 +43,7 @@ describe('Inline query error recovery and automatic retries', () => {
   it('does not retry HTTP 403 client errors', async () => {
     let attempts = 0;
     server.use(
-      http.get(`${API_BASE}/connections`, () => {
+      http.get(`${API_BASE}/connections/overview`, () => {
         attempts += 1;
         return HttpResponse.json(
           { error: { code: 'forbidden', message: 'Access denied' } },
@@ -58,7 +62,7 @@ describe('Inline query error recovery and automatic retries', () => {
     const user = userEvent.setup();
     let fail = true;
     server.use(
-      http.get(`${API_BASE}/connections`, () => {
+      http.get(`${API_BASE}/connections/overview`, () => {
         if (fail) {
           return HttpResponse.json(
             { error: { code: 'unavailable', message: 'Connections endpoint unavailable' } },
@@ -67,12 +71,16 @@ describe('Inline query error recovery and automatic retries', () => {
         }
         return HttpResponse.json([
           {
-            id: '00000000-0000-4000-8002-000000000098',
-            name: 'retried-source',
-            kind: 'mssql-bak',
-            config: { bucket: 's3://synthetic-backups' },
-            secret_id: null,
-            created_at: '2026-12-01T00:00:00Z',
+            connection: {
+              id: '00000000-0000-4000-8002-000000000098',
+              name: 'retried-source',
+              kind: 'mssql-bak',
+              config: { bucket: 's3://synthetic-backups' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
           },
         ]);
       }),

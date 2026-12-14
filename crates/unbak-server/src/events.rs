@@ -101,6 +101,8 @@ pub enum RealtimeEventKind {
     SinkDeleted,
     /// A new source snapshot was discovered.
     SnapshotDiscovered,
+    /// A snapshot discovery job was queued, leased, or failed.
+    DiscoveryJobUpdated,
     /// Catalog documentation was created or updated.
     CatalogDocUpdated,
     /// A classification suggestion was accepted, rejected, or overridden.
@@ -161,7 +163,8 @@ impl RealtimeEventKind {
             | Self::SinkCreated
             | Self::SinkUpdated
             | Self::SinkDeleted
-            | Self::SnapshotDiscovered => "connections",
+            | Self::SnapshotDiscovered
+            | Self::DiscoveryJobUpdated => "connections",
             Self::CatalogDocUpdated => "catalog",
             Self::ClassificationReviewed | Self::SampleUnmasked => "classifications",
             Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
@@ -719,6 +722,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::SinkUpdated
         | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
+        | RealtimeEventKind::DiscoveryJobUpdated
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
         | RealtimeEventKind::PolicyCreated

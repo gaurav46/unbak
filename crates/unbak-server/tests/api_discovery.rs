@@ -15,12 +15,12 @@ use tower::ServiceExt;
 use unbak_server::models::{
     AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationSuggestion, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    DiscoveryJob, DiscoveryJobStatus, LeaseDiscoveryJobResponse, LoginResponse,
+    ConnectionOverview, DiscoveryJob, DiscoveryJobStatus, LeaseDiscoveryJobResponse, LoginResponse,
     ReportedClassificationSuggestion, Role, SourceSnapshot,
 };
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
-    secret_string,
+    AppState, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
+    hash_password_async, secret_string,
 };
 use uuid::Uuid;
 
@@ -612,4 +612,273 @@ async fn create_connection_rejects_mssql_bak_traversal_and_arbitrary_host_paths(
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn connections_overview_requires_catalog_read_and_returns_grouped_snapshots_and_jobs() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.overview",
+        "SyntheticPass!1234",
+        vec![Role::Viewer],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.overview",
+        "SyntheticPass!1234",
+        vec![Role::Operator],
+    )
+    .await;
+
+    // Unauthenticated requests are rejected with 401.
+    let (status, _) = send_json(&app, Method::GET, "/api/connections/overview", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Register two connections.
+    let (status, conn1_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "overview-src-a",
+            "kind": "mssql-bak",
+            "config": { "uri": "s3://synthetic-bucket/a.bak" },
+            "secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn1_id: Uuid = serde_json::from_value(conn1_body["id"].clone()).expect("conn1 id");
+
+    let (status, conn2_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "overview-src-b",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "claims" },
+            "secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn2_id: Uuid = serde_json::from_value(conn2_body["id"].clone()).expect("conn2 id");
+
+    // Enqueue, lease, and complete a discovery job on conn1.
+    let (status, job1_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn1_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job1: DiscoveryJob = serde_json::from_value(job1_body).expect("job1");
+
+    let (status, lease_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-overview-1", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let leased: LeaseDiscoveryJobResponse = serde_json::from_value(lease_body).expect("lease");
+    assert_eq!(leased.lease.expect("leased job").job.id, job1.id);
+
+    let complete_req = CompleteDiscoveryJobRequest {
+        worker_id: "worker-overview-1".to_owned(),
+        snapshot_key: "snap-overview-001".to_owned(),
+        database_name: Some("ClinicDB".to_owned()),
+        backup_lsn: Some("00000010:00000001:0001".to_owned()),
+        tables: vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "records".to_owned(),
+            primary_key: vec!["id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "id".to_owned(),
+                native_type: "bigint".to_owned(),
+                logical_type: "Int64".to_owned(),
+                nullable: false,
+                is_primary_key: true,
+                unsupported_reason: None,
+                classification_label: None,
+                description: None,
+            }],
+            foreign_keys: vec![],
+        }],
+        suggestions: vec![],
+    };
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/complete", job1.id),
+        Some(&operator_tok),
+        Some(serde_json::to_value(complete_req).expect("serialize complete")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Enqueue a pending job on conn2.
+    let (status, job2_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn2_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job2: DiscoveryJob = serde_json::from_value(job2_body).expect("job2");
+
+    // Viewer with catalog:read fetches GET /api/connections/overview in one request.
+    let (status, overview_body) = send_json(
+        &app,
+        Method::GET,
+        "/api/connections/overview",
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overview: Vec<ConnectionOverview> =
+        serde_json::from_value(overview_body).expect("overview response");
+    assert_eq!(overview.len(), 2);
+
+    let entry1 = overview
+        .iter()
+        .find(|e| e.connection.id == conn1_id)
+        .expect("conn1 overview");
+    assert_eq!(entry1.snapshots.len(), 1);
+    assert_eq!(entry1.snapshots[0].snapshot_key, "snap-overview-001");
+    assert_eq!(entry1.discovery_jobs.len(), 1);
+    assert_eq!(entry1.discovery_jobs[0].id, job1.id);
+    assert_eq!(
+        entry1.discovery_jobs[0].status,
+        DiscoveryJobStatus::Completed
+    );
+
+    let entry2 = overview
+        .iter()
+        .find(|e| e.connection.id == conn2_id)
+        .expect("conn2 overview");
+    assert!(entry2.snapshots.is_empty());
+    assert_eq!(entry2.discovery_jobs.len(), 1);
+    assert_eq!(entry2.discovery_jobs[0].id, job2.id);
+    assert_eq!(entry2.discovery_jobs[0].status, DiscoveryJobStatus::Pending);
+}
+
+#[tokio::test]
+async fn discovery_job_transitions_emit_realtime_events() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let mut rx = state.events.subscribe();
+    let app = build_router(state);
+
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.events",
+        "SyntheticPass!1234",
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "events-src",
+            "kind": "mssql-bak",
+            "config": { "uri": "s3://synthetic-bucket/events.bak" },
+            "secret_id": null
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_body["id"].clone()).expect("conn id");
+    // Drain ConnectionCreated event.
+    let created_ev = rx.recv().await.expect("connection_created event");
+    assert_eq!(created_ev.event.kind, RealtimeEventKind::ConnectionCreated);
+
+    // 1. Enqueue emits DiscoveryJobUpdated with resource_id = job.id and parent_id = Some(conn_id).
+    let (status, job_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let job: DiscoveryJob = serde_json::from_value(job_body).expect("job");
+
+    let enqueue_ev = rx.recv().await.expect("enqueue event");
+    assert_eq!(
+        enqueue_ev.event.kind,
+        RealtimeEventKind::DiscoveryJobUpdated
+    );
+    assert_eq!(enqueue_ev.event.screen, "connections");
+    assert_eq!(enqueue_ev.event.resource_id, job.id.to_string());
+    assert_eq!(
+        enqueue_ev.event.parent_id.as_deref(),
+        Some(conn_id.to_string().as_str())
+    );
+
+    // 2. Lease emits DiscoveryJobUpdated with resource_id = job.id and parent_id = Some(conn_id).
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-events-1", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let lease_ev = rx.recv().await.expect("lease event");
+    assert_eq!(lease_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
+    assert_eq!(lease_ev.event.resource_id, job.id.to_string());
+    assert_eq!(
+        lease_ev.event.parent_id.as_deref(),
+        Some(conn_id.to_string().as_str())
+    );
+
+    // 3. Fail emits DiscoveryJobUpdated with resource_id = job.id and parent_id = Some(conn_id).
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{}/fail", job.id),
+        Some(&operator_tok),
+        Some(json!({ "worker_id": "worker-events-1", "error_detail": "synthetic scan error" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let fail_ev = rx.recv().await.expect("fail event");
+    assert_eq!(fail_ev.event.kind, RealtimeEventKind::DiscoveryJobUpdated);
+    assert_eq!(fail_ev.event.resource_id, job.id.to_string());
+    assert_eq!(
+        fail_ev.event.parent_id.as_deref(),
+        Some(conn_id.to_string().as_str())
+    );
 }

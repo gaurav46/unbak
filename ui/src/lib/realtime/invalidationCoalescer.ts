@@ -56,6 +56,7 @@ function auditTarget(immediate = false): InvalidationTarget {
 export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly InvalidationTarget[] {
   switch (event.kind) {
     case 'connection_created':
+      return [opTarget(['connections'], { exact: true }), auditTarget()];
     case 'connection_updated':
     case 'connection_deleted':
       return [opTarget(['connections']), auditTarget()];
@@ -63,8 +64,28 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'sink_updated':
     case 'sink_deleted':
       return [opTarget(['sinks']), auditTarget()];
-    case 'snapshot_discovered':
-      return [opTarget(['connections']), opTarget(['snapshots']), auditTarget()];
+    case 'discovery_job_updated': {
+      const targets: InvalidationTarget[] = [];
+      if (event.parent_id) {
+        targets.push(opTarget(['connections', event.parent_id, 'discovery-jobs'], { exact: true }));
+      }
+      targets.push(auditTarget());
+      return targets;
+    }
+    case 'snapshot_discovered': {
+      const targets: InvalidationTarget[] = [];
+      if (event.parent_id) {
+        targets.push(
+          opTarget(['connections', event.parent_id, 'snapshots'], { exact: true }),
+          opTarget(['connections', event.parent_id, 'discovery-jobs'], { exact: true }),
+        );
+      }
+      if (event.resource_id) {
+        targets.push(opTarget(['snapshots', event.resource_id]));
+      }
+      targets.push(auditTarget());
+      return targets;
+    }
     case 'catalog_doc_updated':
       return [
         {

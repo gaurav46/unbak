@@ -18,7 +18,9 @@ import {
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import {
+  CONNECTIONS_HYDRATION_STALE_TIME_MS,
   useConnections,
+  useConnectionsOverview,
   useCreateConnection,
   useCreateSink,
   useDeleteConnection,
@@ -97,7 +99,8 @@ export function ConnectionsSnapshotsScreen({
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
 
-  const connectionsQuery = useConnections();
+  const overviewQuery = useConnectionsOverview();
+  const connectionsQuery = useConnections({ enabled: overviewQuery.isSuccess });
   const sinksQuery = useSinks();
   const policiesQuery = usePolicies(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
@@ -114,7 +117,15 @@ export function ConnectionsSnapshotsScreen({
   const testSink = useTestSink();
   const testSinkById = useTestSinkById();
 
-  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const connections = useMemo(
+    () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
+    [connectionsQuery.data, overviewQuery.data],
+  );
+  const connectionsLoading = overviewQuery.isLoading;
+  const connectionsError = overviewQuery.error ?? connectionsQuery.error;
+  const connectionsFetching = overviewQuery.isFetching || connectionsQuery.isFetching;
+  const refetchConnections = () =>
+    void (overviewQuery.error ? overviewQuery.refetch() : connectionsQuery.refetch());
   const sinks = sinksQuery.data ?? [];
   const policies = policiesQuery.data ?? [];
 
@@ -123,6 +134,7 @@ export function ConnectionsSnapshotsScreen({
   const snapshotQueries = useQueries({
     queries: connections.map((conn) => ({
       queryKey: ['connections', conn.id, 'snapshots'] as const,
+      staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
       queryFn: ({ signal }: { signal: AbortSignal }) =>
         apiCall('get', '/connections/{id}/snapshots', {
           path: { id: conn.id },
@@ -141,7 +153,7 @@ export function ConnectionsSnapshotsScreen({
   const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies;
   const showOnboarding =
     !dismissedOnboarding &&
-    connectionsQuery.isSuccess &&
+    overviewQuery.isSuccess &&
     sinksQuery.isSuccess &&
     policiesQuery.isSuccess &&
     snapshotsSettled &&
@@ -758,11 +770,11 @@ export function ConnectionsSnapshotsScreen({
 
           <div className="divide-y divide-slate-100">
             <AsyncSection
-              isLoading={connectionsQuery.isLoading}
-              error={connectionsQuery.error}
+              isLoading={connectionsLoading}
+              error={connectionsError}
               isEmpty={connections.length === 0}
-              onRetry={() => void connectionsQuery.refetch()}
-              isRetrying={connectionsQuery.isFetching}
+              onRetry={refetchConnections}
+              isRetrying={connectionsFetching}
               loadingLabel="Loading connections…"
               loadingClassName="px-5 py-6"
               errorTitle="Unable to load source connections."
@@ -1246,8 +1258,8 @@ export function ConnectionsSnapshotsScreen({
         </div>
         <div className="p-4 sm:p-5 space-y-4">
           <AsyncSection
-            isLoading={connectionsQuery.isLoading}
-            error={connectionsQuery.error}
+            isLoading={connectionsLoading}
+            error={connectionsError}
             isEmpty={connections.length === 0}
             loadingLabel="Loading discovered snapshots…"
             loadingClassName="py-4"
@@ -1484,10 +1496,13 @@ function ConnectionSnapshots({
       if (hadPrevious || !snapshots.some((s) => s.id === latestJob.snapshot_id)) {
         void queryClient.invalidateQueries({
           queryKey: ['connections', connection.id, 'snapshots'],
+          exact: true,
         });
-        void queryClient.invalidateQueries({
-          queryKey: ['snapshots'],
-        });
+        if (latestJob.snapshot_id) {
+          void queryClient.invalidateQueries({
+            queryKey: ['snapshots', latestJob.snapshot_id],
+          });
+        }
       }
     }
   }, [

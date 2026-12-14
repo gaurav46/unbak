@@ -261,7 +261,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     act(() => {
       vi.advanceTimersByTime(200);
     });
-    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
     expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['audit'] });
 
     act(() => {
@@ -270,6 +270,95 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
     unmount();
     setBearerToken(null);
+  });
+
+  it('scopes connection_created, discovery_job_updated, and snapshot_discovered invalidations without evicting unrelated caches', () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+
+    queryClient.setQueryData(['connections'], []);
+    queryClient.setQueryData(['connections', 'conn-1', 'snapshots'], []);
+    queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
+    queryClient.setQueryData(['connections', 'conn-2', 'snapshots'], []);
+    queryClient.setQueryData(['connections', 'conn-2', 'discovery-jobs'], []);
+    queryClient.setQueryData(['snapshots', 'snap-1', 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', 'snap-1', 'classifications'], []);
+    queryClient.setQueryData(['snapshots', 'snap-2', 'catalog'], { tables: [] });
+    queryClient.setQueryData(['snapshots', 'snap-2', 'classifications'], []);
+
+    // 1. connection_created invalidates only ['connections'] exact.
+    applyRealtimeEventToCache(
+      queryClient,
+      remoteEvent({
+        kind: 'connection_created',
+        resource_kind: 'connection',
+        resource_id: 'conn-3',
+      }),
+    );
+    expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(['connections', 'conn-1', 'snapshots'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['connections', 'conn-1', 'discovery-jobs'])?.isInvalidated,
+    ).toBe(false);
+
+    // 2. discovery_job_updated invalidates only ['connections', parent_id, 'discovery-jobs'] exact.
+    applyRealtimeEventToCache(
+      queryClient,
+      remoteEvent({
+        kind: 'discovery_job_updated',
+        resource_kind: 'discovery_job',
+        resource_id: 'job-1',
+        parent_id: 'conn-1',
+      }),
+    );
+    expect(
+      queryClient.getQueryState(['connections', 'conn-1', 'discovery-jobs'])?.isInvalidated,
+    ).toBe(true);
+    expect(queryClient.getQueryState(['connections', 'conn-1', 'snapshots'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['connections', 'conn-2', 'discovery-jobs'])?.isInvalidated,
+    ).toBe(false);
+
+    // Reset conn-1 discovery-jobs fresh before testing snapshot_discovered.
+    queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
+
+    // 3. snapshot_discovered invalidates only parent connection's snapshots/discovery-jobs and ['snapshots', resource_id].
+    applyRealtimeEventToCache(
+      queryClient,
+      remoteEvent({
+        kind: 'snapshot_discovered',
+        resource_kind: 'snapshot',
+        resource_id: 'snap-1',
+        parent_id: 'conn-1',
+      }),
+    );
+    expect(queryClient.getQueryState(['connections', 'conn-1', 'snapshots'])?.isInvalidated).toBe(
+      true,
+    );
+    expect(
+      queryClient.getQueryState(['connections', 'conn-1', 'discovery-jobs'])?.isInvalidated,
+    ).toBe(true);
+    expect(queryClient.getQueryState(['snapshots', 'snap-1', 'catalog'])?.isInvalidated).toBe(true);
+    expect(
+      queryClient.getQueryState(['snapshots', 'snap-1', 'classifications'])?.isInvalidated,
+    ).toBe(true);
+
+    // Unrelated connection and snapshot caches remain untouched.
+    expect(queryClient.getQueryState(['connections', 'conn-2', 'snapshots'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['connections', 'conn-2', 'discovery-jobs'])?.isInvalidated,
+    ).toBe(false);
+    expect(queryClient.getQueryState(['snapshots', 'snap-2', 'catalog'])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['snapshots', 'snap-2', 'classifications'])?.isInvalidated,
+    ).toBe(false);
   });
 
   it('updates user permissions live on profile_updated without logging out, then signs out immediately on session_revoked', async () => {

@@ -173,7 +173,10 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
 
   switch (screen) {
     case 'connections':
-      if (event.kind === 'snapshot_discovered' && parentId) {
+      if (
+        (event.kind === 'snapshot_discovered' || event.kind === 'discovery_job_updated') &&
+        parentId
+      ) {
         return { screen: 'connections', params: { connectionId: parentId } };
       }
       if (event.kind === 'connection_created' && resourceId) {

@@ -350,6 +350,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/connections/overview",
+        json!({
+            "get": op(
+                "listConnectionsOverview",
+                "connections",
+                "List configured source connections paired with their discovered snapshots and discovery jobs",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ConnectionOverview") })
+            )
+        }),
+    );
+    add(
         "/api/connections/test",
         json!({
             "post": with_429_response(
@@ -1237,6 +1252,18 @@ fn build_schemas() -> Value {
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "ConnectionOverview",
+        json!({
+            "type": "object",
+            "required": ["connection", "snapshots", "discovery_jobs"],
+            "properties": {
+                "connection": ref_schema("Connection"),
+                "snapshots": { "type": "array", "items": ref_schema("SourceSnapshot") },
+                "discovery_jobs": { "type": "array", "items": ref_schema("DiscoveryJob") }
             }
         }),
     );
@@ -2183,6 +2210,7 @@ fn build_schemas() -> Value {
                 "sink_updated",
                 "sink_deleted",
                 "snapshot_discovered",
+                "discovery_job_updated",
                 "catalog_doc_updated",
                 "classification_reviewed",
                 "sample_unmasked",

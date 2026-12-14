@@ -825,6 +825,31 @@
         ],
         "type": "object"
       },
+      "ConnectionOverview": {
+        "properties": {
+          "connection": {
+            "$ref": "#/components/schemas/Connection"
+          },
+          "discovery_jobs": {
+            "items": {
+              "$ref": "#/components/schemas/DiscoveryJob"
+            },
+            "type": "array"
+          },
+          "snapshots": {
+            "items": {
+              "$ref": "#/components/schemas/SourceSnapshot"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "connection",
+          "snapshots",
+          "discovery_jobs"
+        ],
+        "type": "object"
+      },
       "ConnectionTestResponse": {
         "properties": {
           "ok": {
@@ -2521,6 +2546,7 @@
           "sink_updated",
           "sink_deleted",
           "snapshot_discovered",
+          "discovery_job_updated",
           "catalog_doc_updated",
           "classification_reviewed",
           "sample_unmasked",
@@ -4456,6 +4482,88 @@
           }
         ],
         "summary": "Create a source connection (connections:manage)",
+        "tags": [
+          "connections"
+        ]
+      }
+    },
+    "/api/connections/overview": {
+      "get": {
+        "operationId": "listConnectionsOverview",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ConnectionOverview"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List configured source connections paired with their discovered snapshots and discovery jobs",
         "tags": [
           "connections"
         ]

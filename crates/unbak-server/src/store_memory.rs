@@ -43,21 +43,22 @@ use crate::models::{
     AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
-    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    ComplianceColumnSummary, ComplianceReport, Connection, ConnectionOverview,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
@@ -1808,6 +1809,40 @@ impl MetadataStore for InMemoryStore {
     async fn list_connections(&self) -> Result<Vec<Connection>> {
         let guard = self.read()?;
         Ok(guard.connections.values().cloned().collect())
+    }
+
+    async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
+        let guard = self.read()?;
+        let mut snapshots_by_conn: HashMap<Uuid, Vec<SourceSnapshot>> = HashMap::new();
+        for snap in guard.snapshots.values() {
+            snapshots_by_conn
+                .entry(snap.connection_id)
+                .or_default()
+                .push(snap.clone());
+        }
+        let mut jobs_by_conn: HashMap<Uuid, Vec<DiscoveryJob>> = HashMap::new();
+        for job in guard.discovery_jobs.values() {
+            jobs_by_conn
+                .entry(job.connection_id)
+                .or_default()
+                .push(job.clone());
+        }
+        for jobs in jobs_by_conn.values_mut() {
+            jobs.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+        }
+        Ok(guard
+            .connections
+            .values()
+            .map(|conn| ConnectionOverview {
+                connection: conn.clone(),
+                snapshots: snapshots_by_conn.remove(&conn.id).unwrap_or_default(),
+                discovery_jobs: jobs_by_conn.remove(&conn.id).unwrap_or_default(),
+            })
+            .collect())
     }
 
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection> {
