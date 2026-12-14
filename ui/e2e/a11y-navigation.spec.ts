@@ -11,6 +11,7 @@ const EXPECTED_SCREENS = [
   { button: /pipelines & runs/i, title: 'Pipelines & Runs - unbak' },
   { button: /keys & secrets/i, title: 'Keys & Secrets - unbak' },
   { button: /users & access/i, title: 'Users & Access - unbak' },
+  { button: /security & audit/i, title: 'Security & Audit - unbak' },
 ] as const;
 
 async function signIn(page: Page, username: string) {
