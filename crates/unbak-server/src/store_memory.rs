@@ -15,6 +15,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
     PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
@@ -78,9 +79,15 @@ pub const MAX_DISCOVERY_JOBS: usize = 1_024;
 
 const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
 const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
-const MAX_PENDING_PQC_CHALLENGES: usize = 4096;
+const MAX_CONSUMED_PQC_CHALLENGES: usize = 8192;
 const MAX_SEEN_PQC_ENVELOPES: usize = 8192;
-const PQC_CHALLENGE_BYTES: usize = 32;
+const PQC_CHALLENGE_NONCE_BYTES: usize = 16;
+const PQC_CHALLENGE_MAC_BYTES: usize = 32;
+const MAX_PQC_CHALLENGE_KEY_ID_LEN: usize = 128;
+/// Upper bound on base64url-encoded stateless PQC challenge token length (prevents allocation abuse
+/// before base64 decoding; a valid token with a 128-byte key_id encodes to 254 chars).
+const MAX_PQC_CHALLENGE_B64_LEN: usize = 512;
+const PQC_CHALLENGE_MAC_DOMAIN: &[u8] = b"unbak:pqc-challenge:v1\0";
 /// Upper bound on base64-encoded ML-KEM-768 ciphertext length (valid 1,088-byte ciphertext is 1,452 chars).
 const MAX_PQC_KEM_CT_B64_LEN: usize = 2048;
 /// Upper bound on base64-encoded AES-256-GCM nonce length (valid 12-byte nonce is 16 chars).
@@ -244,52 +251,84 @@ struct StoredSampleAccess {
     _accessed_at: Timestamp,
 }
 
-struct PendingPqcChallenge {
-    key_id: String,
+struct VerifiedPqcChallenge {
+    nonce: [u8; PQC_CHALLENGE_NONCE_BYTES],
     expires_at: Timestamp,
+    key_id: String,
+}
+
+/// Compute domain-separated RFC 2104 HMAC-SHA256 over `domain || payload` using a 32-byte key.
+fn hmac_sha256_challenge(key: &[u8; 32], payload: &[u8]) -> [u8; PQC_CHALLENGE_MAC_BYTES] {
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
+    for (idx, &byte) in key.iter().enumerate() {
+        ipad[idx] ^= byte;
+        opad[idx] ^= byte;
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad.as_slice());
+    inner.update(PQC_CHALLENGE_MAC_DOMAIN);
+    inner.update(payload);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad.as_slice());
+    outer.update(inner_digest);
+    outer.finalize().into()
 }
 
 /// Dedicated single-use challenge and envelope replay cache state, kept behind its own
 /// [`Mutex`] separate from [`StoreInner`]'s global [`RwLock`].
+///
+/// Unredeemed PQC challenges are stateless HMAC-SHA256-authenticated tokens minted with an
+/// ephemeral per-instance MAC key, so unauthenticated challenge requests allocate zero server
+/// state and can never evict legitimate in-flight challenges. Only redeemed nonces are tracked
+/// in `consumed_challenges` until expiry to preserve strict single-use semantics.
 struct PqcReplayState {
     challenge_ttl: SignedDuration,
-    pending_challenges: HashMap<String, PendingPqcChallenge>,
-    pending_order: VecDeque<(Timestamp, String)>,
+    challenge_mac_key: Zeroizing<[u8; 32]>,
+    consumed_challenges: HashMap<[u8; PQC_CHALLENGE_NONCE_BYTES], Timestamp>,
+    consumed_order: VecDeque<(Timestamp, [u8; PQC_CHALLENGE_NONCE_BYTES])>,
     seen_envelopes: HashMap<[u8; 32], Timestamp>,
     seen_order: VecDeque<(Timestamp, [u8; 32])>,
 }
 
 impl PqcReplayState {
     fn new() -> Self {
+        let mut mac_key = Zeroizing::new([0u8; 32]);
+        // OS CSPRNG failure during store boot is unrecoverable; surface cleanly if it ever occurs.
+        #[allow(clippy::expect_used)]
+        getrandom::fill(&mut *mac_key).expect("OS CSPRNG for PQC challenge MAC key");
         Self {
             challenge_ttl: SignedDuration::from_secs(DEFAULT_PQC_CHALLENGE_TTL_SECS),
-            pending_challenges: HashMap::new(),
-            pending_order: VecDeque::new(),
+            challenge_mac_key: mac_key,
+            consumed_challenges: HashMap::new(),
+            consumed_order: VecDeque::new(),
             seen_envelopes: HashMap::new(),
             seen_order: VecDeque::new(),
         }
     }
 
-    fn evict_expired_challenges(&mut self, now: Timestamp) {
-        while let Some((expires_at, token)) = self.pending_order.front() {
-            if !self.pending_challenges.contains_key(token) {
-                self.pending_order.pop_front();
+    fn evict_expired_consumed_challenges(&mut self, now: Timestamp) {
+        while let Some((expires_at, nonce)) = self.consumed_order.front() {
+            if !self.consumed_challenges.contains_key(nonce) {
+                self.consumed_order.pop_front();
             } else if *expires_at <= now {
-                if let Some((_, expired_token)) = self.pending_order.pop_front()
+                if let Some((_, expired_nonce)) = self.consumed_order.pop_front()
                     && self
-                        .pending_challenges
-                        .get(&expired_token)
-                        .is_some_and(|entry| entry.expires_at <= now)
+                        .consumed_challenges
+                        .get(&expired_nonce)
+                        .is_some_and(|exp| *exp <= now)
                 {
-                    self.pending_challenges.remove(&expired_token);
+                    self.consumed_challenges.remove(&expired_nonce);
                 }
             } else {
                 break;
             }
         }
-        if self.pending_order.len() > MAX_PENDING_PQC_CHALLENGES.saturating_mul(2) {
-            self.pending_order
-                .retain(|(_, token)| self.pending_challenges.contains_key(token));
+        if self.consumed_order.len() > MAX_CONSUMED_PQC_CHALLENGES.saturating_mul(2) {
+            self.consumed_order
+                .retain(|(_, nonce)| self.consumed_challenges.contains_key(nonce));
         }
     }
 
@@ -316,38 +355,121 @@ impl PqcReplayState {
         }
     }
 
-    fn clear_pending_challenges(&mut self) {
-        self.pending_challenges.clear();
-        self.pending_order.clear();
+    /// Rotate the ephemeral challenge MAC key and clear consumed nonces so every challenge issued
+    /// prior to a KEM key rotation is immediately invalidated.
+    fn clear_pending_challenges(&mut self) -> Result<()> {
+        let mut next_key = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *next_key).map_err(|e| {
+            ServerError::Crypto(format!("OS CSPRNG failed for PQC challenge MAC key: {e}"))
+        })?;
+        self.challenge_mac_key = next_key;
+        self.consumed_challenges.clear();
+        self.consumed_order.clear();
+        Ok(())
     }
 
-    fn issue_challenge(&mut self, key_id: String, now: Timestamp) -> Result<PqcChallengeResponse> {
-        self.evict_expired_challenges(now);
-        while self.pending_challenges.len() >= MAX_PENDING_PQC_CHALLENGES {
-            if let Some((_, oldest_token)) = self.pending_order.pop_front() {
-                self.pending_challenges.remove(&oldest_token);
-            } else {
-                break;
-            }
+    fn mint_challenge_token(
+        mac_key: &[u8; 32],
+        challenge_ttl: SignedDuration,
+        key_id: String,
+        now: Timestamp,
+    ) -> Result<PqcChallengeResponse> {
+        let key_id_bytes = key_id.as_bytes();
+        if key_id_bytes.len() > MAX_PQC_CHALLENGE_KEY_ID_LEN {
+            return Err(ServerError::Internal(
+                "active ML-KEM-768 key_id exceeds challenge token limit".to_owned(),
+            ));
         }
-        let mut raw = [0u8; PQC_CHALLENGE_BYTES];
-        getrandom::fill(&mut raw)
+        let key_id_len = u16::try_from(key_id_bytes.len()).map_err(|_| {
+            ServerError::Internal("active ML-KEM-768 key_id length overflow".to_owned())
+        })?;
+
+        let mut nonce = [0u8; PQC_CHALLENGE_NONCE_BYTES];
+        getrandom::fill(&mut nonce)
             .map_err(|e| ServerError::Crypto(format!("OS CSPRNG failed for PQC challenge: {e}")))?;
-        let challenge = URL_SAFE_NO_PAD.encode(raw);
-        let expires_at = now + self.challenge_ttl;
-        self.pending_challenges.insert(
-            challenge.clone(),
-            PendingPqcChallenge {
-                key_id: key_id.clone(),
-                expires_at,
-            },
-        );
-        self.pending_order
-            .push_back((expires_at, challenge.clone()));
+
+        let expires_at = now + challenge_ttl;
+        let payload_len = PQC_CHALLENGE_NONCE_BYTES + 8 + 4 + 2 + key_id_bytes.len();
+        let mut raw = Vec::with_capacity(payload_len + PQC_CHALLENGE_MAC_BYTES);
+        raw.extend_from_slice(&nonce);
+        raw.extend_from_slice(&expires_at.as_second().to_be_bytes());
+        raw.extend_from_slice(&expires_at.subsec_nanosecond().to_be_bytes());
+        raw.extend_from_slice(&key_id_len.to_be_bytes());
+        raw.extend_from_slice(key_id_bytes);
+
+        let tag = hmac_sha256_challenge(mac_key, &raw);
+        raw.extend_from_slice(&tag);
+
+        let challenge = URL_SAFE_NO_PAD.encode(&raw);
         Ok(PqcChallengeResponse {
             challenge,
             key_id,
             expires_at,
+        })
+    }
+
+    #[cfg(test)]
+    fn issue_challenge(&self, key_id: String, now: Timestamp) -> Result<PqcChallengeResponse> {
+        Self::mint_challenge_token(&self.challenge_mac_key, self.challenge_ttl, key_id, now)
+    }
+
+    fn verify_challenge_token(&self, challenge: &str) -> Result<VerifiedPqcChallenge> {
+        let invalid = || {
+            ServerError::Validation(
+                "invalid, expired, or already-used PQC challenge token".to_owned(),
+            )
+        };
+        if challenge.is_empty() || challenge.len() > MAX_PQC_CHALLENGE_B64_LEN {
+            return Err(invalid());
+        }
+        let raw = URL_SAFE_NO_PAD.decode(challenge).map_err(|_| invalid())?;
+        let header_len = PQC_CHALLENGE_NONCE_BYTES + 8 + 4 + 2;
+        if raw.len() < header_len + PQC_CHALLENGE_MAC_BYTES {
+            return Err(invalid());
+        }
+
+        let payload_end = raw.len() - PQC_CHALLENGE_MAC_BYTES;
+        let (payload, received_tag) = raw.split_at(payload_end);
+        let expected_tag = hmac_sha256_challenge(&self.challenge_mac_key, payload);
+        if !bool::from(expected_tag.ct_eq(received_tag)) {
+            return Err(invalid());
+        }
+
+        let nonce: [u8; PQC_CHALLENGE_NONCE_BYTES] = payload
+            .get(..PQC_CHALLENGE_NONCE_BYTES)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(invalid)?;
+        let secs_bytes: [u8; 8] = payload
+            .get(PQC_CHALLENGE_NONCE_BYTES..PQC_CHALLENGE_NONCE_BYTES + 8)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(invalid)?;
+        let nanos_bytes: [u8; 4] = payload
+            .get(PQC_CHALLENGE_NONCE_BYTES + 8..PQC_CHALLENGE_NONCE_BYTES + 12)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(invalid)?;
+        let key_id_len_bytes: [u8; 2] = payload
+            .get(PQC_CHALLENGE_NONCE_BYTES + 12..header_len)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(invalid)?;
+
+        let key_id_len = usize::from(u16::from_be_bytes(key_id_len_bytes));
+        if key_id_len > MAX_PQC_CHALLENGE_KEY_ID_LEN || payload.len() != header_len + key_id_len {
+            return Err(invalid());
+        }
+        let key_id_bytes = payload.get(header_len..).ok_or_else(invalid)?;
+        let key_id = std::str::from_utf8(key_id_bytes)
+            .map_err(|_| invalid())?
+            .to_owned();
+        let expires_at = Timestamp::new(
+            i64::from_be_bytes(secs_bytes),
+            i32::from_be_bytes(nanos_bytes),
+        )
+        .map_err(|_| invalid())?;
+
+        Ok(VerifiedPqcChallenge {
+            nonce,
+            expires_at,
+            key_id,
         })
     }
 
@@ -401,25 +523,43 @@ impl PqcReplayState {
             ));
         }
 
-        // Remove the presented challenge before bulk eviction so an expired token
-        // produces the specific expiry error rather than being silently swept first.
-        let pending = self.pending_challenges.remove(challenge);
-        self.evict_expired_challenges(now);
-
-        let pending = pending.ok_or_else(|| {
-            ServerError::Validation(
-                "invalid, expired, or already-used PQC challenge token".to_owned(),
-            )
-        })?;
-        if pending.expires_at <= now {
+        let verified = self.verify_challenge_token(challenge)?;
+        if verified.expires_at <= now {
             return Err(ServerError::Validation(
                 "PQC challenge token has expired; request a new challenge from POST /api/crypto/pqc-challenge".to_owned(),
             ));
         }
-        if pending.key_id != envelope_key_id || pending.key_id != active_key_id {
+        if verified.key_id != envelope_key_id || verified.key_id != active_key_id {
             return Err(ServerError::Validation(
                 "PQC challenge key_id does not match active ML-KEM-768 key".to_owned(),
             ));
+        }
+
+        self.evict_expired_consumed_challenges(now);
+        if self
+            .consumed_challenges
+            .get(&verified.nonce)
+            .is_some_and(|expires_at| *expires_at > now)
+        {
+            return Err(ServerError::Validation(
+                "invalid, expired, or already-used PQC challenge token".to_owned(),
+            ));
+        }
+
+        while self.consumed_challenges.len() >= MAX_CONSUMED_PQC_CHALLENGES {
+            if let Some((_, oldest_nonce)) = self.consumed_order.pop_front() {
+                self.consumed_challenges.remove(&oldest_nonce);
+            } else {
+                break;
+            }
+        }
+        if self
+            .consumed_challenges
+            .insert(verified.nonce, verified.expires_at)
+            .is_none()
+        {
+            self.consumed_order
+                .push_back((verified.expires_at, verified.nonce));
         }
         Ok(())
     }
@@ -4291,12 +4431,18 @@ impl MetadataStore for InMemoryStore {
             let pqc = self.pqc_read()?;
             pqc.credential_kem.key_id().to_owned()
         };
-        let mut replay = self
-            .pqc_replay
-            .lock()
-            .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
+        let (mac_key, challenge_ttl) = {
+            let replay = self
+                .pqc_replay
+                .lock()
+                .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
+            (
+                Zeroizing::new(*replay.challenge_mac_key),
+                replay.challenge_ttl,
+            )
+        };
         let now = Timestamp::now();
-        replay.issue_challenge(key_id, now)
+        PqcReplayState::mint_challenge_token(&mac_key, challenge_ttl, key_id, now)
     }
 
     async fn decrypt_pqc_credential(
@@ -4484,7 +4630,7 @@ impl MetadataStore for InMemoryStore {
                 let mut replay = self.pqc_replay.lock().map_err(|_| {
                     ServerError::Internal("PQC replay cache lock poisoned".to_owned())
                 })?;
-                replay.clear_pending_challenges();
+                replay.clear_pending_challenges()?;
             }
 
             if let Some((next_audit, next_token)) = generated_signing {
@@ -7291,33 +7437,169 @@ mod tests {
     }
 
     #[test]
-    fn pqc_pending_challenges_enforces_capacity_bound_with_fifo_eviction() {
+    fn pqc_stateless_challenges_survive_flood_and_enforce_mac_expiry_rotation_and_single_use() {
+        let mut replay = PqcReplayState::new();
+        let now = Timestamp::now();
+
+        // Issue a legitimate challenge, then flood >4,096 unauthenticated challenges.
+        let victim = replay
+            .issue_challenge("pqc-kem-v1".to_owned(), now)
+            .expect("issue victim challenge");
+        for _ in 0..4112 {
+            let _ = replay
+                .issue_challenge("pqc-kem-v1".to_owned(), now)
+                .expect("flood issue_challenge");
+        }
+        assert!(
+            replay.consumed_challenges.is_empty(),
+            "issuing unredeemed challenges must not allocate replay cache state"
+        );
+
+        // Tampered token (flipped character in MAC tag) must fail verification.
+        let mut tampered = victim.challenge.clone();
+        let tail = tampered.pop().expect("non-empty token");
+        tampered.push(if tail == 'A' { 'B' } else { 'A' });
+        assert!(
+            replay
+                .validate_and_consume_challenge(
+                    &tampered,
+                    "pqc-kem-v1",
+                    "pqc-kem-v1",
+                    [1u8; 32],
+                    now
+                )
+                .is_err(),
+            "tampered challenge token must be rejected"
+        );
+
+        // Oversized token must be rejected before base64 decoding.
+        let oversized = "A".repeat(MAX_PQC_CHALLENGE_B64_LEN + 1);
+        assert!(
+            replay
+                .validate_and_consume_challenge(
+                    &oversized,
+                    "pqc-kem-v1",
+                    "pqc-kem-v1",
+                    [2u8; 32],
+                    now
+                )
+                .is_err(),
+            "oversized challenge token must be rejected"
+        );
+
+        // Victim challenge still validates cleanly after 4,112 subsequent issuances.
+        replay
+            .validate_and_consume_challenge(
+                &victim.challenge,
+                "pqc-kem-v1",
+                "pqc-kem-v1",
+                [3u8; 32],
+                now,
+            )
+            .expect("victim challenge must remain valid after challenge flood");
+        assert_eq!(replay.consumed_challenges.len(), 1);
+
+        // Redeeming the same challenge token twice fails (even with a distinct envelope digest).
+        let replay_err = replay
+            .validate_and_consume_challenge(
+                &victim.challenge,
+                "pqc-kem-v1",
+                "pqc-kem-v1",
+                [4u8; 32],
+                now,
+            )
+            .expect_err("second redemption of same challenge must fail");
+        assert!(
+            replay_err.to_string().contains("already-used"),
+            "unexpected replay error: {replay_err}"
+        );
+
+        // Expired challenge returns the specific expiry error.
+        let expired_token = replay
+            .issue_challenge("pqc-kem-v1".to_owned(), now)
+            .expect("issue token for expiry test");
+        let after_ttl = now + SignedDuration::from_secs(DEFAULT_PQC_CHALLENGE_TTL_SECS + 1);
+        let expired_err = replay
+            .validate_and_consume_challenge(
+                &expired_token.challenge,
+                "pqc-kem-v1",
+                "pqc-kem-v1",
+                [5u8; 32],
+                after_ttl,
+            )
+            .expect_err("expired challenge must fail");
+        assert!(
+            expired_err.to_string().contains("has expired"),
+            "expected expiry error, got: {expired_err}"
+        );
+
+        // Rotating the challenge MAC key invalidates previously issued tokens and clears consumed cache.
+        let pre_rotation = replay
+            .issue_challenge("pqc-kem-v1".to_owned(), now)
+            .expect("issue pre-rotation token");
+        replay
+            .clear_pending_challenges()
+            .expect("rotate challenge MAC key");
+        assert!(replay.consumed_challenges.is_empty());
+        assert!(
+            replay
+                .validate_and_consume_challenge(
+                    &pre_rotation.challenge,
+                    "pqc-kem-v1",
+                    "pqc-kem-v1",
+                    [6u8; 32],
+                    now,
+                )
+                .is_err(),
+            "token issued before MAC key rotation must be rejected"
+        );
+    }
+
+    #[test]
+    fn pqc_consumed_challenges_enforces_capacity_bound_with_fifo_eviction() {
         let mut replay = PqcReplayState::new();
         let now = Timestamp::now();
         let extra = 16;
-        let total = MAX_PENDING_PQC_CHALLENGES + extra;
-        let mut issued = Vec::with_capacity(total);
+        let total = MAX_CONSUMED_PQC_CHALLENGES + extra;
+        let mut nonces = Vec::with_capacity(total);
 
-        for _ in 0..total {
+        for idx in 0..total {
             let resp = replay
                 .issue_challenge("pqc-kem-v1".to_owned(), now)
                 .expect("issue_challenge");
-            issued.push(resp.challenge);
+            let verified = replay
+                .verify_challenge_token(&resp.challenge)
+                .expect("verify_challenge_token");
+            let mut digest = [0u8; 32];
+            digest[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            replay
+                .validate_and_consume_challenge(
+                    &resp.challenge,
+                    "pqc-kem-v1",
+                    "pqc-kem-v1",
+                    digest,
+                    now,
+                )
+                .expect("consume challenge");
+            nonces.push(verified.nonce);
         }
 
-        assert_eq!(replay.pending_challenges.len(), MAX_PENDING_PQC_CHALLENGES);
-        assert_eq!(replay.pending_order.len(), MAX_PENDING_PQC_CHALLENGES);
+        assert_eq!(
+            replay.consumed_challenges.len(),
+            MAX_CONSUMED_PQC_CHALLENGES
+        );
+        assert_eq!(replay.consumed_order.len(), MAX_CONSUMED_PQC_CHALLENGES);
 
-        for evicted in &issued[..extra] {
+        for evicted in &nonces[..extra] {
             assert!(
-                !replay.pending_challenges.contains_key(evicted),
-                "oldest challenge should have been FIFO-evicted"
+                !replay.consumed_challenges.contains_key(evicted),
+                "oldest consumed nonce should have been FIFO-evicted"
             );
         }
-        for retained in &issued[extra..] {
+        for retained in &nonces[extra..] {
             assert!(
-                replay.pending_challenges.contains_key(retained),
-                "most recent challenges must remain pending"
+                replay.consumed_challenges.contains_key(retained),
+                "most recent consumed nonces must remain cached"
             );
         }
     }
