@@ -1,13 +1,13 @@
 import { createRef } from 'react';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Database } from 'lucide-react';
+import { Cloud, Database } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
 import { EmptyState } from './EmptyState';
 import { ActionButton } from './FormControls';
 
 describe('EmptyState', () => {
-  it('renders title, description, decorative icon, and custom ActionButton JSX with default card surface', async () => {
+  it('renders title, description, decorative icon element, and custom ActionButton JSX with default card surface', async () => {
     const user = userEvent.setup();
     const onAction = vi.fn();
 
@@ -35,6 +35,31 @@ describe('EmptyState', () => {
     expect(onAction).toHaveBeenCalledTimes(1);
   });
 
+  it('renders icon component, heading, description, and structured primary action button', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+
+    render(
+      <EmptyState
+        icon={Cloud}
+        title="No source connections yet"
+        description="Connect a SQL Server backup or PostgreSQL database."
+        action={{ label: 'Register First Source', onClick }}
+      />,
+    );
+
+    expect(
+      screen.getByRole('heading', { level: 3, name: 'No source connections yet' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText('Connect a SQL Server backup or PostgreSQL database.'),
+    ).toBeInTheDocument();
+
+    const button = screen.getByRole('button', { name: 'Register First Source' });
+    await user.click(button);
+    expect(onClick).toHaveBeenCalledTimes(1);
+  });
+
   it('omits outer card border and background when surface="plain" for flush nested panels', () => {
     render(
       <EmptyState
@@ -50,7 +75,7 @@ describe('EmptyState', () => {
     expect(container).not.toHaveClass('bg-white');
   });
 
-  it('supports structured EmptyStateAction buttons (primary, outlined, disabled) and links', async () => {
+  it('supports structured EmptyStateAction buttons (primary, outlined, disabled), headingLevel, and links', async () => {
     const user = userEvent.setup();
     const onPrimary = vi.fn();
     const onOutlined = vi.fn();
@@ -71,6 +96,28 @@ describe('EmptyState', () => {
     expect(primaryBtn).toHaveClass('bg-indigo-600');
     await user.click(primaryBtn);
     expect(onPrimary).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <EmptyState
+        icon={Cloud}
+        headingLevel="h2"
+        title="No target sinks yet"
+        description="Add a ClickHouse or Apache Iceberg destination."
+        action={{
+          label: 'Register Target Sink',
+          variant: 'outlined',
+          disabled: true,
+          title: 'Requires Operator or Admin role',
+        }}
+      />,
+    );
+
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'No target sinks yet' }),
+    ).toBeInTheDocument();
+    const disabledOutlinedBtn = screen.getByRole('button', { name: 'Register Target Sink' });
+    expect(disabledOutlinedBtn).toBeDisabled();
+    expect(disabledOutlinedBtn).toHaveAttribute('title', 'Requires Operator or Admin role');
 
     rerender(
       <EmptyState
@@ -114,6 +161,20 @@ describe('EmptyState', () => {
 
     expect(screen.queryByRole('link', { name: 'Open Docs' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Open Docs' })).toBeDisabled();
+  });
+
+  it('omits action controls when action is not provided', () => {
+    render(
+      <EmptyState
+        icon={Cloud}
+        title="No snapshots discovered yet"
+        description="Snapshots appear automatically after discovery."
+        compact
+      />,
+    );
+
+    expect(screen.queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link')).not.toBeInTheDocument();
   });
 
   it('supports headingAs, headingRef, and headingTabIndex for programmatic focus handoff', () => {

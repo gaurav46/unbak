@@ -1,9 +1,11 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -349,11 +351,13 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
-    // Initial seeded completed job status strip is visible for clinical-backups-s3, and does NOT
-    // carry a noisy live `role="status"` region on mount.
+    // Initial seeded completed job status strip exposes a persistent polite `role="status"` region.
     const completedStrip = await screen.findByText(/last scan completed by/i);
     expect(completedStrip).toBeInTheDocument();
-    expect(completedStrip.closest('[role="status"]')).toBeNull();
+    const completedStatus = completedStrip.closest('[role="status"]');
+    expect(completedStatus).not.toBeNull();
+    expect(completedStatus).toHaveAttribute('aria-live', 'polite');
+    expect(completedStatus).toHaveAttribute('aria-atomic', 'true');
 
     // Trigger a new scan on claims-postgres (which has no initial discovery job).
     const scanButton = screen.getByRole('button', {
@@ -456,9 +460,102 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
     const failureAlerts = await screen.findAllByText(/backup source path does not exist/i);
     expect(failureAlerts.length).toBeGreaterThan(0);
+    const alertNode = failureAlerts[0]!.closest('[role="alert"]');
+    expect(alertNode).not.toBeNull();
+    expect(
+      within(alertNode as HTMLElement).queryByRole('button', { name: /retry scan/i }),
+    ).toBeNull();
     const retryButtons = screen.getAllByRole('button', { name: /retry scan/i });
     await user.click(retryButtons[0]!);
     expect(retryCalled).toBe(1);
+  });
+
+  it('reuses a persistent role="status" container as a discovery job transitions from leased to completed', async () => {
+    let pollCount = 0;
+    const startedAt = new Date().toISOString();
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
+        pollCount += 1;
+        const isCompleted = pollCount > 2;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000202',
+            connection_id: String(params.id),
+            status: isCompleted ? 'completed' : 'leased',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-scan-7',
+            lease_expires_at: null,
+            snapshot_id: isCompleted ? 'snap-202' : null,
+            tables_discovered: isCompleted ? 6 : 0,
+            suggestions_registered: isCompleted ? 9 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: isCompleted ? new Date().toISOString() : null,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const leasedTexts = await screen.findAllByText(/scanning source via/i);
+    const statusContainer = leasedTexts[0]!.closest('[role="status"]');
+    expect(statusContainer).not.toBeNull();
+    expect(statusContainer).toHaveAttribute('aria-live', 'polite');
+    expect(statusContainer).toHaveAttribute('aria-atomic', 'true');
+
+    await waitFor(
+      () => {
+        expect(statusContainer).toHaveTextContent(
+          /last scan completed by worker-scan-7 · 6 tables discovered · 9 classification suggestions ready/i,
+        );
+      },
+      { timeout: 6000 },
+    );
+  });
+
+  it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([
+          {
+            id: 'conn-loading-1',
+            name: 'clinical-backups-s3',
+            kind: 'mssql-bak',
+            config: { uri: 's3://bucket/a.bak' },
+            secret_id: null,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/sinks`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/connections/:id/snapshots`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const connLoading = await screen.findByText(/loading connections…/i);
+    expect(connLoading).toHaveAttribute('role', 'status');
+    expect(connLoading).toHaveAttribute('aria-live', 'polite');
+    expect(connLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const sinkLoading = screen.getByText(/loading sinks…/i);
+    expect(sinkLoading).toHaveAttribute('role', 'status');
+    expect(sinkLoading).toHaveAttribute('aria-live', 'polite');
+    expect(sinkLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const snapLoading = await screen.findByText(/^Loading…$/);
+    expect(snapLoading).toHaveAttribute('role', 'status');
+    expect(snapLoading).toHaveAttribute('aria-live', 'polite');
+    expect(snapLoading).toHaveAttribute('aria-atomic', 'true');
   });
 
   it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Add Source and Add Sink', async () => {
@@ -495,11 +592,12 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(addSinkBtn).toHaveFocus();
   });
 
-  it('renders structured empty states with RBAC-gated Add Source/Add Sink CTAs and Saving… pending feedback', async () => {
+  it('renders structured empty states with RBAC-gated registration CTAs and Saving… pending feedback', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
     );
 
     // Viewer lacks connections:manage -> sees empty states without enabled Add Source/Add Sink CTAs.
@@ -518,11 +616,12 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(viewerAddSinks[0]).toBeDisabled();
     unmount();
 
-    // Operator with connections:manage -> empty state CTAs open the forms and show Saving… while pending.
+    // Operator with connections:manage -> empty state CTA opens the form and shows Saving… while pending.
     let resolveSave!: () => void;
     server.use(
       http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
       http.post(`${API_BASE}/connections`, async () => {
         await new Promise<void>((r) => {
           resolveSave = r;
@@ -547,10 +646,9 @@ describe('ConnectionsSnapshotsScreen', () => {
       await within(sourcesSection).findByText(/no source connections yet/i),
     ).toBeInTheDocument();
 
-    // Click the empty-state Add Source CTA (second button inside sourcesSection, after header button).
-    const addSourceButtons = within(sourcesSection).getAllByRole('button', { name: /add source/i });
-    expect(addSourceButtons.length).toBeGreaterThanOrEqual(2);
-    await user.click(addSourceButtons[addSourceButtons.length - 1]!);
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /register first source/i }),
+    );
 
     const connForm = screen.getByRole('form', { name: /register source connection/i });
     await user.type(within(connForm).getByLabelText(/connection name/i), 'pending-source');
@@ -570,5 +668,108 @@ describe('ConnectionsSnapshotsScreen', () => {
         screen.queryByRole('form', { name: /register source connection/i }),
       ).not.toBeInTheDocument(),
     );
+  });
+
+  it('renders Getting Started checklist and EmptyState panels on a fresh server and allows dismissing', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(onboarding).getByText('1. Register a source')).toBeInTheDocument();
+    expect(within(onboarding).getByText('2. Register a target sink')).toBeInTheDocument();
+    expect(within(onboarding).getByText('3. Discover snapshots')).toBeInTheDocument();
+    expect(within(onboarding).getByText('4. Create policy & pipeline')).toBeInTheDocument();
+
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /register first source/i }),
+    );
+    expect(
+      within(sourcesSection).getByRole('form', { name: /register source connection/i }),
+    ).toBeInTheDocument();
+    expect(within(sourcesSection).getByText(/\/api\/keys/i)).toBeInTheDocument();
+    await user.click(within(sourcesSection).getByRole('button', { name: /^cancel$/i }));
+
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    expect(within(sinksSection).getByText('No target sinks yet')).toBeInTheDocument();
+    await user.click(within(sinksSection).getByRole('button', { name: /register target sink/i }));
+    expect(
+      within(sinksSection).getByRole('form', { name: /register target sink/i }),
+    ).toBeInTheDocument();
+    await user.click(within(sinksSection).getByRole('button', { name: /^cancel$/i }));
+
+    const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
+    expect(within(snapshotsSection).getByText('No snapshots discovered yet')).toBeInTheDocument();
+
+    // Dismissing Getting Started hides the checklist.
+    await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+  });
+
+  it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('pat.viewer', 'connections');
+
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(
+      within(onboarding).queryByRole('button', { name: /add source/i }),
+    ).not.toBeInTheDocument();
+
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
+    expect(
+      within(sourcesSection).queryByRole('button', { name: /register first source/i }),
+    ).not.toBeInTheDocument();
+
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    expect(within(sinksSection).getByText('No target sinks yet')).toBeInTheDocument();
+    expect(
+      within(sinksSection).queryByRole('button', { name: /register target sink/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('skips fetching /policies when the signed-in user lacks catalog:read permission', async () => {
+    let policiesRequests = 0;
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => {
+        policiesRequests += 1;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'missing catalog:read' } },
+          { status: 403 },
+        );
+      }),
+    );
+
+    const baseSession = issueMockSession('pat.viewer');
+    const sessionWithoutCatalogRead = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'catalog:read'),
+      },
+    };
+
+    render(<App initialScreen="connections" initialSession={sessionWithoutCatalogRead} />);
+
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    expect(
+      await within(sourcesSection).findByText('No source connections yet'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+    expect(policiesRequests).toBe(0);
   });
 });

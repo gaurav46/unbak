@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, CheckSquare, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useClassifications, useReviewClassifications, useUnmaskSample } from '../api/hooks';
+import {
+  useClassifications,
+  useConnections,
+  useReviewClassifications,
+  useUnmaskSample,
+} from '../api/hooks';
 import type {
   ClassificationLabel,
   ClassificationSuggestion,
@@ -9,6 +14,7 @@ import type {
   SuggestionStatus,
   UnmaskSampleResponse,
 } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
 import {
@@ -91,6 +97,7 @@ export const UNMASK_VISIBLE_MS = 120_000;
 interface ClassificationQueueScreenProps {
   selection: SnapshotSelection;
   onChangeSelection: (next: SnapshotSelection) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 const EMPTY_SELECTED_IDS = new Set<string>();
@@ -123,12 +130,14 @@ function decisionToStatus(decision: ReviewDecision): SuggestionStatus {
 export function ClassificationQueueScreen({
   selection,
   onChangeSelection,
+  onSelectScreen,
 }: ClassificationQueueScreenProps) {
   const { hasPermission } = useSession();
   // UI hints only; the server enforces both rules.
   const canReview = hasPermission('classifications:review');
   const canUnmask = hasPermission('samples:unmask');
 
+  const connectionsQuery = useConnections();
   const suggestionsQuery = useClassifications(selection.snapshotId);
   const review = useReviewClassifications(selection.snapshotId);
 
@@ -656,43 +665,62 @@ export function ClassificationQueueScreen({
       </div>
 
       <div className="space-y-3">
-        <AsyncSection
-          isLoading={suggestionsQuery.isLoading}
-          error={suggestionsQuery.error}
-          isEmpty={suggestionsQuery.isSuccess && suggestions.length === 0}
-          onRetry={() => void suggestionsQuery.refetch()}
-          isRetrying={suggestionsQuery.isFetching}
-          loadingLabel="Loading classification suggestions…"
-          loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
-          errorTitle="Unable to load classification suggestions."
-          empty={
-            <EmptyState
-              headingAs="h2"
-              headingRef={focusHandoff.register('empty-state')}
-              headingTabIndex={-1}
-              title="No suggestions for this snapshot and filter."
-              description={
-                hasActiveFilters || statusFilter !== 'all'
-                  ? 'Try adjusting or clearing the active filters above.'
-                  : 'Scan a source snapshot to generate automated classification suggestions.'
-              }
-            />
-          }
-        >
-          {suggestions.map((sug) => (
-            <SuggestionCard
-              key={sug.id}
-              suggestion={sug}
-              checked={selectedIds.has(sug.id)}
-              onToggle={() => toggleSelect(sug.id)}
-              canReview={canReview}
-              canUnmask={canUnmask}
-              pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
-              headingRef={focusHandoff.register(sug.id)}
-              onReview={(decision, label) => runReviews([sug.id], decision, label, 'single')}
-            />
-          ))}
-        </AsyncSection>
+        {!selection.snapshotId && !connectionsQuery.isLoading ? (
+          <EmptyState
+            icon={CheckSquare}
+            headingLevel="h2"
+            title="No snapshot selected"
+            description="Register a source connection and discover a snapshot to review classification suggestions."
+            action={
+              onSelectScreen
+                ? {
+                    label: 'Go to Connections & Snapshots',
+                    onClick: () => onSelectScreen('connections'),
+                    variant: 'primary',
+                  }
+                : undefined
+            }
+            className="shadow-xs"
+          />
+        ) : (
+          <AsyncSection
+            isLoading={suggestionsQuery.isLoading}
+            error={suggestionsQuery.error}
+            isEmpty={suggestionsQuery.isSuccess && suggestions.length === 0}
+            onRetry={() => void suggestionsQuery.refetch()}
+            isRetrying={suggestionsQuery.isFetching}
+            loadingLabel="Loading classification suggestions…"
+            loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+            errorTitle="Unable to load classification suggestions."
+            empty={
+              <EmptyState
+                headingAs="h2"
+                headingRef={focusHandoff.register('empty-state')}
+                headingTabIndex={-1}
+                title="No suggestions for this snapshot and filter."
+                description={
+                  hasActiveFilters || statusFilter !== 'all'
+                    ? 'Try adjusting or clearing the active filters above.'
+                    : 'Scan a source snapshot to generate automated classification suggestions.'
+                }
+              />
+            }
+          >
+            {suggestions.map((sug) => (
+              <SuggestionCard
+                key={sug.id}
+                suggestion={sug}
+                checked={selectedIds.has(sug.id)}
+                onToggle={() => toggleSelect(sug.id)}
+                canReview={canReview}
+                canUnmask={canUnmask}
+                pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
+                headingRef={focusHandoff.register(sug.id)}
+                onReview={(decision, label) => runReviews([sug.id], decision, label, 'single')}
+              />
+            ))}
+          </AsyncSection>
+        )}
       </div>
     </div>
   );

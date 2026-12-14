@@ -1,4 +1,4 @@
-import { isValidElement, type ReactNode, type Ref } from 'react';
+import { isValidElement, type ComponentType, type ReactNode, type Ref } from 'react';
 import { ActionButton } from './FormControls';
 
 export interface EmptyStateAction {
@@ -12,9 +12,14 @@ export interface EmptyStateAction {
 
 export type EmptyStateSurface = 'card' | 'plain';
 
+export type EmptyStateIconComponent = ComponentType<{
+  className?: string;
+  'aria-hidden'?: boolean;
+}>;
+
 export interface EmptyStateProps {
-  /** Optional icon rendered inside a soft primary-tinted badge above the title. */
-  icon?: ReactNode;
+  /** Optional icon element or icon component rendered inside a decorative badge above the title. */
+  icon?: ReactNode | EmptyStateIconComponent;
   /** Concise plain-language heading for the empty state. */
   title: ReactNode;
   /** Optional guidance explaining why the section is empty and what to do next. */
@@ -23,9 +28,11 @@ export interface EmptyStateProps {
   action?: ReactNode | EmptyStateAction;
   /** Heading element to render for `title`. Defaults to `'h3'`. */
   headingAs?: 'h2' | 'h3' | 'p';
+  /** Alias for `headingAs` (`'h2' | 'h3'`). */
+  headingLevel?: 'h2' | 'h3';
   /** Optional ref forwarded to the title element (used by focus handoff targets). */
   headingRef?: Ref<HTMLHeadingElement & HTMLParagraphElement>;
-  /** Optional `tabIndex` forwarded to the title element (e.g. `-1` for programmatic focus). */
+  /** Optional `tabIndex` forwarded to the title element (defaults to `-1` when `headingRef` is provided). */
   headingTabIndex?: number;
   /** Uses tighter padding suitable for sidebars and nested panels. */
   compact?: boolean;
@@ -47,6 +54,18 @@ function isEmptyStateAction(action: ReactNode | EmptyStateAction): action is Emp
     'label' in action &&
     typeof action.label === 'string'
   );
+}
+
+function isIconComponent(
+  icon: ReactNode | EmptyStateIconComponent,
+): icon is EmptyStateIconComponent {
+  if (typeof icon === 'function') {
+    return true;
+  }
+  if (typeof icon === 'object' && icon !== null && !isValidElement(icon)) {
+    return typeof (icon as { $$typeof?: symbol }).$$typeof === 'symbol';
+  }
+  return false;
 }
 
 function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode {
@@ -89,13 +108,15 @@ function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode
 /**
  * Shared structured empty-state surface aligned with the Material 3 console tokens.
  * Gives operators plain-language guidance and an optional primary CTA instead of blank containers.
+ * Never render alongside a `QueryErrorBanner`.
  */
 export function EmptyState({
   icon,
   title,
   description,
   action,
-  headingAs = 'h3',
+  headingAs,
+  headingLevel,
   headingRef,
   headingTabIndex,
   compact = false,
@@ -103,6 +124,9 @@ export function EmptyState({
   className,
   testId,
 }: EmptyStateProps) {
+  const resolvedHeading = headingAs ?? headingLevel ?? 'h3';
+  const resolvedTabIndex = headingTabIndex ?? (headingRef ? -1 : undefined);
+
   const headingClass = compact
     ? 'rounded-sm text-sm font-semibold text-slate-900'
     : 'rounded-sm text-sm font-bold text-slate-900';
@@ -110,19 +134,28 @@ export function EmptyState({
   const surfaceClass = surface === 'card' ? 'rounded-xl border border-slate-200 bg-white' : '';
 
   const heading =
-    headingAs === 'h2' ? (
-      <h2 ref={headingRef} tabIndex={headingTabIndex} className={headingClass}>
+    resolvedHeading === 'h2' ? (
+      <h2 ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
         {title}
       </h2>
-    ) : headingAs === 'p' ? (
-      <p ref={headingRef} tabIndex={headingTabIndex} className={headingClass}>
+    ) : resolvedHeading === 'p' ? (
+      <p ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
         {title}
       </p>
     ) : (
-      <h3 ref={headingRef} tabIndex={headingTabIndex} className={headingClass}>
+      <h3 ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
         {title}
       </h3>
     );
+
+  const renderedIcon = icon
+    ? isIconComponent(icon)
+      ? (() => {
+          const Icon = icon;
+          return <Icon className="h-5 w-5" aria-hidden={true} />;
+        })()
+      : icon
+    : null;
 
   return (
     <div
@@ -131,14 +164,14 @@ export function EmptyState({
         compact ? 'px-4 py-6' : 'px-6 py-10'
       } ${className ?? ''}`.trim()}
     >
-      {icon && (
+      {renderedIcon && (
         <div
           className={`${
             compact ? 'h-9 w-9 mb-2.5' : 'h-10 w-10 mb-3'
           } rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 shrink-0`}
           aria-hidden="true"
         >
-          {icon}
+          {renderedIcon}
         </div>
       )}
       {heading}

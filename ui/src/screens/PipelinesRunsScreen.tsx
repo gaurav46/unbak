@@ -7,6 +7,7 @@ import {
   FileCheck,
   KeyRound,
   Play,
+  PlayCircle,
   Plus,
   Printer,
   RotateCcw,
@@ -31,14 +32,17 @@ import {
   useStartRun,
 } from '../api/hooks';
 import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import {
   formatComplianceReportCsv,
@@ -86,6 +90,7 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
 function useCopyFeedback() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const announce = useLiveAnnounce();
 
   useEffect(() => {
     return () => {
@@ -98,6 +103,7 @@ function useCopyFeedback() {
       // Clipboard API may be unavailable in restricted contexts.
     });
     setCopiedId(value);
+    announce(`Copied run ID ${value} to clipboard.`);
     if (timerRef.current !== null) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       setCopiedId((current) => (current === value ? null : current));
@@ -110,11 +116,13 @@ function useCopyFeedback() {
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
   onSelectRun?: (runId: string | null) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 export function PipelinesRunsScreen({
   selectedRunId: routeRunId = null,
   onSelectRun,
+  onSelectScreen,
 }: PipelinesRunsScreenProps = {}) {
   const { hasPermission } = useSession();
   // UI hints mirroring the server's granular RBAC.
@@ -124,7 +132,8 @@ export function PipelinesRunsScreen({
 
   const pipelinesQuery = usePipelines();
   const pipelines = pipelinesQuery.data ?? [];
-  const policies = usePolicies().data ?? [];
+  const policiesQuery = usePolicies();
+  const policies = policiesQuery.data ?? [];
   const sinks = useSinks().data ?? [];
   const connections = useConnections().data ?? [];
   const dryRun = useDryRunPipeline();
@@ -273,20 +282,33 @@ export function PipelinesRunsScreen({
           errorTitle="Unable to load pipelines."
           empty={
             <EmptyState
-              icon={<Play className="h-5 w-5" />}
-              title="No pipelines configured yet"
-              description="Create a pipeline to connect an approved policy version to a source connection and target sink."
-              action={
-                canCreate ? (
-                  <ActionButton
-                    onClick={() => setShowCreate(true)}
-                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                  >
-                    New Pipeline
-                  </ActionButton>
-                ) : undefined
+              icon={PlayCircle}
+              title="No pipelines yet"
+              description={
+                !policiesQuery.isLoading && policies.length === 0
+                  ? 'Create and approve a de-identification policy before configuring your first pipeline.'
+                  : 'Create a pipeline to link a source connection, approved policy, and target sink.'
               }
+              action={
+                policiesQuery.isLoading
+                  ? undefined
+                  : policies.length === 0
+                    ? onSelectScreen
+                      ? {
+                          label: 'Open Policy Editor',
+                          onClick: () => onSelectScreen('policies'),
+                          variant: 'primary',
+                        }
+                      : undefined
+                    : canCreate
+                      ? {
+                          label: 'Create First Pipeline',
+                          onClick: () => setShowCreate(true),
+                          variant: 'primary',
+                        }
+                      : undefined
+              }
+              className="shadow-xs"
             />
           }
         >
@@ -476,7 +498,10 @@ export function PipelinesRunsScreen({
             />
           }
         >
-          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs print:hidden">
+          <ScrollableRegion
+            ariaLabel="Run history table"
+            className="rounded-xl border border-slate-200 bg-white shadow-xs print:hidden"
+          >
             <table className="min-w-full text-left text-xs" aria-label="Run history">
               <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
                 <tr>
@@ -574,7 +599,7 @@ export function PipelinesRunsScreen({
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         </AsyncSection>
 
         {activeRunId && (
@@ -888,7 +913,10 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
           />
         </div>
 
-        <div className="overflow-x-auto rounded-lg border border-slate-200">
+        <ScrollableRegion
+          ariaLabel="Run partitions table"
+          className="rounded-lg border border-slate-200"
+        >
           <table className="min-w-full text-left text-xs">
             <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
               <tr>
@@ -953,7 +981,7 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
               })}
             </tbody>
           </table>
-        </div>
+        </ScrollableRegion>
 
         {canExecute && isRunActive(run) && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1096,7 +1124,10 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
                     </div>
                   )}
                 </div>
-                <div className="overflow-x-auto rounded-lg border border-slate-200">
+                <ScrollableRegion
+                  ariaLabel="Compliance column summary table"
+                  className="rounded-lg border border-slate-200"
+                >
                   <table className="min-w-full text-left text-xs">
                     <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                       <tr>
@@ -1125,7 +1156,7 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
                       ))}
                     </tbody>
                   </table>
-                </div>
+                </ScrollableRegion>
               </>
             )}
           </AsyncSection>

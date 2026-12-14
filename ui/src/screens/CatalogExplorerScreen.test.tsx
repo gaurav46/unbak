@@ -368,4 +368,25 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       'group-hover:bg-slate-50',
     );
   });
+
+  it('exposes LoadingStatus with role="status" for catalog tree and nested inside role="cell" for columns', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json({ tables: [] });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    const treeLoading = await screen.findByText(/loading catalog tree…/i);
+    expect(treeLoading).toHaveAttribute('role', 'status');
+    expect(treeLoading).toHaveAttribute('aria-live', 'polite');
+    expect(treeLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const columnsLoading = screen.getByText(/loading columns…/i);
+    expect(columnsLoading).toHaveAttribute('role', 'status');
+    expect(columnsLoading).toHaveAttribute('aria-live', 'polite');
+    expect(columnsLoading).toHaveAttribute('aria-atomic', 'true');
+    expect(columnsLoading.parentElement).toHaveAttribute('role', 'cell');
+  });
 });

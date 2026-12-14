@@ -706,4 +706,25 @@ describe('ClassificationQueueScreen', () => {
       ).not.toBeInTheDocument(),
     );
   });
+
+  it('renders EmptyState with navigation to Connections & Snapshots when no snapshot is selected', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    expect(
+      await screen.findByRole('heading', { level: 2, name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+    const goButton = screen.getByRole('button', { name: /go to connections & snapshots/i });
+    await user.click(goButton);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
 });
