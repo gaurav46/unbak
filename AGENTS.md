@@ -1,0 +1,103 @@
+# AGENTS.md
+
+unbak (open source, Apache-2.0): backups and databases → governed, documented, optionally de-identified
+datasets in ClickHouse and Iceberg.
+
+Start here for repository-wide rules and CI-enforced checks.
+- Plan: [docs/plan/README.md](docs/plan/README.md) · Decisions: [docs/adr/](docs/adr/)
+- How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md) · Coding guidelines: [docs/CODING_GUIDELINES.md](docs/CODING_GUIDELINES.md)
+- Local setup, build, run, and test: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) · CI details: [docs/ci.md](docs/ci.md)
+- Claude-specific subagent ownership: [CLAUDE.md](CLAUDE.md)
+
+## Layout
+
+- `crates/` Rust workspace: `unbak-core` (traits, byte budget, `Sensitive<T>`), `unbak-types`, `unbak-keys`,
+  `unbak-policy`, `unbak-deid`, `unbak-classify`, `source-mssql-bak`, `source-postgres`, `sink-clickhouse`,
+  `sink-iceberg`, `unbak-server` (Axum), `unbak-worker`, `unbak-cli` (`unbak` binary), `unbak-testkit`
+- `ui/` React + TS + Vite · `deploy/` compose + helm · `fuzz/` cargo-fuzz (own workspace, nightly) ·
+  `migrations/` metadata DB · `testdata/factory/` synthetic backup factory · `docs/formats/` format notes
+- `docs/deck/` stakeholder deck: edit `docs/deck/source/`, then run `python3 docs/deck/build.py`
+
+## Non-negotiables
+
+- **No real PHI/PII anywhere in the repo, tests, logs or PRs.** Use only factory-generated synthetic data.
+- **Nothing internal** (ADR 0009): this repo is public. Never add company or customer names, internal system
+  names, hostnames, real backups or real schemas, in code, docs, tests, commit messages or PRs.
+- **Keys and secrets** (ADR 0008): never store, log or return plaintext. Use envelope encryption in the
+  metadata DB, with the KEK only from `UNBAK_KEK_FILE`, unwrapped into zeroizing `SecretBytes` buffers
+  (`unbak-keys` enforces `#![forbid(unsafe_code)]`; hardened worker deployments handle process-level memory locking).
+- **Deny by default** (ADR 0006): never decode or emit a column or row that the approved policy doesn't allow.
+- **No `unsafe`** anywhere (workspace `forbid`). Use checked arithmetic and validate every length read from a file.
+- **No `std::env::var` in library code** (`clippy.toml`). Binaries take flags; secrets come from files, never flag values.
+- **Every allocation that scales with data goes through `ByteBudget`.**
+- **Sensitive values** use the `Sensitive<T>` wrapper. Never put them in `format!`, logs, errors or metric labels.
+- **Clean room** (ADR 0007): never copy or translate GPL code (OrcaMDF, Internals Viewer).
+- Changing the trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`) needs an ADR and the architect's review, in its own PR.
+- Everything is partition-aware (ADR 0010): sources plan partitions, workers lease them, and the sink commits once per run.
+
+## Checks before every PR
+
+Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
+(configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
+(`cargo fmt --all --check`, `cd ui && npm run format:check && npm run lint`, `docs/deck/build.py`
+freshness, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, and run
+`cargo clippy`, `cargo deny --all-features --locked check`, and `cd ui && npm run typecheck` on `pre-push`.
+
+Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
+(also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):
+
+### Rust & fuzz (`rust` and `deny` jobs)
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo fmt --manifest-path fuzz/Cargo.toml --all --check
+cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+cargo test --workspace --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
+cargo deny --all-features --locked check
+cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
+```
+
+### UI (`ui` job)
+
+```bash
+cd ui
+npm ci
+npm run format:check   # auto-format locally with: npm run format
+npm run lint
+npm run typecheck
+npm test
+npm run build
+npx playwright install --with-deps chromium   # once per machine
+npm run test:e2e
+```
+
+### Docs & deck (`docs` job)
+
+```bash
+python3 docs/deck/build.py
+git diff --exit-code -- docs/deck/unbak-plan.html
+lychee --offline --no-progress './**/*.md'
+```
+
+### Helm (`helm` job, requires Helm 3 and PyYAML)
+
+```bash
+python3 deploy/helm/verify_render.py
+```
+
+### Workflows (`workflows` job, requires PyYAML)
+
+```bash
+python3 .github/scripts/check_workflow_timeouts.py
+python3 .github/scripts/check_workflow_pins.py
+python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+### Integration smoke, commits & PR titles
+
+- Docker-backed tests are `#[ignore]` and named `smoke_*` when quick:
+  `cargo test --workspace --all-features --locked -- --ignored smoke_`
+- PR titles must follow [Conventional Commits](https://www.conventionalcommits.org/) (checked by CI).
+- Sign off every commit (`git commit -s`, DCO).
