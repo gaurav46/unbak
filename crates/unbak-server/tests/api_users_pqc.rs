@@ -3026,7 +3026,8 @@ async fn self_service_logout_revokes_only_caller_token_and_appends_audit_entry()
 
 #[tokio::test]
 async fn self_service_password_change_sheds_load_with_429_when_argon2_limiter_is_saturated() {
-    let store = Arc::new(InMemoryStore::new());
+    let limiter = unbak_server::Argon2Limiter::new(1);
+    let store = Arc::new(InMemoryStore::with_argon2_limiter(limiter.clone()));
     let hash = hash_password_async(secret_string("burst-user-pass-1"))
         .await
         .expect("hash");
@@ -3040,7 +3041,6 @@ async fn self_service_password_change_sheds_load_with_429_when_argon2_limiter_is
         .await
         .expect("create burst viewer");
 
-    let limiter = unbak_server::Argon2Limiter::new(1);
     let app = build_router(AppState::new(store).with_argon2_limiter(limiter));
 
     let (login_st, login_val) = send_json(
@@ -3103,5 +3103,118 @@ async fn self_service_password_change_sheds_load_with_429_when_argon2_limiter_is
     assert!(
         too_many > 0,
         "expected Argon2Limiter saturation to shed excess change-password requests with 429"
+    );
+}
+
+#[tokio::test]
+async fn mint_pqc_session_token_rejects_disabled_user_and_concurrent_password_change_prevents_toctou()
+ {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_hash = hash_password_async(secret_string("admin-pass-toctou"))
+        .await
+        .expect("admin hash");
+    let admin = store
+        .create_user(NewUser {
+            username: "toctou.admin".to_owned(),
+            display_name: "TOCTOU Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let viewer_hash = hash_password_async(secret_string("viewer-initial-pass"))
+        .await
+        .expect("viewer hash");
+    let viewer = store
+        .create_user(NewUser {
+            username: "toctou.viewer".to_owned(),
+            display_name: "TOCTOU Viewer".to_owned(),
+            password_hash: viewer_hash,
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create viewer");
+
+    // 1. Concurrent self-service password changes from the same initial password:
+    //    at most one may succeed; the loser must fail under the write-lock TOCTOU check.
+    let viewer_actor = unbak_server::AuthUser {
+        profile: viewer.clone(),
+    };
+    let limiter = unbak_server::Argon2Limiter::new(4);
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+
+    let s1 = Arc::clone(&store);
+    let a1 = viewer_actor.clone();
+    let l1 = limiter.clone();
+    let b1 = Arc::clone(&barrier);
+    let h1 = tokio::spawn(async move {
+        b1.wait().await;
+        s1.change_own_password(
+            &a1,
+            secret_string("viewer-initial-pass"),
+            secret_string("viewer-new-pass-one"),
+            "plaintext-over-tls",
+            &l1,
+        )
+        .await
+    });
+
+    let s2 = Arc::clone(&store);
+    let a2 = viewer_actor.clone();
+    let l2 = limiter.clone();
+    let b2 = Arc::clone(&barrier);
+    let h2 = tokio::spawn(async move {
+        b2.wait().await;
+        s2.change_own_password(
+            &a2,
+            secret_string("viewer-initial-pass"),
+            secret_string("viewer-new-pass-two"),
+            "plaintext-over-tls",
+            &l2,
+        )
+        .await
+    });
+
+    let (r1, r2) = tokio::join!(h1, h2);
+    let r1 = r1.expect("join 1");
+    let r2 = r2.expect("join 2");
+    let successes = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert_eq!(
+        successes, 1,
+        "expected exactly one concurrent change_own_password to succeed, got r1={r1:?}, r2={r2:?}"
+    );
+    let err = r1.err().or_else(|| r2.err()).expect("one must fail");
+    assert!(
+        matches!(err, unbak_server::ServerError::Unauthorized(_)),
+        "expected Unauthorized from TOCTOU re-check, got {err:?}"
+    );
+
+    // 2. Disabling the viewer must prevent mint_pqc_session_token from issuing a token.
+    let admin_actor = unbak_server::AuthUser { profile: admin };
+    store
+        .update_user(
+            &admin_actor,
+            viewer.id,
+            unbak_server::models::UpdateUserRequest {
+                display_name: None,
+                roles: None,
+                active: Some(false),
+                permission_overrides: None,
+            },
+        )
+        .await
+        .expect("disable viewer");
+
+    let mint_err = store
+        .mint_pqc_session_token(
+            viewer.id,
+            "session",
+            jiff::Timestamp::now() + SignedDuration::from_hours(1),
+        )
+        .await
+        .expect_err("mint_pqc_session_token must reject disabled user");
+    assert!(
+        matches!(mint_err, unbak_server::ServerError::Unauthorized(_)),
+        "expected Unauthorized for disabled user mint, got {mint_err:?}"
     );
 }

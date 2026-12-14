@@ -5539,11 +5539,17 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<ZeroizingSecret> {
         {
             let guard = self.read()?;
-            if !guard.users.contains_key(&user_id) {
-                return Err(ServerError::NotFound {
+            let user = guard
+                .users
+                .get(&user_id)
+                .ok_or_else(|| ServerError::NotFound {
                     resource: "user",
                     id: user_id.to_string(),
-                });
+                })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "user account is disabled".to_owned(),
+                ));
             }
         }
 
@@ -5561,11 +5567,17 @@ impl MetadataStore for InMemoryStore {
         let token_hash = hash_bearer_token(&token);
         {
             let mut guard = self.write()?;
-            if !guard.users.contains_key(&user_id) {
-                return Err(ServerError::NotFound {
+            let user = guard
+                .users
+                .get(&user_id)
+                .ok_or_else(|| ServerError::NotFound {
                     resource: "user",
                     id: user_id.to_string(),
-                });
+                })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "user account is disabled".to_owned(),
+                ));
             }
             guard.insert_token_locked(user_id, token_hash, expires_at);
         }
@@ -6120,6 +6132,7 @@ impl MetadataStore for InMemoryStore {
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        argon2_limiter: &Argon2Limiter,
     ) -> Result<u32> {
         validate_password_strength(&new_password)?;
 
@@ -6137,9 +6150,9 @@ impl MetadataStore for InMemoryStore {
         };
 
         let current_copy = secret_string(current_password.expose_secret().as_str());
-        if let Err(err) = self
-            .argon2_limiter
-            .try_verify_password_async(current_copy, stored_hash)
+        let stored_hash_copy = secret_string(stored_hash.expose_secret().as_str());
+        if let Err(err) = argon2_limiter
+            .try_verify_password_async(current_copy, stored_hash_copy)
             .await
         {
             return match err {
@@ -6161,10 +6174,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let new_hash = self
-            .argon2_limiter
-            .hash_password_async(new_password)
-            .await?;
+        let new_hash = argon2_limiter.hash_password_async(new_password).await?;
         let audit_permit = self.reserve_audit_slot().await?;
         let (revoked_count, audit_rx) = {
             let mut guard = self.write()?;
@@ -6176,6 +6186,16 @@ impl MetadataStore for InMemoryStore {
                 if !user.active {
                     return Err(ServerError::Unauthorized(
                         "invalid or expired bearer token".to_owned(),
+                    ));
+                }
+                if !bool::from(
+                    user.password_hash
+                        .expose_secret()
+                        .as_bytes()
+                        .ct_eq(stored_hash.expose_secret().as_bytes()),
+                ) {
+                    return Err(ServerError::Unauthorized(
+                        "current password is incorrect".to_owned(),
                     ));
                 }
                 user.password_hash = secret_string(new_hash);

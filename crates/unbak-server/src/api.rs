@@ -660,7 +660,13 @@ async fn change_password(
 
     let revoked_sessions = state
         .store
-        .change_own_password(&user, current_password, new_password, pqc_transport)
+        .change_own_password(
+            &user,
+            current_password,
+            new_password,
+            pqc_transport,
+            &state.argon2_limiter,
+        )
         .await?;
 
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
@@ -710,6 +716,20 @@ async fn logout(
         })?;
     let token_hash = hash_bearer_token(&secret_string(raw_token));
     let response = state.store.logout_session(&user, &token_hash).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user.id().to_string(),
+        None,
+        format!(
+            "{} signed out and revoked an active session",
+            user.profile.username
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Info,
+    );
     Ok(Json(response))
 }
 

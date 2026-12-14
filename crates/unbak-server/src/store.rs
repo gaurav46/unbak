@@ -11,7 +11,7 @@ use unbak_core::{Sensitive, Zeroizing};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{AuthUser, ZeroizingSecret};
+use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
@@ -683,11 +683,13 @@ pub trait MetadataStore: Send + Sync {
     /// Rotate the authenticated caller's own local password after verifying `current_password`.
     ///
     /// Does not require `users:manage`. Implementations must verify `current_password` under the
-    /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
-    /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
-    /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
-    /// stored hash and revoke all existing bearer tokens for `actor.id()`, and append an
-    /// `auth.password_changed` audit entry without leaking plaintext secrets.
+    /// supplied bounded [`Argon2Limiter`] (returning [`ServerError::TooManyRequests`] under
+    /// saturation and [`ServerError::Unauthorized`] if incorrect), validate `new_password`
+    /// strength, reject reuse of the identical password, hash `new_password` under
+    /// `argon2_limiter`, re-verify the stored password hash in constant time under the write lock
+    /// to prevent TOCTOU races, atomically replace the stored hash and revoke all existing bearer
+    /// tokens for `actor.id()`, and append an `auth.password_changed` audit entry without leaking
+    /// plaintext secrets.
     ///
     /// Returns the number of previously active bearer sessions revoked.
     async fn change_own_password(
@@ -696,6 +698,7 @@ pub trait MetadataStore: Send + Sync {
         current_password: ZeroizingSecret,
         new_password: ZeroizingSecret,
         pqc_transport: &str,
+        argon2_limiter: &Argon2Limiter,
     ) -> Result<u32>;
 
     /// Revoke the caller's current bearer token hash and append an `auth.logout` audit entry.

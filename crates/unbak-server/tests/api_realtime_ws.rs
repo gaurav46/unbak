@@ -1526,3 +1526,69 @@ async fn self_service_password_change_revokes_sibling_ws_and_rotated_token_conne
     srv.events.shutdown_token().cancel();
     let _ = srv.serve_handle.await;
 }
+
+#[tokio::test]
+async fn logout_revokes_active_ws_session_with_4401_and_keeps_sibling_session_connected() {
+    let srv = spawn_test_server().await;
+
+    // Sign in as viewer from two separate sessions (logged-out tab + sibling tab).
+    let logged_out_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+    let sibling_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+
+    let (mut logged_out_ws, _) = connect_async(&srv.ws_url)
+        .await
+        .expect("logged-out ws connect");
+    logged_out_ws
+        .send(Message::Text(auth_frame_json(&logged_out_token).into()))
+        .await
+        .expect("logged-out ws auth");
+    assert!(matches!(
+        read_ws_frame(&mut logged_out_ws).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    let (mut sibling_ws, _) = connect_async(&srv.ws_url)
+        .await
+        .expect("sibling ws connect");
+    sibling_ws
+        .send(Message::Text(auth_frame_json(&sibling_token).into()))
+        .await
+        .expect("sibling ws auth");
+    assert!(matches!(
+        read_ws_frame(&mut sibling_ws).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    // Call POST /api/auth/logout with the first session token.
+    let (status, body) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&logged_out_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "logout failed: {body}");
+    assert_eq!(body["logged_out"], true);
+
+    // Logged-out WebSocket must immediately receive SessionRevoked and close with 4401.
+    assert!(matches!(
+        read_ws_frame(&mut logged_out_ws).await,
+        WsServerFrame::SessionRevoked { .. }
+    ));
+    expect_close_code(&mut logged_out_ws, WS_CLOSE_UNAUTHORIZED).await;
+
+    // Sibling session for the same user stays connected and responds to Ping.
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
+    sibling_ws
+        .send(Message::Text(ping_json.into()))
+        .await
+        .expect("sibling ping");
+    assert!(matches!(
+        read_ws_frame(&mut sibling_ws).await,
+        WsServerFrame::Pong
+    ));
+
+    srv.events.shutdown_token().cancel();
+    let _ = srv.serve_handle.await;
+}
