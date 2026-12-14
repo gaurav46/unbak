@@ -461,7 +461,8 @@ export function SecretKeyField({
           )}
         </div>
         <p className="mt-1 text-[11px] text-slate-500">
-          Secrets are envelope-encrypted and never stored in config JSON.
+          Credentials are envelope-encrypted via <code className="font-mono">/api/keys</code> or the
+          CLI and never stored in config JSON.
         </p>
       </div>
     );
@@ -481,7 +482,8 @@ export function SecretKeyField({
         className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
       />
       <p className="mt-1 text-[11px] text-slate-500">
-        Secrets are envelope-encrypted and never stored in config JSON.
+        Credentials are envelope-encrypted via <code className="font-mono">/api/keys</code> or the
+        CLI and never stored in config JSON.
       </p>
     </div>
   );

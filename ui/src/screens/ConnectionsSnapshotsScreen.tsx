@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
   Cloud,
   Database,
   GitBranch,
@@ -13,8 +14,9 @@ import {
   RefreshCw,
   Server,
   Trash2,
+  X,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import {
   useConnections,
   useCreateConnection,
@@ -23,6 +25,7 @@ import {
   useDeleteSink,
   useDiscoveryJobs,
   useKeys,
+  usePolicies,
   useSinks,
   useSnapshots,
   useTestConnection,
@@ -40,6 +43,7 @@ import type {
   SecretRef,
   SinkRecord,
 } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
 import {
   ConnectionStructuredFields,
   SinkStructuredFields,
@@ -55,8 +59,10 @@ import {
 } from '../components/ConnectorFormFields';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
+import { EmptyState } from '../components/EmptyState';
 import { OutlinedButton } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
@@ -64,6 +70,7 @@ import { formatShortHash } from '../lib/format';
 
 interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 function configSummary(config: unknown): string {
@@ -80,15 +87,20 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
   return key ? `${key.name} (v${key.version})` : secretId;
 }
 
-export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
+export function ConnectionsSnapshotsScreen({
+  onInspectSnapshot,
+  onSelectScreen,
+}: ConnectionsSnapshotsScreenProps) {
   const { hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
+  const canReadCatalog = hasPermission('catalog:read');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
+  const policiesQuery = usePolicies(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
 
   const createConnection = useCreateConnection();
@@ -102,6 +114,39 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
   const deleteSink = useDeleteSink();
   const testSink = useTestSink();
   const testSinkById = useTestSinkById();
+
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const sinks = sinksQuery.data ?? [];
+  const policies = policiesQuery.data ?? [];
+
+  // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
+  // live discovery progress without duplicate network requests.
+  const snapshotQueries = useQueries({
+    queries: connections.map((conn) => ({
+      queryKey: ['connections', conn.id, 'snapshots'] as const,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        apiCall('get', '/connections/{id}/snapshots', {
+          path: { id: conn.id },
+          signal,
+        }),
+    })),
+  });
+
+  const [dismissedOnboarding, setDismissedOnboarding] = useState(false);
+
+  const hasConnections = connections.length > 0;
+  const hasSinks = sinks.length > 0;
+  const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
+  const hasPolicies = policies.length > 0;
+  const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
+  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies;
+  const showOnboarding =
+    !dismissedOnboarding &&
+    connectionsQuery.isSuccess &&
+    sinksQuery.isSuccess &&
+    policiesQuery.isSuccess &&
+    snapshotsSettled &&
+    !isSetupComplete;
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
@@ -479,12 +524,133 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
+  const onboardingSteps = [
+    {
+      id: 'source',
+      title: '1. Register a source',
+      description: 'Connect a backup or PostgreSQL source',
+      done: hasConnections,
+      action: canRegister
+        ? { label: 'Add Source', onClick: () => setShowConnForm(true) }
+        : undefined,
+    },
+    {
+      id: 'sink',
+      title: '2. Register a target sink',
+      description: 'Configure ClickHouse or Apache Iceberg',
+      done: hasSinks,
+      action: canRegister ? { label: 'Add Sink', onClick: () => setShowSinkForm(true) } : undefined,
+    },
+    {
+      id: 'snapshots',
+      title: '3. Discover snapshots',
+      description: 'Inspect tables in Catalog Explorer',
+      done: hasSnapshots,
+      action:
+        hasSnapshots && onSelectScreen
+          ? { label: 'Open Catalog', onClick: () => onSelectScreen('catalog') }
+          : undefined,
+    },
+    {
+      id: 'policy',
+      title: '4. Create policy & pipeline',
+      description: 'Define rules and run a dry-run plan',
+      done: hasPolicies,
+      action: onSelectScreen
+        ? { label: 'Open Policy Editor', onClick: () => onSelectScreen('policies') }
+        : undefined,
+    },
+  ];
+  const activeOnboardingIndex = onboardingSteps.findIndex((step) => !step.done);
+
   return (
     <div className="space-y-6">
       {!canRegister && (
         <p role="note" className="text-xs text-slate-500">
           Managing sources and sinks requires the Operator or Admin role.
         </p>
+      )}
+      {showOnboarding && (
+        <section
+          aria-labelledby="getting-started-heading"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
+              Getting Started
+            </h2>
+            <button
+              type="button"
+              aria-label="Dismiss Getting Started"
+              onClick={() => setDismissedOnboarding(true)}
+              className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+          <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+            {onboardingSteps.map((step, index) => {
+              const isActive = index === activeOnboardingIndex;
+              return (
+                <li
+                  key={step.id}
+                  className={
+                    step.done
+                      ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
+                      : isActive
+                        ? 'flex flex-col justify-between rounded-lg border border-indigo-300 bg-indigo-50/50 p-3.5'
+                        : 'flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/50 p-3.5'
+                  }
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={
+                          step.done
+                            ? 'text-xs font-semibold text-emerald-900'
+                            : isActive
+                              ? 'text-xs font-semibold text-indigo-800'
+                              : 'text-xs font-semibold text-slate-700'
+                        }
+                      >
+                        {step.title}
+                      </span>
+                      {step.done ? (
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-emerald-600"
+                          aria-hidden="true"
+                        />
+                      ) : isActive ? (
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full bg-indigo-600"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                    </div>
+                    <p
+                      className={
+                        isActive ? 'mt-1 text-xs text-slate-600' : 'mt-1 text-xs text-slate-500'
+                      }
+                    >
+                      {step.description}
+                    </p>
+                  </div>
+                  {isActive && step.action && (
+                    <div className="mt-2.5">
+                      <button
+                        type="button"
+                        onClick={step.action.onClick}
+                        className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+                      >
+                        {step.action.label}
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
       )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         {/* Source Connections Card */}
@@ -591,7 +757,9 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
           <div className="divide-y divide-slate-100">
             {connectionsQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading connections…</div>
+              <LoadingStatus className="px-5 py-6 text-sm text-slate-500">
+                Loading connections…
+              </LoadingStatus>
             )}
             {connectionsQuery.error && (
               <div className="p-5">
@@ -603,7 +771,23 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                 />
               </div>
             )}
-            {(connectionsQuery.data ?? []).map((conn) => {
+            {connectionsQuery.isSuccess && connections.length === 0 && (
+              <EmptyState
+                icon={Cloud}
+                title="No source connections yet"
+                description="Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs."
+                action={
+                  canRegister
+                    ? {
+                        label: 'Register First Source',
+                        onClick: () => setShowConnForm(true),
+                        variant: 'primary',
+                      }
+                    : undefined
+                }
+              />
+            )}
+            {connections.map((conn) => {
               const isEditing = editingConnId === conn.id;
               const isProbingRow = probingConnId === conn.id;
               const rowProbe = connRowProbes[conn.id];
@@ -858,7 +1042,9 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
           <div className="divide-y divide-slate-100">
             {sinksQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading sinks…</div>
+              <LoadingStatus className="px-5 py-6 text-sm text-slate-500">
+                Loading sinks…
+              </LoadingStatus>
             )}
             {sinksQuery.error && (
               <div className="p-5">
@@ -870,7 +1056,23 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                 />
               </div>
             )}
-            {(sinksQuery.data ?? []).map((sink) => {
+            {sinksQuery.isSuccess && sinks.length === 0 && (
+              <EmptyState
+                icon={Server}
+                title="No target sinks yet"
+                description="Add a ClickHouse or Apache Iceberg destination for transformed outputs."
+                action={
+                  canRegister
+                    ? {
+                        label: 'Register Target Sink',
+                        onClick: () => setShowSinkForm(true),
+                        variant: 'outlined',
+                      }
+                    : undefined
+                }
+              />
+            )}
+            {sinks.map((sink) => {
               const isEditing = editingSinkId === sink.id;
               const isProbingRow = probingSinkId === sink.id;
               const rowProbe = sinkRowProbes[sink.id];
@@ -1045,7 +1247,14 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </div>
         </div>
         <div className="p-4 sm:p-5 space-y-4">
-          {(connectionsQuery.data ?? []).map((conn) => (
+          {connectionsQuery.isSuccess && connections.length === 0 && (
+            <EmptyState
+              icon={GitBranch}
+              title="No snapshots discovered yet"
+              description="Snapshots appear here automatically after you register a source connection and run discovery."
+            />
+          )}
+          {connections.map((conn) => (
             <ConnectionSnapshots
               key={conn.id}
               connection={conn}
@@ -1120,13 +1329,17 @@ function DiscoveryStatusStrip({
   isTriggering: boolean;
   onRetry: () => void;
 }) {
+  const isFailed = job.status === 'failed';
+
+  let statusClassName: string | undefined;
+  let statusContent: ReactNode = null;
+
   if (job.status === 'pending') {
     if (pendingTimedOut) {
-      return (
-        <div
-          role="status"
-          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-        >
+      statusClassName =
+        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900';
+      statusContent = (
+        <>
           <span className="inline-flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
             <span>
@@ -1138,34 +1351,31 @@ function DiscoveryStatusStrip({
           <span className="text-amber-700 whitespace-nowrap">
             Queued {formatRelativeTime(job.created_at)}
           </span>
-        </div>
+        </>
+      );
+    } else {
+      statusClassName =
+        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700';
+      statusContent = (
+        <>
+          <span className="inline-flex items-center gap-2">
+            <Loader2
+              className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+              aria-hidden="true"
+            />
+            <span>Discovery scan queued — waiting for an active unbak-worker…</span>
+          </span>
+          <span className="text-slate-500 whitespace-nowrap">
+            {formatRelativeTime(job.created_at)}
+          </span>
+        </>
       );
     }
-    return (
-      <div
-        role="status"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
-      >
-        <span className="inline-flex items-center gap-2">
-          <Loader2
-            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-            aria-hidden="true"
-          />
-          <span>Discovery scan queued — waiting for an active unbak-worker…</span>
-        </span>
-        <span className="text-slate-500 whitespace-nowrap">
-          {formatRelativeTime(job.created_at)}
-        </span>
-      </div>
-    );
-  }
-
-  if (job.status === 'leased') {
-    return (
-      <div
-        role="status"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900"
-      >
+  } else if (job.status === 'leased') {
+    statusClassName =
+      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900';
+    statusContent = (
+      <>
         <span className="inline-flex items-center gap-2">
           <Loader2
             className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
@@ -1179,48 +1389,52 @@ function DiscoveryStatusStrip({
         <span className="text-indigo-700 whitespace-nowrap">
           {formatRelativeTime(job.started_at ?? job.created_at)}
         </span>
-      </div>
+      </>
     );
-  }
-
-  if (job.status === 'failed') {
-    return (
-      <div
-        role="alert"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-      >
-        <span className="min-w-0 break-words">
-          <strong className="font-semibold">Discovery scan failed:</strong>{' '}
-          {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+  } else if (!isFailed) {
+    statusClassName =
+      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900';
+    statusContent = (
+      <>
+        <span>
+          Last scan completed by{' '}
+          <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
+          {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
+          {job.suggestions_registered} classification{' '}
+          {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
         </span>
-        {canScan && (
-          <OutlinedButton
-            tone="danger"
-            disabled={isTriggering}
-            onClick={onRetry}
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
-          >
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-            Retry Scan
-          </OutlinedButton>
-        )}
-      </div>
+        <span className="text-emerald-700 whitespace-nowrap">
+          {formatRelativeTime(job.finished_at ?? job.created_at)}
+        </span>
+      </>
     );
   }
 
   return (
-    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900">
-      <span>
-        Last scan completed by{' '}
-        <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
-        {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
-        {job.suggestions_registered} classification{' '}
-        {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
-      </span>
-      <span className="text-emerald-700 whitespace-nowrap">
-        {formatRelativeTime(job.finished_at ?? job.created_at)}
-      </span>
-    </div>
+    <>
+      <div role="status" aria-live="polite" aria-atomic="true" className={statusClassName}>
+        {statusContent}
+      </div>
+      {isFailed && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <span role="alert" className="min-w-0 break-words">
+            <strong className="font-semibold">Discovery scan failed:</strong>{' '}
+            {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+          </span>
+          {canScan && (
+            <OutlinedButton
+              tone="danger"
+              disabled={isTriggering}
+              onClick={onRetry}
+              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
+            >
+              <RefreshCw className="h-3 w-3" aria-hidden="true" />
+              Retry Scan
+            </OutlinedButton>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1328,7 +1542,9 @@ function ConnectionSnapshots({
           onRetry={() => triggerDiscovery.mutate()}
         />
       )}
-      {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
+      {snapshotsQuery.isLoading && (
+        <LoadingStatus className="text-xs text-slate-500">Loading…</LoadingStatus>
+      )}
       {snapshotsQuery.error && (
         <QueryErrorBanner
           error={snapshotsQuery.error}
@@ -1339,10 +1555,18 @@ function ConnectionSnapshots({
         />
       )}
       {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 && (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-xs text-slate-500">
-          No snapshots discovered yet. Click <strong>Scan for Snapshots</strong> to inspect this
-          source with <code className="font-mono">unbak-worker</code>.
-        </div>
+        <EmptyState
+          icon={GitBranch}
+          title="No snapshots discovered yet"
+          description={
+            <>
+              Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
+              <code className="font-mono">unbak-worker</code>.
+            </>
+          }
+          compact
+          className="rounded-lg border border-dashed border-slate-300 bg-white/70"
+        />
       )}
       <ul className="space-y-2">
         {snapshots.map((snap) => (
