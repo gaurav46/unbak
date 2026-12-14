@@ -28,3 +28,7 @@ proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 unbak-keys.workspace = true
 unbak-testkit.workspace = true
+
+[[bench]]
+name = "deid_batch_throughput"
+harness = false

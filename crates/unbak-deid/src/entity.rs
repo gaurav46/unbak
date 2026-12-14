@@ -4,6 +4,7 @@
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write as _;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -277,6 +278,223 @@ fn update_len_prefixed(mac: &mut HmacSha256, bytes: &[u8]) {
     mac.update(bytes);
 }
 
+/// Sentinel `(start, len)` span marking a `NULL` entity-key cell in [`RedactedKeyArena`].
+const NULL_SPAN: (u32, u32) = (u32::MAX, u32::MAX);
+
+/// Contiguous, redacted, automatically zeroized arena storing normalized entity-key UTF-8 bytes
+/// with a `(start, len)` span table for non-string Arrow key columns.
+pub(crate) struct RedactedKeyArena {
+    bytes: Zeroizing<Vec<u8>>,
+    spans: Vec<(u32, u32)>,
+}
+
+impl fmt::Debug for RedactedKeyArena {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedactedKeyArena")
+            .field("rows", &self.spans.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl RedactedKeyArena {
+    fn with_capacity(rows: usize, byte_cap: usize) -> Self {
+        Self {
+            bytes: Zeroizing::new(Vec::with_capacity(byte_cap)),
+            spans: Vec::with_capacity(rows),
+        }
+    }
+
+    fn push_null(&mut self) {
+        self.spans.push(NULL_SPAN);
+    }
+
+    fn record_span(&mut self, start: usize) -> Result<()> {
+        let len = self.bytes.len().saturating_sub(start);
+        let start_u32 = u32::try_from(start).map_err(|_| DeidError::Arrow {
+            context: "entity_key_arena_overflow",
+            kind: "overflow",
+        })?;
+        let len_u32 = u32::try_from(len).map_err(|_| DeidError::Arrow {
+            context: "entity_key_arena_overflow",
+            kind: "overflow",
+        })?;
+        if start_u32 == u32::MAX || len_u32 == u32::MAX {
+            return Err(DeidError::Arrow {
+                context: "entity_key_arena_overflow",
+                kind: "overflow",
+            });
+        }
+        self.spans.push((start_u32, len_u32));
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn get(&self, row: usize) -> Option<&str> {
+        let &(start, len) = self.spans.get(row)?;
+        if (start, len) == NULL_SPAN {
+            return None;
+        }
+        let start_usize = usize::try_from(start).ok()?;
+        let len_usize = usize::try_from(len).ok()?;
+        let end_usize = start_usize.checked_add(len_usize)?;
+        let slice = self.bytes.get(start_usize..end_usize)?;
+        std::str::from_utf8(slice).ok()
+    }
+}
+
+/// Zero-copy / single-arena borrowed view over an entity-key column in a [`RecordBatch`].
+///
+/// - `Utf8` and `LargeUtf8` columns are borrowed directly from the Arrow array without cloning.
+/// - Integer (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`) and `FixedSizeBinary` columns are
+///   normalized once into a contiguous [`RedactedKeyArena`] with zero per-row heap allocations.
+/// - `BorrowedSlice` adapts public `&[Option<Sensitive<String>>]` callers without copying.
+pub(crate) enum EntityKeyColumn<'a> {
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
+    Arena(RedactedKeyArena),
+    BorrowedSlice(&'a [Option<Sensitive<String>>]),
+}
+
+impl fmt::Debug for EntityKeyColumn<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EntityKeyColumn")
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> EntityKeyColumn<'a> {
+    /// Wrap a caller-supplied slice of `Option<Sensitive<String>>` without copying.
+    #[must_use]
+    pub(crate) const fn from_slice(keys: &'a [Option<Sensitive<String>>]) -> Self {
+        Self::BorrowedSlice(keys)
+    }
+
+    fn extract_display_arena<T: fmt::Display>(
+        n: usize,
+        per_row_cap: usize,
+        mut value_at: impl FnMut(usize) -> Option<T>,
+    ) -> Result<Self> {
+        let mut arena = RedactedKeyArena::with_capacity(n, n.saturating_mul(per_row_cap));
+        for i in 0..n {
+            if let Some(val) = value_at(i) {
+                let start = arena.bytes.len();
+                let _ = write!(&mut *arena.bytes, "{val}");
+                arena.record_span(start)?;
+            } else {
+                arena.push_null();
+            }
+        }
+        Ok(Self::Arena(arena))
+    }
+
+    /// Extract a borrowed or single-arena entity-key view from `batch` for `key_column`.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::MissingColumn`] or [`DeidError::UnsupportedType`].
+    pub(crate) fn extract(batch: &'a RecordBatch, key_column: &str) -> Result<Self> {
+        let idx = batch
+            .schema()
+            .index_of(key_column)
+            .map_err(|_| DeidError::MissingColumn {
+                column: key_column.to_owned(),
+            })?;
+        let arr = batch.column(idx).as_ref();
+        let n = arr.len();
+
+        match arr.data_type() {
+            DataType::Utf8 => {
+                let typed = downcast::<StringArray>(arr, key_column, "entity_key")?;
+                Ok(Self::Utf8(typed))
+            }
+            DataType::LargeUtf8 => {
+                let typed = downcast::<LargeStringArray>(arr, key_column, "entity_key")?;
+                Ok(Self::LargeUtf8(typed))
+            }
+            DataType::Int8 => {
+                let typed = downcast::<Int8Array>(arr, key_column, "entity_key")?;
+                Self::extract_display_arena(n, 4, |i| (!typed.is_null(i)).then(|| typed.value(i)))
+            }
+            DataType::Int16 => {
+                let typed = downcast::<Int16Array>(arr, key_column, "entity_key")?;
+                Self::extract_display_arena(n, 6, |i| (!typed.is_null(i)).then(|| typed.value(i)))
+            }
+            DataType::Int32 => {
+                let typed = downcast::<Int32Array>(arr, key_column, "entity_key")?;
+                Self::extract_display_arena(n, 11, |i| (!typed.is_null(i)).then(|| typed.value(i)))
+            }
+            DataType::Int64 => {
+                let typed = downcast::<Int64Array>(arr, key_column, "entity_key")?;
+                Self::extract_display_arena(n, 20, |i| (!typed.is_null(i)).then(|| typed.value(i)))
+            }
+            DataType::UInt8 => {
+                let typed = downcast::<UInt8Array>(arr, key_column, "entity_key")?;
+                Self::extract_display_arena(n, 3, |i| (!typed.is_null(i)).then(|| typed.value(i)))
+            }
+            DataType::FixedSizeBinary(size) => {
+                let typed = downcast::<FixedSizeBinaryArray>(arr, key_column, "entity_key")?;
+                let per_row = usize::try_from(*size).unwrap_or(0).saturating_mul(2);
+                let mut arena = RedactedKeyArena::with_capacity(n, n.saturating_mul(per_row));
+                for i in 0..n {
+                    if typed.is_null(i) {
+                        arena.push_null();
+                    } else {
+                        let start = arena.bytes.len();
+                        write_hex_lower_bytes(typed.value(i), &mut arena.bytes);
+                        arena.record_span(start)?;
+                    }
+                }
+                Ok(Self::Arena(arena))
+            }
+            other => Err(DeidError::UnsupportedType {
+                column: key_column.to_owned(),
+                operation: "entity_key",
+                data_type: format!("{other:?}"),
+            }),
+        }
+    }
+
+    /// Number of rows represented by this entity-key view.
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Utf8(arr) => arr.len(),
+            Self::LargeUtf8(arr) => arr.len(),
+            Self::Arena(arena) => arena.len(),
+            Self::BorrowedSlice(slice) => slice.len(),
+        }
+    }
+
+    /// Borrow the canonical entity-key string for `row`, or `None` if the cell is `NULL` or out
+    /// of bounds.
+    #[must_use]
+    pub(crate) fn get(&self, row: usize) -> Option<&str> {
+        match self {
+            Self::Utf8(arr) => {
+                if row >= arr.len() || arr.is_null(row) {
+                    None
+                } else {
+                    Some(arr.value(row))
+                }
+            }
+            Self::LargeUtf8(arr) => {
+                if row >= arr.len() || arr.is_null(row) {
+                    None
+                } else {
+                    Some(arr.value(row))
+                }
+            }
+            Self::Arena(arena) => arena.get(row),
+            Self::BorrowedSlice(slice) => slice
+                .get(row)
+                .and_then(|opt| opt.as_ref().map(|s| s.expose_secret().as_str())),
+        }
+    }
+}
+
 /// Extract canonical entity-key strings (wrapped in [`Sensitive`]) for every row in `batch`.
 ///
 /// Returns `None` at row `i` if the entity-key cell is `NULL`.
@@ -371,10 +589,28 @@ pub fn encode_hex_lower(bytes: &[u8]) -> String {
 /// Append lowercase hexadecimal encoding of `bytes` directly into an existing `String` buffer.
 pub(crate) fn write_hex_lower(bytes: &[u8], out: &mut String) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.reserve(bytes.len() * 2);
+    out.reserve(bytes.len().saturating_mul(2));
     for &b in bytes {
-        out.push(char::from(HEX[usize::from(b >> 4)]));
-        out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(char::from(hi));
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(char::from(lo));
+        }
+    }
+}
+
+/// Append lowercase hexadecimal ASCII bytes of `bytes` directly into an existing `Vec<u8>` buffer.
+fn write_hex_lower_bytes(bytes: &[u8], out: &mut Vec<u8>) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        if let Some(&hi) = HEX.get(usize::from(b >> 4)) {
+            out.push(hi);
+        }
+        if let Some(&lo) = HEX.get(usize::from(b & 0x0f)) {
+            out.push(lo);
+        }
     }
 }
 
@@ -442,5 +678,71 @@ mod tests {
         let mut buf = String::from("tok_");
         write_hex_lower(&input, &mut buf);
         assert_eq!(buf, format!("tok_{}", encode_hex_lower(&input)));
+    }
+
+    #[test]
+    fn entity_key_column_matches_extract_entity_keys_all_types_and_redacts_debug() {
+        use arrow_schema::{Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k_i8", DataType::Int8, true),
+            Field::new("k_i16", DataType::Int16, true),
+            Field::new("k_i32", DataType::Int32, true),
+            Field::new("k_i64", DataType::Int64, true),
+            Field::new("k_u8", DataType::UInt8, true),
+            Field::new("k_str", DataType::Utf8, true),
+            Field::new("k_lstr", DataType::LargeUtf8, true),
+            Field::new("k_fbin", DataType::FixedSizeBinary(3), true),
+        ]));
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int8Array::from(vec![Some(i8::MIN), None, Some(i8::MAX)])),
+                Arc::new(Int16Array::from(vec![Some(i16::MIN), None, Some(i16::MAX)])),
+                Arc::new(Int32Array::from(vec![Some(i32::MIN), None, Some(i32::MAX)])),
+                Arc::new(Int64Array::from(vec![Some(i64::MIN), None, Some(i64::MAX)])),
+                Arc::new(UInt8Array::from(vec![Some(0), None, Some(u8::MAX)])),
+                Arc::new(StringArray::from(vec![Some(""), None, Some("pat-café-42")])),
+                Arc::new(LargeStringArray::from(vec![
+                    Some("large-secret-key"),
+                    None,
+                    Some("日本語"),
+                ])),
+                Arc::new(
+                    FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                        vec![
+                            Some([0x00_u8, 0xAB, 0xFF].as_slice()),
+                            None,
+                            Some([0x10_u8, 0x20, 0x30].as_slice()),
+                        ]
+                        .into_iter(),
+                        3,
+                    )
+                    .expect("fbin"),
+                ),
+            ],
+        )
+        .expect("batch");
+
+        for col_name in [
+            "k_i8", "k_i16", "k_i32", "k_i64", "k_u8", "k_str", "k_lstr", "k_fbin",
+        ] {
+            let expected = extract_entity_keys(&batch, col_name).expect("extract_entity_keys");
+            let view = EntityKeyColumn::extract(&batch, col_name).expect("EntityKeyColumn");
+            assert_eq!(view.len(), expected.len());
+            for (row, exp) in expected.iter().enumerate() {
+                assert_eq!(
+                    view.get(row),
+                    exp.as_ref().map(|s| s.expose_secret().as_str()),
+                    "mismatch for column {col_name} row {row}"
+                );
+            }
+            assert_eq!(view.get(view.len()), None);
+            let dbg = format!("{view:?}");
+            assert!(!dbg.contains("pat-café-42"));
+            assert!(!dbg.contains("large-secret-key"));
+            assert!(!dbg.contains("00abff"));
+        }
     }
 }
