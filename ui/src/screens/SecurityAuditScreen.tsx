@@ -1,16 +1,93 @@
 import { memo, startTransition, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { AlertTriangle, CheckCircle2, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Download, Lock, RefreshCw, ShieldCheck } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useAuditLog, usePqcKeys, useRotatePqcKeys, useVerifyAuditLog } from '../api/hooks';
+import {
+  useAuditLog,
+  useExportAuditLog,
+  usePqcKeys,
+  useRoles,
+  useRotatePqcKeys,
+  useVerifyAuditLog,
+} from '../api/hooks';
 import type { AuditEntry, PqcKeySummary } from '../api/types';
-import { Checkbox, OutlinedButton, TextInput } from '../components/FormControls';
+import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 
 const AUDIT_PAGE_SIZE = 100;
+
+const AUDIT_ACTION_OPTIONS: readonly string[] = [
+  'audit.export',
+  'auth.login',
+  'catalog.doc.upsert',
+  'classification.review',
+  'connection.create',
+  'connection.delete',
+  'connection.update',
+  'discovery.complete',
+  'discovery.enqueue',
+  'discovery.fail',
+  'key.create',
+  'key.rotate',
+  'pipeline.create',
+  'policy.create',
+  'policy.version.approve',
+  'policy.version.draft',
+  'policy.version.reject',
+  'policy.version.submit',
+  'pqc.keys.rotate',
+  'role.create',
+  'role.delete',
+  'role.update',
+  'run.abort',
+  'run.commit',
+  'run.commit_rejected',
+  'run.start',
+  'sample.unmask',
+  'sink.create',
+  'sink.delete',
+  'sink.update',
+  'user.create',
+  'user.delete',
+  'user.password_reset',
+  'user.sessions_revoke',
+  'user.update',
+];
+
+const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
+  'audit_log',
+  'classification',
+  'column',
+  'connection',
+  'discovery_job',
+  'glossary',
+  'pipeline',
+  'policy',
+  'policy_version',
+  'pqc_key',
+  'role',
+  'run',
+  'sample',
+  'secret',
+  'sink',
+  'system',
+  'table',
+  'user',
+];
+
+const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
+  'admin',
+  'approver',
+  'data_steward',
+  'operator',
+  'viewer',
+  'system',
+  'anonymous',
+];
 
 export function SecurityAuditScreen() {
   const currentUser = useCurrentUser();
@@ -18,11 +95,42 @@ export function SecurityAuditScreen() {
 
   const canManageKeys = hasPermission('keys:manage');
   const canReadAudit = hasPermission('audit:read');
+  const canReadRoles = hasPermission('users:manage') || hasPermission('roles:manage');
 
   const pqcKeysQuery = usePqcKeys();
   const rotateKeys = useRotatePqcKeys();
+  const rolesQuery = useRoles(canReadRoles);
   const [auditOffset, setAuditOffset] = useState(0);
-  const auditQuery = useAuditLog(canReadAudit, { limit: AUDIT_PAGE_SIZE, offset: auditOffset });
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [resourceFilter, setResourceFilter] = useState('');
+  const [actorRoleFilter, setActorRoleFilter] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
+
+  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
+  const activeFilters = useMemo(
+    () => ({
+      action: actionFilter || undefined,
+      resource_kind: resourceFilter || undefined,
+      actor_role: actorRoleFilter || undefined,
+      from: startDate ? `${startDate}T00:00:00Z` : undefined,
+      to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
+    }),
+    [actionFilter, resourceFilter, actorRoleFilter, startDate, endDate],
+  );
+  const hasActiveFilters = Boolean(
+    startDate || endDate || actionFilter || resourceFilter || actorRoleFilter,
+  );
+
+  const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid, {
+    limit: AUDIT_PAGE_SIZE,
+    offset: auditOffset,
+    ...activeFilters,
+  });
+  const exportAudit = useExportAuditLog();
   const serverVerify = useVerifyAuditLog();
 
   const [rotateReason, setRotateReason] = useState('');
@@ -60,6 +168,57 @@ export function SecurityAuditScreen() {
     setAuditOffset(Math.max(0, nextOffset));
     setClientVerifyResult(null);
     setClientVerifyError(null);
+  };
+
+  const resetAuditFilters = () => {
+    abortClientVerify();
+    setStartDate('');
+    setEndDate('');
+    setActionFilter('');
+    setResourceFilter('');
+    setActorRoleFilter('');
+    setAuditOffset(0);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+    setExportError(null);
+    setExportTruncatedNotice(null);
+  };
+
+  const updateFilter = (setter: (value: string) => void) => (value: string) => {
+    abortClientVerify();
+    setter(value);
+    setAuditOffset(0);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+    setExportError(null);
+    setExportTruncatedNotice(null);
+  };
+
+  const handleExportAudit = async (format: 'csv' | 'json') => {
+    if (dateRangeInvalid) {
+      setExportError('Start date must be on or before end date.');
+      return;
+    }
+    setExportError(null);
+    setExportTruncatedNotice(null);
+    setExportingFormat(format);
+    try {
+      const result = await exportAudit.mutateAsync({ format, filters: activeFilters });
+      triggerBlobDownload(
+        result.blob,
+        result.filename ?? `unbak-audit-log.${format}`,
+        result.contentType,
+      );
+      if (result.truncated) {
+        setExportTruncatedNotice(
+          'Audit export was capped at the server export limit (10,000 rows or 16 MiB). Narrow your date range or filters to download all matching entries.',
+        );
+      }
+    } catch (err) {
+      setExportError(errorMessage(err, `Failed to export audit log as ${format.toUpperCase()}.`));
+    } finally {
+      setExportingFormat(null);
+    }
   };
 
   const handleRotate = async (e: FormEvent<HTMLFormElement>) => {
@@ -136,6 +295,16 @@ export function SecurityAuditScreen() {
     () => auditQuery.data?.entries ?? [],
     [auditQuery.data?.entries],
   );
+  const actorRoleOptions = useMemo(() => {
+    const seen = new Set<string>(DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS);
+    for (const role of rolesQuery.data ?? []) {
+      if (role.name.trim()) seen.add(role.name.trim());
+    }
+    for (const entry of entries) {
+      if (entry.actor_role.trim()) seen.add(entry.actor_role.trim());
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [rolesQuery.data, entries]);
   const reversedEntries = useMemo(() => [...entries].reverse(), [entries]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
@@ -143,6 +312,7 @@ export function SecurityAuditScreen() {
   const hasMore = auditQuery.data?.has_more ?? effectiveOffset + entries.length < totalEntries;
   const isPartialPage =
     Boolean(auditQuery.data) && (hasMore || effectiveOffset > 0 || entries.length < totalEntries);
+  const isScopedClientVerify = hasActiveFilters || isPartialPage;
   const rangeStart = entries.length > 0 ? effectiveOffset + 1 : 0;
   const rangeEnd = effectiveOffset + entries.length;
   const currentPage = Math.floor(effectiveOffset / effectiveLimit) + 1;
@@ -346,8 +516,10 @@ export function SecurityAuditScreen() {
                   </h2>
                   <p className="text-xs text-slate-500">
                     {isPartialPage
-                      ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} entries`
-                      : `${totalEntries} entries`}{' '}
+                      ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} ${hasActiveFilters ? 'matching ' : ''}entries`
+                      : hasActiveFilters
+                        ? `${totalEntries} matching ${totalEntries === 1 ? 'entry' : 'entries'}`
+                        : `${totalEntries} entries`}{' '}
                     · Server chain status:{' '}
                     <strong>
                       {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
@@ -377,10 +549,170 @@ export function SecurityAuditScreen() {
                   >
                     {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
                   </OutlinedButton>
+                  <OutlinedButton
+                    disabled={exportingFormat !== null || dateRangeInvalid}
+                    onClick={() => void handleExportAudit('csv')}
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
+                  </OutlinedButton>
+                  <OutlinedButton
+                    disabled={exportingFormat !== null || dateRangeInvalid}
+                    onClick={() => void handleExportAudit('json')}
+                    className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
+                  </OutlinedButton>
                 </div>
               </div>
 
-              {isPartialPage && (
+              {/* Inline Audit Filter Bar */}
+              <div
+                role="search"
+                aria-label="Filter audit log"
+                className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-3"
+              >
+                <div className="flex flex-wrap items-end gap-3">
+                  <div>
+                    <label
+                      htmlFor="audit-filter-start-date"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      Start date
+                    </label>
+                    <TextInput
+                      id="audit-filter-start-date"
+                      type="date"
+                      value={startDate}
+                      onChange={(e) => updateFilter(setStartDate)(e.target.value)}
+                      className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="audit-filter-end-date"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      End date
+                    </label>
+                    <TextInput
+                      id="audit-filter-end-date"
+                      type="date"
+                      value={endDate}
+                      onChange={(e) => updateFilter(setEndDate)(e.target.value)}
+                      className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="audit-filter-action"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      Action
+                    </label>
+                    <Select
+                      id="audit-filter-action"
+                      value={actionFilter}
+                      onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
+                      className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                    >
+                      <option value="">All actions</option>
+                      {AUDIT_ACTION_OPTIONS.map((act) => (
+                        <option key={act} value={act}>
+                          {act}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="audit-filter-resource"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      Resource
+                    </label>
+                    <Select
+                      id="audit-filter-resource"
+                      value={resourceFilter}
+                      onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
+                      className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                    >
+                      <option value="">All resources</option>
+                      {AUDIT_RESOURCE_OPTIONS.map((res) => (
+                        <option key={res} value={res}>
+                          {res}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="audit-filter-actor-role"
+                      className="block text-[11px] font-medium text-slate-600 mb-1"
+                    >
+                      Actor role
+                    </label>
+                    <Select
+                      id="audit-filter-actor-role"
+                      value={actorRoleFilter}
+                      onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
+                      className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                    >
+                      <option value="">All roles</option>
+                      {actorRoleOptions.map((role) => (
+                        <option key={role} value={role}>
+                          {formatRoleLabel(role)}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={resetAuditFilters}
+                  disabled={!hasActiveFilters && auditOffset === 0}
+                  className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2"
+                >
+                  Reset filters
+                </button>
+              </div>
+
+              {dateRangeInvalid && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+                  <span>Start date must be on or before end date.</span>
+                </div>
+              )}
+
+              {exportError && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+                >
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+                  <span>{exportError}</span>
+                </div>
+              )}
+
+              {exportTruncatedNotice && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+                >
+                  <AlertTriangle
+                    className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <span>{exportTruncatedNotice}</span>
+                </div>
+              )}
+
+              {isScopedClientVerify && !dateRangeInvalid && (
                 <div
                   role="note"
                   className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
@@ -390,10 +722,27 @@ export function SecurityAuditScreen() {
                     aria-hidden="true"
                   />
                   <span>
-                    Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong>{' '}
-                    (entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification
-                    checks only the currently loaded page; use <strong>Server verify</strong> to
-                    verify the complete audit chain.
+                    {hasActiveFilters ? (
+                      <>
+                        Active filters narrow the view to{' '}
+                        <strong>
+                          {entries.length} visible filtered{' '}
+                          {entries.length === 1 ? 'entry' : 'entries'}
+                        </strong>
+                        {isPartialPage
+                          ? ` (page ${currentPage} of ${totalPages}, ${totalEntries} matching)`
+                          : ''}
+                        . Client-side ML-DSA-65 verification covers only the visible filtered
+                        entries; use <strong>Server verify</strong> to check the full audit chain.
+                      </>
+                    ) : (
+                      <>
+                        Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong>{' '}
+                        (entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side
+                        verification checks only the currently loaded page; use{' '}
+                        <strong>Server verify</strong> to verify the complete audit chain.
+                      </>
+                    )}
                   </span>
                 </div>
               )}
@@ -413,7 +762,7 @@ export function SecurityAuditScreen() {
                   role="status"
                   className={`rounded-xl border px-4 py-3 text-sm flex items-center gap-2 ${
                     clientVerifyResult.allValid
-                      ? isPartialPage
+                      ? isScopedClientVerify
                         ? 'border-amber-200 bg-amber-50 text-amber-950'
                         : 'border-emerald-200 bg-emerald-50 text-emerald-900'
                       : 'border-rose-200 bg-rose-50 text-rose-900'
@@ -425,9 +774,11 @@ export function SecurityAuditScreen() {
                     <strong>
                       {clientVerifyResult.validCount}/{clientVerifyResult.checked}
                     </strong>{' '}
-                    {isPartialPage
-                      ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
-                      : 'audit signatures verified locally in browser.'}
+                    {hasActiveFilters
+                      ? 'visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).'
+                      : isPartialPage
+                        ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
+                        : 'audit signatures verified locally in browser.'}
                   </span>
                 </div>
               )}
@@ -472,15 +823,10 @@ export function SecurityAuditScreen() {
                 />
               ) : (
                 <>
-                  <div className="space-y-2">
-                    {reversedEntries.map((entry) => (
-                      <AuditEntryRow
-                        key={entry.id}
-                        entry={entry}
-                        verifiedLocally={clientVerifyResult?.bySeq.get(entry.seq)}
-                      />
-                    ))}
-                  </div>
+                  <AuditEntriesList
+                    entries={reversedEntries}
+                    verifiedBySeq={clientVerifyResult?.bySeq}
+                  />
 
                   {isPartialPage && (
                     <nav
@@ -533,6 +879,26 @@ export function SecurityAuditScreen() {
   );
 }
 
+const AuditEntriesList = memo(function AuditEntriesList({
+  entries,
+  verifiedBySeq,
+}: {
+  entries: readonly AuditEntry[];
+  verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
+}) {
+  return (
+    <div className="space-y-2">
+      {entries.map((entry) => (
+        <AuditEntryRow
+          key={entry.id}
+          entry={entry}
+          verifiedLocally={verifiedBySeq?.get(entry.seq)}
+        />
+      ))}
+    </div>
+  );
+});
+
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
   verifiedLocally,
@@ -541,7 +907,10 @@ const AuditEntryRow = memo(function AuditEntryRow({
   verifiedLocally: boolean | undefined;
 }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' }}
+      className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+    >
       <div className="min-w-0 space-y-0.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono font-semibold text-slate-500">#{entry.seq}</span>

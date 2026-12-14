@@ -57,6 +57,10 @@ pub enum ServerError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    /// Client-supplied query parameters or request syntax were invalid.
+    #[error("bad request: {0}")]
+    BadRequest(String),
+
     /// Client-supplied payload or governance policy failed validation.
     #[error("validation error: {0}")]
     Validation(String),
@@ -91,6 +95,7 @@ impl ServerError {
             Self::Forbidden(_) | Self::FourEyesViolation => StatusCode::FORBIDDEN,
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::AuditIntegrity { .. } | Self::Crypto(_) | Self::Internal(_) => {
@@ -107,6 +112,7 @@ impl ServerError {
             Self::FourEyesViolation => "four_eyes_violation",
             Self::NotFound { .. } => "not_found",
             Self::Conflict(_) => "conflict",
+            Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_error",
             Self::TooManyRequests(_) => "too_many_requests",
             Self::AuditIntegrity { .. } => "audit_integrity_error",
