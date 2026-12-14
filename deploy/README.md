@@ -82,6 +82,8 @@ Stop the stack (add `-v` to also delete its volumes: databases, build cache and 
 docker compose -f deploy/docker-compose.yml --profile app --profile ui down
 ```
 
+> **Postgres migrations on existing volumes:** `postgres:16-alpine` runs `/docker-entrypoint-initdb.d/*.sql` scripts only when initializing an empty volume and skips them on existing volumes. If you already have an older `postgres_data` volume and need newly added migrations applied, recreate the volume with `docker compose -f deploy/docker-compose.yml down -v` before starting the stack again.
+
 Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` image; the upstream MinIO images are no longer published on Docker Hub):
 
 - S3 API: `http://127.0.0.1:9002` (path-style addressing; any region, for example `us-east-1`)
