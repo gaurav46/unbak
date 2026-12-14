@@ -827,4 +827,62 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
     expect(screen.queryByRole('button', { name: /^preview mrn$/i })).not.toBeInTheDocument();
   });
+
+  it('manages drawer focus, dismisses unmask form before closing on Escape, and clears stale samples on error', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'policies');
+
+    await screen.findByText('v3');
+    const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
+    await user.click(previewMrnButton);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(drawer).toHaveFocus();
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    // Open inline unmask form, press Escape -> form dismisses but drawer stays open.
+    const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    expect(within(unmaskSection).getByLabelText(/unmasked preview reason/i)).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      within(unmaskSection).queryByLabelText(/unmasked preview reason/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: /column preview/i })).toBeInTheDocument();
+
+    // Second Escape closes drawer and restores focus to the Preview mrn button.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(previewMrnButton).toHaveFocus();
+
+    // Reopen drawer, wait for data, then simulate a server error on next edit -> stale data is cleared.
+    await user.click(previewMrnButton);
+    const reopened = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(await within(reopened).findByTestId('column-preview-table')).toBeInTheDocument();
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'preview backend unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+    const reopenedUnmask = within(reopened).getByRole('region', {
+      name: /audited unmasked preview/i,
+    });
+    await user.click(within(reopenedUnmask).getByRole('button', { name: /preview unmasked/i }));
+    await user.type(
+      within(reopenedUnmask).getByLabelText(/unmasked preview reason/i),
+      'Triggering error state check',
+    );
+    await user.click(within(reopenedUnmask).getByRole('button', { name: /run audited preview/i }));
+    expect(await within(reopened).findByTestId('column-preview-error')).toHaveTextContent(
+      /preview backend unavailable/i,
+    );
+    expect(within(reopened).queryByTestId('column-preview-table')).not.toBeInTheDocument();
+  });
 });

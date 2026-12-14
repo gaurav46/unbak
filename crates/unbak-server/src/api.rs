@@ -61,6 +61,9 @@ const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 /// bounding unauthenticated request memory.
 pub const LOGIN_MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/policies/{id}/preview`.
+pub const PREVIEW_MAX_BODY_BYTES: usize = 128 * 1024;
+
 /// Default end-to-end request timeout applied to `POST /api/auth/login`.
 pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -262,6 +265,15 @@ pub fn build_router(mut state: AppState) -> Router {
             state.login_request_timeout,
         ));
 
+    let preview_route = Router::new()
+        .route("/api/policies/{id}/preview", post(preview_policy_columns))
+        .layer(DefaultBodyLimit::max(PREVIEW_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PREVIEW_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let ws_routes = Router::new().route("/api/events/ws", get(ws_events_handler));
 
     let http_routes = Router::new()
@@ -333,7 +345,6 @@ pub fn build_router(mut state: AppState) -> Router {
             post(reject_policy_version),
         )
         .route("/api/policies/{id}/export", get(export_policy))
-        .route("/api/policies/{id}/preview", post(preview_policy_columns))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
@@ -381,6 +392,7 @@ pub fn build_router(mut state: AppState) -> Router {
 
     Router::new()
         .merge(login_route)
+        .merge(preview_route)
         .merge(http_routes)
         .merge(ws_routes)
         .layer(cors)
@@ -1389,7 +1401,10 @@ async fn preview_policy_columns(
         .store
         .load_policy_preview_context(&user, policy_id, &req)
         .await?;
-    let resp = crate::preview::execute_policy_preview(&req, &ctx)?;
+    let resp =
+        tokio::task::spawn_blocking(move || crate::preview::execute_policy_preview(&req, &ctx))
+            .await
+            .map_err(|err| ServerError::Internal(format!("preview task failed: {err}")))??;
     Ok(Json(resp))
 }
 

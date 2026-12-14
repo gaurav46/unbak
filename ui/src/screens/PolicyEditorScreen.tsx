@@ -576,14 +576,28 @@ function PolicyVersionEditor({
       ? (activeRule.columns.find((c) => c.column === previewTarget.column) ?? null)
       : null;
 
-  const handlePreviewColumn = (column: string) => {
+  const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const handlePreviewColumn = (column: string, trigger?: HTMLButtonElement | null) => {
     if (!activeKey) return;
-    setPreviewTarget((prev) =>
-      prev && prev.tableKey === activeKey && prev.column === column
-        ? null
-        : { tableKey: activeKey, column },
-    );
+    setPreviewTarget((prev) => {
+      if (prev && prev.tableKey === activeKey && prev.column === column) {
+        previewTriggerRef.current = null;
+        return null;
+      }
+      previewTriggerRef.current = trigger ?? null;
+      return { tableKey: activeKey, column };
+    });
   };
+
+  const handleClosePreview = useCallback(() => {
+    setPreviewTarget(null);
+    const trigger = previewTriggerRef.current;
+    previewTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    }
+  }, []);
 
   return (
     <div className="space-y-4">
@@ -858,7 +872,7 @@ function PolicyVersionEditor({
           snapshotId={snapshot?.id ?? null}
           tableRule={activeRule}
           columnRule={activePreviewColumn}
-          onClose={() => setPreviewTarget(null)}
+          onClose={handleClosePreview}
         />
       )}
     </div>
@@ -872,7 +886,7 @@ interface TableRuleEditorProps {
   editable: boolean;
   canPreview: boolean;
   previewColumn: string | null;
-  onPreviewColumn?: (column: string) => void;
+  onPreviewColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onOpenKeys?: () => void;
   onChange: (next: PolicyTableRule) => void;
 }
@@ -1688,7 +1702,7 @@ function TableRuleEditor({
                               aria-label={`Preview ${name}`}
                               aria-pressed={isPreviewing}
                               title={isPreviewing ? `Previewing ${name}` : `Preview ${name}`}
-                              onClick={() => onPreviewColumn?.(name)}
+                              onClick={(e) => onPreviewColumn?.(name, e.currentTarget)}
                               className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
                                 isPreviewing
                                   ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'

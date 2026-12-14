@@ -3557,28 +3557,35 @@ impl MetadataStore for InMemoryStore {
         policy_id: Uuid,
         req: &crate::models::PolicyPreviewRequest,
     ) -> Result<crate::preview::PolicyPreviewContext> {
-        use crate::models::{MAX_PREVIEW_SAMPLES, PreviewSampleSource};
-        use crate::preview::{ColumnCachedSamples, PolicyPreviewContext};
+        use std::collections::BTreeSet;
 
-        if req.use_unmasked
-            && req
-                .reason
-                .as_deref()
-                .map(str::trim)
-                .is_none_or(str::is_empty)
+        use crate::models::{MAX_PREVIEW_SAMPLES, PreviewSampleSource};
+        use crate::preview::{ColumnCachedSamples, PolicyPreviewContext, validate_preview_request};
+
+        // Defense-in-depth RBAC enforcement inside the store boundary prior to any sample access
+        // or audit append.
+        actor.require_permission(Permission::SamplesViewMasked)?;
+        if !actor.has_permission(Permission::PoliciesAuthor)
+            && !actor.has_permission(Permission::PoliciesApprove)
         {
-            return Err(ServerError::Validation(
-                "unmasked preview requires a non-empty business reason".to_owned(),
+            return Err(ServerError::Forbidden(
+                "endpoint requires permission `policies:author` or `policies:approve`".to_owned(),
             ));
         }
+        if req.use_unmasked {
+            actor.require_permission(Permission::SamplesUnmask)?;
+        }
 
-        let target_col_names: Vec<String> = if let Some(ref col) = req.column {
-            vec![col.clone()]
+        // Validate request structure, bounds, and reason before any store lookup or audit append.
+        validate_preview_request(req)?;
+
+        let target_col_names: BTreeSet<&str> = if let Some(ref col) = req.column {
+            BTreeSet::from([col.as_str()])
         } else {
             req.table_rule
                 .columns
                 .iter()
-                .map(|c| c.column.clone())
+                .map(|c| c.column.as_str())
                 .collect()
         };
         let table_ref = format!(
@@ -3605,11 +3612,17 @@ impl MetadataStore for InMemoryStore {
 
             let snapshot_id = match req.snapshot_id {
                 Some(sid) => {
-                    if !guard.snapshots.contains_key(&sid) {
+                    let Some(snap) = guard.snapshots.get(&sid) else {
                         return Err(ServerError::NotFound {
                             resource: "snapshot",
                             id: sid.to_string(),
                         });
+                    };
+                    if snap.connection_id != policy.connection_id {
+                        return Err(ServerError::Validation(format!(
+                            "snapshot `{sid}` does not belong to policy connection `{}`",
+                            policy.connection_id
+                        )));
                     }
                     Some(sid)
                 }
@@ -3646,18 +3659,25 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            let mut column_samples = BTreeMap::new();
+            let mut column_samples: BTreeMap<String, ColumnCachedSamples> = BTreeMap::new();
             let mut unmasked_access_records: Vec<(Uuid, String, usize)> = Vec::new();
             if let Some(sid) = snapshot_id {
-                for suggestion in guard
+                // Collect and deterministically sort matching suggestions by descending confidence
+                // score, tie-broken by suggestion ID, so sample selection never depends on map order.
+                let mut matching_suggestions: Vec<&ClassificationSuggestion> = guard
                     .suggestions
                     .values()
-                    .filter(|s| s.snapshot_id == sid && s.table_ref == table_ref)
-                {
-                    if !target_col_names
-                        .iter()
-                        .any(|c| c == &suggestion.column_name)
-                    {
+                    .filter(|s| {
+                        s.snapshot_id == sid
+                            && s.table_ref == table_ref
+                            && target_col_names.contains(s.column_name.as_str())
+                    })
+                    .collect();
+                matching_suggestions
+                    .sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+
+                for suggestion in matching_suggestions {
+                    if column_samples.contains_key(&suggestion.column_name) {
                         continue;
                     }
                     if req.use_unmasked
@@ -3679,7 +3699,7 @@ impl MetadataStore for InMemoryStore {
                                 suggestion.column_name.clone(),
                                 ColumnCachedSamples {
                                     source: PreviewSampleSource::CatalogUnmasked,
-                                    values: vals,
+                                    values: Sensitive::new(Zeroizing::new(vals)),
                                 },
                             );
                             continue;
@@ -3696,7 +3716,7 @@ impl MetadataStore for InMemoryStore {
                             suggestion.column_name.clone(),
                             ColumnCachedSamples {
                                 source: PreviewSampleSource::CatalogMasked,
-                                values: vals,
+                                values: Sensitive::new(Zeroizing::new(vals)),
                             },
                         );
                     }

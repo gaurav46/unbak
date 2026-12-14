@@ -1578,6 +1578,15 @@ pub struct PolicyExport {
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
 pub const MAX_PREVIEW_SAMPLES: usize = 10;
 
+/// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
+pub const MAX_PREVIEW_COLUMNS: usize = 64;
+
+/// Maximum byte length of `PolicyPreviewRequest.reason` to bound hash-chained audit metadata.
+pub const MAX_PREVIEW_REASON_BYTES: usize = 1024;
+
+/// Maximum byte length of identifier and key reference fields in `PolicyPreviewRequest`.
+pub const MAX_PREVIEW_IDENTIFIER_BYTES: usize = 256;
+
 /// Origin of sample inputs evaluated by `POST /api/policies/{id}/preview`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

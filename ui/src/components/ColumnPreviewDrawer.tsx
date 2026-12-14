@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, Eye, Info, Lock, ShieldAlert, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { previewPolicyColumns } from '../api/hooks';
@@ -35,6 +35,7 @@ export function ColumnPreviewDrawer({
   columnRule,
   onClose,
 }: ColumnPreviewDrawerProps) {
+  const drawerRef = useRef<HTMLElement>(null);
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
 
@@ -49,16 +50,29 @@ export function ColumnPreviewDrawer({
     error: null,
   });
 
-  // Close drawer on Escape for keyboard accessibility.
+  // Move focus into the drawer on mount for keyboard/screen-reader accessibility.
+  useEffect(() => {
+    drawerRef.current?.focus();
+  }, []);
+
+  // Dismiss inline unmask form first, then close drawer on Escape; ignore already-handled events.
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        onClose();
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      if (showUnmaskForm) {
+        event.preventDefault();
+        setShowUnmaskForm(false);
+        setReasonError(null);
+        return;
       }
+      event.preventDefault();
+      onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [onClose]);
+  }, [onClose, showUnmaskForm]);
+
+  const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
 
   const requestPayload: PolicyPreviewRequest = useMemo(
     () => ({
@@ -72,8 +86,8 @@ export function ColumnPreviewDrawer({
       },
       snapshot_id: snapshotId,
       column: columnRule.column,
-      use_unmasked: unmaskedReason !== null,
-      reason: unmaskedReason,
+      use_unmasked: canUnmask && effectiveUnmaskedReason !== null,
+      reason: effectiveUnmaskedReason,
     }),
     [
       tableRule.schema_name,
@@ -83,7 +97,8 @@ export function ColumnPreviewDrawer({
       tableRule.rows,
       columnRule,
       snapshotId,
-      unmaskedReason,
+      canUnmask,
+      effectiveUnmaskedReason,
     ],
   );
 
@@ -102,11 +117,11 @@ export function ColumnPreviewDrawer({
         })
         .catch((err: unknown) => {
           if (controller.signal.aborted) return;
-          setFetchState((prev) => ({
+          setFetchState({
             key: requestKey,
-            data: prev.data,
+            data: null,
             error: errorMessage(err),
-          }));
+          });
         });
     }, PREVIEW_DEBOUNCE_MS);
 
@@ -151,9 +166,11 @@ export function ColumnPreviewDrawer({
 
   return (
     <aside
+      ref={drawerRef}
+      tabIndex={-1}
       aria-label="Column Preview"
       data-testid="column-preview-drawer"
-      className="fixed top-16 right-0 bottom-0 z-30 flex w-full max-w-[400px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+      className="fixed top-[var(--app-header-offset,4rem)] right-0 bottom-0 z-30 flex w-full max-w-[400px] flex-col border-l border-slate-200 bg-white shadow-2xl focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-indigo-600"
     >
       {/* Drawer Header */}
       <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
@@ -179,7 +196,7 @@ export function ColumnPreviewDrawer({
           type="button"
           aria-label="Close Column Preview"
           onClick={onClose}
-          className="rounded-lg p-1.5 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+          className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
         >
           <X className="h-4 w-4" aria-hidden="true" />
         </button>
@@ -335,7 +352,7 @@ export function ColumnPreviewDrawer({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {columnResult.samples.map((pair, idx) => (
-                  <tr key={`${idx}-${pair.input}`} className="hover:bg-slate-50/60">
+                  <tr key={idx} className="hover:bg-slate-50/60">
                     <td className="break-all px-3 py-2.5 text-slate-600">{pair.input}</td>
                     <td className="break-all px-3 py-2.5 font-medium text-indigo-800">
                       {pair.output === null ? (

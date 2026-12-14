@@ -4,7 +4,7 @@
 //! Previews never read production key material, never mutate saved `PolicyVersion` records,
 //! never open source database connections, and cap sample evaluation at [`MAX_PREVIEW_SAMPLES`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -13,7 +13,7 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use sha2::{Digest, Sha256};
-use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta};
+use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, cast_array, civil_from_days, date_shift_array,
     days_from_civil, fake_array, generalize_array, null_array, redact_array, tokenize_array,
@@ -28,9 +28,10 @@ use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
 use crate::models::{
-    CatalogColumnDto, ClassificationLabel, ColumnAction, ColumnPreviewResult, MAX_PREVIEW_SAMPLES,
-    PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
-    PolicyTableRule, PreviewSamplePair, PreviewSampleSource,
+    CatalogColumnDto, ClassificationLabel, ColumnAction, ColumnPreviewResult, MAX_PREVIEW_COLUMNS,
+    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_SAMPLES, PolicyColumnRule,
+    PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule,
+    PreviewSamplePair, PreviewSampleSource,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -46,7 +47,7 @@ pub const DEFAULT_PREVIEW_REDACT_KEEP_LAST: usize = 4;
 pub const DEFAULT_PREVIEW_BUCKET_WIDTH: i64 = 10;
 
 /// Catalog metadata and cached samples loaded from [`crate::store::MetadataStore`] for a preview.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PolicyPreviewContext {
     /// Policy identifier.
     pub policy_id: Uuid,
@@ -65,19 +66,18 @@ pub struct PolicyPreviewContext {
 }
 
 /// Cached samples resolved from the control-plane store for a single column.
-#[derive(Clone)]
 pub struct ColumnCachedSamples {
     /// Whether these samples are masked or audited unmasked values.
     pub source: PreviewSampleSource,
-    /// Up to [`MAX_PREVIEW_SAMPLES`] sample strings.
-    pub values: Vec<String>,
+    /// Up to [`MAX_PREVIEW_SAMPLES`] sample strings, zeroized on drop and redacted from `Debug`.
+    pub values: Sensitive<Zeroizing<Vec<String>>>,
 }
 
 impl std::fmt::Debug for ColumnCachedSamples {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ColumnCachedSamples")
             .field("source", &self.source)
-            .field("count", &self.values.len())
+            .field("count", &self.values.expose_secret().len())
             .finish()
     }
 }
@@ -122,42 +122,132 @@ pub fn derive_ephemeral_preview_key(
         ServerError::Crypto(format!("ephemeral preview key derivation failed: {err}"))
     })?;
 
-    Ok(SecretBytes::new(derived.to_vec().into_boxed_slice()))
+    Ok(SecretBytes::new(derived.as_slice()))
 }
 
-/// Execute a stateless column preview for `req` against pre-loaded `ctx`.
+fn check_identifier_len(field: &str, value: &str) -> Result<()> {
+    if value.len() > MAX_PREVIEW_IDENTIFIER_BYTES {
+        return Err(ServerError::Validation(format!(
+            "{field} exceeds maximum length of {MAX_PREVIEW_IDENTIFIER_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate structure and DoS bounds of a [`PolicyPreviewRequest`] prior to any sample access or
+/// audit log write.
 ///
 /// # Errors
-/// Returns [`ServerError::Validation`] if `table_rule` has empty schema/table/columns or if an
-/// explicit `req.column` filter does not match any column in `req.table_rule.columns`.
-pub fn execute_policy_preview(
-    req: &PolicyPreviewRequest,
-    ctx: &PolicyPreviewContext,
-) -> Result<PolicyPreviewResponse> {
+/// Returns [`ServerError::Validation`] if:
+/// - `schema_name` or `table_name` is empty or exceeds [`MAX_PREVIEW_IDENTIFIER_BYTES`],
+/// - `table_rule.columns` is empty, exceeds [`MAX_PREVIEW_COLUMNS`], or contains empty or
+///   duplicate column names,
+/// - any identifier or key reference field exceeds [`MAX_PREVIEW_IDENTIFIER_BYTES`],
+/// - an explicit `req.column` filter is empty, too long, or absent from `table_rule.columns`,
+/// - `req.reason` exceeds [`MAX_PREVIEW_REASON_BYTES`], or
+/// - `req.use_unmasked` is `true` without a non-empty `req.reason`.
+pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
+    if let Some(ref reason) = req.reason
+        && reason.len() > MAX_PREVIEW_REASON_BYTES
+    {
+        return Err(ServerError::Validation(format!(
+            "reason exceeds maximum length of {MAX_PREVIEW_REASON_BYTES} bytes"
+        )));
+    }
+    if req.use_unmasked
+        && req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+    {
+        return Err(ServerError::Validation(
+            "unmasked preview requires a non-empty business reason".to_owned(),
+        ));
+    }
+
     let table_rule = &req.table_rule;
     if table_rule.schema_name.trim().is_empty() || table_rule.table_name.trim().is_empty() {
         return Err(ServerError::Validation(
             "table_rule schema_name and table_name must be non-empty".to_owned(),
         ));
     }
+    check_identifier_len("table_rule.schema_name", &table_rule.schema_name)?;
+    check_identifier_len("table_rule.table_name", &table_rule.table_name)?;
+    if let Some(ref et) = table_rule.entity_type {
+        check_identifier_len("table_rule.entity_type", et)?;
+    }
+    if let Some(ref ek) = table_rule.entity_key_column {
+        check_identifier_len("table_rule.entity_key_column", ek)?;
+    }
+
     if table_rule.columns.is_empty() {
         return Err(ServerError::Validation(
             "table_rule must include at least one column to preview".to_owned(),
         ));
     }
+    if table_rule.columns.len() > MAX_PREVIEW_COLUMNS {
+        return Err(ServerError::Validation(format!(
+            "table_rule.columns exceeds maximum of {MAX_PREVIEW_COLUMNS} columns per preview request"
+        )));
+    }
 
-    let target_columns: Vec<&PolicyColumnRule> = if let Some(ref filter_col) = req.column {
-        let matched: Vec<&PolicyColumnRule> = table_rule
-            .columns
-            .iter()
-            .filter(|c| c.column == *filter_col)
-            .collect();
-        if matched.is_empty() {
+    let mut seen_columns: BTreeSet<&str> = BTreeSet::new();
+    for col in &table_rule.columns {
+        if col.column.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "table_rule.columns entries must have non-empty column names".to_owned(),
+            ));
+        }
+        check_identifier_len("column name", &col.column)?;
+        if !seen_columns.insert(col.column.as_str()) {
+            return Err(ServerError::Validation(format!(
+                "duplicate column `{}` in table_rule.columns",
+                col.column
+            )));
+        }
+        if let Some(ref kn) = col.key_name {
+            check_identifier_len("key_name", kn)?;
+        }
+        if let Some(ref et) = col.entity_type {
+            check_identifier_len("entity_type", et)?;
+        }
+    }
+
+    if let Some(ref filter_col) = req.column {
+        if filter_col.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "column filter must be non-empty when specified".to_owned(),
+            ));
+        }
+        check_identifier_len("column", filter_col)?;
+        if !seen_columns.contains(filter_col.as_str()) {
             return Err(ServerError::Validation(format!(
                 "column `{filter_col}` is not in table_rule.columns"
             )));
         }
-        matched
+    }
+
+    Ok(())
+}
+
+/// Execute a stateless column preview for `req` against pre-loaded `ctx`.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `req` fails [`validate_preview_request`].
+pub fn execute_policy_preview(
+    req: &PolicyPreviewRequest,
+    ctx: &PolicyPreviewContext,
+) -> Result<PolicyPreviewResponse> {
+    validate_preview_request(req)?;
+
+    let table_rule = &req.table_rule;
+    let target_columns: Vec<&PolicyColumnRule> = if let Some(ref filter_col) = req.column {
+        table_rule
+            .columns
+            .iter()
+            .filter(|c| c.column == *filter_col)
+            .collect()
     } else {
         table_rule.columns.iter().collect()
     };
@@ -194,7 +284,14 @@ fn preview_single_column(
     let (logical_type, type_warning) = parse_logical_type(raw_logical_type);
 
     let catalog_label = ctx.catalog_classifications.get(&col_rule.column).copied();
-    let effective_classification = col_rule.classification.or(catalog_label);
+    // In `lower-env`, reviewed catalog classifications are authoritative (matching
+    // `validate_policy_definition_with_catalog` in `store.rs`) so overriding `phi.direct` to
+    // `public` cannot suppress `PolicyCompiler` forbidden-action warnings.
+    let effective_classification = if ctx.environment == PolicyEnvironment::LowerEnv {
+        catalog_label.or(col_rule.classification)
+    } else {
+        col_rule.classification.or(catalog_label)
+    };
 
     let mut warnings = Vec::new();
     if let Some(w) = type_warning {
@@ -214,7 +311,14 @@ fn preview_single_column(
         ));
     }
 
-    let effective_key_name = effective_key_name_for_action(col_rule);
+    let (effective_key_name, used_fallback_key) = effective_key_name_for_action(col_rule);
+    if used_fallback_key {
+        warnings.push(format!(
+            "Action `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
+            col_rule.action.as_str(),
+            col_rule.column,
+        ));
+    }
     let entity_type = resolve_entity_type(col_rule, table_rule);
     let compiler_rule = to_policy_column_rule(
         col_rule,
@@ -235,10 +339,11 @@ fn preview_single_column(
     );
 
     let (sample_source, raw_inputs) = match ctx.column_samples.get(&col_rule.column) {
-        Some(cached) if !cached.values.is_empty() => (
+        Some(cached) if !cached.values.expose_secret().is_empty() => (
             cached.source,
             cached
                 .values
+                .expose_secret()
                 .iter()
                 .take(MAX_PREVIEW_SAMPLES)
                 .cloned()
@@ -285,7 +390,7 @@ fn preview_single_column(
     })
 }
 
-fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> Option<String> {
+fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> (Option<String>, bool) {
     match col_rule.action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => {
             let trimmed = col_rule
@@ -293,9 +398,12 @@ fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> Option<String> 
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            Some(trimmed.unwrap_or(DEFAULT_PREVIEW_KEY_NAME).to_owned())
+            match trimmed {
+                Some(name) => (Some(name.to_owned()), false),
+                None => (Some(DEFAULT_PREVIEW_KEY_NAME.to_owned()), true),
+            }
         }
-        _ => None,
+        _ => (None, false),
     }
 }
 
@@ -706,10 +814,8 @@ fn apply_preview_transform(
 }
 
 fn preview_entity_keys(inputs: &[String]) -> Vec<Option<Sensitive<String>>> {
-    inputs
-        .iter()
-        .enumerate()
-        .map(|(idx, val)| Some(Sensitive::new(format!("preview-entity-{idx}-{val}"))))
+    (0..inputs.len())
+        .map(|idx| Some(Sensitive::new(format!("preview-entity-{idx}"))))
         .collect()
 }
 
@@ -777,6 +883,21 @@ fn build_typed_array_best_effort(inputs: &[String], logical_type: &LogicalType) 
                 .collect();
             Arc::new(Int32Array::from(vals))
         }
+        LogicalType::Int16 if inputs.iter().all(|s| s.parse::<i16>().is_ok()) => {
+            let vals: Vec<i16> = inputs
+                .iter()
+                .filter_map(|s| s.parse::<i16>().ok())
+                .collect();
+            Arc::new(Int16Array::from(vals))
+        }
+        LogicalType::Int8 if inputs.iter().all(|s| s.parse::<i8>().is_ok()) => {
+            let vals: Vec<i8> = inputs.iter().filter_map(|s| s.parse::<i8>().ok()).collect();
+            Arc::new(Int8Array::from(vals))
+        }
+        LogicalType::UInt8 if inputs.iter().all(|s| s.parse::<u8>().is_ok()) => {
+            let vals: Vec<u8> = inputs.iter().filter_map(|s| s.parse::<u8>().ok()).collect();
+            Arc::new(UInt8Array::from(vals))
+        }
         LogicalType::Float64 if inputs.iter().all(|s| s.parse::<f64>().is_ok()) => {
             let vals: Vec<f64> = inputs
                 .iter()
@@ -791,7 +912,9 @@ fn build_typed_array_best_effort(inputs: &[String], logical_type: &LogicalType) 
                 .collect();
             Arc::new(Float32Array::from(vals))
         }
-        LogicalType::Date32 => build_temporal_array(inputs, logical_type)
+        LogicalType::Date32
+        | LogicalType::TimestampMicrosecond
+        | LogicalType::TimestampNanosecond => build_temporal_array(inputs, logical_type)
             .unwrap_or_else(|| Arc::new(StringArray::from(inputs.to_vec()))),
         _ => Arc::new(StringArray::from(inputs.to_vec())),
     }
@@ -1065,7 +1188,16 @@ pub fn synthesize_preview_samples(
                 "91".to_owned(),
             ];
         }
-        LogicalType::Int16 | LogicalType::Int32 | LogicalType::Int64 => {
+        LogicalType::Int16 => {
+            return vec![
+                "10421".to_owned(),
+                "10422".to_owned(),
+                "10423".to_owned(),
+                "10424".to_owned(),
+                "10425".to_owned(),
+            ];
+        }
+        LogicalType::Int32 | LogicalType::Int64 => {
             return vec![
                 "104821".to_owned(),
                 "104822".to_owned(),
@@ -1250,11 +1382,11 @@ mod tests {
             "mrn".to_owned(),
             ColumnCachedSamples {
                 source: PreviewSampleSource::CatalogMasked,
-                values: vec![
+                values: Sensitive::new(Zeroizing::new(vec![
                     "MRN-****-4821".to_owned(),
                     "MRN-****-1094".to_owned(),
                     "MRN-****-7732".to_owned(),
-                ],
+                ])),
             },
         );
 
@@ -1469,7 +1601,9 @@ mod tests {
             "mrn".to_owned(),
             ColumnCachedSamples {
                 source: PreviewSampleSource::CatalogMasked,
-                values: (0..25).map(|i| format!("MRN-****-{i:04}")).collect(),
+                values: Sensitive::new(Zeroizing::new(
+                    (0..25).map(|i| format!("MRN-****-{i:04}")).collect(),
+                )),
             },
         );
         let req = PolicyPreviewRequest {
@@ -1494,5 +1628,198 @@ mod tests {
         };
         let resp = execute_policy_preview(&req, &ctx).expect("capped preview succeeds");
         assert_eq!(resp.columns[0].samples.len(), MAX_PREVIEW_SAMPLES);
+    }
+
+    #[test]
+    fn lower_env_catalog_classification_is_authoritative_over_override() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        // `mrn` is catalog-classified `phi.direct`; overriding to `public` with `keep` must still
+        // emit both the conflict warning AND the PolicyCompiler forbidden-keep warning.
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("mrn".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let resp = execute_policy_preview(&req, &ctx).expect("preview succeeds");
+        let col = &resp.columns[0];
+        assert_eq!(col.classification, Some(ClassificationLabel::PhiDirect));
+        assert!(
+            col.warnings
+                .iter()
+                .any(|w| w.contains("conflicts with reviewed catalog classification")),
+            "expected conflict warning, got {:?}",
+            col.warnings
+        );
+        assert!(
+            col.warnings
+                .iter()
+                .any(|w| w.contains("phi.direct") && w.contains("lower-env")),
+            "expected PolicyCompiler forbidden-keep warning, got {:?}",
+            col.warnings
+        );
+    }
+
+    #[test]
+    fn missing_key_name_emits_ephemeral_fallback_warning() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        for (col_name, action) in [
+            ("mrn", ColumnAction::Tokenize),
+            ("mrn", ColumnAction::Fake),
+            ("date_of_birth", ColumnAction::DateShift),
+        ] {
+            let req = PolicyPreviewRequest {
+                snapshot_id: ctx.snapshot_id,
+                table_rule: PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "Patients".to_owned(),
+                    entity_type: Some("patient".to_owned()),
+                    entity_key_column: Some("patient_id".to_owned()),
+                    columns: vec![PolicyColumnRule {
+                        column: col_name.to_owned(),
+                        classification: None,
+                        action,
+                        entity_type: None,
+                        key_name: None,
+                    }],
+                    rows: Vec::new(),
+                },
+                column: Some(col_name.to_owned()),
+                use_unmasked: false,
+                reason: None,
+            };
+            let resp = execute_policy_preview(&req, &ctx).expect("preview succeeds");
+            let col = &resp.columns[0];
+            assert_eq!(col.key_name.as_deref(), Some(DEFAULT_PREVIEW_KEY_NAME));
+            assert!(
+                col.warnings.iter().any(
+                    |w| w.contains("has no `key_name`") && w.contains(DEFAULT_PREVIEW_KEY_NAME)
+                ),
+                "expected fallback key warning for {action:?}, got {:?}",
+                col.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn int16_synthetic_samples_and_typed_cast_arrays_succeed() {
+        let samples = synthesize_preview_samples("ward_code", &LogicalType::Int16, None);
+        assert!(samples.iter().all(|s| s.parse::<i16>().is_ok()));
+
+        let int16_arr = build_typed_array_best_effort(&samples, &LogicalType::Int16);
+        assert_eq!(int16_arr.data_type(), &DataType::Int16);
+
+        let int8_arr =
+            build_typed_array_best_effort(&["1".to_owned(), "2".to_owned()], &LogicalType::Int8);
+        assert_eq!(int8_arr.data_type(), &DataType::Int8);
+
+        let uint8_arr = build_typed_array_best_effort(
+            &["10".to_owned(), "200".to_owned()],
+            &LogicalType::UInt8,
+        );
+        assert_eq!(uint8_arr.data_type(), &DataType::UInt8);
+
+        let ts_samples =
+            synthesize_preview_samples("created_at", &LogicalType::TimestampMicrosecond, None);
+        let ts_arr = build_typed_array_best_effort(&ts_samples, &LogicalType::TimestampMicrosecond);
+        assert!(matches!(
+            ts_arr.data_type(),
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, _)
+        ));
+    }
+
+    #[test]
+    fn validate_preview_request_enforces_bounds_and_uniqueness() {
+        let base_col = |name: &str| PolicyColumnRule {
+            column: name.to_owned(),
+            classification: Some(ClassificationLabel::Public),
+            action: ColumnAction::Keep,
+            entity_type: None,
+            key_name: None,
+        };
+
+        // Too many columns (> MAX_PREVIEW_COLUMNS).
+        let too_many = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Wide".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: (0..=MAX_PREVIEW_COLUMNS)
+                    .map(|i| base_col(&format!("c{i}")))
+                    .collect(),
+                rows: Vec::new(),
+            },
+            column: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        assert!(validate_preview_request(&too_many).is_err());
+
+        // Duplicate columns.
+        let dup = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Dup".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![base_col("mrn"), base_col("mrn")],
+                rows: Vec::new(),
+            },
+            column: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        assert!(validate_preview_request(&dup).is_err());
+
+        // Empty column name.
+        let empty_col = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Empty".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![base_col("   ")],
+                rows: Vec::new(),
+            },
+            column: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        assert!(validate_preview_request(&empty_col).is_err());
+
+        // Oversized reason (> MAX_PREVIEW_REASON_BYTES).
+        let long_reason = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![base_col("mrn")],
+                rows: Vec::new(),
+            },
+            column: Some("mrn".to_owned()),
+            use_unmasked: true,
+            reason: Some("a".repeat(MAX_PREVIEW_REASON_BYTES + 1)),
+        };
+        assert!(validate_preview_request(&long_reason).is_err());
     }
 }

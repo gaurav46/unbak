@@ -2812,6 +2812,9 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'samples:view_masked');
     requireAnyPermission(caller, ['policies:author', 'policies:approve']);
     const body = await jsonBody<PolicyPreviewRequest>(request);
+    if (body.reason && body.reason.length > 1024) {
+      throw validation('reason exceeds maximum length of 1024 bytes');
+    }
     if (body.use_unmasked) {
       requirePermission(caller, 'samples:unmask');
       if (!body.reason?.trim()) {
@@ -2827,6 +2830,19 @@ export const handlers: HttpHandler[] = [
     if (!tableRule.columns || tableRule.columns.length === 0) {
       throw validation('table_rule must include at least one column to preview');
     }
+    if (tableRule.columns.length > 64) {
+      throw validation('table_rule.columns exceeds maximum of 64 columns per preview request');
+    }
+    const seenColumns = new Set<string>();
+    for (const col of tableRule.columns) {
+      if (!col.column?.trim()) {
+        throw validation('table_rule.columns entries must have non-empty column names');
+      }
+      if (seenColumns.has(col.column)) {
+        throw validation(`duplicate column \`${col.column}\` in table_rule.columns`);
+      }
+      seenColumns.add(col.column);
+    }
 
     const targetColumns: PolicyColumnRule[] = body.column
       ? tableRule.columns.filter((c) => c.column === body.column)
@@ -2837,8 +2853,14 @@ export const handlers: HttpHandler[] = [
 
     let snapshotId: string | null = body.snapshot_id ?? null;
     if (snapshotId) {
-      if (!state.snapshots.some((s) => s.id === snapshotId)) {
+      const snap = state.snapshots.find((s) => s.id === snapshotId);
+      if (!snap) {
         throw notFound('snapshot', snapshotId);
+      }
+      if (snap.connection_id !== policy.connection_id) {
+        throw validation(
+          `snapshot \`${snapshotId}\` does not belong to policy connection \`${policy.connection_id}\``,
+        );
       }
     } else {
       const snaps = state.snapshots
@@ -2860,7 +2882,11 @@ export const handlers: HttpHandler[] = [
       const catCol = catalogTable?.columns.find((c) => c.name === colRule.column);
       const logicalType = catCol?.logical_type ?? 'utf8';
       const catalogLabel = (catCol?.classification_label ?? null) as ClassificationLabel | null;
-      const effectiveLabel: ClassificationLabel | null = colRule.classification ?? catalogLabel;
+      // In lower-env, reviewed catalog classifications are authoritative (matching server).
+      const effectiveLabel: ClassificationLabel | null =
+        policy.environment === 'lower-env'
+          ? (catalogLabel ?? colRule.classification ?? null)
+          : (colRule.classification ?? catalogLabel);
 
       const warnings = mockPreviewWarnings(
         policy.environment,
@@ -3224,15 +3250,21 @@ function mockPreviewWarnings(
   if (environment === 'lower-env') {
     if (
       (effectiveLabel === 'phi.direct' || effectiveLabel === 'free_text_possible_phi') &&
-      colRule.action === 'keep'
+      (colRule.action === 'keep' || colRule.action === 'cast' || colRule.action === 'generalize')
     ) {
       warnings.push(
-        `Column \`${tableRef}.${colRule.column}\` (${effectiveLabel}) cannot use action \`keep\` in lower-env.`,
+        `Column \`${tableRef}.${colRule.column}\` (${effectiveLabel}) cannot use action \`${colRule.action}\` in lower-env.`,
       );
     }
-    if (effectiveLabel === 'secret' && colRule.action !== 'drop' && colRule.action !== 'null') {
+    if (
+      effectiveLabel === 'secret' &&
+      (colRule.action === 'keep' ||
+        colRule.action === 'cast' ||
+        colRule.action === 'redact' ||
+        colRule.action === 'generalize')
+    ) {
       warnings.push(
-        `Column \`${tableRef}.${colRule.column}\` (secret) must use \`drop\` or \`null\` in lower-env.`,
+        `Column \`${tableRef}.${colRule.column}\` (secret) cannot use action \`${colRule.action}\` in lower-env.`,
       );
     }
     if (effectiveLabel === null && colRule.action !== 'drop') {
@@ -3240,11 +3272,26 @@ function mockPreviewWarnings(
         `Column \`${tableRef}.${colRule.column}\` is unclassified; lower-env requires an explicit classification before saving.`,
       );
     }
+    if (
+      catalogLabel !== null &&
+      colRule.classification !== null &&
+      colRule.classification !== undefined &&
+      colRule.classification !== catalogLabel
+    ) {
+      warnings.push(
+        `lower-env classification \`${colRule.classification}\` conflicts with reviewed catalog classification \`${catalogLabel}\``,
+      );
+    }
   }
 
-  if (colRule.action === 'tokenize' && !colRule.key_name?.trim()) {
+  if (
+    (colRule.action === 'tokenize' ||
+      colRule.action === 'fake' ||
+      colRule.action === 'date_shift') &&
+    !colRule.key_name?.trim()
+  ) {
     warnings.push(
-      `Action \`tokenize\` on \`${tableRef}.${colRule.column}\` requires a key_name before saving.`,
+      `Action \`${colRule.action}\` on \`${tableRef}.${colRule.column}\` has no \`key_name\`; previewing with ephemeral fallback key \`ephemeral-preview-key\``,
     );
   }
 
@@ -3254,17 +3301,6 @@ function mockPreviewWarnings(
   ) {
     warnings.push(
       `Action \`date_shift\` on \`${tableRef}.${colRule.column}\` requires an entity_type binding for consistent per-entity offsets.`,
-    );
-  }
-
-  if (
-    catalogLabel === 'phi.direct' &&
-    colRule.classification !== null &&
-    colRule.classification !== undefined &&
-    colRule.classification === 'public'
-  ) {
-    warnings.push(
-      `Column \`${tableRef}.${colRule.column}\` overrides catalog classification \`phi.direct\` to \`public\`.`,
     );
   }
 
@@ -3381,8 +3417,15 @@ function mockTransformSamples(
       case 'drop':
       case 'null':
         return { input, output: null };
-      case 'redact':
-        return { input, output: '[REDACTED]' };
+      case 'redact': {
+        const chars = Array.from(input);
+        const keep = chars.length <= 4 ? 0 : 4;
+        const maskEnd = chars.length - keep;
+        const masked = chars
+          .map((ch, i) => (i < maskEnd && /[a-zA-Z0-9]/.test(ch) ? '*' : ch))
+          .join('');
+        return { input, output: masked };
+      }
       case 'tokenize': {
         const digest = deterministicHex(
           `${policyId}|${keyName}|${tableRef}|${column}|${input}`,
@@ -3411,9 +3454,12 @@ function mockTransformSamples(
         return { input, output: `SYN-${hex.slice(0, 8).toUpperCase()}` };
       }
       case 'generalize': {
-        if (/^\d{5}(-\d{4})?$/.test(input)) {
-          const zip3 = input.slice(0, 3);
-          return { input, output: LOW_POPULATION_ZIP3.has(zip3) ? '00000' : `${zip3}00` };
+        if (/^\d{5}(-\d{4})?$/.test(input) || col.includes('zip') || col.includes('postal')) {
+          const digits = input.replace(/\D/g, '').slice(0, 3);
+          return {
+            input,
+            output: digits.length < 3 || LOW_POPULATION_ZIP3.has(digits) ? '000' : digits,
+          };
         }
         const yearMatch = /^(\d{4})-\d{2}-\d{2}/.exec(input);
         if (yearMatch) {

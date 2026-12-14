@@ -370,9 +370,11 @@ pub trait MetadataStore: Send + Sync {
     /// default; audited unmasked only when `req.use_unmasked` is `true`) for a stateless column
     /// preview request.
     ///
-    /// When `req.use_unmasked` is `true`, callers MUST already have verified
-    /// [`Permission::SamplesUnmask`]; this method validates a non-empty `req.reason` and records
-    /// a `sample.preview_unmasked` hash-chained audit entry (metadata only — never sample values).
+    /// Enforces defense-in-depth RBAC (`samples:view_masked`, `policies:author | policies:approve`,
+    /// and `samples:unmask` when `req.use_unmasked` is `true`), validates request structure/bounds
+    /// and snapshot connection ownership prior to any sample access or audit write, and records a
+    /// `sample.preview_unmasked` hash-chained audit entry (metadata only — never sample values)
+    /// when `req.use_unmasked` is `true`.
     async fn load_policy_preview_context(
         &self,
         actor: &AuthUser,
