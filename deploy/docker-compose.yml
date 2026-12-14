@@ -11,7 +11,7 @@
 #   - unbak-worker  : Sandboxed stateless partition worker (profile: app, non-root, read-only rootfs, no inbound ports)
 #   - ui            : React + Vite dev server against the real API (profile: ui, needs the app profile)
 #
-# The app profile needs .dev-secrets/kek.json and .dev-secrets/admin-password (deploy/README.md §1).
+# The app profile needs .dev-secrets/kek.json, .dev-secrets/admin-password, and .dev-secrets/approver-password (deploy/README.md §1).
 #
 # Usage:
 #   docker compose -f deploy/docker-compose.yml up -d                                # infrastructure only

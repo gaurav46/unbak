@@ -170,11 +170,16 @@ jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$
 
 Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
 `--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
-account), and `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
+account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
 provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
-separation of duties). Passing only one flag from either pair returns a CLI argument error.
-Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
-Logging is controlled by `RUST_LOG`.
+separation of duties), `--allowed-backup-dir` (explicit allowed directory prefix for absolute local
+`mssql-bak` connection paths), and `--probe-allow-private-networks` (allows synchronous
+connection/sink test probes to reach RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
+loopback, link-local, and cloud metadata addresses blocked). Passing only one flag from either
+bootstrap pair returns a CLI argument error. Omitting all bootstrap flags starts `InMemoryStore`
+with zero users and logs a startup warning. `unbak-server` loads `UNBAK_KEK_FILE` via
+`FileKekProvider::from_env()` and falls back to `EphemeralKekProvider` only when unset or
+unreadable (logging a warning if unreadable). Logging is controlled by `RUST_LOG`.
 
 ### 5.3 A worker
 
@@ -189,11 +194,16 @@ jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$
 RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864
 ```
 
-It logs `starting lease loop` and polls until you press Ctrl-C. `--memory-limit-bytes` is the
-worker's `ByteBudget`, and `--poll-interval-ms` (default 500) sets how often an idle worker polls.
-Workers never open an inbound port. The standalone binary's partition handler is still a no-op
-(it acknowledges leased partitions without writing data); the real decode → de-id → sink path is
-exercised by the end-to-end tests in `crates/unbak-worker/tests/`.
+It logs `starting lease loop` and polls until you press Ctrl-C. Worker flags: `--server-url`,
+`--worker-id`, authentication via either `--token-file` or paired `--username` + `--password-file`
+(exchanges credentials via `POST /api/auth/login` and re-authenticates automatically on HTTP 401;
+mutually exclusive with `--token-file`), `--memory-limit-bytes` (the worker's `ByteBudget`),
+`--poll-interval-ms` (default 500; how often an idle worker polls), and `--allowed-backup-dir`
+(allowed root directory for local `mssql-bak` backup files; fails closed if omitted). `unbak-worker`
+reads `RUST_LOG` and still ignores `UNBAK_KEK_FILE`. Workers never open an inbound port. The
+standalone binary's partition handler is still a no-op (it acknowledges leased partitions without
+writing data); the real decode → de-id → sink path is exercised by the end-to-end tests in
+`crates/unbak-worker/tests/`.
 
 ### 5.4 The UI
 
@@ -249,8 +259,9 @@ Instead of running the server, worker and UI natively (§5.2 to §5.4), you can 
 as well. The `app` profile builds and runs the server and a sandboxed worker, and the `ui` profile
 adds the Vite dev server with the mocks off, proxying `/api` to that server. `ui` needs `app`.
 
-They need two **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6) and the
-bootstrap admin password `admin-password` (the same file as in §5.2). Create both as shown in
+They need three **dev-only** files in `.dev-secrets/`: the KEK keyring `kek.json` (§5.6), the
+bootstrap admin password `admin-password`, and the bootstrap approver password `approver-password`
+(both password files as in §5.2). Create all three as shown in
 [deploy/README.md §1](../deploy/README.md#1-local-development-stack-docker-compose), then:
 
 ```bash
@@ -262,8 +273,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 ```
 
 The first start compiles the server and worker (a few minutes) in a one-shot `unbak-build`
-container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` user
-from `admin-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
+container, into a Docker volume rather than your `target/`. The server bootstraps the `admin` and
+`approver` users from `admin-password` and `approver-password`. A one-shot `worker-secrets` container then logs in as `admin` and hands the
 worker its bearer token and a copy of the KEK, so there is no token to create by hand. The worker
 runs the built binary as a non-root user with a read-only filesystem and no capabilities. The UI
 is on <http://localhost:5173>.

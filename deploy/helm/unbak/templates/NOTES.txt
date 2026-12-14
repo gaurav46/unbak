@@ -41,24 +41,32 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    - Control plane (unbak-server): Initializes InMemoryStore (state and ML-DSA-65 sessions are ephemeral
      and not shared across replicas or pod restarts; keep server.replicaCount=1 until Postgres persistence
      ships) and serves /healthz, /api/events/ws, and /api/* only.
-     Supported CLI flags (6): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
+     Supported CLI flags (8): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
      optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
      --bootstrap-admin-password-file, --bootstrap-approver-user, and --bootstrap-approver-password-file
-     (wired from `server.bootstrap.admin` and optional `server.bootstrap.approver`).
+     (wired from `server.bootstrap.admin` and optional `server.bootstrap.approver`), plus optional
+     --allowed-backup-dir and --probe-allow-private-networks (not wired by the chart).
    - Worker pool (unbak-worker): Currently runs a no-op lease loop returning rows_in=0, rows_out=0,
      bytes_written=0, and artifact_ids=["noop-<id>"]. In `credentials` mode (default), workers mint
      ML-DSA-65 `unbak_pqt_` tokens via POST /api/auth/login and automatically re-authenticate on HTTP 401
      after 12-hour token expiry or server pod restarts.
-   - Environment variables: Both binaries read ONLY RUST_LOG (plain-text logs) and ignore every other
-     injected variable (DATABASE_URL, UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only
-     substituted by Kubernetes into --worker-id).
+     Supported CLI flags (8): --server-url, --worker-id, --username + --password-file (or --token-file),
+     --memory-limit-bytes, --poll-interval-ms (all wired by the chart), plus optional fail-closed
+     --allowed-backup-dir (not wired by the chart; local mssql-bak backup reads fail closed if omitted).
+   - Environment variables: unbak-server reads RUST_LOG (plain-text logs) and UNBAK_KEK_FILE (loaded via
+     FileKekProvider::from_env(), falling back to EphemeralKekProvider only when unset or unreadable).
+     unbak-worker reads ONLY RUST_LOG and still ignores UNBAK_KEK_FILE. Every other injected variable
+     (DATABASE_URL, other UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted
+     by Kubernetes into --worker-id) is ignored.
    - Shutdown signals: Neither binary handles SIGTERM (both listen only for SIGINT via ctrl_c()).
      Kubernetes pod termination sends SIGTERM and will wait until terminationGracePeriodSeconds before SIGKILL.
    - Planned (not yet implemented): /metrics endpoint and ServiceMonitor scraping, OTLP tracing export,
      JSON log formatting (UNBAK_LOG_FORMAT), React UI asset serving, and the server DEK re-wrap job.
 
 4. CRITICAL SECURITY REMINDERS (ADR 0008 & Risk R7):
-   - KEK Secret "{{ .Values.kek.existingSecretName }}" is mounted read-only at {{ clean .Values.kek.mountPath }} (UNBAK_KEK_FILE; ignored by current binaries until persistence/worker wiring ships).
+   - KEK Secret "{{ .Values.kek.existingSecretName }}" is mounted read-only at {{ clean .Values.kek.mountPath }}
+     (UNBAK_KEK_FILE; loaded by unbak-server via FileKekProvider::from_env() with fallback to
+     EphemeralKekProvider only when unset or unreadable, and still ignored by unbak-worker).
    - BLAST-RADIUS SEPARATION (Risk R7): Ensure "{{ .Values.kek.existingSecretName }}" is synced from
      an isolated secret store with narrow RBAC and is NEVER backed up alongside the Postgres metadata DB.
    - KEK BACKUP PROCEDURE (ADR 0008): Losing the KEK permanently renders every envelope-encrypted secret
