@@ -323,4 +323,33 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       'group-hover:bg-slate-50',
     );
   });
+
+  it('links ClassificationBadge to Classification Queue filtered to the selected column', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    const table = screen.getByRole('table', { name: 'dbo.Patients' });
+    const ssnLink = within(table).getByRole('link', {
+      name: /unclassified: review ssn classification/i,
+    });
+    expect(ssnLink).toHaveAttribute('href', expect.stringContaining('/classifications?'));
+    expect(ssnLink.getAttribute('href')).toContain('table=dbo.Patients');
+    expect(ssnLink.getAttribute('href')).toContain('column=ssn');
+
+    await user.click(ssnLink);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Classification Queue', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/classifications');
+    expect(new URLSearchParams(window.location.search).get('table')).toBe('dbo.Patients');
+    expect(new URLSearchParams(window.location.search).get('column')).toBe('ssn');
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+  });
 });

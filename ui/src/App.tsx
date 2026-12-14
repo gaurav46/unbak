@@ -302,12 +302,20 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       const hadFullSelection = Boolean(current.params.connectionId && current.params.snapshotId);
       setSavedSnapshot(next);
       if (current.screen === 'catalog' || current.screen === 'classifications') {
+        const preserveDeepLinkFilters =
+          !hadFullSelection || next.snapshotId === current.params.snapshotId;
         commitRoute(
           {
             screen: current.screen,
             params: {
               ...(next.connectionId ? { connectionId: next.connectionId } : {}),
               ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+              ...(preserveDeepLinkFilters && current.params.table
+                ? { table: current.params.table }
+                : {}),
+              ...(preserveDeepLinkFilters && current.params.column
+                ? { column: current.params.column }
+                : {}),
             },
           },
           { replace: !hadFullSelection },
@@ -315,6 +323,49 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       }
     },
     [commitRoute],
+  );
+
+  const handleInspectClassification = useCallback(
+    (target: {
+      connectionId: string | null;
+      snapshotId: string | null;
+      table: string;
+      column: string;
+    }) => {
+      navigate({
+        screen: 'classifications',
+        params: {
+          ...(target.connectionId ? { connectionId: target.connectionId } : {}),
+          ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
+          table: target.table,
+          column: target.column,
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleClearClassificationDeepLink = useCallback(() => {
+    const current = routeRef.current;
+    if (current.screen !== 'classifications') return;
+    if (!current.params.table && !current.params.column) return;
+    commitRoute(
+      {
+        screen: 'classifications',
+        params: {
+          ...(current.params.connectionId ? { connectionId: current.params.connectionId } : {}),
+          ...(current.params.snapshotId ? { snapshotId: current.params.snapshotId } : {}),
+        },
+      },
+      { replace: true },
+    );
+  }, [commitRoute]);
+
+  const handleOpenPolicy = useCallback(
+    (policyId: string) => {
+      navigate({ screen: 'policies', params: { policyId } });
+    },
+    [navigate],
   );
 
   const handleInspectSnapshot = useCallback(
@@ -392,13 +443,18 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           {activeScreen === 'catalog' && (
             <CatalogExplorerScreen
               selection={snapshotSelection}
+              selectedTable={route.params.table ?? null}
               onChangeSelection={handleChangeSnapshot}
+              onInspectClassification={handleInspectClassification}
             />
           )}
           {activeScreen === 'classifications' && (
             <ClassificationQueueScreen
               selection={snapshotSelection}
+              selectedTable={route.params.table ?? null}
+              selectedColumn={route.params.column ?? null}
               onChangeSelection={handleChangeSnapshot}
+              onClearDeepLinkFilter={handleClearClassificationDeepLink}
             />
           )}
           {activeScreen === 'policies' && (
@@ -416,6 +472,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             <ApprovalsScreen
               selectedPolicyId={route.params.policyId ?? null}
               selectedVersionId={route.params.versionId ?? null}
+              onOpenPolicy={handleOpenPolicy}
             />
           )}
           {activeScreen === 'pipelines' && (

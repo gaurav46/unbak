@@ -14,19 +14,11 @@ import {
   SlidersHorizontal,
   UserCog,
 } from 'lucide-react';
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  type MouseEvent,
-  type ReactNode,
-} from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
-import { serializeRoute, type AppRoute } from '../lib/router';
+import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 
 export type ScreenId =
   | 'connections'
@@ -117,10 +109,6 @@ interface AppShellProps {
   onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
   hrefForScreen?: (screen: ScreenId) => string;
   children: ReactNode;
-}
-
-function isModifiedClick(event: MouseEvent<HTMLAnchorElement>): boolean {
-  return event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
 }
 
 export function AppShell({

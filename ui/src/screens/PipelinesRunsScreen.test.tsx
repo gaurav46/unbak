@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
@@ -815,5 +815,22 @@ describe('PipelinesRunsScreen', () => {
       anchorClickSpy.mockRestore();
       printSpy.mockRestore();
     }
+  });
+
+  it('copies a shareable run URL from RunDetail with Link copied feedback', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
+    );
+    const runArticle = await screen.findByRole('article', { name: /^Run / });
+    const copyLinkBtn = within(runArticle).getByRole('button', { name: /copy link/i });
+    await user.click(copyLinkBtn);
+
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining('/pipelines?runId='));
+    expect(within(runArticle).getByRole('button', { name: /link copied/i })).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(/copied link to run/i);
   });
 });

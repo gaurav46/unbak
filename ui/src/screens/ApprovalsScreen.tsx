@@ -1,7 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  ExternalLink,
   GitCompare,
+  Link2,
   MinusCircle,
   PlusCircle,
   RefreshCw,
@@ -11,13 +14,16 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
-import { Checkbox, TextArea } from '../components/FormControls';
+import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { PolicyStateBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
+import { buildAbsoluteRouteUrl, isModifiedClick, serializeRoute } from '../lib/router';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 function DiffBadge({ changeType }: { changeType: ChangeType }) {
@@ -48,13 +54,17 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
 export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
   selectedVersionId?: string | null;
+  onOpenPolicy?: (policyId: string) => void;
 }
 
 export function ApprovalsScreen({
   selectedPolicyId = null,
   selectedVersionId = null,
+  onOpenPolicy,
 }: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
+  const announce = useLiveAnnounce();
+  const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback();
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
@@ -175,6 +185,12 @@ export function ApprovalsScreen({
             entry={entry}
             currentUserId={user.id}
             highlighted={matchedEntry?.current.version.id === entry.current.version.id}
+            copiedLinkUrl={copiedLinkUrl}
+            onCopyLink={(url, label) => {
+              copyLink(url);
+              announce(`Copied link to ${label}`);
+            }}
+            onOpenPolicy={onOpenPolicy}
             headingRef={focusHandoff.register(entry.current.version.id)}
             onDecisionStart={() => setStatusMessage(null)}
             onDecided={(id, policyName, versionNumber, kind) => {
@@ -200,6 +216,9 @@ interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
   highlighted?: boolean;
+  copiedLinkUrl: string | null;
+  onCopyLink: (url: string, label: string) => void;
+  onOpenPolicy?: (policyId: string) => void;
   headingRef: (node: HTMLElement | null) => void;
   onDecisionStart: () => void;
   onDecided: (
@@ -214,6 +233,9 @@ function ApprovalCard({
   entry,
   currentUserId,
   highlighted = false,
+  copiedLinkUrl,
+  onCopyLink,
+  onOpenPolicy,
   headingRef,
   onDecisionStart,
   onDecided,
@@ -225,6 +247,15 @@ function ApprovalCard({
 
   const { policy, current, previous } = entry;
   const version = current.version;
+  const shareUrl = buildAbsoluteRouteUrl({
+    screen: 'approvals',
+    params: { policyId: policy.id, versionId: version.id },
+  });
+  const linkCopied = copiedLinkUrl === shareUrl;
+  const policyEditorHref = serializeRoute({
+    screen: 'policies',
+    params: { policyId: policy.id },
+  });
   const diff = diffPolicyDefinitions(previous?.version.definition, version.definition);
   const inReview = version.state === 'in_review';
   const isApprover = hasPermission('policies:approve');
@@ -288,26 +319,60 @@ function ApprovalCard({
           </div>
         </div>
 
-        {inReview &&
-          (blockReason ? (
-            <div
-              role="status"
-              data-testid={`four-eyes-guard-${version.id}`}
-              className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900"
-            >
-              <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
-              {blockReason}
-            </div>
-          ) : (
-            <div
-              role="status"
-              data-testid={`four-eyes-ok-${version.id}`}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800"
-            >
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Four-eyes eligible
-            </div>
-          ))}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <OutlinedButton
+            tone={linkCopied ? 'primary' : 'neutral'}
+            onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+              linkCopied ? 'bg-indigo-50 text-indigo-800' : ''
+            }`}
+          >
+            {linkCopied ? (
+              <>
+                <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Link copied
+              </>
+            ) : (
+              <>
+                <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Copy link
+              </>
+            )}
+          </OutlinedButton>
+          <a
+            href={policyEditorHref}
+            onClick={(event) => {
+              if (isModifiedClick(event)) return;
+              if (!onOpenPolicy) return;
+              event.preventDefault();
+              onOpenPolicy(policy.id);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+          >
+            <span>Open in Policy Editor</span>
+            <ExternalLink className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+          </a>
+          {inReview &&
+            (blockReason ? (
+              <div
+                role="status"
+                data-testid={`four-eyes-guard-${version.id}`}
+                className="inline-flex items-center gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900"
+              >
+                <ShieldAlert className="h-4 w-4 shrink-0" aria-hidden="true" />
+                {blockReason}
+              </div>
+            ) : (
+              <div
+                role="status"
+                data-testid={`four-eyes-ok-${version.id}`}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800"
+              >
+                <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                Four-eyes eligible
+              </div>
+            ))}
+        </div>
       </div>
 
       <div className="px-5 py-4 space-y-3 border-b border-slate-200">

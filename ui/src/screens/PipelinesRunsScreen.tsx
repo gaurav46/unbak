@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useState, type FormEvent } from 'react';
 import {
   Activity,
   Check,
@@ -6,6 +6,7 @@ import {
   Download,
   FileCheck,
   KeyRound,
+  Link2,
   Play,
   Plus,
   Printer,
@@ -38,6 +39,7 @@ import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import {
   formatComplianceReportCsv,
@@ -53,6 +55,8 @@ import {
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
+import { buildAbsoluteRouteUrl } from '../lib/router';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -82,30 +86,6 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
   return 'primary';
 }
 
-function useCopyFeedback() {
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) clearTimeout(timerRef.current);
-    };
-  }, []);
-
-  const copy = (value: string) => {
-    void navigator.clipboard?.writeText(value).catch(() => {
-      // Clipboard API may be unavailable in restricted contexts.
-    });
-    setCopiedId(value);
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => {
-      setCopiedId((current) => (current === value ? null : current));
-    }, 1800);
-  };
-
-  return { copiedId, copy };
-}
-
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
   onSelectRun?: (runId: string | null) => void;
@@ -128,7 +108,7 @@ export function PipelinesRunsScreen({
   const connections = useConnections().data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
-  const { copiedId, copy } = useCopyFeedback();
+  const { copiedValue: copiedId, copy } = useCopyFeedback();
 
   const [showCreate, setShowCreate] = useState(false);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
@@ -708,6 +688,7 @@ interface RunDetailProps {
 }
 
 function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunDetailProps) {
+  const announce = useLiveAnnounce();
   const runQuery = useRun(runId);
   const run = runQuery.data;
   const committed = run?.status === 'committed';
@@ -744,6 +725,11 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
   const isCopied = copiedId === run.id;
+  const runLinkUrl = buildAbsoluteRouteUrl({
+    screen: 'pipelines',
+    params: { runId: run.id },
+  });
+  const isLinkCopied = copiedId === runLinkUrl;
 
   const handleRerun = () => {
     setRerunError(null);
@@ -787,6 +773,28 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
                 <>
                   <Copy className="h-3 w-3" aria-hidden="true" />
                   Copy Run ID
+                </>
+              )}
+            </OutlinedButton>
+            <OutlinedButton
+              tone={isLinkCopied ? 'primary' : 'neutral'}
+              onClick={() => {
+                onCopyId(runLinkUrl);
+                announce(`Copied link to run ${run.id}`);
+              }}
+              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
+                isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''
+              }`}
+            >
+              {isLinkCopied ? (
+                <>
+                  <Check className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  Link copied
+                </>
+              ) : (
+                <>
+                  <Link2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  Copy link
                 </>
               )}
             </OutlinedButton>
