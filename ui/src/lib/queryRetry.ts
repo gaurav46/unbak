@@ -33,7 +33,7 @@ export function shouldRetryQuery(failureCount: number, error: unknown): boolean 
     return false;
   }
   if (error instanceof ApiClientError) {
-    return error.status === 429 || error.status >= 500;
+    return error.status === 0 || error.status === 429 || error.status >= 500;
   }
   return true;
 }
