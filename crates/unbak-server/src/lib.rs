@@ -17,14 +17,15 @@ pub mod error;
 pub mod events;
 pub mod models;
 pub mod openapi;
+pub mod probes;
 pub mod sql;
 pub mod store;
 pub mod store_memory;
 
 pub use api::{
     AppState, DEFAULT_HTTP_REQUEST_TIMEOUT, DEFAULT_LOGIN_REQUEST_TIMEOUT,
-    DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT, LOGIN_MAX_BODY_BYTES, PQC_CHALLENGE_MAX_BODY_BYTES,
-    build_router,
+    DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT, DEFAULT_PROBE_MAX_CONCURRENCY, LOGIN_MAX_BODY_BYTES,
+    PQC_CHALLENGE_MAX_BODY_BYTES, build_router,
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
@@ -48,6 +49,7 @@ pub use events::{
     WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
+pub use probes::ProbePolicy;
 pub use store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
     MAX_ERROR_DETAIL_CHARS, MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion,

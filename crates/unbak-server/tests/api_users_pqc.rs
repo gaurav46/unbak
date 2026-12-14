@@ -1001,7 +1001,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
     assert_eq!(st_v3b, StatusCode::FORBIDDEN, "vector 3b body: {body_v3b}");
 
     // Cross-user target-dominance in update_user & delete_user:
-    // user_only_mgr cannot modify or delete bootadmin, and bootadmin cannot modify, reset, or delete bootapprover.
+    // user_only_mgr (lacks non-delegable permissions) cannot modify, reset, or delete bootadmin or bootapprover.
     let (st, _) = send_json(
         &app,
         Method::PATCH,
@@ -1026,7 +1026,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::PATCH,
         &format!("/api/users/{}", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         Some(json!({ "active": false })),
     )
     .await;
@@ -1036,7 +1036,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::POST,
         &format!("/api/users/{}/reset-password", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         Some(json!({ "password": "Takeover-Approver-99!" })),
     )
     .await;
@@ -1046,7 +1046,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::DELETE,
         &format!("/api/users/{}", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         None,
     )
     .await;
@@ -1149,14 +1149,14 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::POST,
         &format!("/api/users/{}/revoke-sessions", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         None,
     )
     .await;
     assert_eq!(
         st,
         StatusCode::FORBIDDEN,
-        "bootadmin must not revoke bootapprover sessions: {body}"
+        "user_only_mgr must not revoke bootapprover sessions: {body}"
     );
 
     // Legitimate least-privilege administration still succeeds:
@@ -1709,4 +1709,591 @@ async fn pqc_challenge_flood_cannot_evict_legitimate_challenge_and_enforces_rout
         .expect("build oversized request");
     let oversized_resp = app.clone().oneshot(oversized_req).await.expect("oneshot");
     assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn scoped_approver_delegation_lifecycle_and_four_eyes() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    // Bootstrap Administrator (mirrors main.rs: Admin + Operator + DataSteward; no Approver).
+    let admin_hash = hash_password_async(secret_string("synthetic-admin-pass-1"))
+        .await
+        .expect("hash");
+    let admin = store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Bootstrap Administrator".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin, Role::Operator, Role::DataSteward],
+        })
+        .await
+        .expect("create bootstrap admin");
+
+    let keys = fetch_pqc_keys(&app).await;
+    let (_, admin_login_val) = pqc_login(&app, &keys, "admin", "synthetic-admin-pass-1").await;
+    let admin_tok = serde_json::from_value::<LoginResponse>(admin_login_val)
+        .expect("admin login")
+        .access_token;
+
+    // 1. Self-escalation remains blocked (cannot grant Approver or approver permissions to self).
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&admin_tok),
+        Some(json!({ "roles": ["admin", "operator", "data_steward", "approver"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "admin must not self-assign approver: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&admin_tok),
+        Some(json!({
+            "permission_overrides": [
+                { "permission": "policies:approve", "effect": "grant" },
+                { "permission": "samples:unmask", "effect": "grant" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "admin must not self-grant approver permissions: {body}"
+    );
+
+    // 2. Admin provisions a new Approver user via POST /api/users with ML-KEM-768 encrypted password.
+    let env_create = seal_password_pqc(
+        &app,
+        &keys,
+        "users.create:morgan.new",
+        "Synthetic-Approver-Pass-1!",
+    )
+    .await;
+    let (st, created_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "morgan.new",
+            "display_name": "Morgan Approver",
+            "pqc_encrypted_password": env_create,
+            "roles": ["approver", "viewer"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "admin should create approver via scoped delegation: {created_val}"
+    );
+    let created: UserProfile = serde_json::from_value(created_val).expect("parse created approver");
+    assert!(created.permissions.contains(&Permission::PoliciesApprove));
+    assert!(created.permissions.contains(&Permission::SamplesUnmask));
+
+    // 3. New Approver signs in and approves a policy version submitted by admin (four-eyes intact).
+    let (_, approver_login_val) =
+        pqc_login(&app, &keys, "morgan.new", "Synthetic-Approver-Pass-1!").await;
+    let approver_tok = serde_json::from_value::<LoginResponse>(approver_login_val)
+        .expect("approver login")
+        .access_token;
+
+    let (st, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "delegation-src",
+            "kind": "mssql_bak",
+            "config": { "bucket": "backups", "prefix": "prod/" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create connection: {conn_val}");
+    let conn_id = conn_val["id"].as_str().expect("conn id");
+
+    let (st, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "delegation-sink",
+            "kind": "iceberg",
+            "config": { "warehouse": "s3://lake/warehouse" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sink: {sink_val}");
+    let sink_id = sink_val["id"].as_str().expect("sink id");
+
+    let (st, pol_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "delegation-policy",
+            "description": "Delegation four-eyes verification",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy: {pol_val}");
+    let policy_id = pol_val["id"].as_str().expect("policy id");
+
+    let (st, ver_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&admin_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [
+                            {
+                                "column": "status",
+                                "classification": "public",
+                                "action": "keep"
+                            }
+                        ]
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy version: {ver_val}");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Admin cannot approve their own policy version.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&admin_tok),
+        Some(json!({ "comment": "self approval attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Newly provisioned Approver approves the submitted policy version.
+    let (st, approve_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "four-eyes sign-off by delegated approver" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approver should approve: {approve_val}");
+
+    // 4. Lifecycle management: reset password, revoke sessions, deactivate, reactivate, delete.
+    let env_reset = seal_password_pqc(
+        &app,
+        &keys,
+        &format!("users.reset-password:{}", created.id),
+        "Synthetic-Approver-Pass-2!",
+    )
+    .await;
+    let (st, reset_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", created.id),
+        Some(&admin_tok),
+        Some(json!({ "pqc_encrypted_password": env_reset })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reset approver password: {reset_val}");
+    assert_eq!(reset_val["revoked_count"], 1);
+
+    // Approver logs in with new password, then admin revokes sessions.
+    let (_, approver_login2) =
+        pqc_login(&app, &keys, "morgan.new", "Synthetic-Approver-Pass-2!").await;
+    let approver_tok2 = serde_json::from_value::<LoginResponse>(approver_login2)
+        .expect("approver re-login")
+        .access_token;
+
+    let (st, revoke_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", created.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "revoke approver sessions: {revoke_val}");
+    assert_eq!(revoke_val["revoked_count"], 1);
+
+    // Revoked token is immediately invalid.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&approver_tok2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Deactivate & reactivate approver.
+    let (st, deact_val) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", created.id),
+        Some(&admin_tok),
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "deactivate approver: {deact_val}");
+    assert_eq!(deact_val["active"], false);
+
+    let (st, act_val) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", created.id),
+        Some(&admin_tok),
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reactivate approver: {act_val}");
+    assert_eq!(act_val["active"], true);
+
+    // Delete approver.
+    let (st, del_val) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", created.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "delete approver: {del_val}");
+    assert_eq!(del_val["deleted"], true);
+
+    // 5. Verify every approver provisioning and lifecycle audit entry has `high_risk: true`
+    //    and the ML-DSA-65 signed audit chain verifies cleanly.
+    let (st, audit_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit_val["entries"]
+        .as_array()
+        .expect("audit entries array");
+    let created_id_str = created.id.to_string();
+    let expected_actions = [
+        "user.create",
+        "user.password_reset",
+        "user.sessions_revoke",
+        "user.update",
+        "user.delete",
+    ];
+    for action in expected_actions {
+        let matching: Vec<&Value> = entries
+            .iter()
+            .filter(|e| {
+                e["action"].as_str() == Some(action)
+                    && e["resource_id"].as_str() == Some(created_id_str.as_str())
+            })
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "expected audit entry for action `{action}` on approver"
+        );
+        for entry in matching {
+            assert_eq!(
+                entry["metadata"]["high_risk"].as_bool(),
+                Some(true),
+                "expected high_risk: true for `{action}` audit entry: {entry}"
+            );
+        }
+    }
+
+    let (st, verify_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit verify: {verify_val}");
+    let verify: AuditVerifyResponse = serde_json::from_value(verify_val).expect("parse verify");
+    assert!(verify.chain_valid);
+    assert!(verify.pqc_signatures_valid);
+    assert_eq!(verify.entries_checked, verify.signed_entries);
+    assert!(verify.error.is_none());
+}
+
+#[tokio::test]
+async fn users_manage_only_actor_cannot_delegate_approver_permissions() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin_hash = hash_password_async(secret_string("Admin-Pqc-Pass-1!"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "bootadmin".to_owned(),
+            display_name: "Bootstrap Administrator".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create bootstrap admin");
+
+    let keys = fetch_pqc_keys(&app).await;
+    let (_, admin_login_val) = pqc_login(&app, &keys, "bootadmin", "Admin-Pqc-Pass-1!").await;
+    let admin_tok = serde_json::from_value::<LoginResponse>(admin_login_val)
+        .expect("admin login")
+        .access_token;
+
+    // Create a narrow helpdesk role holding ONLY `users:manage` (no `roles:manage`).
+    let (st, role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "helpdesk_users_only",
+            "display_name": "Helpdesk Users Only",
+            "description": "Narrow user management role without roles:manage",
+            "permissions": ["users:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create helpdesk role: {role_val}");
+
+    // Provision a narrow helpdesk user with ONLY `users:manage`.
+    let (st, helpdesk_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "helpdesk.narrow",
+            "display_name": "Narrow Helpdesk",
+            "password": "Helpdesk-Pass-1!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create helpdesk user: {helpdesk_val}"
+    );
+    let (_, helpdesk_login_val) =
+        pqc_login(&app, &keys, "helpdesk.narrow", "Helpdesk-Pass-1!").await;
+    let helpdesk_tok = serde_json::from_value::<LoginResponse>(helpdesk_login_val)
+        .expect("helpdesk login")
+        .access_token;
+
+    // 1. `users:manage`-only actor cannot create a user granting `policies:approve` via override.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "rogue.approver1",
+            "display_name": "Rogue Approver 1",
+            "password": "Rogue-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "policies:approve", "effect": "grant", "reason": "attempt" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not grant policies:approve on create: {body}"
+    );
+
+    // 2. `users:manage`-only actor cannot create a user granting `samples:unmask` via override.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "rogue.approver2",
+            "display_name": "Rogue Approver 2",
+            "password": "Rogue-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "samples:unmask", "effect": "grant", "reason": "attempt" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not grant samples:unmask on create: {body}"
+    );
+
+    // 3. Create a target user that `helpdesk.narrow` dominates and verify `helpdesk.narrow`
+    //    still cannot grant `policies:approve` or `samples:unmask` via PATCH overrides.
+    let (st, target_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "minimal.target",
+            "display_name": "Minimal Target",
+            "password": "Target-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create minimal target: {target_val}"
+    );
+    let target: UserProfile = serde_json::from_value(target_val).expect("parse minimal target");
+
+    for perm in ["policies:approve", "samples:unmask"] {
+        let (st, body) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/users/{}", target.id),
+            Some(&helpdesk_tok),
+            Some(json!({
+                "permission_overrides": [
+                    { "permission": perm, "effect": "grant", "reason": "escalation attempt" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "users:manage-only actor must not grant {perm} via override update: {body}"
+        );
+    }
+
+    // 4. Full admin creates a minimal approver-only user holding ONLY `{policies:approve, samples:unmask}`
+    //    (using `helpdesk_users_only` with `users:manage` denied so the user's effective permissions
+    //    are strictly `{policies:approve, samples:unmask}`); `helpdesk.narrow` must be blocked from
+    //    updating, resetting password, revoking sessions, or deleting that approver-only user.
+    let (st, approver_only_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "approver.only",
+            "display_name": "Approver Only",
+            "password": "ApproverOnly-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "users:manage", "effect": "deny", "reason": "approver only" },
+                { "permission": "policies:approve", "effect": "grant", "reason": "delegated" },
+                { "permission": "samples:unmask", "effect": "grant", "reason": "delegated" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "full admin should create approver-only user: {approver_only_val}"
+    );
+    let approver_only: UserProfile =
+        serde_json::from_value(approver_only_val).expect("parse approver_only");
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", approver_only.id),
+        Some(&helpdesk_tok),
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not modify approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", approver_only.id),
+        Some(&helpdesk_tok),
+        Some(json!({ "password": "Hijack-Approver-99!" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not reset password of approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", approver_only.id),
+        Some(&helpdesk_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not revoke sessions of approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", approver_only.id),
+        Some(&helpdesk_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not delete approver-only user: {body}"
+    );
 }
