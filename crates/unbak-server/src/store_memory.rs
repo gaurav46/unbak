@@ -4599,8 +4599,9 @@ impl MetadataStore for InMemoryStore {
                 let validated_roles = guard.validate_roles_exist(&roles)?;
                 let granted_perms =
                     guard.effective_permissions_for(&validated_roles, &permission_overrides, None);
+                let delegable_perms = delegable_permissions_for(&actor_perms);
                 require_permission_subset(
-                    &actor_perms,
+                    &delegable_perms,
                     &granted_perms,
                     "privilege escalation blocked: cannot grant permissions you do not hold",
                 )?;
@@ -4698,18 +4699,24 @@ impl MetadataStore for InMemoryStore {
                             escalated.join(", ")
                         )));
                     }
-                } else {
                     require_permission_subset(
                         &actor_perms,
+                        &next_perms,
+                        "privilege escalation blocked: cannot grant permissions you do not hold",
+                    )?;
+                } else {
+                    let delegable_perms = delegable_permissions_for(&actor_perms);
+                    require_permission_subset(
+                        &delegable_perms,
                         &prev_perms,
                         "target-dominance violation: cannot modify a user with permissions you do not hold",
                     )?;
+                    require_permission_subset(
+                        &delegable_perms,
+                        &next_perms,
+                        "privilege escalation blocked: cannot grant permissions you do not hold",
+                    )?;
                 }
-                require_permission_subset(
-                    &actor_perms,
-                    &next_perms,
-                    "privilege escalation blocked: cannot grant permissions you do not hold",
-                )?;
 
                 // Guardrail 1: Self-lockout protection.
                 if user_id == actor.id() {
@@ -4754,6 +4761,9 @@ impl MetadataStore for InMemoryStore {
                 let newly_granted_high_risk = next_perms
                     .iter()
                     .any(|p| p.is_high_risk() && !prev_perms.contains(p));
+                let high_risk = newly_granted_high_risk
+                    || touches_approver_permissions(&prev_perms)
+                    || touches_approver_permissions(&next_perms);
 
                 if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
@@ -4790,7 +4800,7 @@ impl MetadataStore for InMemoryStore {
                         "roles": updated.roles,
                         "override_count": updated.permission_overrides.len(),
                         "revoked_sessions": revoked_sessions,
-                        "high_risk": newly_granted_high_risk
+                        "high_risk": high_risk
                     }),
                 };
                 (updated, audit_event)
@@ -4822,8 +4832,13 @@ impl MetadataStore for InMemoryStore {
                     })?;
                     guard.effective_permissions_for(&user.roles, &user.permission_overrides, None)
                 };
+                let allowed_perms = if user_id == actor.id() {
+                    actor_perms.clone()
+                } else {
+                    delegable_permissions_for(&actor_perms)
+                };
                 require_permission_subset(
-                    &actor_perms,
+                    &allowed_perms,
                     &target_prev_perms,
                     "target-dominance violation: cannot reset password for a user with permissions you do not hold",
                 )?;
@@ -4888,11 +4903,17 @@ impl MetadataStore for InMemoryStore {
                     );
                     (user.username.clone(), perms)
                 };
+                let allowed_perms = if user_id == actor.id() {
+                    actor_perms.clone()
+                } else {
+                    delegable_permissions_for(&actor_perms)
+                };
                 require_permission_subset(
-                    &actor_perms,
+                    &allowed_perms,
                     &target_prev_perms,
                     "target-dominance violation: cannot revoke sessions for a user with permissions you do not hold",
                 )?;
+                let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
                 let revoked_count = guard.revoke_user_tokens_locked(user_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -4902,7 +4923,8 @@ impl MetadataStore for InMemoryStore {
                     resource_id: user_id.to_string(),
                     metadata: json!({
                         "username": username,
-                        "revoked_count": revoked_count
+                        "revoked_count": revoked_count,
+                        "high_risk": high_risk
                     }),
                 };
                 (
@@ -4944,8 +4966,9 @@ impl MetadataStore for InMemoryStore {
                     );
                     (user.username.clone(), perms)
                 };
+                let delegable_perms = delegable_permissions_for(&actor_perms);
                 require_permission_subset(
-                    &actor_perms,
+                    &delegable_perms,
                     &target_prev_perms,
                     "target-dominance violation: cannot delete a user with permissions you do not hold",
                 )?;
@@ -5276,6 +5299,30 @@ impl MetadataStore for InMemoryStore {
         await_audit_entry(audit_rx).await?;
         Ok(result)
     }
+}
+
+/// Scoped approver permissions that an active full administrator holding both `users:manage`
+/// and `roles:manage` may delegate to (or manage on) *another* user account without holding
+/// those permissions themselves.
+///
+/// Strict non-self-escalation and unconditional four-eyes enforcement still prevent an admin
+/// from ever granting these permissions to themselves or approving their own policy versions,
+/// and narrow `users:manage`-only roles (without `roles:manage`) receive no delegation.
+const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] =
+    &[Permission::SamplesUnmask, Permission::PoliciesApprove];
+
+fn delegable_permissions_for(actor_perms: &[Permission]) -> Vec<Permission> {
+    let mut set: BTreeSet<Permission> = actor_perms.iter().copied().collect();
+    if has_full_admin_permissions(actor_perms) {
+        set.extend(DELEGABLE_APPROVER_PERMISSIONS.iter().copied());
+    }
+    set.into_iter().collect()
+}
+
+fn touches_approver_permissions(perms: &[Permission]) -> bool {
+    perms
+        .iter()
+        .any(|p| DELEGABLE_APPROVER_PERMISSIONS.contains(p))
 }
 
 fn require_permission_subset(
