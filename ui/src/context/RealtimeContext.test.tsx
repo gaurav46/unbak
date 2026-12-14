@@ -338,9 +338,11 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     });
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
-      /session expired or was revoked/i,
-    );
+    expect(
+      within(screen.getByRole('main'))
+        .getAllByRole('status')
+        .some((el) => /session expired or was revoked/i.test(el.textContent ?? '')),
+    ).toBe(true);
   });
 
   it('exposes role="group" on sync status pill and matches visible bell badge text for 1 and 105 unread', async () => {
