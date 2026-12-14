@@ -1,4 +1,16 @@
-import type { ReactNode, Ref } from 'react';
+import { isValidElement, type ReactNode, type Ref } from 'react';
+import { ActionButton } from './FormControls';
+
+export interface EmptyStateAction {
+  label: string;
+  onClick?: () => void;
+  href?: string;
+  disabled?: boolean;
+  title?: string;
+  variant?: 'primary' | 'outlined';
+}
+
+export type EmptyStateSurface = 'card' | 'plain';
 
 export interface EmptyStateProps {
   /** Optional icon rendered inside a soft primary-tinted badge above the title. */
@@ -7,8 +19,8 @@ export interface EmptyStateProps {
   title: ReactNode;
   /** Optional guidance explaining why the section is empty and what to do next. */
   description?: ReactNode;
-  /** Optional primary call-to-action control (e.g. an RBAC-gated button). */
-  action?: ReactNode;
+  /** Optional primary call-to-action control (structured `EmptyStateAction` or custom JSX such as `ActionButton`). */
+  action?: ReactNode | EmptyStateAction;
   /** Heading element to render for `title`. Defaults to `'h3'`. */
   headingAs?: 'h2' | 'h3' | 'p';
   /** Optional ref forwarded to the title element (used by focus handoff targets). */
@@ -17,10 +29,61 @@ export interface EmptyStateProps {
   headingTabIndex?: number;
   /** Uses tighter padding suitable for sidebars and nested panels. */
   compact?: boolean;
+  /** Outer surface style. Defaults to `'card'`; use `'plain'` when nested flush inside an already-bordered card. */
+  surface?: EmptyStateSurface;
   /** Optional extra classes for the outer container. */
   className?: string;
   /** Optional `data-testid` for targeted testing. */
   testId?: string;
+}
+
+const STRUCTURED_ACTION_CLASS = 'rounded-full px-5 py-2 text-xs font-semibold';
+
+function isEmptyStateAction(action: ReactNode | EmptyStateAction): action is EmptyStateAction {
+  return (
+    typeof action === 'object' &&
+    action !== null &&
+    !isValidElement(action) &&
+    'label' in action &&
+    typeof action.label === 'string'
+  );
+}
+
+function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode {
+  if (!isEmptyStateAction(action)) {
+    return action;
+  }
+
+  const variant = action.variant ?? 'primary';
+
+  if (action.href && !action.disabled) {
+    return (
+      <a
+        href={action.href}
+        onClick={action.onClick}
+        title={action.title}
+        className={`inline-flex items-center justify-center gap-1.5 transition-colors ${STRUCTURED_ACTION_CLASS} ${
+          variant === 'outlined'
+            ? 'border border-outline bg-white text-slate-700 hover:bg-slate-50'
+            : 'bg-indigo-600 text-white hover:bg-indigo-700'
+        }`}
+      >
+        {action.label}
+      </a>
+    );
+  }
+
+  return (
+    <ActionButton
+      tone={variant === 'outlined' ? 'outlined' : 'primary'}
+      onClick={action.onClick}
+      disabled={action.disabled}
+      title={action.title}
+      className={STRUCTURED_ACTION_CLASS}
+    >
+      {action.label}
+    </ActionButton>
+  );
 }
 
 /**
@@ -36,12 +99,15 @@ export function EmptyState({
   headingRef,
   headingTabIndex,
   compact = false,
+  surface = 'card',
   className,
   testId,
 }: EmptyStateProps) {
   const headingClass = compact
     ? 'rounded-sm text-sm font-semibold text-slate-900'
     : 'rounded-sm text-sm font-bold text-slate-900';
+
+  const surfaceClass = surface === 'card' ? 'rounded-xl border border-slate-200 bg-white' : '';
 
   const heading =
     headingAs === 'h2' ? (
@@ -61,9 +127,9 @@ export function EmptyState({
   return (
     <div
       data-testid={testId}
-      className={`rounded-xl border border-slate-200 bg-white flex flex-col items-center justify-center text-center ${
+      className={`${surfaceClass} flex flex-col items-center justify-center text-center ${
         compact ? 'px-4 py-6' : 'px-6 py-10'
-      } ${className ?? ''}`}
+      } ${className ?? ''}`.trim()}
     >
       {icon && (
         <div
@@ -85,7 +151,7 @@ export function EmptyState({
           {description}
         </p>
       )}
-      {action && <div className="mt-4">{action}</div>}
+      {action && <div className="mt-4">{renderEmptyStateAction(action)}</div>}
     </div>
   );
 }
