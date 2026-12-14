@@ -350,6 +350,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/connections/overview",
+        json!({
+            "get": op(
+                "listConnectionsOverview",
+                "connections",
+                "List configured source connections paired with their discovered snapshots and discovery jobs",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ConnectionOverview") })
+            )
+        }),
+    );
+    add(
         "/api/connections/test",
         json!({
             "post": with_429_response(
@@ -1241,6 +1256,18 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ConnectionOverview",
+        json!({
+            "type": "object",
+            "required": ["connection", "snapshots", "discovery_jobs"],
+            "properties": {
+                "connection": ref_schema("Connection"),
+                "snapshots": { "type": "array", "items": ref_schema("SourceSnapshot") },
+                "discovery_jobs": { "type": "array", "items": ref_schema("DiscoveryJob") }
+            }
+        }),
+    );
+    add(
         "CreateConnectionRequest",
         json!({
             "type": "object",
@@ -1706,6 +1733,8 @@ fn build_schemas() -> Value {
                 "version": { "type": "integer", "minimum": 1 },
                 "state": ref_schema("PolicyVersionState"),
                 "author_id": { "type": "string", "format": "uuid" },
+                "author_display_name": { "type": ["string", "null"] },
+                "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -1739,6 +1768,8 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "approver_id": { "type": "string", "format": "uuid" },
+                "approver_display_name": { "type": ["string", "null"] },
+                "approver_username": { "type": ["string", "null"] },
                 "decision": ref_schema("ApprovalDecision"),
                 "comment": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" }
@@ -2183,6 +2214,7 @@ fn build_schemas() -> Value {
                 "sink_updated",
                 "sink_deleted",
                 "snapshot_discovered",
+                "discovery_job_updated",
                 "catalog_doc_updated",
                 "classification_reviewed",
                 "sample_unmasked",

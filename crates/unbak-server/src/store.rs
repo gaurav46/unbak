@@ -18,7 +18,7 @@ use crate::models::{
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
     ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    ConnectionOverview, CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
     DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
@@ -223,6 +223,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
+
+    /// List all registered source connections paired with their snapshots and discovery jobs.
+    async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>>;
 
     /// Fetch a single source connection by ID.
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection>;

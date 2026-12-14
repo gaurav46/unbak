@@ -785,9 +785,10 @@ pub struct CreateSecretRequest {
     #[serde(default)]
     pub wrapped_dek_hex: Option<String>,
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated secret envelope sealed in the
-    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) with AAD
-    /// `keys.create:<name>:<purpose>`. The server unwraps into zeroizing memory and re-encrypts
-    /// under a fresh 256-bit DEK wrapped by the KEK (ADR 0008).
+    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use challenge
+    /// from `POST /api/crypto/pqc-challenge` with AAD `keys.create:<name>:<purpose>:<challenge>`.
+    /// The server unwraps into zeroizing memory and re-encrypts under a fresh 256-bit DEK wrapped
+    /// by the KEK (ADR 0008).
     #[serde(default)]
     pub pqc_encrypted_secret: Option<PqcEncryptedEnvelope>,
 }
@@ -834,6 +835,17 @@ pub struct Connection {
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
     pub created_at: Timestamp,
+}
+
+/// Source connection paired with its discovered snapshots and discovery jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnectionOverview {
+    /// Registered source connection descriptor.
+    pub connection: Connection,
+    /// Snapshots discovered for this connection.
+    pub snapshots: Vec<SourceSnapshot>,
+    /// Asynchronous discovery jobs for this connection, newest first.
+    pub discovery_jobs: Vec<DiscoveryJob>,
 }
 
 /// Helper deserializer distinguishing omitted JSON fields (`None`), explicit `null`
@@ -1499,6 +1511,12 @@ pub struct PolicyVersion {
     pub state: PolicyVersionState,
     /// Author user ID (enforced `author_id != approver_id` during approval).
     pub author_id: Uuid,
+    /// Server-resolved author display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    /// Server-resolved author username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_username: Option<String>,
     /// Policy table/column/row definition.
     pub definition: PolicyDefinition,
     /// SHA-256 hex digest of canonical serialized `definition`.
@@ -1545,6 +1563,12 @@ pub struct ApprovalRecord {
     pub policy_version_id: Uuid,
     /// Approver user ID.
     pub approver_id: Uuid,
+    /// Server-resolved approver display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_display_name: Option<String>,
+    /// Server-resolved approver username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_username: Option<String>,
     /// Decision (`approved` or `rejected`).
     pub decision: ApprovalDecision,
     /// Review comment.

@@ -43,16 +43,16 @@ use crate::models::{
     AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    ComplianceColumnSummary, ComplianceReport, Connection, ConnectionOverview,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
+    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
     RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
@@ -871,6 +871,8 @@ struct StoreInner {
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
     runs: BTreeMap<Uuid, Run>,
+    runs_by_started_at: BTreeSet<(Timestamp, Uuid)>,
+    runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     partitions: BTreeMap<Uuid, RunPartition>,
     partitions_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     pending_partitions: BTreeSet<(String, Uuid)>,
@@ -946,6 +948,8 @@ impl StoreInner {
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             runs: BTreeMap::new(),
+            runs_by_started_at: BTreeSet::new(),
+            runs_by_pipeline: BTreeMap::new(),
             partitions: BTreeMap::new(),
             partitions_by_run: BTreeMap::new(),
             pending_partitions: BTreeSet::new(),
@@ -1032,6 +1036,29 @@ impl StoreInner {
             active_sessions,
             created_at: user.created_at,
         }
+    }
+
+    fn resolve_actor(&self, user_id: Uuid) -> (Option<String>, Option<String>) {
+        self.users
+            .get(&user_id)
+            .map(|u| (Some(u.display_name.clone()), Some(u.username.clone())))
+            .unwrap_or((None, None))
+    }
+
+    fn enrich_policy_version(&self, pv: &PolicyVersion) -> PolicyVersion {
+        let (author_display_name, author_username) = self.resolve_actor(pv.author_id);
+        let mut enriched = pv.clone();
+        enriched.author_display_name = author_display_name;
+        enriched.author_username = author_username;
+        enriched
+    }
+
+    fn enrich_approval_record(&self, approval: &ApprovalRecord) -> ApprovalRecord {
+        let (approver_display_name, approver_username) = self.resolve_actor(approval.approver_id);
+        let mut enriched = approval.clone();
+        enriched.approver_display_name = approver_display_name;
+        enriched.approver_username = approver_username;
+        enriched
     }
 
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
@@ -1158,6 +1185,30 @@ impl StoreInner {
             }
         }
         revoked_count
+    }
+
+    fn insert_run(&mut self, mut run: Run) {
+        run.partitions.clear();
+        let key = (run.started_at, run.id);
+        let pipeline_id = run.pipeline_id;
+        let run_id = run.id;
+        if let Some(prev) = self.runs.insert(run_id, run) {
+            let prev_key = (prev.started_at, prev.id);
+            if prev_key != key || prev.pipeline_id != pipeline_id {
+                self.runs_by_started_at.remove(&prev_key);
+                if let Some(by_pipe) = self.runs_by_pipeline.get_mut(&prev.pipeline_id) {
+                    by_pipe.remove(&prev_key);
+                    if by_pipe.is_empty() {
+                        self.runs_by_pipeline.remove(&prev.pipeline_id);
+                    }
+                }
+            }
+        }
+        self.runs_by_started_at.insert(key);
+        self.runs_by_pipeline
+            .entry(pipeline_id)
+            .or_default()
+            .insert(key);
     }
 
     fn is_run_active(&self, run_id: Uuid) -> bool {
@@ -2027,6 +2078,39 @@ impl MetadataStore for InMemoryStore {
     async fn list_connections(&self) -> Result<Vec<Connection>> {
         let guard = self.read()?;
         Ok(guard.connections.values().cloned().collect())
+    }
+
+    async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
+        let guard = self.read()?;
+        let mut snapshots_by_conn: HashMap<Uuid, Vec<SourceSnapshot>> = HashMap::new();
+        for snap in guard.snapshots.values() {
+            snapshots_by_conn
+                .entry(snap.connection_id)
+                .or_default()
+                .push(snap.clone());
+        }
+        Ok(guard
+            .connections
+            .values()
+            .map(|conn| {
+                let discovery_jobs = guard
+                    .discovery_jobs_by_connection
+                    .get(&conn.id)
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .rev()
+                            .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                ConnectionOverview {
+                    connection: conn.clone(),
+                    snapshots: snapshots_by_conn.remove(&conn.id).unwrap_or_default(),
+                    discovery_jobs,
+                }
+            })
+            .collect())
     }
 
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection> {
@@ -3696,6 +3780,8 @@ impl MetadataStore for InMemoryStore {
                     version: next_ver,
                     state: PolicyVersionState::Draft,
                     author_id: actor.id(),
+                    author_display_name: None,
+                    author_username: None,
                     definition: req.definition,
                     definition_hash,
                     created_at: Timestamp::now(),
@@ -3705,6 +3791,7 @@ impl MetadataStore for InMemoryStore {
                 guard
                     .policy_versions
                     .insert((policy_id, next_ver), pv.clone());
+                let enriched_pv = guard.enrich_policy_version(&pv);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3713,7 +3800,7 @@ impl MetadataStore for InMemoryStore {
                     resource_id: pv.id.to_string(),
                     metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv.definition_hash}),
                 };
-                (pv, audit_event)
+                (enriched_pv, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -3752,6 +3839,7 @@ impl MetadataStore for InMemoryStore {
                 {
                     policy.latest_version_state = Some(PolicyVersionState::InReview);
                 }
+                let enriched_updated = guard.enrich_policy_version(&updated);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3760,7 +3848,7 @@ impl MetadataStore for InMemoryStore {
                     resource_id: updated.id.to_string(),
                     metadata: json!({"policy_id": policy_id, "version": version}),
                 };
-                (updated, audit_event)
+                (enriched_updated, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -3866,6 +3954,8 @@ impl MetadataStore for InMemoryStore {
                     id: Uuid::new_v4(),
                     policy_version_id: updated.id,
                     approver_id: actor.id(),
+                    approver_display_name: None,
+                    approver_username: None,
                     decision: ApprovalDecision::Approved,
                     comment: req.comment,
                     created_at: Timestamp::now(),
@@ -3875,6 +3965,8 @@ impl MetadataStore for InMemoryStore {
                     .entry(updated.id)
                     .or_default()
                     .push(approval.clone());
+                let enriched_version = guard.enrich_policy_version(&updated);
+                let enriched_approval = guard.enrich_approval_record(&approval);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3890,8 +3982,8 @@ impl MetadataStore for InMemoryStore {
                 };
                 (
                     PolicyDecisionResponse {
-                        policy_version: updated,
-                        approval,
+                        policy_version: enriched_version,
+                        approval: enriched_approval,
                     },
                     audit_event,
                 )
@@ -3941,6 +4033,8 @@ impl MetadataStore for InMemoryStore {
                     id: Uuid::new_v4(),
                     policy_version_id: updated.id,
                     approver_id: actor.id(),
+                    approver_display_name: None,
+                    approver_username: None,
                     decision: ApprovalDecision::Rejected,
                     comment: req.comment,
                     created_at: Timestamp::now(),
@@ -3950,6 +4044,8 @@ impl MetadataStore for InMemoryStore {
                     .entry(updated.id)
                     .or_default()
                     .push(approval.clone());
+                let enriched_version = guard.enrich_policy_version(&updated);
+                let enriched_approval = guard.enrich_approval_record(&approval);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3964,8 +4060,8 @@ impl MetadataStore for InMemoryStore {
                 };
                 (
                     PolicyDecisionResponse {
-                        policy_version: updated,
-                        approval,
+                        policy_version: enriched_version,
+                        approval: enriched_approval,
                     },
                     audit_event,
                 )
@@ -3994,7 +4090,7 @@ impl MetadataStore for InMemoryStore {
             .range((policy_id, 0)..=(policy_id, u32::MAX))
             .rev()
             .filter(|(_, pv)| state.is_none_or(|s| pv.state == s))
-            .map(|(_, pv)| pv.clone())
+            .map(|(_, pv)| guard.enrich_policy_version(pv))
             .collect();
         Ok(versions)
     }
@@ -4024,12 +4120,20 @@ impl MetadataStore for InMemoryStore {
         let pv = guard
             .policy_versions
             .get(&(policy_id, target_ver))
-            .cloned()
+            .map(|pv| guard.enrich_policy_version(pv))
             .ok_or(ServerError::NotFound {
                 resource: "policy_version",
                 id: format!("{policy_id}:v{target_ver}"),
             })?;
-        let approvals = guard.approvals.get(&pv.id).cloned().unwrap_or_default();
+        let approvals = guard
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| guard.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(PolicyExport {
             export_version: "1".to_owned(),
             policy,
@@ -4529,7 +4633,7 @@ impl MetadataStore for InMemoryStore {
                     created_partitions.push(part);
                 }
 
-                let run = Run {
+                let mut run = Run {
                     id: run_id,
                     pipeline_id,
                     snapshot_id: req.snapshot_id,
@@ -4545,9 +4649,10 @@ impl MetadataStore for InMemoryStore {
                     triggered_by: actor.id(),
                     started_at: Timestamp::now(),
                     finished_at: None,
-                    partitions: created_partitions,
+                    partitions: Vec::new(),
                 };
-                guard.runs.insert(run_id, run.clone());
+                guard.insert_run(run.clone());
+                run.partitions = created_partitions;
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -4576,26 +4681,22 @@ impl MetadataStore for InMemoryStore {
             .clamp(1, MAX_RUNS_PAGE_LIMIT);
         let offset = params.offset.unwrap_or(0);
         let guard = self.read()?;
-        let mut runs: Vec<Run> = guard
-            .runs
-            .values()
-            .filter(|run| {
-                params
-                    .pipeline_id
-                    .is_none_or(|pipeline_id| run.pipeline_id == pipeline_id)
-            })
+        let index: Option<&BTreeSet<(Timestamp, Uuid)>> = match params.pipeline_id {
+            Some(pipeline_id) => guard.runs_by_pipeline.get(&pipeline_id),
+            None => Some(&guard.runs_by_started_at),
+        };
+        let Some(index) = index else {
+            return Ok(Vec::new());
+        };
+        let mut page: Vec<Run> = index
+            .iter()
+            .rev()
+            .filter_map(|(_, run_id)| guard.runs.get(run_id))
             .filter(|run| params.status.is_none_or(|status| run.status == status))
+            .skip(offset)
+            .take(limit)
             .cloned()
             .collect();
-        runs.sort_by(|a, b| {
-            b.started_at
-                .cmp(&a.started_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
-        let total = runs.len();
-        let start = offset.min(total);
-        let end = start.saturating_add(limit).min(total);
-        let mut page = runs[start..end].to_vec();
         for run in &mut page {
             run.partitions = guard.run_partitions_for(run.id);
         }
@@ -10040,27 +10141,24 @@ mod tests {
                     );
                 }
                 guard.partitions_by_run.insert(hist_run_id, by_run);
-                guard.runs.insert(
-                    hist_run_id,
-                    Run {
-                        id: hist_run_id,
-                        pipeline_id: pipeline.id,
-                        snapshot_id: None,
-                        policy_version_id: committed_sample.policy_version_id,
-                        status: RunStatus::Committed,
-                        read_mode: committed_sample.read_mode,
-                        stage_id: Some(format!("stage_hist_{run_idx}")),
-                        commit_id: Some(format!("commit_hist_{run_idx}")),
-                        key_versions: BTreeMap::new(),
-                        rows_in: 1024,
-                        rows_out: 1024,
-                        bytes_written: 16_384,
-                        triggered_by: op.id(),
-                        started_at: t0,
-                        finished_at: Some(t0),
-                        partitions: Vec::new(),
-                    },
-                );
+                guard.insert_run(Run {
+                    id: hist_run_id,
+                    pipeline_id: pipeline.id,
+                    snapshot_id: None,
+                    policy_version_id: committed_sample.policy_version_id,
+                    status: RunStatus::Committed,
+                    read_mode: committed_sample.read_mode,
+                    stage_id: Some(format!("stage_hist_{run_idx}")),
+                    commit_id: Some(format!("commit_hist_{run_idx}")),
+                    key_versions: BTreeMap::new(),
+                    rows_in: 1024,
+                    rows_out: 1024,
+                    bytes_written: 16_384,
+                    triggered_by: op.id(),
+                    started_at: t0,
+                    finished_at: Some(t0),
+                    partitions: Vec::new(),
+                });
             }
             assert!(guard.partitions.len() >= 10_244);
             assert_eq!(guard.partitions_by_run.len(), 11);
@@ -10878,6 +10976,565 @@ mod tests {
                 )
                 .await
                 .expect("approve prod version");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "manual timing harness; no wall-clock assertions"]
+    async fn list_runs_latency_harness_500_runs_256_partitions() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let sample_run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                },
+            )
+            .await
+            .expect("start sample_run");
+        let template_spec = sample_run.partitions[0].spec.clone();
+        let base_ts = Timestamp::now();
+        let other_pipeline_id = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write");
+            for run_idx in 0..500u32 {
+                let hist_run_id = Uuid::new_v4();
+                let mut by_run = BTreeSet::new();
+                let mut stored_parts = Vec::with_capacity(256);
+                for part_idx in 0..256u32 {
+                    let part_id = Uuid::new_v4();
+                    let partition_id = format!("dbo.events:p{part_idx:04}");
+                    let part = RunPartition {
+                        id: part_id,
+                        run_id: hist_run_id,
+                        partition_id: partition_id.clone(),
+                        table_schema: "dbo".to_owned(),
+                        table_name: "events".to_owned(),
+                        spec: template_spec.clone(),
+                        status: PartitionStatus::Completed,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        attempts: 1,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        checkpoint: None,
+                        write_manifest: None,
+                        error_kind: None,
+                        error_detail: None,
+                    };
+                    by_run.insert((partition_id, part_id));
+                    guard.partitions.insert(part_id, part.clone());
+                    stored_parts.push(part);
+                }
+                guard.partitions_by_run.insert(hist_run_id, by_run);
+                let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
+                let pipe_id = if run_idx % 5 == 0 {
+                    other_pipeline_id
+                } else {
+                    pipeline.id
+                };
+                guard.insert_run(Run {
+                    id: hist_run_id,
+                    pipeline_id: pipe_id,
+                    snapshot_id: None,
+                    policy_version_id: sample_run.policy_version_id,
+                    status: RunStatus::Committed,
+                    read_mode: sample_run.read_mode,
+                    stage_id: Some(format!("stage_hist_{run_idx}")),
+                    commit_id: Some(format!("commit_hist_{run_idx}")),
+                    key_versions: BTreeMap::new(),
+                    rows_in: 256,
+                    rows_out: 256,
+                    bytes_written: 4_096,
+                    triggered_by: op.id(),
+                    started_at: run_ts,
+                    finished_at: Some(run_ts),
+                    partitions: stored_parts,
+                });
+            }
+        }
+
+        // Warmup
+        let warm = store
+            .list_runs(RunListParams {
+                limit: Some(50),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("warmup");
+        assert_eq!(warm.len(), 50);
+
+        let iterations = 50u32;
+        let t_unfiltered = std::time::Instant::now();
+        for _ in 0..iterations {
+            let page = store
+                .list_runs(RunListParams {
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .expect("list_runs unfiltered");
+            assert_eq!(page.len(), 50);
+            assert_eq!(page[0].partitions.len(), 256);
+        }
+        let unfiltered_elapsed = t_unfiltered.elapsed();
+
+        let t_pipeline = std::time::Instant::now();
+        for _ in 0..iterations {
+            let page = store
+                .list_runs(RunListParams {
+                    pipeline_id: Some(other_pipeline_id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                })
+                .await
+                .expect("list_runs pipeline");
+            assert_eq!(page.len(), 50);
+            assert_eq!(page[0].partitions.len(), 256);
+        }
+        let pipeline_elapsed = t_pipeline.elapsed();
+
+        eprintln!(
+            "list_runs_harness (500 runs x 256 parts, limit=50, {iterations} iters): unfiltered_avg={:.3}ms, pipeline_filtered_avg={:.3}ms",
+            unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+            pipeline_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        );
+    }
+
+    #[tokio::test]
+    async fn list_runs_strips_stale_partitions_and_matches_ordering_and_filters() {
+        let store = InMemoryStore::new();
+        let (op, pipeline_a) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        // 1. start_run returns populated partitions, while StoreInner.runs stores empty partitions.
+        let started_a = store
+            .start_run(
+                &op,
+                pipeline_a.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                },
+            )
+            .await
+            .expect("start_run a");
+        assert_eq!(started_a.partitions.len(), 3);
+        {
+            let guard = store.read().expect("read");
+            let stored = guard.runs.get(&started_a.id).expect("stored run a");
+            assert!(
+                stored.partitions.is_empty(),
+                "StoreInner.runs must store empty partitions after start_run"
+            );
+            assert!(
+                guard
+                    .runs_by_started_at
+                    .contains(&(started_a.started_at, started_a.id))
+            );
+            assert!(
+                guard
+                    .runs_by_pipeline
+                    .get(&pipeline_a.id)
+                    .is_some_and(|set| set.contains(&(started_a.started_at, started_a.id)))
+            );
+        }
+
+        // Complete all partitions of started_a and commit; verify get_run and commit_run hydrate.
+        let t0 = Timestamp::now();
+        for _ in 0..3 {
+            let leased = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: "worker-test".to_owned(),
+                        run_id: Some(started_a.id),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0,
+                )
+                .await
+                .expect("lease")
+                .expect("partition");
+            store
+                .complete_partition(
+                    leased.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-test".to_owned(),
+                        write_manifest: crate::models::PartitionWriteManifest {
+                            partition_id: leased.partition_id,
+                            rows_in: 10,
+                            rows_out: 10,
+                            bytes_written: 64,
+                            artifact_ids: vec![],
+                        },
+                        lineage_edges: vec![],
+                    },
+                )
+                .await
+                .expect("complete");
+        }
+        let fetched_before_commit = store.get_run(started_a.id).await.expect("get_run");
+        assert_eq!(fetched_before_commit.partitions.len(), 3);
+        assert!(
+            fetched_before_commit
+                .partitions
+                .iter()
+                .all(|p| p.status == PartitionStatus::Completed)
+        );
+        let committed = store
+            .commit_run(
+                &op,
+                started_a.id,
+                CommitRunRequest {
+                    commit_id: "commit-a".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                },
+            )
+            .await
+            .expect("commit_run");
+        assert_eq!(committed.partitions.len(), 3);
+        assert!(
+            committed
+                .partitions
+                .iter()
+                .all(|p| p.status == PartitionStatus::Completed)
+        );
+
+        // Start a second run and abort it; verify abort_run hydrates partitions.
+        let started_abort = store
+            .start_run(
+                &op,
+                pipeline_a.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                },
+            )
+            .await
+            .expect("start_run abort");
+        let aborted = store
+            .abort_run(
+                &op,
+                started_abort.id,
+                AbortRunRequest {
+                    reason: "operator cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("abort_run");
+        assert_eq!(aborted.partitions.len(), 2);
+        assert_eq!(aborted.status, RunStatus::Aborted);
+
+        // 2. Seed additional runs across two pipelines, multiple statuses, and tied timestamps.
+        let pipeline_b = Uuid::new_v4();
+        let unknown_pipeline = Uuid::new_v4();
+        let tied_ts = t0 + SignedDuration::from_secs(100);
+        let earlier_ts = t0 - SignedDuration::from_secs(100);
+        let latest_ts = t0 + SignedDuration::from_secs(200);
+        let template_spec = committed.partitions[0].spec.clone();
+
+        let seeded_specs = [
+            (
+                Uuid::from_u128(0x1001),
+                pipeline_a.id,
+                RunStatus::Running,
+                tied_ts,
+            ),
+            (
+                Uuid::from_u128(0x1005),
+                pipeline_a.id,
+                RunStatus::Committed,
+                tied_ts,
+            ),
+            (
+                Uuid::from_u128(0x1003),
+                pipeline_b,
+                RunStatus::Running,
+                tied_ts,
+            ),
+            (
+                Uuid::from_u128(0x1004),
+                pipeline_b,
+                RunStatus::Committed,
+                earlier_ts,
+            ),
+            (
+                Uuid::from_u128(0x1002),
+                pipeline_b,
+                RunStatus::Failed,
+                latest_ts,
+            ),
+        ];
+
+        {
+            let mut guard = store.write().expect("write");
+            for (run_id, pipe_id, status, ts) in seeded_specs {
+                let part_id = Uuid::new_v4();
+                let part = RunPartition {
+                    id: part_id,
+                    run_id,
+                    partition_id: "dbo.events:p0000".to_owned(),
+                    table_schema: "dbo".to_owned(),
+                    table_name: "events".to_owned(),
+                    spec: template_spec.clone(),
+                    status: PartitionStatus::Completed,
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    attempts: 1,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    checkpoint: None,
+                    write_manifest: None,
+                    error_kind: None,
+                    error_detail: None,
+                };
+                guard.partitions.insert(part_id, part.clone());
+                guard
+                    .partitions_by_run
+                    .entry(run_id)
+                    .or_default()
+                    .insert((part.partition_id.clone(), part_id));
+
+                // Deliberately pass non-empty partitions into insert_run to confirm stripping.
+                guard.insert_run(Run {
+                    id: run_id,
+                    pipeline_id: pipe_id,
+                    snapshot_id: None,
+                    policy_version_id: committed.policy_version_id,
+                    status,
+                    read_mode: committed.read_mode,
+                    stage_id: Some(format!("stage_{run_id}")),
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 1,
+                    rows_out: 1,
+                    bytes_written: 16,
+                    triggered_by: op.id(),
+                    started_at: ts,
+                    finished_at: None,
+                    partitions: vec![part],
+                });
+            }
+            assert!(
+                guard.runs.values().all(|r| r.partitions.is_empty()),
+                "all runs in StoreInner.runs must have empty partitions"
+            );
+        }
+
+        // Reference implementation matching the original sort/filter semantics.
+        let reference_ids = |pipeline_id: Option<Uuid>,
+                             status: Option<RunStatus>,
+                             limit: usize,
+                             offset: usize|
+         -> Vec<Uuid> {
+            let guard = store.read().expect("read");
+            let mut matching: Vec<&Run> = guard
+                .runs
+                .values()
+                .filter(|r| pipeline_id.is_none_or(|pid| r.pipeline_id == pid))
+                .filter(|r| status.is_none_or(|st| r.status == st))
+                .collect();
+            matching.sort_by(|a, b| {
+                b.started_at
+                    .cmp(&a.started_at)
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+            matching
+                .into_iter()
+                .skip(offset)
+                .take(limit)
+                .map(|r| r.id)
+                .collect()
+        };
+
+        let pipeline_filters = [
+            None,
+            Some(pipeline_a.id),
+            Some(pipeline_b),
+            Some(unknown_pipeline),
+        ];
+        let status_filters = [
+            None,
+            Some(RunStatus::Planned),
+            Some(RunStatus::Running),
+            Some(RunStatus::Committed),
+            Some(RunStatus::Aborted),
+            Some(RunStatus::Failed),
+        ];
+        let page_params = [(1, 0), (2, 0), (2, 1), (3, 2), (50, 0), (10, 100)];
+
+        for pipeline_id in pipeline_filters {
+            for status in status_filters {
+                for (limit, offset) in page_params {
+                    let expected = reference_ids(pipeline_id, status, limit, offset);
+                    let actual = store
+                        .list_runs(RunListParams {
+                            pipeline_id,
+                            status,
+                            limit: Some(limit),
+                            offset: Some(offset),
+                        })
+                        .await
+                        .expect("list_runs");
+                    let actual_ids: Vec<Uuid> = actual.iter().map(|r| r.id).collect();
+                    assert_eq!(
+                        actual_ids, expected,
+                        "mismatch for pipeline_id={pipeline_id:?}, status={status:?}, limit={limit}, offset={offset}"
+                    );
+                    for run in &actual {
+                        assert!(
+                            !run.partitions.is_empty(),
+                            "returned page run {} must have hydrated partitions",
+                            run.id
+                        );
+                    }
+                }
+            }
+        }
+
+        // Explicitly verify tie-breaking order (id DESC) for the three runs sharing `tied_ts`.
+        let all_runs = store
+            .list_runs(RunListParams {
+                limit: Some(50),
+                offset: Some(0),
+                ..Default::default()
+            })
+            .await
+            .expect("list all");
+        let tied_ids: Vec<Uuid> = all_runs
+            .iter()
+            .filter(|r| r.started_at == tied_ts)
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(
+            tied_ids,
+            vec![
+                Uuid::from_u128(0x1005),
+                Uuid::from_u128(0x1003),
+                Uuid::from_u128(0x1001),
+            ],
+            "runs with equal started_at must tie-break by id DESC"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_runs_large_history_with_1024_partitions_hydrates_only_requested_page() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let live_run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1_024),
+                },
+            )
+            .await
+            .expect("start 1024-partition run");
+        assert_eq!(live_run.partitions.len(), 1_024);
+
+        let template_spec = live_run.partitions[0].spec.clone();
+        let base_ts = live_run.started_at + SignedDuration::from_secs(1);
+
+        // Seed 20 historical runs with 1,024 partitions each via insert_run (passing stale
+        // partitions to prove insert_run clears them).
+        let mut expected_newest_first = Vec::with_capacity(21);
+        {
+            let mut guard = store.write().expect("write");
+            for run_idx in 0..20u32 {
+                let hist_run_id = Uuid::new_v4();
+                let mut by_run = BTreeSet::new();
+                let mut stale_parts = Vec::with_capacity(1_024);
+                for part_idx in 0..1_024u32 {
+                    let part_id = Uuid::new_v4();
+                    let partition_id = format!("dbo.events:p{part_idx:04}");
+                    let part = RunPartition {
+                        id: part_id,
+                        run_id: hist_run_id,
+                        partition_id: partition_id.clone(),
+                        table_schema: "dbo".to_owned(),
+                        table_name: "events".to_owned(),
+                        spec: template_spec.clone(),
+                        status: PartitionStatus::Completed,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        attempts: 1,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        checkpoint: None,
+                        write_manifest: None,
+                        error_kind: None,
+                        error_detail: None,
+                    };
+                    by_run.insert((partition_id, part_id));
+                    guard.partitions.insert(part_id, part.clone());
+                    stale_parts.push(part);
+                }
+                guard.partitions_by_run.insert(hist_run_id, by_run);
+                let ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
+                guard.insert_run(Run {
+                    id: hist_run_id,
+                    pipeline_id: pipeline.id,
+                    snapshot_id: None,
+                    policy_version_id: live_run.policy_version_id,
+                    status: RunStatus::Committed,
+                    read_mode: live_run.read_mode,
+                    stage_id: Some(format!("stage_1024_{run_idx}")),
+                    commit_id: Some(format!("commit_1024_{run_idx}")),
+                    key_versions: BTreeMap::new(),
+                    rows_in: 1_024,
+                    rows_out: 1_024,
+                    bytes_written: 16_384,
+                    triggered_by: op.id(),
+                    started_at: ts,
+                    finished_at: Some(ts),
+                    partitions: stale_parts,
+                });
+                expected_newest_first.push(hist_run_id);
+            }
+            expected_newest_first.reverse();
+            expected_newest_first.push(live_run.id);
+
+            assert_eq!(guard.runs.len(), 21);
+            assert_eq!(guard.runs_by_started_at.len(), 21);
+            assert_eq!(
+                guard.runs_by_pipeline.get(&pipeline.id).map(BTreeSet::len),
+                Some(21)
+            );
+            assert!(
+                guard.runs.values().all(|r| r.partitions.is_empty()),
+                "StoreInner.runs must never retain duplicate partitions"
+            );
+        }
+
+        // Request a small page of 3 runs at offset 2 and verify exact IDs and full hydration.
+        let page = store
+            .list_runs(RunListParams {
+                pipeline_id: Some(pipeline.id),
+                limit: Some(3),
+                offset: Some(2),
+                ..Default::default()
+            })
+            .await
+            .expect("list_runs page");
+        let page_ids: Vec<Uuid> = page.iter().map(|r| r.id).collect();
+        assert_eq!(page_ids, expected_newest_first[2..5]);
+        for run in &page {
+            assert_eq!(run.partitions.len(), 1_024);
+        }
+
+        // Stored runs remain stripped after listing.
+        {
+            let guard = store.read().expect("read");
+            assert!(guard.runs.values().all(|r| r.partitions.is_empty()));
         }
     }
 

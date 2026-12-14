@@ -3619,3 +3619,154 @@ async fn list_policy_versions_filters_by_state_and_sorts_descending() {
     assert_eq!(approved_arr[0]["version"], 2);
     assert_eq!(approved_arr[0]["state"], "approved");
 }
+
+#[tokio::test]
+async fn policy_versions_and_approvals_resolve_actor_names_for_non_admin_approvers() {
+    let h = setup_harness().await;
+
+    // Non-admin Approver remains blocked from enumerating GET /api/users.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/users",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "actor-resolve-conn", "kind": "postgres" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "actor-resolve-sink", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "actor-resolve-policy",
+            "description": "Policy for actor name resolution",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    let valid_def = json!({
+        "definition": {
+            "tables": [{
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "columns": [{
+                    "column": "patient_id",
+                    "classification": "public",
+                    "action": "keep"
+                }]
+            }]
+        }
+    });
+
+    // Create draft -> author_display_name & author_username populated.
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["author_username"], "steward");
+    assert_eq!(created["author_display_name"], "Synthetic steward");
+
+    // Submit -> author fields still populated.
+    let (st, submitted) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(submitted["author_username"], "steward");
+    assert_eq!(submitted["author_display_name"], "Synthetic steward");
+
+    // Approve as non-admin Approver -> both author and approver fields populated.
+    let (st, decision) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Looks clean." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(decision["policy_version"]["author_username"], "steward");
+    assert_eq!(
+        decision["policy_version"]["author_display_name"],
+        "Synthetic steward"
+    );
+    assert_eq!(decision["approval"]["approver_username"], "approver");
+    assert_eq!(
+        decision["approval"]["approver_display_name"],
+        "Synthetic approver"
+    );
+
+    // Export as non-admin Approver -> resolved names appear without needing /api/users.
+    let (st, exported) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/export?version=1"),
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exported["version"]["author_username"], "steward");
+    assert_eq!(
+        exported["version"]["author_display_name"],
+        "Synthetic steward"
+    );
+    let approvals = exported["approvals"].as_array().expect("approvals array");
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["approver_username"], "approver");
+    assert_eq!(approvals[0]["approver_display_name"], "Synthetic approver");
+
+    // List versions as non-admin Approver -> resolved author name appears.
+    let (st, listed) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let versions = listed.as_array().expect("versions array");
+    assert_eq!(versions[0]["author_username"], "steward");
+    assert_eq!(versions[0]["author_display_name"], "Synthetic steward");
+}
