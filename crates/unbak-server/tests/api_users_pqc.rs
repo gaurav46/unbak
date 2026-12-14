@@ -1712,6 +1712,115 @@ async fn pqc_challenge_flood_cannot_evict_legitimate_challenge_and_enforces_rout
 }
 
 #[tokio::test]
+async fn pqc_corrupt_ciphertext_cannot_consume_challenge_and_concurrent_replay_is_rejected() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // 1. Corrupt KEM ciphertext with a valid challenge fails at decapsulate_open WITHOUT consuming
+    //    the challenge nonce (so unauthenticated corrupt-ciphertext floods cannot churn
+    //    `consumed_challenges`).
+    let fresh = fetch_pqc_challenge(&app).await;
+    let corrupt_env = unbak_keys::PqcEncryptedEnvelope {
+        key_id: keys.credential_kem.key_id.clone(),
+        algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+        kem_ciphertext_b64: STANDARD.encode([0x42u8; 32]),
+        nonce_b64: STANDARD.encode([0x11u8; 12]),
+        ciphertext_b64: STANDARD.encode([0x22u8; 32]),
+        challenge: Some(fresh.challenge.clone()),
+    };
+    let (st_corrupt, body_corrupt) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": corrupt_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_corrupt,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "corrupt ciphertext must fail decapsulation: {body_corrupt}"
+    );
+    assert!(
+        body_corrupt.to_string().contains("failed to decapsulate"),
+        "expected decapsulation failure, got: {body_corrupt}"
+    );
+
+    // 2. Because Phase 1 did not consume `fresh`, a subsequent legitimate login with `fresh`
+    //    still succeeds.
+    let valid_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &fresh.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_valid, body_valid) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": valid_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_valid,
+        StatusCode::OK,
+        "legitimate login after failed decapsulation on same challenge must succeed: {body_valid}"
+    );
+
+    // 3. Concurrent submission of the same valid challenge with two distinct valid envelopes:
+    //    atomic Phase 2 re-check ensures at most one succeeds and the other returns HTTP 422.
+    let race_challenge = fetch_pqc_challenge(&app).await;
+    let env_a = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &race_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let env_b = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &race_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (res_a, res_b) = tokio::join!(
+        send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "username": "casey.admin",
+                "pqc_encrypted_password": env_a
+            })),
+        ),
+        send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "username": "casey.admin",
+                "pqc_encrypted_password": env_b
+            })),
+        ),
+    );
+    let statuses = [res_a.0, res_b.0];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::UNPROCESSABLE_ENTITY),
+        "exactly one concurrent redemption must succeed and the other must fail with 422: {res_a:?}, {res_b:?}"
+    );
+}
+
+#[tokio::test]
 async fn scoped_approver_delegation_lifecycle_and_four_eyes() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));

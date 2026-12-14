@@ -83,9 +83,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT`) issues a stateless, HMAC-SHA256-authenticated
     base64url challenge token (`nonce || expires_at || key_id || tag`) scoped to the active
     `ML-KEM-768` `key_id` with a 60-second TTL, storing zero server-side state for unredeemed
-    challenges and tracking only redeemed nonces (`MAX_CONSUMED_PQC_CHALLENGES = 8,192`) until
-    expiry. Rotating `ML-KEM-768` rotates the ephemeral challenge MAC key and clears consumed
-    nonces so all pre-rotation challenges are immediately invalidated.
+    challenges and recording consumed nonces (`MAX_CONSUMED_PQC_CHALLENGES = 8,192`) only after
+    ML-KEM-768 decapsulation succeeds (with a monotonic eviction watermark so capacity-evicted
+    unexpired nonces can never be replayed). Rotating `ML-KEM-768` rotates the ephemeral challenge
+    MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
+    challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
     `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
     into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,

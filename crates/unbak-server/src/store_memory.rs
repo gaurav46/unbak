@@ -287,6 +287,7 @@ struct StoredSampleAccess {
     _accessed_at: Timestamp,
 }
 
+#[derive(Debug)]
 struct VerifiedPqcChallenge {
     nonce: [u8; PQC_CHALLENGE_NONCE_BYTES],
     expires_at: Timestamp,
@@ -318,13 +319,16 @@ fn hmac_sha256_challenge(key: &[u8; 32], payload: &[u8]) -> [u8; PQC_CHALLENGE_M
 ///
 /// Unredeemed PQC challenges are stateless HMAC-SHA256-authenticated tokens minted with an
 /// ephemeral per-instance MAC key, so unauthenticated challenge requests allocate zero server
-/// state and can never evict legitimate in-flight challenges. Only redeemed nonces are tracked
-/// in `consumed_challenges` until expiry to preserve strict single-use semantics.
+/// state and can never evict legitimate in-flight challenges. Only successfully decapsulated
+/// nonces are recorded in `consumed_challenges` until expiry to preserve strict single-use
+/// semantics, and any forced eviction of an unexpired nonce advances `min_valid_expires_at` so
+/// evicted nonces can never be replayed.
 struct PqcReplayState {
     challenge_ttl: SignedDuration,
     challenge_mac_key: Zeroizing<[u8; 32]>,
     consumed_challenges: HashMap<[u8; PQC_CHALLENGE_NONCE_BYTES], Timestamp>,
     consumed_order: VecDeque<(Timestamp, [u8; PQC_CHALLENGE_NONCE_BYTES])>,
+    min_valid_expires_at: Option<Timestamp>,
     seen_envelopes: HashMap<[u8; 32], Timestamp>,
     seen_order: VecDeque<(Timestamp, [u8; 32])>,
 }
@@ -340,6 +344,7 @@ impl PqcReplayState {
             challenge_mac_key: mac_key,
             consumed_challenges: HashMap::new(),
             consumed_order: VecDeque::new(),
+            min_valid_expires_at: None,
             seen_envelopes: HashMap::new(),
             seen_order: VecDeque::new(),
         }
@@ -391,8 +396,8 @@ impl PqcReplayState {
         }
     }
 
-    /// Rotate the ephemeral challenge MAC key and clear consumed nonces so every challenge issued
-    /// prior to a KEM key rotation is immediately invalidated.
+    /// Rotate the ephemeral challenge MAC key, clear consumed nonces, and reset the eviction
+    /// watermark so every challenge issued prior to a KEM key rotation is immediately invalidated.
     fn clear_pending_challenges(&mut self) -> Result<()> {
         let mut next_key = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut *next_key).map_err(|e| {
@@ -401,6 +406,7 @@ impl PqcReplayState {
         self.challenge_mac_key = next_key;
         self.consumed_challenges.clear();
         self.consumed_order.clear();
+        self.min_valid_expires_at = None;
         Ok(())
     }
 
@@ -540,14 +546,16 @@ impl PqcReplayState {
         Ok(hasher.finalize().into())
     }
 
-    fn validate_and_consume_challenge(
+    /// Phase 1 check: verify envelope replay cache, challenge MAC, expiry, `key_id`, monotonic
+    /// eviction watermark, and `consumed_challenges` without mutating `consumed_challenges`.
+    fn validate_challenge(
         &mut self,
         challenge: &str,
         envelope_key_id: &str,
         active_key_id: &str,
         digest: [u8; 32],
         now: Timestamp,
-    ) -> Result<()> {
+    ) -> Result<VerifiedPqcChallenge> {
         self.evict_expired_seen_envelopes(now);
         if self
             .seen_envelopes
@@ -570,6 +578,14 @@ impl PqcReplayState {
                 "PQC challenge key_id does not match active ML-KEM-768 key".to_owned(),
             ));
         }
+        if self
+            .min_valid_expires_at
+            .is_some_and(|watermark| verified.expires_at <= watermark)
+        {
+            return Err(ServerError::Validation(
+                "invalid, expired, or already-used PQC challenge token".to_owned(),
+            ));
+        }
 
         self.evict_expired_consumed_challenges(now);
         if self
@@ -582,9 +598,42 @@ impl PqcReplayState {
             ));
         }
 
+        Ok(verified)
+    }
+
+    /// Phase 2 commit: atomically re-validate the challenge and envelope under the `pqc_replay`
+    /// mutex after `decapsulate_open` succeeds, then record both the consumed nonce (advancing
+    /// `min_valid_expires_at` if capacity pressure force-evicts an unexpired nonce) and the seen
+    /// envelope digest.
+    fn consume_challenge_and_record_envelope(
+        &mut self,
+        challenge: &str,
+        envelope_key_id: &str,
+        active_key_id: &str,
+        digest: [u8; 32],
+        now: Timestamp,
+    ) -> Result<()> {
+        let verified =
+            self.validate_challenge(challenge, envelope_key_id, active_key_id, digest, now)?;
+
+        if self.consumed_challenges.len() >= MAX_CONSUMED_PQC_CHALLENGES {
+            // Sweep any expired entries sitting behind an unexpired front entry before forcing
+            // unexpired eviction so out-of-order redemptions never spuriously advance the watermark.
+            self.consumed_challenges.retain(|_, exp| *exp > now);
+            self.consumed_order
+                .retain(|(_, nonce)| self.consumed_challenges.contains_key(nonce));
+        }
+
         while self.consumed_challenges.len() >= MAX_CONSUMED_PQC_CHALLENGES {
             if let Some((_, oldest_nonce)) = self.consumed_order.pop_front() {
-                self.consumed_challenges.remove(&oldest_nonce);
+                if let Some(evicted_exp) = self.consumed_challenges.remove(&oldest_nonce)
+                    && evicted_exp > now
+                {
+                    self.min_valid_expires_at = Some(
+                        self.min_valid_expires_at
+                            .map_or(evicted_exp, |prev| prev.max(evicted_exp)),
+                    );
+                }
             } else {
                 break;
             }
@@ -597,6 +646,7 @@ impl PqcReplayState {
             self.consumed_order
                 .push_back((verified.expires_at, verified.nonce));
         }
+        self.record_seen_envelope(digest, now);
         Ok(())
     }
 
@@ -4913,20 +4963,18 @@ impl MetadataStore for InMemoryStore {
             let pqc = self.pqc_read()?;
             Arc::clone(&pqc.credential_kem)
         };
+        let active_key_id = active_kem.key_id().to_owned();
 
+        // Phase 1: verify MAC, expiry, key_id, eviction watermark, and replay caches without
+        // mutating `consumed_challenges`. Cheap corrupt-ciphertext floods fail at `decapsulate_open`
+        // and can never churn `consumed_challenges`.
         {
             let mut replay = self
                 .pqc_replay
                 .lock()
                 .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
             let now = Timestamp::now();
-            replay.validate_and_consume_challenge(
-                challenge,
-                &envelope.key_id,
-                active_kem.key_id(),
-                digest,
-                now,
-            )?;
+            replay.validate_challenge(challenge, &envelope.key_id, &active_key_id, digest, now)?;
         }
 
         // Release all locks before running CPU-intensive ML-KEM-768 + AES-256-GCM decapsulation.
@@ -4949,12 +4997,21 @@ impl MetadataStore for InMemoryStore {
         .await
         .map_err(|e| ServerError::Internal(format!("PQC decapsulation task failed: {e}")))??;
 
+        // Phase 2: atomically re-validate and record both the consumed challenge nonce and the
+        // seen envelope digest only after `decapsulate_open` succeeds.
         {
             let mut replay = self
                 .pqc_replay
                 .lock()
                 .map_err(|_| ServerError::Internal("PQC replay cache lock poisoned".to_owned()))?;
-            replay.record_seen_envelope(digest, Timestamp::now());
+            let now = Timestamp::now();
+            replay.consume_challenge_and_record_envelope(
+                challenge,
+                &envelope.key_id,
+                &active_key_id,
+                digest,
+                now,
+            )?;
         }
 
         Ok(secret)
@@ -8070,13 +8127,7 @@ mod tests {
         tampered.push(if tail == 'A' { 'B' } else { 'A' });
         assert!(
             replay
-                .validate_and_consume_challenge(
-                    &tampered,
-                    "pqc-kem-v1",
-                    "pqc-kem-v1",
-                    [1u8; 32],
-                    now
-                )
+                .validate_challenge(&tampered, "pqc-kem-v1", "pqc-kem-v1", [1u8; 32], now)
                 .is_err(),
             "tampered challenge token must be rejected"
         );
@@ -8085,20 +8136,14 @@ mod tests {
         let oversized = "A".repeat(MAX_PQC_CHALLENGE_B64_LEN + 1);
         assert!(
             replay
-                .validate_and_consume_challenge(
-                    &oversized,
-                    "pqc-kem-v1",
-                    "pqc-kem-v1",
-                    [2u8; 32],
-                    now
-                )
+                .validate_challenge(&oversized, "pqc-kem-v1", "pqc-kem-v1", [2u8; 32], now)
                 .is_err(),
             "oversized challenge token must be rejected"
         );
 
-        // Victim challenge still validates cleanly after 4,112 subsequent issuances.
+        // Phase 1 validation succeeds without mutating `consumed_challenges` or `seen_envelopes`.
         replay
-            .validate_and_consume_challenge(
+            .validate_challenge(
                 &victim.challenge,
                 "pqc-kem-v1",
                 "pqc-kem-v1",
@@ -8106,11 +8151,28 @@ mod tests {
                 now,
             )
             .expect("victim challenge must remain valid after challenge flood");
+        assert!(
+            replay.consumed_challenges.is_empty(),
+            "phase 1 validation must not mutate consumed_challenges before decapsulate_open"
+        );
+        assert!(replay.seen_envelopes.is_empty());
+
+        // Phase 2 commits both `consumed_challenges` and `seen_envelopes` atomically.
+        replay
+            .consume_challenge_and_record_envelope(
+                &victim.challenge,
+                "pqc-kem-v1",
+                "pqc-kem-v1",
+                [3u8; 32],
+                now,
+            )
+            .expect("phase 2 consume must succeed");
         assert_eq!(replay.consumed_challenges.len(), 1);
+        assert_eq!(replay.seen_envelopes.len(), 1);
 
         // Redeeming the same challenge token twice fails (even with a distinct envelope digest).
         let replay_err = replay
-            .validate_and_consume_challenge(
+            .validate_challenge(
                 &victim.challenge,
                 "pqc-kem-v1",
                 "pqc-kem-v1",
@@ -8129,7 +8191,7 @@ mod tests {
             .expect("issue token for expiry test");
         let after_ttl = now + SignedDuration::from_secs(DEFAULT_PQC_CHALLENGE_TTL_SECS + 1);
         let expired_err = replay
-            .validate_and_consume_challenge(
+            .validate_challenge(
                 &expired_token.challenge,
                 "pqc-kem-v1",
                 "pqc-kem-v1",
@@ -8150,9 +8212,10 @@ mod tests {
             .clear_pending_challenges()
             .expect("rotate challenge MAC key");
         assert!(replay.consumed_challenges.is_empty());
+        assert!(replay.min_valid_expires_at.is_none());
         assert!(
             replay
-                .validate_and_consume_challenge(
+                .validate_challenge(
                     &pre_rotation.challenge,
                     "pqc-kem-v1",
                     "pqc-kem-v1",
@@ -8165,16 +8228,19 @@ mod tests {
     }
 
     #[test]
-    fn pqc_consumed_challenges_enforces_capacity_bound_with_fifo_eviction() {
+    fn pqc_consumed_challenges_enforces_capacity_bound_and_monotonic_eviction_watermark() {
         let mut replay = PqcReplayState::new();
-        let now = Timestamp::now();
+        let base_now = Timestamp::now();
         let extra = 16;
         let total = MAX_CONSUMED_PQC_CHALLENGES + extra;
-        let mut nonces = Vec::with_capacity(total);
+        let mut issued = Vec::with_capacity(total);
 
         for idx in 0..total {
+            // Advance timestamp by 1 ms per token so all tokens stay well within the 60 s TTL
+            // while having strictly increasing `expires_at` timestamps.
+            let t = base_now + SignedDuration::from_millis(idx as i64);
             let resp = replay
-                .issue_challenge("pqc-kem-v1".to_owned(), now)
+                .issue_challenge("pqc-kem-v1".to_owned(), t)
                 .expect("issue_challenge");
             let verified = replay
                 .verify_challenge_token(&resp.challenge)
@@ -8182,35 +8248,74 @@ mod tests {
             let mut digest = [0u8; 32];
             digest[..8].copy_from_slice(&(idx as u64).to_be_bytes());
             replay
-                .validate_and_consume_challenge(
+                .consume_challenge_and_record_envelope(
                     &resp.challenge,
                     "pqc-kem-v1",
                     "pqc-kem-v1",
                     digest,
-                    now,
+                    t,
                 )
                 .expect("consume challenge");
-            nonces.push(verified.nonce);
+            issued.push((resp.challenge, verified.nonce, verified.expires_at));
         }
 
+        let after_all = base_now + SignedDuration::from_millis(total as i64);
         assert_eq!(
             replay.consumed_challenges.len(),
             MAX_CONSUMED_PQC_CHALLENGES
         );
         assert_eq!(replay.consumed_order.len(), MAX_CONSUMED_PQC_CHALLENGES);
 
-        for evicted in &nonces[..extra] {
+        let expected_watermark = issued[extra - 1].2;
+        assert_eq!(
+            replay.min_valid_expires_at,
+            Some(expected_watermark),
+            "eviction watermark must advance to the highest evicted unexpired expires_at"
+        );
+
+        for (idx, (token, evicted_nonce, _)) in issued[..extra].iter().enumerate() {
             assert!(
-                !replay.consumed_challenges.contains_key(evicted),
+                !replay.consumed_challenges.contains_key(evicted_nonce),
                 "oldest consumed nonce should have been FIFO-evicted"
             );
-        }
-        for retained in &nonces[extra..] {
+            // Even though the nonce was evicted from `consumed_challenges` and the envelope digest
+            // is brand new, replaying the evicted token MUST be rejected by `min_valid_expires_at`.
+            let mut fresh_digest = [0xAAu8; 32];
+            fresh_digest[..8].copy_from_slice(&(idx as u64).to_be_bytes());
+            let err = replay
+                .validate_challenge(token, "pqc-kem-v1", "pqc-kem-v1", fresh_digest, after_all)
+                .expect_err("evicted unexpired challenge must remain unreplayable via watermark");
             assert!(
-                replay.consumed_challenges.contains_key(retained),
+                err.to_string().contains("already-used"),
+                "unexpected error for watermark-rejected evicted token: {err}"
+            );
+        }
+        for (_, retained_nonce, _) in &issued[extra..] {
+            assert!(
+                replay.consumed_challenges.contains_key(retained_nonce),
                 "most recent consumed nonces must remain cached"
             );
         }
+
+        // A newly minted token (with `expires_at > min_valid_expires_at`) is still accepted.
+        let fresh = replay
+            .issue_challenge("pqc-kem-v1".to_owned(), after_all)
+            .expect("issue fresh challenge");
+        replay
+            .validate_challenge(
+                &fresh.challenge,
+                "pqc-kem-v1",
+                "pqc-kem-v1",
+                [0xFFu8; 32],
+                after_all,
+            )
+            .expect("fresh challenge newer than eviction watermark must succeed");
+
+        // Rotating keys via `clear_pending_challenges` resets `min_valid_expires_at`.
+        replay
+            .clear_pending_challenges()
+            .expect("clear_pending_challenges");
+        assert!(replay.min_valid_expires_at.is_none());
     }
 
     #[test]
