@@ -908,6 +908,16 @@
           "name": {
             "type": "string"
           },
+          "pqc_encrypted_secret": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqcEncryptedEnvelope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "purpose": {
             "type": "string"
           },

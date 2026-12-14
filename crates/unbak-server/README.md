@@ -57,8 +57,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
-    never emits sample values or secrets, re-validates tokens on targeted auth mutations,
+    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
+    (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
+    to `"users"`), never emits sample values or secrets, re-validates tokens on targeted auth mutations,
     `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
     while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
     `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
@@ -72,10 +73,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
     challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
     pending-challenge capacity of 4,096 with FIFO/expiry eviction).
-  - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` require
-    `PqcEncryptedEnvelope.challenge` and bind it into AAD as `<op>:<principal>:<challenge>`
-    (`auth.login:<username>:<challenge>`, `users.create:<username>:<challenge>`,
-    `users.reset-password:<user_id>:<challenge>`). Each challenge is atomically consumed on first
+  - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
+    `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
+    into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
+    `users.create:<username>:<challenge>`, `users.reset-password:<user_id>:<challenge>`,
+    `keys.create:<name>:<purpose>:<challenge>`). Each challenge is atomically consumed on first
     use and validated against a bounded envelope replay cache (`SHA-256` length-prefixed digest of
     `(key_id, kem_ciphertext, nonce)`, 600-second TTL, max 8,192 entries) managed behind a dedicated
     mutex decoupled from the global store `RwLock`, with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
@@ -120,8 +122,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `GET /api/audit/verify` run off-lock on `tokio::task::spawn_blocking` behind a bounded
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)
     when saturated.
-- **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
-  returned, logged, or persisted in the metadata store.
+- **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only (`EnvelopeCipher`
+  under `UNBAK_KEK_FILE` when configured); browser-uploaded secrets arrive sealed to the server's
+  `ML-KEM-768` public key (`pqc_encrypted_secret`), are unwrapped into zeroizing buffers, and are
+  re-encrypted under a fresh 256-bit DEK wrapped by the KEK. Plaintext is never returned, logged,
+  or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with

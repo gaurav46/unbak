@@ -1042,7 +1042,8 @@ fn build_schemas() -> Value {
                 "purpose": { "type": "string" },
                 "kek_id": { "type": "string" },
                 "ciphertext_hex": { "type": ["string", "null"] },
-                "wrapped_dek_hex": { "type": ["string", "null"] }
+                "wrapped_dek_hex": { "type": ["string", "null"] },
+                "pqc_encrypted_secret": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
             }
         }),
     );

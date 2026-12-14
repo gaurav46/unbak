@@ -23,6 +23,7 @@ import type {
   CreatePolicyRequest,
   CreatePolicyVersionRequest,
   CreateRoleRequest,
+  CreateSecretRequest,
   CreateSinkRequest,
   CreateUserRequest,
   DiscoveryJob,
@@ -37,8 +38,10 @@ import type {
   ReviewClassificationRequest,
   RoleRecord,
   RotatePqcKeysRequest,
+  RotateSecretRequest,
   Run,
   RunPartition,
+  SecretRef,
   StartRunRequest,
   UnmaskSampleRequest,
   UpdateRoleRequest,
@@ -89,6 +92,7 @@ interface MockStateSyncSnapshot {
   pqc: MockPqcKeyRuntime | null;
   auditEntries: MockState['auditEntries'];
   auditCount: number;
+  secrets: MockState['secrets'];
   connections: MockState['connections'];
   sinks: MockState['sinks'];
   snapshots: MockState['snapshots'];
@@ -125,6 +129,7 @@ function serializeStateSync(): MockStateSyncSnapshot {
       : null,
     auditEntries: state.auditEntries.map((e) => ({ ...e })),
     auditCount: state.auditCount,
+    secrets: state.secrets.map((s) => ({ ...s })),
     connections: state.connections.map((c) => ({ ...c })),
     sinks: state.sinks.map((s) => ({ ...s })),
     snapshots: state.snapshots.map((s) => ({ ...s })),
@@ -162,6 +167,7 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   state.auditEntries = snap.auditEntries;
   state.auditCount = snap.auditCount;
+  state.secrets = snap.secrets;
   state.connections = snap.connections;
   state.sinks = snap.sinks;
   state.snapshots = snap.snapshots;
@@ -209,8 +215,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_created: 'users',
   role_updated: 'users',
   role_deleted: 'users',
-  key_created: 'users',
-  key_rotated: 'users',
+  key_created: 'keys',
+  key_rotated: 'keys',
   pqc_keys_rotated: 'users',
 };
 
@@ -1656,6 +1662,132 @@ export const handlers: HttpHandler[] = [
     const id = params.id ?? '';
     if (!state.connections.some((c) => c.id === id)) throw notFound('connection', id);
     return state.snapshots.filter((s) => s.connection_id === id);
+  }),
+
+  // --- envelope-encrypted keys & secrets (ADR 0008) -------------------------------------------
+  route('get', '/keys', ({ caller }) => {
+    requirePermission(caller, 'keys:read');
+    return state.secrets;
+  }),
+  route(
+    'post',
+    '/keys',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'keys:manage');
+      const body = await jsonBody<CreateSecretRequest>(request);
+      const name = body.name?.trim() ?? '';
+      const purpose = body.purpose?.trim() ?? '';
+      const kekId = body.kek_id?.trim() ?? '';
+      if (!name || !purpose || !kekId) {
+        throw validation('secret name, purpose, and kek_id must be non-empty');
+      }
+      const hasPqc = body.pqc_encrypted_secret != null;
+      const hasCt = body.ciphertext_hex != null;
+      const hasDek = body.wrapped_dek_hex != null;
+      if (hasPqc && (hasCt || hasDek)) {
+        throw validation(
+          'pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex',
+        );
+      }
+      if (hasCt !== hasDek) {
+        throw validation(
+          'ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted',
+        );
+      }
+      if (body.pqc_encrypted_secret != null) {
+        const { password: plaintext } = await resolvePasswordInput(
+          `keys.create:${name}:${purpose}`,
+          body.pqc_encrypted_secret,
+          null,
+        );
+        if (!plaintext) {
+          throw validation('decrypted secret value must be non-empty');
+        }
+      }
+      const hexRe = /^[0-9a-fA-F]+$/;
+      if (
+        body.ciphertext_hex != null &&
+        (body.ciphertext_hex.length % 2 !== 0 || !hexRe.test(body.ciphertext_hex))
+      ) {
+        throw validation('invalid hex ciphertext');
+      }
+      if (
+        body.wrapped_dek_hex != null &&
+        (body.wrapped_dek_hex.length % 2 !== 0 || !hexRe.test(body.wrapped_dek_hex))
+      ) {
+        throw validation('invalid hex wrapped_dek');
+      }
+      if (state.secrets.some((s) => s.name === name)) {
+        throw conflict(`secret "${name}" already exists`);
+      }
+      const created: SecretRef = {
+        id: nextMockId(MOCK_ID_KIND.secret),
+        name,
+        purpose,
+        kek_id: kekId,
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: caller.id,
+        created_at: new Date().toISOString(),
+        rotated_at: null,
+      };
+      state.secrets.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'key.create',
+        resource_kind: 'secret',
+        resource_id: created.id,
+        metadata: {
+          name: created.name,
+          purpose: created.purpose,
+          kek_id: created.kek_id,
+          version: created.version,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: 'key_created',
+        resourceKind: 'secret',
+        resourceId: created.id,
+        summary: `${caller.username} created envelope key "${created.name}"`,
+        severity: 'success',
+      });
+      return created;
+    },
+    { status: 201 },
+  ),
+  route('post', '/keys/{id}/rotate', async ({ request, params, caller }) => {
+    requirePermission(caller, 'keys:manage');
+    const body = await jsonBody<RotateSecretRequest>(request);
+    if (!body.kek_id?.trim() || !body.reason?.trim()) {
+      throw validation('kek_id and reason must be non-empty');
+    }
+    const secret = state.secrets.find((s) => s.id === params.id);
+    if (!secret) throw notFound('secret', params.id ?? '');
+    secret.kek_id = body.kek_id.trim();
+    secret.version += 1;
+    secret.rotated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'key.rotate',
+      resource_kind: 'secret',
+      resource_id: secret.id,
+      metadata: {
+        name: secret.name,
+        kek_id: secret.kek_id,
+        version: secret.version,
+        reason: body.reason.trim(),
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'key_rotated',
+      resourceKind: 'secret',
+      resourceId: secret.id,
+      summary: `${caller.username} rotated envelope key "${secret.name}" to v${secret.version}`,
+      severity: 'warning',
+    });
+    return { ...secret };
   }),
   route('get', '/connections/{id}/discovery-jobs', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

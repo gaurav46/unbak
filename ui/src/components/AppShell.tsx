@@ -3,6 +3,7 @@ import {
   Database,
   FileCheck2,
   FolderTree,
+  KeyRound,
   Lock,
   LogOut,
   PlayCircle,
@@ -17,7 +18,14 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { serializeRoute, type AppRoute } from '../lib/router';
 
 export type ScreenId =
-  'connections' | 'catalog' | 'classifications' | 'policies' | 'approvals' | 'pipelines' | 'users';
+  | 'connections'
+  | 'catalog'
+  | 'classifications'
+  | 'policies'
+  | 'approvals'
+  | 'pipelines'
+  | 'keys'
+  | 'users';
 
 export interface NavItem {
   id: ScreenId;
@@ -70,6 +78,13 @@ export const NAV_ITEMS: readonly NavItem[] = [
     shortLabel: 'Pipelines',
     description: 'Dry-run plan, run progress, compliance reports, and lineage',
     icon: PlayCircle,
+  },
+  {
+    id: 'keys',
+    label: 'Keys & Secrets',
+    shortLabel: 'Keys',
+    description: 'Envelope-encrypted tokenization keys and connector credentials',
+    icon: KeyRound,
   },
   {
     id: 'users',
@@ -157,12 +172,12 @@ export function AppShell({
 
       {/* Material 3 navigation rail (a scrolling bar on narrow screens). */}
       <div className="w-full lg:w-24 lg:shrink-0 bg-surface-container-low border-b lg:border-b-0 lg:border-r border-slate-200 print:hidden">
-        <div className="flex lg:flex-col items-center gap-2 lg:gap-6 px-3 py-2 lg:px-0 lg:py-5 lg:sticky lg:top-0 lg:h-screen">
+        <div className="flex lg:flex-col items-center gap-2 lg:gap-4 px-3 py-2 lg:px-0 lg:py-4 lg:sticky lg:top-0 lg:h-screen lg:overflow-y-auto">
           <div
             className="flex shrink-0 flex-col items-center gap-1 px-1 lg:px-2"
             title="unbak governance console"
           >
-            <div className="flex h-10 w-10 lg:h-12 lg:w-12 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
+            <div className="flex h-10 w-10 lg:h-11 lg:w-11 items-center justify-center rounded-2xl bg-primary-container text-on-primary-container">
               <Shield className="h-5 w-5 lg:h-6 lg:w-6" aria-hidden="true" />
             </div>
             <div className="hidden lg:block text-xs font-bold tracking-tight">unbak</div>
@@ -170,7 +185,7 @@ export function AppShell({
 
           <nav
             aria-label="Primary navigation"
-            className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-3 overflow-x-auto overscroll-x-contain"
+            className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain"
           >
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
