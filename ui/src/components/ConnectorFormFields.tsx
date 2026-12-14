@@ -1,0 +1,981 @@
+import { useId, useState } from 'react';
+import { AlertTriangle, Check, ChevronDown, ChevronRight, X, XCircle } from 'lucide-react';
+import type { Connection, ConnectionTestResponse, SecretRef, SinkRecord } from '../api/types';
+import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+
+export const SOURCE_KINDS = [
+  { value: 'mssql-bak', label: 'SQL Server backup (.bak)' },
+  { value: 'postgres', label: 'PostgreSQL' },
+] as const;
+
+export const SINK_KINDS = [
+  { value: 'clickhouse', label: 'ClickHouse' },
+  { value: 'iceberg', label: 'Apache Iceberg' },
+] as const;
+
+export const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STORAGE_SCHEME_RE = /^(s3|gs|az|abfss|file):\/\//;
+const HTTP_SCHEME_RE = /^https?:\/\//;
+
+export interface ConnectionFormState {
+  name: string;
+  kind: string;
+  uri: string;
+  databaseFilter: string;
+  endpointUrl: string;
+  region: string;
+  host: string;
+  port: string;
+  database: string;
+  sslMode: string;
+  secretId: string;
+  advancedJson: string;
+  extraConfig: Record<string, unknown>;
+}
+
+export interface SinkFormState {
+  name: string;
+  kind: string;
+  endpoint: string;
+  database: string;
+  objectStoreUrl: string;
+  namespace: string;
+  catalogUri: string;
+  secretId: string;
+  advancedJson: string;
+  extraConfig: Record<string, unknown>;
+}
+
+const KNOWN_CONN_KEYS = new Set([
+  'uri',
+  'database_filter',
+  'endpoint_url',
+  'region',
+  'host',
+  'port',
+  'database',
+  'sslmode',
+]);
+const KNOWN_SINK_KEYS = new Set(['endpoint', 'database', 'namespace', 'catalog_uri']);
+
+/** Parse optional extra JSON fields from the Advanced JSON disclosure. Secrets never go here. */
+export function parseAdvancedJson(text: string): {
+  value?: Record<string, unknown>;
+  error?: string;
+} {
+  if (!text.trim()) return { value: {} };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { error: 'Config must be a JSON object.' };
+    }
+    return { value: parsed as Record<string, unknown> };
+  } catch {
+    return { error: 'Config is not valid JSON.' };
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  return {};
+}
+
+function asString(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): ConnectionFormState {
+  return {
+    name: '',
+    kind,
+    uri: '',
+    databaseFilter: '',
+    endpointUrl: '',
+    region: '',
+    host: '',
+    port: '5432',
+    database: '',
+    sslMode: PG_SSL_MODES[0],
+    secretId: '',
+    advancedJson: '',
+    extraConfig: {},
+  };
+}
+
+export function connectionToForm(conn: Connection): ConnectionFormState {
+  const cfg = asRecord(conn.config);
+  const extraConfig: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cfg)) {
+    if (!KNOWN_CONN_KEYS.has(k)) extraConfig[k] = v;
+  }
+  return {
+    name: conn.name,
+    kind: conn.kind,
+    uri: asString(cfg.uri),
+    databaseFilter: asString(cfg.database_filter),
+    endpointUrl: asString(cfg.endpoint_url),
+    region: asString(cfg.region),
+    host: asString(cfg.host),
+    port: typeof cfg.port === 'number' || typeof cfg.port === 'string' ? String(cfg.port) : '5432',
+    database: asString(cfg.database),
+    sslMode: asString(cfg.sslmode) || PG_SSL_MODES[0],
+    secretId: conn.secret_id ?? '',
+    advancedJson: Object.keys(extraConfig).length > 0 ? JSON.stringify(extraConfig, null, 2) : '',
+    extraConfig,
+  };
+}
+
+export function validateAndBuildConnectionPayload(
+  form: ConnectionFormState,
+  opts: { requireName: boolean; validateUuid: boolean },
+): {
+  error?: string;
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  secret_id: string | null;
+} {
+  const name = form.name.trim();
+  if (opts.requireName && !name) {
+    return {
+      error: 'Connection Name is required.',
+      name,
+      kind: form.kind,
+      config: {},
+      secret_id: null,
+    };
+  }
+
+  const secretId = form.secretId.trim() || null;
+  if (secretId && opts.validateUuid && !UUID_RE.test(secretId)) {
+    return {
+      error: 'Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
+      name,
+      kind: form.kind,
+      config: {},
+      secret_id: null,
+    };
+  }
+
+  const advanced = parseAdvancedJson(form.advancedJson);
+  if (advanced.error) {
+    return {
+      error: advanced.error,
+      name,
+      kind: form.kind,
+      config: {},
+      secret_id: secretId,
+    };
+  }
+
+  const config: Record<string, unknown> = { ...form.extraConfig, ...(advanced.value ?? {}) };
+  if (form.kind === 'mssql-bak') {
+    const uri = form.uri.trim();
+    if (!uri) {
+      return {
+        error: 'Backup URI is required for SQL Server backup (.bak) sources.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    if (!STORAGE_SCHEME_RE.test(uri)) {
+      return {
+        error: 'Backup URI must start with s3://, gs://, az://, abfss://, or file://.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    config.uri = uri;
+    if (form.databaseFilter.trim()) config.database_filter = form.databaseFilter.trim();
+    if (form.endpointUrl.trim()) config.endpoint_url = form.endpointUrl.trim();
+    if (form.region.trim()) config.region = form.region.trim();
+  } else if (form.kind === 'postgres') {
+    const host = form.host.trim();
+    const database = form.database.trim();
+    const portText = form.port.trim() || '5432';
+    const portNum = Number(portText);
+    if (!host) {
+      return {
+        error: 'Host is required for PostgreSQL sources.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return {
+        error: 'Port must be an integer between 1 and 65535.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    if (!database) {
+      return {
+        error: 'Database is required for PostgreSQL sources.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    config.host = host;
+    config.port = portNum;
+    config.database = database;
+    config.sslmode = form.sslMode || PG_SSL_MODES[0];
+  }
+
+  return { name, kind: form.kind, config, secret_id: secretId };
+}
+
+export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState {
+  return {
+    name: '',
+    kind,
+    endpoint: '',
+    database: '',
+    objectStoreUrl: '',
+    namespace: '',
+    catalogUri: '',
+    secretId: '',
+    advancedJson: '',
+    extraConfig: {},
+  };
+}
+
+export function sinkToForm(sink: SinkRecord): SinkFormState {
+  const cfg = asRecord(sink.config);
+  const extraConfig: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cfg)) {
+    if (!KNOWN_SINK_KEYS.has(k)) extraConfig[k] = v;
+  }
+  return {
+    name: sink.name,
+    kind: sink.kind,
+    endpoint: asString(cfg.endpoint),
+    database: asString(cfg.database),
+    objectStoreUrl: sink.object_store_url ?? '',
+    namespace: asString(cfg.namespace),
+    catalogUri: asString(cfg.catalog_uri),
+    secretId: sink.secret_id ?? '',
+    advancedJson: Object.keys(extraConfig).length > 0 ? JSON.stringify(extraConfig, null, 2) : '',
+    extraConfig,
+  };
+}
+
+export function validateAndBuildSinkPayload(
+  form: SinkFormState,
+  opts: { requireName: boolean; validateUuid: boolean },
+): {
+  error?: string;
+  name: string;
+  kind: string;
+  config: Record<string, unknown>;
+  object_store_url: string | null;
+  secret_id: string | null;
+} {
+  const name = form.name.trim();
+  if (opts.requireName && !name) {
+    return {
+      error: 'Sink Name is required.',
+      name,
+      kind: form.kind,
+      config: {},
+      object_store_url: null,
+      secret_id: null,
+    };
+  }
+
+  const secretId = form.secretId.trim() || null;
+  if (secretId && opts.validateUuid && !UUID_RE.test(secretId)) {
+    return {
+      error: 'Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
+      name,
+      kind: form.kind,
+      config: {},
+      object_store_url: null,
+      secret_id: null,
+    };
+  }
+
+  const advanced = parseAdvancedJson(form.advancedJson);
+  if (advanced.error) {
+    return {
+      error: advanced.error,
+      name,
+      kind: form.kind,
+      config: {},
+      object_store_url: null,
+      secret_id: secretId,
+    };
+  }
+
+  const config: Record<string, unknown> = { ...form.extraConfig, ...(advanced.value ?? {}) };
+  let objectStoreUrl: string | null = null;
+
+  if (form.kind === 'clickhouse') {
+    const endpoint = form.endpoint.trim();
+    const database = form.database.trim();
+    if (!endpoint) {
+      return {
+        error: 'Endpoint URL is required for ClickHouse sinks.',
+        name,
+        kind: form.kind,
+        config: {},
+        object_store_url: null,
+        secret_id: secretId,
+      };
+    }
+    if (!HTTP_SCHEME_RE.test(endpoint)) {
+      return {
+        error: 'ClickHouse Endpoint URL must start with http:// or https://.',
+        name,
+        kind: form.kind,
+        config: {},
+        object_store_url: null,
+        secret_id: secretId,
+      };
+    }
+    if (!database) {
+      return {
+        error: 'Database is required for ClickHouse sinks.',
+        name,
+        kind: form.kind,
+        config: {},
+        object_store_url: null,
+        secret_id: secretId,
+      };
+    }
+    config.endpoint = endpoint;
+    config.database = database;
+  } else if (form.kind === 'iceberg') {
+    const url = form.objectStoreUrl.trim();
+    const namespace = form.namespace.trim();
+    if (!url) {
+      return {
+        error: 'Object Store URL is required for Apache Iceberg sinks.',
+        name,
+        kind: form.kind,
+        config: {},
+        object_store_url: null,
+        secret_id: secretId,
+      };
+    }
+    if (!STORAGE_SCHEME_RE.test(url)) {
+      return {
+        error: 'Object Store URL must use s3://, gs://, az://, abfss://, or file://.',
+        name,
+        kind: form.kind,
+        config: {},
+        object_store_url: null,
+        secret_id: secretId,
+      };
+    }
+    if (!namespace) {
+      return {
+        error: 'Namespace is required for Apache Iceberg sinks.',
+        name,
+        kind: form.kind,
+        config: {},
+        object_store_url: null,
+        secret_id: secretId,
+      };
+    }
+    objectStoreUrl = url;
+    config.namespace = namespace;
+    if (form.catalogUri.trim()) config.catalog_uri = form.catalogUri.trim();
+  }
+
+  return {
+    name,
+    kind: form.kind,
+    config,
+    object_store_url: objectStoreUrl,
+    secret_id: secretId,
+  };
+}
+
+export function SecretKeyField({
+  id,
+  value,
+  onChange,
+  canReadKeys,
+  canManageKeys,
+  keys,
+  onCreateSecret,
+}: {
+  id: string;
+  value: string;
+  onChange: (next: string) => void;
+  canReadKeys: boolean;
+  canManageKeys: boolean;
+  keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
+}) {
+  const hasSelectedInList = value === '' || keys.some((k) => k.id === value);
+
+  if (canReadKeys) {
+    return (
+      <div>
+        <label htmlFor={id} className="block text-xs font-medium text-slate-700">
+          Secret Key
+        </label>
+        <div className="mt-1 flex items-center gap-2">
+          <Select
+            id={id}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+          >
+            <option value="">None (ambient credentials)</option>
+            {keys.map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name} (v{k.version})
+              </option>
+            ))}
+            {!hasSelectedInList && <option value={value}>{value}</option>}
+          </Select>
+          {onCreateSecret && (
+            <OutlinedButton
+              disabled={!canManageKeys}
+              onClick={onCreateSecret}
+              title={
+                canManageKeys
+                  ? 'Create a new envelope-encrypted secret'
+                  : 'Creating secrets requires keys:manage (Admin role)'
+              }
+              className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+            >
+              + New Secret
+            </OutlinedButton>
+          )}
+        </div>
+        <p className="mt-1 text-[11px] text-slate-500">
+          Secrets are envelope-encrypted and never stored in config JSON.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <label htmlFor={id} className="block text-xs font-medium text-slate-700">
+        Secret ID (optional UUID)
+      </label>
+      <TextInput
+        id={id}
+        type="text"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+        className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+      />
+      <p className="mt-1 text-[11px] text-slate-500">
+        Secrets are envelope-encrypted and never stored in config JSON.
+      </p>
+    </div>
+  );
+}
+
+export function AdvancedJsonDisclosure({
+  id,
+  value,
+  onChange,
+  placeholder,
+}: {
+  id: string;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+      >
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+        Advanced JSON (optional, no secrets)
+      </button>
+      {open && (
+        <div className="mt-2">
+          <label htmlFor={id} className="sr-only">
+            Advanced JSON (optional, no secrets)
+          </label>
+          <TextArea
+            id={id}
+            rows={2}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={placeholder}
+            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ConnectionStructuredFields({
+  idPrefix,
+  value,
+  onChange,
+  canReadKeys,
+  canManageKeys,
+  keys,
+  onCreateSecret,
+}: {
+  idPrefix: string;
+  value: ConnectionFormState;
+  onChange: (next: ConnectionFormState) => void;
+  canReadKeys: boolean;
+  canManageKeys: boolean;
+  keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
+}) {
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label htmlFor={`${idPrefix}-name`} className="block text-xs font-medium text-slate-700">
+            Connection Name
+          </label>
+          <TextInput
+            id={`${idPrefix}-name`}
+            type="text"
+            required
+            value={value.name}
+            onChange={(e) => onChange({ ...value, name: e.target.value })}
+            placeholder="e.g. clinical-gcs-archive"
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+          />
+        </div>
+        <div>
+          <label htmlFor={`${idPrefix}-kind`} className="block text-xs font-medium text-slate-700">
+            Source Kind
+          </label>
+          <Select
+            id={`${idPrefix}-kind`}
+            value={value.kind}
+            onChange={(e) => onChange({ ...value, kind: e.target.value })}
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+          >
+            {SOURCE_KINDS.map((k) => (
+              <option key={k.value} value={k.value}>
+                {k.label}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
+
+      {value.kind === 'mssql-bak' ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="sm:col-span-2">
+            <label htmlFor={`${idPrefix}-uri`} className="block text-xs font-medium text-slate-700">
+              Backup URI
+            </label>
+            <TextInput
+              id={`${idPrefix}-uri`}
+              type="text"
+              required
+              value={value.uri}
+              onChange={(e) => onChange({ ...value, uri: e.target.value })}
+              placeholder="s3://synthetic-backups/mssql/clinical/"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div className="sm:col-span-2">
+            <label
+              htmlFor={`${idPrefix}-database-filter`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Database Filter (optional)
+            </label>
+            <TextInput
+              id={`${idPrefix}-database-filter`}
+              type="text"
+              value={value.databaseFilter}
+              onChange={(e) => onChange({ ...value, databaseFilter: e.target.value })}
+              placeholder="e.g. ClaimsDB"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-endpoint-url`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Endpoint URL (optional)
+            </label>
+            <TextInput
+              id={`${idPrefix}-endpoint-url`}
+              type="text"
+              value={value.endpointUrl}
+              onChange={(e) => onChange({ ...value, endpointUrl: e.target.value })}
+              placeholder="https://s3.synthetic.example"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-region`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Region (optional)
+            </label>
+            <TextInput
+              id={`${idPrefix}-region`}
+              type="text"
+              value={value.region}
+              onChange={(e) => onChange({ ...value, region: e.target.value })}
+              placeholder="us-east-1"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label
+              htmlFor={`${idPrefix}-host`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Host
+            </label>
+            <TextInput
+              id={`${idPrefix}-host`}
+              type="text"
+              required
+              value={value.host}
+              onChange={(e) => onChange({ ...value, host: e.target.value })}
+              placeholder="pg.synthetic.example"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-port`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Port
+            </label>
+            <TextInput
+              id={`${idPrefix}-port`}
+              type="text"
+              inputMode="numeric"
+              value={value.port}
+              onChange={(e) => onChange({ ...value, port: e.target.value })}
+              placeholder="5432"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-database`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Database
+            </label>
+            <TextInput
+              id={`${idPrefix}-database`}
+              type="text"
+              required
+              value={value.database}
+              onChange={(e) => onChange({ ...value, database: e.target.value })}
+              placeholder="claims"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-sslmode`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              SSL Mode
+            </label>
+            <Select
+              id={`${idPrefix}-sslmode`}
+              value={value.sslMode}
+              onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            >
+              {PG_SSL_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {mode}
+                </option>
+              ))}
+            </Select>
+          </div>
+        </div>
+      )}
+
+      <AdvancedJsonDisclosure
+        id={`${idPrefix}-advanced-json`}
+        value={value.advancedJson}
+        onChange={(advancedJson) => onChange({ ...value, advancedJson })}
+        placeholder='{"connect_timeout_secs": 15}'
+      />
+
+      <SecretKeyField
+        id={`${idPrefix}-secret`}
+        value={value.secretId}
+        onChange={(secretId) => onChange({ ...value, secretId })}
+        canReadKeys={canReadKeys}
+        canManageKeys={canManageKeys}
+        keys={keys}
+        onCreateSecret={onCreateSecret}
+      />
+    </div>
+  );
+}
+
+export function SinkStructuredFields({
+  idPrefix,
+  value,
+  onChange,
+  canReadKeys,
+  canManageKeys,
+  keys,
+  onCreateSecret,
+}: {
+  idPrefix: string;
+  value: SinkFormState;
+  onChange: (next: SinkFormState) => void;
+  canReadKeys: boolean;
+  canManageKeys: boolean;
+  keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
+}) {
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label htmlFor={`${idPrefix}-name`} className="block text-xs font-medium text-slate-700">
+            Sink Name
+          </label>
+          <TextInput
+            id={`${idPrefix}-name`}
+            type="text"
+            required
+            value={value.name}
+            onChange={(e) => onChange({ ...value, name: e.target.value })}
+            placeholder="e.g. iceberg-sandbox"
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+          />
+        </div>
+        <div>
+          <label htmlFor={`${idPrefix}-kind`} className="block text-xs font-medium text-slate-700">
+            Sink Engine
+          </label>
+          <Select
+            id={`${idPrefix}-kind`}
+            value={value.kind}
+            onChange={(e) => onChange({ ...value, kind: e.target.value })}
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+          >
+            {SINK_KINDS.map((k) => (
+              <option key={k.value} value={k.value}>
+                {k.label}
+              </option>
+            ))}
+          </Select>
+        </div>
+      </div>
+
+      {value.kind === 'clickhouse' ? (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label
+              htmlFor={`${idPrefix}-endpoint`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Endpoint URL
+            </label>
+            <TextInput
+              id={`${idPrefix}-endpoint`}
+              type="text"
+              required
+              value={value.endpoint}
+              onChange={(e) => onChange({ ...value, endpoint: e.target.value })}
+              placeholder="http://clickhouse.synthetic.example:8123"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-database`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Database
+            </label>
+            <TextInput
+              id={`${idPrefix}-database`}
+              type="text"
+              required
+              value={value.database}
+              onChange={(e) => onChange({ ...value, database: e.target.value })}
+              placeholder="clinical_sandbox"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="sm:col-span-2">
+            <label
+              htmlFor={`${idPrefix}-object-store-url`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Object Store URL
+            </label>
+            <TextInput
+              id={`${idPrefix}-object-store-url`}
+              type="text"
+              required
+              value={value.objectStoreUrl}
+              onChange={(e) => onChange({ ...value, objectStoreUrl: e.target.value })}
+              placeholder="s3://synthetic-warehouse/iceberg/"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-namespace`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Namespace
+            </label>
+            <TextInput
+              id={`${idPrefix}-namespace`}
+              type="text"
+              required
+              value={value.namespace}
+              onChange={(e) => onChange({ ...value, namespace: e.target.value })}
+              placeholder="claims_lake"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+          <div>
+            <label
+              htmlFor={`${idPrefix}-catalog-uri`}
+              className="block text-xs font-medium text-slate-700"
+            >
+              Catalog URI (optional)
+            </label>
+            <TextInput
+              id={`${idPrefix}-catalog-uri`}
+              type="text"
+              value={value.catalogUri}
+              onChange={(e) => onChange({ ...value, catalogUri: e.target.value })}
+              placeholder="https://catalog.synthetic.example"
+              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+            />
+          </div>
+        </div>
+      )}
+
+      <AdvancedJsonDisclosure
+        id={`${idPrefix}-advanced-json`}
+        value={value.advancedJson}
+        onChange={(advancedJson) => onChange({ ...value, advancedJson })}
+        placeholder='{"retries": 3}'
+      />
+
+      <SecretKeyField
+        id={`${idPrefix}-secret`}
+        value={value.secretId}
+        onChange={(secretId) => onChange({ ...value, secretId })}
+        canReadKeys={canReadKeys}
+        canManageKeys={canManageKeys}
+        keys={keys}
+        onCreateSecret={onCreateSecret}
+      />
+    </div>
+  );
+}
+
+export function TestResultBox({
+  result,
+  onDismiss,
+}: {
+  result: ConnectionTestResponse;
+  onDismiss?: () => void;
+}) {
+  const headingId = useId();
+  return (
+    <div
+      role={result.ok ? 'status' : 'alert'}
+      aria-labelledby={headingId}
+      className="rounded-lg border border-slate-200 bg-white p-3.5 space-y-2"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span id={headingId} className="sr-only">
+          {result.ok ? 'Connection test passed' : 'Connection test failed'}
+        </span>
+        <span className="text-[11px] font-medium text-slate-500">
+          {result.ok ? 'Probe passed' : 'Probe failed'} · {result.total_latency_ms} ms
+        </span>
+        {onDismiss && (
+          <button
+            type="button"
+            onClick={onDismiss}
+            aria-label="Dismiss test result"
+            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+          >
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </div>
+      <ul className="space-y-2">
+        {result.steps.map((step, idx) => (
+          <li key={`${step.name}-${idx}`} className="flex items-start gap-2 text-xs">
+            {step.status === 'pass' && (
+              <Check className="h-4 w-4 shrink-0 text-emerald-700 mt-0.5" aria-hidden="true" />
+            )}
+            {step.status === 'warning' && (
+              <AlertTriangle
+                className="h-4 w-4 shrink-0 text-amber-700 mt-0.5"
+                aria-hidden="true"
+              />
+            )}
+            {step.status === 'fatal' && (
+              <XCircle className="h-4 w-4 shrink-0 text-rose-700 mt-0.5" aria-hidden="true" />
+            )}
+            <div className="min-w-0">
+              <div
+                className={
+                  step.status === 'warning'
+                    ? 'text-amber-900'
+                    : step.status === 'fatal'
+                      ? 'text-rose-800'
+                      : 'text-slate-700'
+                }
+              >
+                <strong className="font-semibold">{step.name}</strong> — {step.message}
+              </div>
+              {step.hint && <div className="mt-0.5 text-[11px] text-slate-600">{step.hint}</div>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}

@@ -138,9 +138,16 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
-    returning `total`, `limit`, `offset`, and `has_more`) and incremental verified-prefix
-    checkpointing so repeated reads verify only newly appended entries while `GET /api/audit/verify`
+    returning `total`, `limit`, `offset`, and `has_more`), optional server-side filters
+    (`actor_id`, `actor_role`, `action` prefix, `resource_kind`, `from`, `to`), and incremental
+    verified-prefix checkpointing so repeated reads verify only newly appended entries while
+    preserving global SHA-256 + `ML-DSA-65` chain status across filtered views. `GET /api/audit/verify`
     always performs full-chain verification.
+  - `GET /api/audit/export` (`audit:read`) downloads filtered entries as formula-neutralized RFC 4180
+    CSV or compact JSON capped at `MAX_AUDIT_EXPORT_LIMIT` (`10,000` rows) and `MAX_AUDIT_EXPORT_BYTES`
+    (`16 MiB`, signaling truncation via `X-Audit-Export-Truncated: true`), records an `audit.export`
+    audit entry, and is guarded by a bounded concurrency semaphore returning HTTP `429 Too Many Requests`
+    (`Retry-After: 1`) when saturated.
   - Concurrent cryptographic verifications on `GET /api/audit` (unverified suffix) and
     `GET /api/audit/verify` run off-lock on `tokio::task::spawn_blocking` behind a bounded
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)
@@ -172,5 +179,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
   control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
   and credential key-value pairs).
+- **Connection & sink CRUD and SSRF-hardened synchronous test probes:**
+  - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
+    `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
+    optional fields (`secret_id`, `object_store_url`), trim stored `name`/`kind`, enforce ADR 0008
+    inline-credential rejection, emit audit entries (`connection.update`, `connection.delete`,
+    `sink.update`, `sink.delete`) and realtime events (`connection_updated`, `connection_deleted`,
+    `sink_updated`, `sink_deleted`), and block deletion with HTTP `409 Conflict` when referenced by
+    snapshots, pipelines, policies, or active (`pending`/`leased`) discovery jobs.
+  - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
+    `POST /api/sinks/{id}/test` (`connections:manage`) run 3-step probes capped at `5 s` total
+    behind a bounded concurrency semaphore (`DEFAULT_PROBE_MAX_CONCURRENCY = 8`, returning HTTP
+    `429 Too Many Requests` when saturated).
+  - **SSRF & DNS-rebinding defense (`probes::ProbePolicy`):** TCP probes resolve DNS first within
+    the probe timeout, validate every resolved IP against a strict denylist (unconditionally
+    blocking cloud metadata `169.254.169.254`/`fd00:ec2::254`, link-local, loopback, unspecified,
+    multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6 equivalents; blocking RFC 1918,
+    CGNAT `100.64.0.0/10`, and IPv6 ULA `fc00::/7` by default unless `--probe-allow-private-networks`
+    is set), and connect directly to the validated `SocketAddr`. Local `file://` URIs are never
+    probed via `std::fs::metadata` on the control plane; they return an advisory `warning` noting
+    worker-side verification.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-export interface FocusHandoffOptions {
+interface FocusHandoffOptions {
   /**
    * Keys expected to unmount after a query refresh before the primary candidate (such as an
    * empty-state heading) appears. While any of these keys remain mounted in the DOM, the hook

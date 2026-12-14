@@ -47,9 +47,11 @@ describe('sign-in', () => {
     await user.click(screen.getByRole('link', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
-      /session expired or was revoked/i,
-    );
+    expect(
+      within(screen.getByRole('main'))
+        .getAllByRole('status')
+        .some((el) => /session expired or was revoked/i.test(el.textContent ?? '')),
+    ).toBe(true);
 
     // Re-signing in as the same user resets activeScreen back to initialScreen.
     await user.type(screen.getByLabelText(/username/i), 'alex.steward');
@@ -184,22 +186,17 @@ describe('navigation and Connections screen', () => {
     expect(await screen.findByText('iceberg-qa-lake')).toBeInTheDocument();
   });
 
-  it('rejects malformed connection config before calling the server', async () => {
+  it('rejects invalid connection config before calling the server', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator');
     await findConnection('clinical-backups-s3');
 
     await user.click(screen.getByRole('button', { name: /add source/i }));
     await user.type(screen.getByLabelText(/connection name/i), 'broken');
-    await user.type(screen.getByLabelText(/backup uri/i), 's3://synthetic-clinical/bak/');
-    await user.click(
-      screen.getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
-    );
-    const config = screen.getByLabelText(/advanced json \(optional, no secrets\)/i);
-    await user.type(config, 'not json');
+    await user.type(screen.getByLabelText(/backup uri/i), 'http://not-a-storage-uri');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/not valid json/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/backup uri must start with/i);
   });
 
   it('disables registration for roles the server would refuse', async () => {

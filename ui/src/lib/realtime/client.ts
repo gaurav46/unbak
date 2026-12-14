@@ -2,7 +2,7 @@
  * Unified browser real-time client for `unbak`.
  *
  * Transport priority:
- * 1. Standalone MSW mock mode (`MOCKS_ENABLED`): `mockRealtimeBus` (in-process + `BroadcastChannel`
+ * 1. Standalone MSW mock mode: `mockRealtimeBus` (in-process + `BroadcastChannel`
  *    across concurrent tabs, mirroring server RBAC filtering and instant session revocation).
  * 2. Live control-plane server with `SharedWorker` support (Desktop Chrome/Firefox/Edge/macOS Safari):
  *    multiplexed WebSocket (`GET /api/events/ws`) inside `sharedWorker.ts` (1 WS per signed-in user
