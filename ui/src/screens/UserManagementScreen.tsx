@@ -57,6 +57,7 @@ import type {
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
@@ -371,7 +372,11 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
   };
 
   if (usersQuery.isLoading) {
-    return <p className="text-sm text-slate-600">Loading user directory…</p>;
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-600">
+        Loading user directory…
+      </LoadingStatus>
+    );
   }
   if (usersQuery.error) {
     return (
@@ -1279,7 +1284,11 @@ function RolesTab({ permissions }: RolesTabProps) {
   const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
   if (rolesQuery.isLoading) {
-    return <p className="text-sm text-slate-600">Loading role definitions…</p>;
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-600">
+        Loading role definitions…
+      </LoadingStatus>
+    );
   }
   if (rolesQuery.error) {
     return (
@@ -2254,129 +2263,115 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
           aria-label="Post-quantum signed audit log"
           className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
         >
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-semibold text-slate-900">
-                Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
-              </h2>
-              <p className="text-xs text-slate-500">
-                {isPartialPage
-                  ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} entries`
-                  : `${totalEntries} entries`}{' '}
-                · Server chain status:{' '}
-                <strong>
-                  {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
-                    ? 'Intact & PQC-signed'
-                    : auditQuery.data
-                      ? 'Integrity check failed'
-                      : 'Checking…'}
-                </strong>
-              </p>
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
+                </h2>
+                <p className="text-xs text-slate-500">
+                  {isPartialPage
+                    ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} entries`
+                    : `${totalEntries} entries`}{' '}
+                  · Server chain status:{' '}
+                  <strong>
+                    {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
+                      ? 'Intact & PQC-signed'
+                      : auditQuery.data
+                        ? 'Integrity check failed'
+                        : 'Checking…'}
+                  </strong>
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!pqcKeys || entries.length === 0 || isVerifying}
+                  aria-busy={isVerifying || undefined}
+                  onClick={() => void handleClientVerify()}
+                  className="inline-flex min-h-10 items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                  Verify ML-DSA-65 Signatures (Client-Side)
+                </button>
+                <OutlinedButton
+                  disabled={serverVerify.isPending}
+                  onClick={() => serverVerify.mutate()}
+                  className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
+                >
+                  {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
+                </OutlinedButton>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={!pqcKeys || entries.length === 0 || isVerifying}
-                aria-busy={isVerifying || undefined}
-                onClick={() => void handleClientVerify()}
-                className="inline-flex min-h-10 items-center gap-1.5 rounded-full bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+            {isPartialPage && (
+              <div
+                role="note"
+                className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
               >
-                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                Verify ML-DSA-65 Signatures (Client-Side)
-              </button>
-              <OutlinedButton
-                disabled={serverVerify.isPending}
-                onClick={() => serverVerify.mutate()}
-                className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
-              >
-                {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
-              </OutlinedButton>
-            </div>
+                <AlertTriangle
+                  className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> (
+                  entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification
+                  checks only the currently loaded page; use <strong>Server verify</strong> to
+                  verify the complete audit chain.
+                </span>
+              </div>
+            )}
+
+            <LiveStatusRegion
+              message={
+                clientVerifyError
+                  ? clientVerifyError
+                  : clientVerifyResult
+                    ? `Client-side NIST FIPS 204 ML-DSA-65 verification: ${clientVerifyResult.validCount}/${clientVerifyResult.checked} ${
+                        isPartialPage
+                          ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
+                          : 'audit signatures verified locally in browser.'
+                      }`
+                    : null
+              }
+              tone={
+                clientVerifyError || (clientVerifyResult && !clientVerifyResult.allValid)
+                  ? 'error'
+                  : isPartialPage
+                    ? 'info'
+                    : 'success'
+              }
+              testId="client-verify-status"
+              alertTestId="client-verify-alert"
+              className="mt-4"
+            />
+
+            <LiveStatusRegion
+              message={
+                serverVerify.error
+                  ? errorMessage(serverVerify.error, 'Server audit verification failed.')
+                  : serverVerify.data
+                    ? `Server cryptographic audit verification: ${serverVerify.data.signed_entries}/${serverVerify.data.entries_checked} ${serverVerify.data.algorithm} signatures valid · SHA-256 chain ${serverVerify.data.chain_valid ? 'valid' : 'BROKEN'}${serverVerify.data.error ? ` (${serverVerify.data.error})` : ''}.`
+                    : null
+              }
+              tone={
+                serverVerify.error ||
+                (serverVerify.data &&
+                  !(serverVerify.data.chain_valid && serverVerify.data.pqc_signatures_valid))
+                  ? 'error'
+                  : 'success'
+              }
+              testId="server-verify-status"
+              alertTestId="server-verify-alert"
+              className="mt-4"
+            />
           </div>
 
-          {isPartialPage && (
-            <div
-              role="note"
-              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-            >
-              <AlertTriangle
-                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
-                aria-hidden="true"
-              />
-              <span>
-                Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> (
-                entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification checks
-                only the currently loaded page; use <strong>Server verify</strong> to verify the
-                complete audit chain.
-              </span>
-            </div>
-          )}
-
-          {clientVerifyError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 flex items-center gap-2"
-            >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-              <span>{clientVerifyError}</span>
-            </div>
-          )}
-
-          {clientVerifyResult && (
-            <div
-              role="status"
-              className={`rounded-xl border px-4 py-3 text-sm flex items-center gap-2 ${
-                clientVerifyResult.allValid
-                  ? isPartialPage
-                    ? 'border-amber-200 bg-amber-50 text-amber-950'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-900'
-              }`}
-            >
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                Client-side NIST FIPS 204 ML-DSA-65 verification:{' '}
-                <strong>
-                  {clientVerifyResult.validCount}/{clientVerifyResult.checked}
-                </strong>{' '}
-                {isPartialPage
-                  ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
-                  : 'audit signatures verified locally in browser.'}
-              </span>
-            </div>
-          )}
-
-          {serverVerify.error && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
-            >
-              {errorMessage(serverVerify.error, 'Server audit verification failed.')}
-            </div>
-          )}
-
-          {serverVerify.data && (
-            <div
-              role="status"
-              className={`rounded-xl border px-4 py-2.5 text-xs ${
-                serverVerify.data.chain_valid && serverVerify.data.pqc_signatures_valid
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-900'
-              }`}
-            >
-              Server cryptographic audit verification:{' '}
-              <strong>
-                {serverVerify.data.signed_entries}/{serverVerify.data.entries_checked}
-              </strong>{' '}
-              {serverVerify.data.algorithm} signatures valid · SHA-256 chain{' '}
-              {serverVerify.data.chain_valid ? 'valid' : 'BROKEN'}
-              {serverVerify.data.error ? ` (${serverVerify.data.error})` : ''}.
-            </div>
-          )}
-
           {auditQuery.isLoading ? (
-            <p className="text-sm text-slate-600">Loading audit log…</p>
+            <LoadingStatus as="p" className="text-sm text-slate-600">
+              Loading audit log…
+            </LoadingStatus>
           ) : auditQuery.error ? (
             <QueryErrorBanner
               error={auditQuery.error}

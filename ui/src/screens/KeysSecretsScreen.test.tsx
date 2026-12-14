@@ -61,6 +61,13 @@ describe('KeysSecretsScreen', () => {
     renderAppAs('casey.admin', 'keys');
     expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
 
+    // Persistent polite status region exists empty in the DOM before any action runs.
+    const statusRegion = screen.getByTestId('keys-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
     // 1. Create a server-generated tokenization key (empty ciphertext -> server generates).
     await user.click(screen.getByRole('button', { name: /new key \/ secret/i }));
     const createDialog = await screen.findByRole('dialog');
@@ -137,8 +144,24 @@ describe('KeysSecretsScreen', () => {
     await waitFor(() => {
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+    expect(screen.getByTestId('keys-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent(
       /rotated "patient-token-key" to v2 under kek kek-2026-q4/i,
     );
+  });
+
+  it('exposes LoadingStatus with role="status" while keys are loading', async () => {
+    server.use(
+      http.get(`${API_BASE}/keys`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'keys');
+    const loading = await screen.findByText(/loading keys…/i);
+    expect(loading).toHaveAttribute('role', 'status');
+    expect(loading).toHaveAttribute('aria-live', 'polite');
+    expect(loading).toHaveAttribute('aria-atomic', 'true');
   });
 });

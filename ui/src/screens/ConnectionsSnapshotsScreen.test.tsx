@@ -285,11 +285,13 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
-    // Initial seeded completed job status strip is visible for clinical-backups-s3, and does NOT
-    // carry a noisy live `role="status"` region on mount.
+    // Initial seeded completed job status strip exposes a persistent polite `role="status"` region.
     const completedStrip = await screen.findByText(/last scan completed by/i);
     expect(completedStrip).toBeInTheDocument();
-    expect(completedStrip.closest('[role="status"]')).toBeNull();
+    const completedStatus = completedStrip.closest('[role="status"]');
+    expect(completedStatus).not.toBeNull();
+    expect(completedStatus).toHaveAttribute('aria-live', 'polite');
+    expect(completedStatus).toHaveAttribute('aria-atomic', 'true');
 
     // Trigger a new scan on claims-postgres (which has no initial discovery job).
     const scanButton = screen.getByRole('button', {
@@ -392,9 +394,102 @@ describe('ConnectionsSnapshotsScreen', () => {
     renderAppAs('riley.operator', 'connections');
     const failureAlerts = await screen.findAllByText(/backup source path does not exist/i);
     expect(failureAlerts.length).toBeGreaterThan(0);
+    const alertNode = failureAlerts[0]!.closest('[role="alert"]');
+    expect(alertNode).not.toBeNull();
+    expect(
+      within(alertNode as HTMLElement).queryByRole('button', { name: /retry scan/i }),
+    ).toBeNull();
     const retryButtons = screen.getAllByRole('button', { name: /retry scan/i });
     await user.click(retryButtons[0]!);
     expect(retryCalled).toBe(1);
+  });
+
+  it('reuses a persistent role="status" container as a discovery job transitions from leased to completed', async () => {
+    let pollCount = 0;
+    const startedAt = new Date().toISOString();
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
+        pollCount += 1;
+        const isCompleted = pollCount > 2;
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000202',
+            connection_id: String(params.id),
+            status: isCompleted ? 'completed' : 'leased',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-scan-7',
+            lease_expires_at: null,
+            snapshot_id: isCompleted ? 'snap-202' : null,
+            tables_discovered: isCompleted ? 6 : 0,
+            suggestions_registered: isCompleted ? 9 : 0,
+            error_detail: null,
+            created_at: startedAt,
+            started_at: startedAt,
+            finished_at: isCompleted ? new Date().toISOString() : null,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const leasedTexts = await screen.findAllByText(/scanning source via/i);
+    const statusContainer = leasedTexts[0]!.closest('[role="status"]');
+    expect(statusContainer).not.toBeNull();
+    expect(statusContainer).toHaveAttribute('aria-live', 'polite');
+    expect(statusContainer).toHaveAttribute('aria-atomic', 'true');
+
+    await waitFor(
+      () => {
+        expect(statusContainer).toHaveTextContent(
+          /last scan completed by worker-scan-7 · 6 tables discovered · 9 classification suggestions ready/i,
+        );
+      },
+      { timeout: 6000 },
+    );
+  });
+
+  it('exposes LoadingStatus with role="status" while connections, sinks, and snapshots load', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([
+          {
+            id: 'conn-loading-1',
+            name: 'clinical-backups-s3',
+            kind: 'mssql-bak',
+            config: { uri: 's3://bucket/a.bak' },
+            secret_id: null,
+            created_by: 'u-admin',
+            created_at: new Date().toISOString(),
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/sinks`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/connections/:id/snapshots`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const connLoading = await screen.findByText(/loading connections…/i);
+    expect(connLoading).toHaveAttribute('role', 'status');
+    expect(connLoading).toHaveAttribute('aria-live', 'polite');
+    expect(connLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const sinkLoading = screen.getByText(/loading sinks…/i);
+    expect(sinkLoading).toHaveAttribute('role', 'status');
+    expect(sinkLoading).toHaveAttribute('aria-live', 'polite');
+    expect(sinkLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const snapLoading = await screen.findByText(/^Loading…$/);
+    expect(snapLoading).toHaveAttribute('role', 'status');
+    expect(snapLoading).toHaveAttribute('aria-live', 'polite');
+    expect(snapLoading).toHaveAttribute('aria-atomic', 'true');
   });
 
   it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Add Source and Add Sink', async () => {
