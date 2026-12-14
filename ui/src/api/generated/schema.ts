@@ -11,8 +11,25 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List hash-chained and ML-DSA-65 signed audit entries (audit:read) */
+        /** List hash-chained and ML-DSA-65 signed audit entries with optional filters (audit:read) */
         get: operations["listAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/audit/export": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Download filtered audit entries as CSV or compact JSON (max 10,000 rows / 16 MiB) and record an audit.export event (audit:read) */
+        get: operations["exportAudit"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1869,6 +1886,18 @@ export interface operations {
                 limit?: number;
                 /** @description Zero-based starting offset into the ordered audit log (default 0) */
                 offset?: number;
+                /** @description Filter by exact actor user UUID */
+                actor_id?: string;
+                /** @description Filter by actor role (case-insensitive, e.g. admin, approver) */
+                actor_role?: string;
+                /** @description Filter by action prefix or exact action name (e.g. policy.version.approve or policy.) */
+                action?: string;
+                /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
+                resource_kind?: string;
+                /** @description Inclusive lower bound UTC timestamp (RFC 3339) */
+                from?: string;
+                /** @description Inclusive upper bound UTC timestamp (RFC 3339) */
+                to?: string;
             };
             header?: never;
             path?: never;
@@ -1883,6 +1912,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["AuditListResponse"];
+                };
+            };
+            /** @description Invalid query parameter or date range (from > to) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */
@@ -1921,7 +1959,92 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Validation error */
+            /** @description Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent audit verifications; retry shortly */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    exportAudit: {
+        parameters: {
+            query?: {
+                /** @description Export file format (csv or json, default csv) */
+                format?: "csv" | "json";
+                /** @description Maximum number of matching entries to export (default 10000, max 10000; responses are also capped at 16 MiB) */
+                limit?: number;
+                /** @description Filter by exact actor user UUID */
+                actor_id?: string;
+                /** @description Filter by actor role (case-insensitive, e.g. admin, approver) */
+                actor_role?: string;
+                /** @description Filter by action prefix or exact action name (e.g. policy.version.approve or policy.) */
+                action?: string;
+                /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
+                resource_kind?: string;
+                /** @description Inclusive lower bound UTC timestamp (RFC 3339) */
+                from?: string;
+                /** @description Inclusive upper bound UTC timestamp (RFC 3339) */
+                to?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Downloadable CSV or compact JSON audit export attachment (capped at 10,000 rows or 16 MiB) */
+            200: {
+                headers: {
+                    /** @description Set to `true` when additional matching entries were omitted due to row or byte bounds */
+                    "X-Audit-Export-Truncated"?: "true" | "false";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuditEntry"][];
+                    "text/csv": string;
+                };
+            };
+            /** @description Invalid format or date range (from > to) */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Authentication required */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Insufficient permissions (requires audit:read) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer) */
             422: {
                 headers: {
                     [name: string]: unknown;
