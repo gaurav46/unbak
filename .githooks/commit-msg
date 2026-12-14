@@ -15,9 +15,18 @@ if [ -f "$merge_head" ]; then
     exit 0
 fi
 
-if ! git stripspace --strip-comments < "$msg_file" \
-    | git interpret-trailers --parse \
-    | grep -qiE '^Signed-off-by:[[:space:]]+.+'; then
+# Truncate at Git's verbose-mode scissors line before stripping comments so
+# `git commit -s -v` diffs do not obscure trailers before the scissors marker.
+clean_msg="$(
+    awk '/^[^[:space:]]+[[:space:]]+-+[[:space:]]+>8[[:space:]]+-+[[:space:]]*$/ { exit } { print }' "$msg_file" \
+        | git stripspace --strip-comments
+)"
+
+# Capture trailers into a variable before matching so `set -o pipefail` cannot
+# trigger SIGPIPE (exit 141) when trailer output exceeds the pipe buffer.
+trailers="$(printf '%s\n' "$clean_msg" | git interpret-trailers --parse)"
+
+if ! grep -iE '^Signed-off-by:[[:space:]]+.+' >/dev/null <<< "$trailers"; then
     echo "commit-msg: missing DCO Signed-off-by trailer." >&2
     echo "Re-run your commit with: git commit -s" >&2
     exit 1

@@ -6,6 +6,16 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
+require_cmd() {
+    local cmd="$1"
+    local hint="$2"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "pre-commit: required tool '$cmd' is not installed." >&2
+        echo "$hint" >&2
+        exit 1
+    fi
+}
+
 check_rust=0
 check_fuzz=0
 check_ui=0
@@ -14,7 +24,7 @@ staged_md=()
 
 while IFS= read -r -d '' path; do
     case "$path" in
-        fuzz/*.rs|fuzz/*/*.rs|fuzz/*/*/*.rs|fuzz/Cargo.toml)
+        fuzz/*.rs|fuzz/Cargo.toml)
             check_fuzz=1
             ;;
         *.rs|Cargo.toml|*/Cargo.toml|rustfmt.toml)
@@ -35,6 +45,10 @@ while IFS= read -r -d '' path; do
     esac
 done < <(git diff --cached --name-only -z --diff-filter=ACMR)
 
+if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
+    require_cmd cargo "Install the Rust toolchain (see docs/DEVELOPMENT.md) and ensure cargo is on PATH."
+fi
+
 if [ "$check_rust" -eq 1 ]; then
     echo "pre-commit: checking Rust formatting..."
     if ! cargo fmt --all --check; then
@@ -54,6 +68,12 @@ if [ "$check_fuzz" -eq 1 ]; then
 fi
 
 if [ "$check_ui" -eq 1 ]; then
+    require_cmd npm "Install Node.js 22+ and UI dependencies with: (cd ui && npm ci)"
+    if [ ! -d ui/node_modules ]; then
+        echo "pre-commit: ui/node_modules is missing." >&2
+        echo "Install UI dependencies with: (cd ui && npm ci) (or bash .agents/install.sh)" >&2
+        exit 1
+    fi
     echo "pre-commit: checking UI formatting and lint..."
     if ! (cd ui && npm run format:check); then
         echo "pre-commit: UI formatting check failed." >&2
@@ -68,6 +88,7 @@ if [ "$check_ui" -eq 1 ]; then
 fi
 
 if [ "$check_deck" -eq 1 ]; then
+    require_cmd python3 "Install Python 3.10+ to rebuild docs/deck/unbak-plan.html (see docs/DEVELOPMENT.md)."
     echo "pre-commit: verifying docs/deck/unbak-plan.html is up to date..."
     python3 docs/deck/build.py >/dev/null
     if ! git diff --exit-code -- docs/deck/unbak-plan.html >/dev/null; then
