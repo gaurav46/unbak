@@ -62,13 +62,77 @@ pub const DEFAULT_AUDIT_PAGE_LIMIT: usize = 100;
 /// Maximum number of audit entries returned by a single `GET /api/audit` page request.
 pub const MAX_AUDIT_PAGE_LIMIT: usize = 500;
 
-/// Pagination parameters for [`MetadataStore::list_audit`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Maximum number of audit entries returned by a single `GET /api/audit/export` request.
+pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
+
+/// Maximum response payload size (16 MiB) returned by a single `GET /api/audit/export` request.
+///
+/// Each signed `AuditEntry` is ~5.5 KB (including base64 `ML-DSA-65` signatures); capping the
+/// serialized response body prevents excessive per-request memory allocation alongside the
+/// per-server export concurrency semaphore.
+pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Filter and pagination parameters for [`MetadataStore::list_audit`] and
+/// [`MetadataStore::list_audit_export`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditListParams {
-    /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT`).
+    /// Maximum number of entries to return (clamped to `1..=MAX_AUDIT_PAGE_LIMIT` for listing).
     pub limit: Option<usize>,
     /// Zero-based starting offset into the ordered audit log.
     pub offset: Option<usize>,
+    /// Optional exact actor user UUID filter.
+    pub actor_id: Option<Uuid>,
+    /// Optional case-insensitive actor role filter (e.g. `"admin"`, `"approver"`).
+    pub actor_role: Option<String>,
+    /// Optional action prefix filter (e.g. `"policy."` or `"policy.version.approve"`).
+    pub action: Option<String>,
+    /// Optional case-insensitive resource kind filter (e.g. `"policy"`, `"run"`).
+    pub resource_kind: Option<String>,
+    /// Optional inclusive lower bound on `occurred_at` (UTC timestamp).
+    pub from: Option<Timestamp>,
+    /// Optional inclusive upper bound on `occurred_at` (UTC timestamp).
+    pub to: Option<Timestamp>,
+}
+
+impl AuditListParams {
+    /// Validate filter invariants (such as `from <= to`) and return a normalized copy with
+    /// whitespace-only string filters collapsed to `None`.
+    pub fn normalized(&self) -> Result<Self> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(ServerError::BadRequest(
+                "`from` timestamp must be less than or equal to `to` timestamp".to_owned(),
+            ));
+        }
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            limit: self.limit,
+            offset: self.offset,
+            actor_id: self.actor_id,
+            actor_role: clean(&self.actor_role),
+            action: clean(&self.action),
+            resource_kind: clean(&self.resource_kind),
+            from: self.from,
+            to: self.to,
+        })
+    }
+}
+
+/// Bounded result returned by [`MetadataStore::list_audit_export`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditExportResult {
+    /// Matching audit entries in canonical `seq` ascending order (capped at `max_rows`).
+    pub entries: Vec<AuditEntry>,
+    /// Total number of matching audit entries prior to capping at `max_rows`.
+    pub total_matching: u64,
+    /// Whether additional matching entries existed beyond `entries.len()`.
+    pub truncated: bool,
 }
 
 /// Default number of runs returned by `GET /api/runs` when `limit` is omitted.
@@ -447,6 +511,14 @@ pub trait MetadataStore: Send + Sync {
     /// Return a paginated slice of audit entries in sequence order along with SHA-256 & ML-DSA-65
     /// verification status.
     async fn list_audit(&self, params: AuditListParams) -> Result<AuditListResponse>;
+
+    /// Return up to `max_rows` (capped at [`MAX_AUDIT_EXPORT_LIMIT`]) filtered audit entries in
+    /// sequence order for `GET /api/audit/export`.
+    async fn list_audit_export(
+        &self,
+        params: AuditListParams,
+        max_rows: usize,
+    ) -> Result<AuditExportResult>;
 
     /// Perform full SHA-256 hash-chain + NIST FIPS 204 `ML-DSA-65` signature verification across
     /// the audit log.
