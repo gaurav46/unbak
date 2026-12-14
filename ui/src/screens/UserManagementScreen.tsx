@@ -13,6 +13,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ChevronUp,
+  Download,
   KeyRound,
   Lock,
   Plus,
@@ -31,6 +32,7 @@ import {
   useCreateUser,
   useDeleteRole,
   useDeleteUser,
+  useExportAuditLog,
   usePermissions,
   usePqcKeys,
   useResetUserPassword,
@@ -60,6 +62,7 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
@@ -74,6 +77,46 @@ const HIGH_RISK_PERMISSIONS = new Set<Permission>([
   'users:manage',
   'roles:manage',
 ]);
+
+const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>(['samples:unmask', 'policies:approve']);
+
+function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
+  return perms.includes('users:manage') && perms.includes('roles:manage');
+}
+
+function canGrantPermission(
+  callerPermissions: readonly Permission[],
+  perm: Permission,
+  isSelf: boolean,
+): boolean {
+  if (callerPermissions.includes(perm)) return true;
+  return (
+    !isSelf &&
+    hasFullAdminPermissions(callerPermissions) &&
+    DELEGABLE_APPROVER_PERMISSIONS.has(perm)
+  );
+}
+
+function missingGrantablePermissions(
+  callerPermissions: readonly Permission[],
+  targetPermissions: readonly Permission[],
+  isSelf: boolean,
+): Permission[] {
+  return targetPermissions.filter((p) => !canGrantPermission(callerPermissions, p, isSelf));
+}
+
+function isDelegatedApproverRole(
+  role: RoleRecord,
+  callerPermissions: readonly Permission[],
+  isSelf: boolean,
+): boolean {
+  if (isSelf || !hasFullAdminPermissions(callerPermissions)) return false;
+  const usesDelegation = role.permissions.some(
+    (p) => !callerPermissions.includes(p) && DELEGABLE_APPROVER_PERMISSIONS.has(p),
+  );
+  if (!usesDelegation) return false;
+  return missingGrantablePermissions(callerPermissions, role.permissions, false).length === 0;
+}
 
 function groupPermissions(infos: readonly PermissionInfo[]): [string, PermissionInfo[]][] {
   const groups = new Map<string, PermissionInfo[]>();
@@ -240,6 +283,7 @@ export function UserManagementScreen({
                 return (
                   <UsersTab
                     currentUserId={currentUser.id}
+                    callerPermissions={currentUser.permissions}
                     permissions={permissions}
                     pqcKeys={pqcKeys}
                   />
@@ -254,6 +298,7 @@ export function UserManagementScreen({
                     pqcKeys={pqcKeys}
                     canManageKeys={canManageKeys}
                     canReadAudit={canReadAudit}
+                    canReadRoles={canManageUsers || canManageRoles}
                   />
                 );
               }
@@ -272,11 +317,12 @@ export function UserManagementScreen({
 
 interface UsersTabProps {
   currentUserId: string;
+  callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   pqcKeys: PqcPublicKeysResponse | undefined;
 }
 
-function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
+function UsersTab({ currentUserId, callerPermissions, permissions, pqcKeys }: UsersTabProps) {
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -459,6 +505,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                 <CreateUserForm
                   roles={roles}
                   permissions={permissions}
+                  callerPermissions={callerPermissions}
                   pqcKeys={pqcKeys}
                   pending={createUser.isPending}
                   onSubmit={async (payload) => {
@@ -648,8 +695,10 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                           <div {...editDisclosure.panelProps}>
                             <EditUserAccessPanel
                               user={u}
+                              isSelf={isSelf}
                               roles={roles}
                               permissions={permissions}
+                              callerPermissions={callerPermissions}
                               pending={updateUser.isPending}
                               onSave={async (body) => {
                                 const updated = await updateUser.mutateAsync({
@@ -724,6 +773,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
 interface CreateUserFormProps {
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
   pending: boolean;
   onSubmit: (body: {
@@ -739,6 +789,7 @@ interface CreateUserFormProps {
 function CreateUserForm({
   roles,
   permissions,
+  callerPermissions,
   pqcKeys,
   pending,
   onSubmit,
@@ -763,7 +814,17 @@ function CreateUserForm({
         .map(([perm]) => perm),
     [effectiveMap],
   );
-
+  const includesDelegatedApprover = useMemo(
+    () =>
+      hasFullAdminPermissions(callerPermissions) &&
+      [...effectiveMap.entries()].some(
+        ([perm, src]) =>
+          src !== 'deny' &&
+          DELEGABLE_APPROVER_PERMISSIONS.has(perm) &&
+          !callerPermissions.includes(perm),
+      ),
+    [callerPermissions, effectiveMap],
+  );
   const toggleRole = (roleName: string) => {
     setSelectedRoles((prev) =>
       prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
@@ -885,23 +946,43 @@ function CreateUserForm({
         <div className="flex flex-wrap gap-2 pt-1">
           {roles.map((r) => {
             const checked = selectedRoles.includes(r.name);
+            const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
+            const disabled = !checked && missing.length > 0;
+            const delegated = isDelegatedApproverRole(r, callerPermissions, false);
             return (
-              <label
-                key={r.id}
-                className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                  checked
-                    ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-                }`}
-              >
-                <Checkbox checked={checked} onChange={() => toggleRole(r.name)} />
-                <span>{r.display_name}</span>
-                {!r.built_in && (
-                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                    Custom
+              <div key={r.id} className="inline-flex items-center gap-1.5">
+                <label
+                  title={
+                    disabled
+                      ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                    disabled
+                      ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                      : checked
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                  }`}
+                >
+                  <Checkbox
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => toggleRole(r.name)}
+                  />
+                  <span>{r.display_name}</span>
+                  {!r.built_in && (
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                      Custom
+                    </span>
+                  )}
+                </label>
+                {delegated && (
+                  <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                    Delegated
                   </span>
                 )}
-              </label>
+              </div>
             );
           })}
         </div>
@@ -910,6 +991,8 @@ function CreateUserForm({
       <PermissionOverridesEditor
         overrides={overrides}
         permissions={permissions}
+        callerPermissions={callerPermissions}
+        isSelf={false}
         defaultEffect="grant"
         onChange={setOverrides}
         heading="Optional per-user permission overrides (deny always overrides grant)"
@@ -925,6 +1008,11 @@ function CreateUserForm({
         permissions={grantedHighRisk}
         headingPrefix="High-risk permissions selected"
         confirmationLabel="I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit log)."
+        note={
+          includesDelegatedApprover
+            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
+            : undefined
+        }
         confirmed={highRiskConfirmed}
         onConfirmedChange={setHighRiskConfirmed}
       />
@@ -953,8 +1041,10 @@ function CreateUserForm({
 
 interface EditUserAccessPanelProps {
   user: UserProfile;
+  isSelf: boolean;
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pending: boolean;
   onSave: (body: {
     display_name: string;
@@ -966,8 +1056,10 @@ interface EditUserAccessPanelProps {
 
 function EditUserAccessPanel({
   user,
+  isSelf,
   roles,
   permissions,
+  callerPermissions,
   pending,
   onSave,
   onCancel,
@@ -995,7 +1087,15 @@ function EditUserAccessPanel({
         .map(([perm]) => perm),
     [effectiveMap, user.permissions],
   );
-
+  const newlyGrantsApprover = useMemo(
+    () =>
+      !isSelf &&
+      hasFullAdminPermissions(callerPermissions) &&
+      newlyGrantedHighRisk.some(
+        (perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm) && !callerPermissions.includes(perm),
+      ),
+    [isSelf, callerPermissions, newlyGrantedHighRisk],
+  );
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
@@ -1048,36 +1148,63 @@ function EditUserAccessPanel({
           <div className="flex flex-wrap gap-1.5 pt-1">
             {roles.map((r) => {
               const checked = selectedRoles.includes(r.name);
+              const missing = missingGrantablePermissions(callerPermissions, r.permissions, isSelf);
+              const disabled = !checked && missing.length > 0;
+              const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
               return (
-                <label
-                  key={r.id}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
-                    checked
-                      ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium'
-                      : 'border-slate-200 bg-slate-50 text-slate-700'
-                  }`}
-                >
-                  <Checkbox
-                    checked={checked}
-                    onChange={() =>
-                      setSelectedRoles((prev) =>
-                        prev.includes(r.name)
-                          ? prev.filter((item) => item !== r.name)
-                          : [...prev, r.name],
-                      )
+                <div key={r.id} className="inline-flex items-center gap-1">
+                  <label
+                    title={
+                      disabled
+                        ? isSelf
+                          ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                          : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                        : undefined
                     }
-                  />
-                  {r.display_name}
-                </label>
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                      disabled
+                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                        : checked
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() =>
+                        setSelectedRoles((prev) =>
+                          prev.includes(r.name)
+                            ? prev.filter((item) => item !== r.name)
+                            : [...prev, r.name],
+                        )
+                      }
+                    />
+                    <span>{r.display_name}</span>
+                  </label>
+                  {delegated && (
+                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                      Delegated
+                    </span>
+                  )}
+                </div>
               );
             })}
           </div>
+          {isSelf && (
+            <p className="mt-2 text-[11px] text-slate-600">
+              Separation of duties: you cannot assign Approver or grant unheld permissions to your
+              own account.
+            </p>
+          )}
         </fieldset>
       </div>
 
       <PermissionOverridesEditor
         overrides={overrides}
         permissions={permissions}
+        callerPermissions={callerPermissions}
+        isSelf={isSelf}
         defaultEffect="deny"
         onChange={setOverrides}
         heading="Per-user permission overrides (deny overrides role & grant)"
@@ -1146,6 +1273,11 @@ function EditUserAccessPanel({
         permissions={newlyGrantedHighRisk}
         headingPrefix="New high-risk permissions"
         confirmationLabel={`I confirm granting elevated high-risk permissions to ${user.username}.`}
+        note={
+          !isSelf && newlyGrantsApprover
+            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
+            : undefined
+        }
         confirmed={highRiskConfirmed}
         onConfirmedChange={setHighRiskConfirmed}
       />
@@ -1745,6 +1877,8 @@ function RolePermissionEditor({
 interface PermissionOverridesEditorProps {
   overrides: readonly PermissionOverride[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
+  isSelf?: boolean;
   defaultEffect: PermissionEffect;
   onChange: (next: PermissionOverride[]) => void;
   heading: string;
@@ -1759,6 +1893,8 @@ interface PermissionOverridesEditorProps {
 function PermissionOverridesEditor({
   overrides,
   permissions,
+  callerPermissions,
+  isSelf = false,
   defaultEffect,
   onChange,
   heading,
@@ -1773,7 +1909,11 @@ function PermissionOverridesEditor({
   const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>(defaultEffect);
   const [overrideReason, setOverrideReason] = useState('');
 
+  const canApplyOverride =
+    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);
+
   const upsertOverride = () => {
+    if (!canApplyOverride) return;
     onChange([
       ...overrides.filter((ov) => ov.permission !== overridePerm),
       { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
@@ -1795,11 +1935,17 @@ function PermissionOverridesEditor({
           onChange={(e) => setOverridePerm(e.target.value as Permission)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
         >
-          {permissions.map((p) => (
-            <option key={p.permission} value={p.permission}>
-              {p.permission} — {p.label}
-            </option>
-          ))}
+          {permissions.map((p) => {
+            const permDisabled =
+              overrideEffect === 'grant' &&
+              !canGrantPermission(callerPermissions, p.permission, isSelf);
+            return (
+              <option key={p.permission} value={p.permission} disabled={permDisabled}>
+                {p.permission} — {p.label}
+                {permDisabled ? (isSelf ? ' (self-escalation blocked)' : ' (unheld)') : ''}
+              </option>
+            );
+          })}
         </Select>
         <Select
           aria-label={effectAriaLabel}
@@ -1820,8 +1966,9 @@ function PermissionOverridesEditor({
         />
         <OutlinedButton
           tone="primary"
+          disabled={!canApplyOverride}
           onClick={upsertOverride}
-          className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
+          className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
         >
           {actionLabel}
         </OutlinedButton>
@@ -1859,6 +2006,7 @@ interface HighRiskConfirmationBannerProps {
   permissions: readonly Permission[];
   headingPrefix: string;
   confirmationLabel: string;
+  note?: string;
   confirmed: boolean;
   onConfirmedChange: (confirmed: boolean) => void;
 }
@@ -1867,6 +2015,7 @@ function HighRiskConfirmationBanner({
   permissions,
   headingPrefix,
   confirmationLabel,
+  note,
   confirmed,
   onConfirmedChange,
 }: HighRiskConfirmationBannerProps) {
@@ -1881,6 +2030,7 @@ function HighRiskConfirmationBanner({
         <Checkbox checked={confirmed} onChange={(e) => onConfirmedChange(e.target.checked)} />
         <span>{confirmationLabel}</span>
       </label>
+      {note && <p className="pl-6 text-[11px] text-amber-900">{note}</p>}
     </div>
   );
 }
@@ -2006,14 +2156,114 @@ interface PqcAuditTabProps {
   pqcKeys: PqcPublicKeysResponse | undefined;
   canManageKeys: boolean;
   canReadAudit: boolean;
+  canReadRoles: boolean;
 }
 
 const AUDIT_PAGE_SIZE = 100;
 
-function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps) {
+const AUDIT_ACTION_OPTIONS: readonly string[] = [
+  'audit.export',
+  'auth.login',
+  'catalog.doc.upsert',
+  'classification.review',
+  'connection.create',
+  'connection.delete',
+  'connection.update',
+  'discovery.complete',
+  'discovery.enqueue',
+  'discovery.fail',
+  'key.create',
+  'key.rotate',
+  'pipeline.create',
+  'policy.create',
+  'policy.version.approve',
+  'policy.version.draft',
+  'policy.version.reject',
+  'policy.version.submit',
+  'pqc.keys.rotate',
+  'role.create',
+  'role.delete',
+  'role.update',
+  'run.abort',
+  'run.commit',
+  'run.commit_rejected',
+  'run.start',
+  'sample.unmask',
+  'sink.create',
+  'sink.delete',
+  'sink.update',
+  'user.create',
+  'user.delete',
+  'user.password_reset',
+  'user.sessions_revoke',
+  'user.update',
+];
+
+const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
+  'audit_log',
+  'classification',
+  'column',
+  'connection',
+  'discovery_job',
+  'glossary',
+  'pipeline',
+  'policy',
+  'policy_version',
+  'pqc_key',
+  'role',
+  'run',
+  'sample',
+  'secret',
+  'sink',
+  'system',
+  'table',
+  'user',
+];
+
+const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
+  'admin',
+  'approver',
+  'data_steward',
+  'operator',
+  'viewer',
+  'system',
+  'anonymous',
+];
+
+function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit, canReadRoles }: PqcAuditTabProps) {
   const rotateKeys = useRotatePqcKeys();
+  const rolesQuery = useRoles(canReadRoles);
   const [auditOffset, setAuditOffset] = useState(0);
-  const auditQuery = useAuditLog(canReadAudit, { limit: AUDIT_PAGE_SIZE, offset: auditOffset });
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [actionFilter, setActionFilter] = useState('');
+  const [resourceFilter, setResourceFilter] = useState('');
+  const [actorRoleFilter, setActorRoleFilter] = useState('');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
+  const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
+
+  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
+  const activeFilters = useMemo(
+    () => ({
+      action: actionFilter || undefined,
+      resource_kind: resourceFilter || undefined,
+      actor_role: actorRoleFilter || undefined,
+      from: startDate ? `${startDate}T00:00:00Z` : undefined,
+      to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
+    }),
+    [actionFilter, resourceFilter, actorRoleFilter, startDate, endDate],
+  );
+  const hasActiveFilters = Boolean(
+    startDate || endDate || actionFilter || resourceFilter || actorRoleFilter,
+  );
+
+  const auditQuery = useAuditLog(canReadAudit && !dateRangeInvalid, {
+    limit: AUDIT_PAGE_SIZE,
+    offset: auditOffset,
+    ...activeFilters,
+  });
+  const exportAudit = useExportAuditLog();
   const serverVerify = useVerifyAuditLog();
 
   const [rotateReason, setRotateReason] = useState('');
@@ -2049,6 +2299,57 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     setAuditOffset(Math.max(0, nextOffset));
     setClientVerifyResult(null);
     setClientVerifyError(null);
+  };
+
+  const resetAuditFilters = () => {
+    abortClientVerify();
+    setStartDate('');
+    setEndDate('');
+    setActionFilter('');
+    setResourceFilter('');
+    setActorRoleFilter('');
+    setAuditOffset(0);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+    setExportError(null);
+    setExportTruncatedNotice(null);
+  };
+
+  const updateFilter = (setter: (value: string) => void) => (value: string) => {
+    abortClientVerify();
+    setter(value);
+    setAuditOffset(0);
+    setClientVerifyResult(null);
+    setClientVerifyError(null);
+    setExportError(null);
+    setExportTruncatedNotice(null);
+  };
+
+  const handleExportAudit = async (format: 'csv' | 'json') => {
+    if (dateRangeInvalid) {
+      setExportError('Start date must be on or before end date.');
+      return;
+    }
+    setExportError(null);
+    setExportTruncatedNotice(null);
+    setExportingFormat(format);
+    try {
+      const result = await exportAudit.mutateAsync({ format, filters: activeFilters });
+      triggerBlobDownload(
+        result.blob,
+        result.filename ?? `unbak-audit-log.${format}`,
+        result.contentType,
+      );
+      if (result.truncated) {
+        setExportTruncatedNotice(
+          'Audit export was capped at the server export limit (10,000 rows or 16 MiB). Narrow your date range or filters to download all matching entries.',
+        );
+      }
+    } catch (err) {
+      setExportError(errorMessage(err, `Failed to export audit log as ${format.toUpperCase()}.`));
+    } finally {
+      setExportingFormat(null);
+    }
   };
 
   const handleRotate = async (e: FormEvent<HTMLFormElement>) => {
@@ -2125,6 +2426,16 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     () => auditQuery.data?.entries ?? [],
     [auditQuery.data?.entries],
   );
+  const actorRoleOptions = useMemo(() => {
+    const seen = new Set<string>(DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS);
+    for (const role of rolesQuery.data ?? []) {
+      if (role.name.trim()) seen.add(role.name.trim());
+    }
+    for (const entry of entries) {
+      if (entry.actor_role.trim()) seen.add(entry.actor_role.trim());
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [rolesQuery.data, entries]);
   const reversedEntries = useMemo(() => [...entries].reverse(), [entries]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
@@ -2132,6 +2443,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   const hasMore = auditQuery.data?.has_more ?? effectiveOffset + entries.length < totalEntries;
   const isPartialPage =
     Boolean(auditQuery.data) && (hasMore || effectiveOffset > 0 || entries.length < totalEntries);
+  const isScopedClientVerify = hasActiveFilters || isPartialPage;
   const rangeStart = entries.length > 0 ? effectiveOffset + 1 : 0;
   const rangeEnd = effectiveOffset + entries.length;
   const currentPage = Math.floor(effectiveOffset / effectiveLimit) + 1;
@@ -2261,8 +2573,10 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
               </h2>
               <p className="text-xs text-slate-500">
                 {isPartialPage
-                  ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} entries`
-                  : `${totalEntries} entries`}{' '}
+                  ? `Showing ${rangeStart}–${rangeEnd} of ${totalEntries} ${hasActiveFilters ? 'matching ' : ''}entries`
+                  : hasActiveFilters
+                    ? `${totalEntries} matching ${totalEntries === 1 ? 'entry' : 'entries'}`
+                    : `${totalEntries} entries`}{' '}
                 · Server chain status:{' '}
                 <strong>
                   {auditQuery.data?.chain_valid && auditQuery.data?.pqc_verified
@@ -2292,10 +2606,170 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
               >
                 {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
               </OutlinedButton>
+              <OutlinedButton
+                disabled={exportingFormat !== null || dateRangeInvalid}
+                onClick={() => void handleExportAudit('csv')}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
+              </OutlinedButton>
+              <OutlinedButton
+                disabled={exportingFormat !== null || dateRangeInvalid}
+                onClick={() => void handleExportAudit('json')}
+                className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                {exportingFormat === 'json' ? 'Exporting…' : 'Export JSON'}
+              </OutlinedButton>
             </div>
           </div>
 
-          {isPartialPage && (
+          {/* Inline Audit Filter Bar */}
+          <div
+            role="search"
+            aria-label="Filter audit log"
+            className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-3"
+          >
+            <div className="flex flex-wrap items-end gap-3">
+              <div>
+                <label
+                  htmlFor="audit-filter-start-date"
+                  className="block text-[11px] font-medium text-slate-600 mb-1"
+                >
+                  Start date
+                </label>
+                <TextInput
+                  id="audit-filter-start-date"
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => updateFilter(setStartDate)(e.target.value)}
+                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="audit-filter-end-date"
+                  className="block text-[11px] font-medium text-slate-600 mb-1"
+                >
+                  End date
+                </label>
+                <TextInput
+                  id="audit-filter-end-date"
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => updateFilter(setEndDate)(e.target.value)}
+                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                />
+              </div>
+              <div>
+                <label
+                  htmlFor="audit-filter-action"
+                  className="block text-[11px] font-medium text-slate-600 mb-1"
+                >
+                  Action
+                </label>
+                <Select
+                  id="audit-filter-action"
+                  value={actionFilter}
+                  onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
+                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                >
+                  <option value="">All actions</option>
+                  {AUDIT_ACTION_OPTIONS.map((act) => (
+                    <option key={act} value={act}>
+                      {act}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div>
+                <label
+                  htmlFor="audit-filter-resource"
+                  className="block text-[11px] font-medium text-slate-600 mb-1"
+                >
+                  Resource
+                </label>
+                <Select
+                  id="audit-filter-resource"
+                  value={resourceFilter}
+                  onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
+                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                >
+                  <option value="">All resources</option>
+                  {AUDIT_RESOURCE_OPTIONS.map((res) => (
+                    <option key={res} value={res}>
+                      {res}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+              <div>
+                <label
+                  htmlFor="audit-filter-actor-role"
+                  className="block text-[11px] font-medium text-slate-600 mb-1"
+                >
+                  Actor role
+                </label>
+                <Select
+                  id="audit-filter-actor-role"
+                  value={actorRoleFilter}
+                  onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
+                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                >
+                  <option value="">All roles</option>
+                  {actorRoleOptions.map((role) => (
+                    <option key={role} value={role}>
+                      {formatRoleLabel(role)}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={resetAuditFilters}
+              disabled={!hasActiveFilters && auditOffset === 0}
+              className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2"
+            >
+              Reset filters
+            </button>
+          </div>
+
+          {dateRangeInvalid && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+              <span>Start date must be on or before end date.</span>
+            </div>
+          )}
+
+          {exportError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+            >
+              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+              <span>{exportError}</span>
+            </div>
+          )}
+
+          {exportTruncatedNotice && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+            >
+              <AlertTriangle
+                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                aria-hidden="true"
+              />
+              <span>{exportTruncatedNotice}</span>
+            </div>
+          )}
+
+          {isScopedClientVerify && !dateRangeInvalid && (
             <div
               role="note"
               className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
@@ -2305,10 +2779,26 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
                 aria-hidden="true"
               />
               <span>
-                Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> (
-                entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification checks
-                only the currently loaded page; use <strong>Server verify</strong> to verify the
-                complete audit chain.
+                {hasActiveFilters ? (
+                  <>
+                    Active filters narrow the view to{' '}
+                    <strong>
+                      {entries.length} visible filtered {entries.length === 1 ? 'entry' : 'entries'}
+                    </strong>
+                    {isPartialPage
+                      ? ` (page ${currentPage} of ${totalPages}, ${totalEntries} matching)`
+                      : ''}
+                    . Client-side ML-DSA-65 verification covers only the visible filtered entries;
+                    use <strong>Server verify</strong> to check the full audit chain.
+                  </>
+                ) : (
+                  <>
+                    Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> (
+                    entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification
+                    checks only the currently loaded page; use <strong>Server verify</strong> to
+                    verify the complete audit chain.
+                  </>
+                )}
               </span>
             </div>
           )}
@@ -2328,7 +2818,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
               role="status"
               className={`rounded-xl border px-4 py-3 text-sm flex items-center gap-2 ${
                 clientVerifyResult.allValid
-                  ? isPartialPage
+                  ? isScopedClientVerify
                     ? 'border-amber-200 bg-amber-50 text-amber-950'
                     : 'border-emerald-200 bg-emerald-50 text-emerald-900'
                   : 'border-rose-200 bg-rose-50 text-rose-900'
@@ -2340,9 +2830,11 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
                 <strong>
                   {clientVerifyResult.validCount}/{clientVerifyResult.checked}
                 </strong>{' '}
-                {isPartialPage
-                  ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
-                  : 'audit signatures verified locally in browser.'}
+                {hasActiveFilters
+                  ? 'visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).'
+                  : isPartialPage
+                    ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
+                    : 'audit signatures verified locally in browser.'}
               </span>
             </div>
           )}
@@ -2387,15 +2879,10 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
             />
           ) : (
             <>
-              <div className="space-y-2">
-                {reversedEntries.map((entry) => (
-                  <AuditEntryRow
-                    key={entry.id}
-                    entry={entry}
-                    verifiedLocally={clientVerifyResult?.bySeq.get(entry.seq)}
-                  />
-                ))}
-              </div>
+              <AuditEntriesList
+                entries={reversedEntries}
+                verifiedBySeq={clientVerifyResult?.bySeq}
+              />
 
               {isPartialPage && (
                 <nav
@@ -2446,6 +2933,26 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   );
 }
 
+const AuditEntriesList = memo(function AuditEntriesList({
+  entries,
+  verifiedBySeq,
+}: {
+  entries: readonly AuditEntry[];
+  verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
+}) {
+  return (
+    <div className="space-y-2">
+      {entries.map((entry) => (
+        <AuditEntryRow
+          key={entry.id}
+          entry={entry}
+          verifiedLocally={verifiedBySeq?.get(entry.seq)}
+        />
+      ))}
+    </div>
+  );
+});
+
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
   verifiedLocally,
@@ -2454,7 +2961,10 @@ const AuditEntryRow = memo(function AuditEntryRow({
   verifiedLocally: boolean | undefined;
 }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' }}
+      className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+    >
       <div className="min-w-0 space-y-0.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono font-semibold text-slate-500">#{entry.seq}</span>
