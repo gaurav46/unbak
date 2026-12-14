@@ -9,6 +9,7 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Send,
   ShieldCheck,
   Trash2,
@@ -40,6 +41,7 @@ import type {
   PolicyTableRule,
   TargetMode,
 } from '../api/types';
+import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
@@ -397,6 +399,9 @@ function PolicyVersionEditor({
   const user = useCurrentUser();
   const { hasPermission } = useSession();
   const canAuthor = hasPermission('policies:author');
+  const canPreview =
+    hasPermission('samples:view_masked') &&
+    (hasPermission('policies:author') || hasPermission('policies:approve'));
 
   const versionQuery = usePolicyVersion(policy.id, policy.latest_version);
   const latest = versionQuery.data?.version;
@@ -415,6 +420,10 @@ function PolicyVersionEditor({
   const [message, setMessage] = useState<{ tone: 'ok' | 'error'; text: string } | null>(null);
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
+  const [previewTarget, setPreviewTarget] = useState<{
+    tableKey: string;
+    column: string;
+  } | null>(null);
 
   const dirty = editState !== null && editState.policyId === policy.id;
   const draft: PolicyDefinition = useMemo(
@@ -562,6 +571,19 @@ function PolicyVersionEditor({
 
   const activeRule = draft.tables.find((t) => tableKey(t) === activeKey);
   const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
+  const activePreviewColumn =
+    canPreview && activeKey && activeRule && previewTarget?.tableKey === activeKey
+      ? (activeRule.columns.find((c) => c.column === previewTarget.column) ?? null)
+      : null;
+
+  const handlePreviewColumn = (column: string) => {
+    if (!activeKey) return;
+    setPreviewTarget((prev) =>
+      prev && prev.tableKey === activeKey && prev.column === column
+        ? null
+        : { tableKey: activeKey, column },
+    );
+  };
 
   return (
     <div className="space-y-4">
@@ -811,6 +833,9 @@ function PolicyVersionEditor({
               catalog={activeCatalog}
               environment={policy.environment}
               editable={editable}
+              canPreview={canPreview}
+              previewColumn={activePreviewColumn?.column ?? null}
+              onPreviewColumn={handlePreviewColumn}
               onOpenKeys={onOpenKeys}
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
@@ -825,6 +850,17 @@ function PolicyVersionEditor({
           )}
         </div>
       </div>
+
+      {activeRule && activePreviewColumn && (
+        <ColumnPreviewDrawer
+          key={`${policy.id}:${activeKey}:${activePreviewColumn.column}`}
+          policyId={policy.id}
+          snapshotId={snapshot?.id ?? null}
+          tableRule={activeRule}
+          columnRule={activePreviewColumn}
+          onClose={() => setPreviewTarget(null)}
+        />
+      )}
     </div>
   );
 }
@@ -834,6 +870,9 @@ interface TableRuleEditorProps {
   catalog: CatalogTable | undefined;
   environment: PolicyEnvironment;
   editable: boolean;
+  canPreview: boolean;
+  previewColumn: string | null;
+  onPreviewColumn?: (column: string) => void;
   onOpenKeys?: () => void;
   onChange: (next: PolicyTableRule) => void;
 }
@@ -902,6 +941,9 @@ function TableRuleEditor({
   catalog,
   environment,
   editable,
+  canPreview,
+  previewColumn,
+  onPreviewColumn,
   onOpenKeys,
   onChange,
 }: TableRuleEditorProps) {
@@ -1426,14 +1468,18 @@ function TableRuleEditor({
             role="table"
             aria-labelledby="column-rules-heading"
             aria-rowcount={visible.length > 0 ? visible.length + 1 : 2}
-            aria-colcount={6}
-            className="min-w-[630px] text-left text-xs"
+            aria-colcount={canPreview ? 7 : 6}
+            className={`${canPreview ? 'min-w-[694px]' : 'min-w-[630px]'} text-left text-xs`}
           >
             <div role="rowgroup" className="sticky top-0 z-10">
               <div
                 role="row"
                 aria-rowindex={1}
-                className="grid grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px] items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                className={`grid ${
+                  canPreview
+                    ? 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px_64px]'
+                    : 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px]'
+                } items-center border-b border-slate-200 bg-slate-50 px-3 py-2 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
               >
                 <div role="columnheader" aria-colindex={1}>
                   <Checkbox
@@ -1461,6 +1507,11 @@ function TableRuleEditor({
                 <div role="columnheader" aria-colindex={6}>
                   Key name
                 </div>
+                {canPreview && (
+                  <div role="columnheader" aria-colindex={7} className="text-center">
+                    Preview
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1470,7 +1521,7 @@ function TableRuleEditor({
                   <div
                     role="cell"
                     aria-colindex={1}
-                    aria-colspan={6}
+                    aria-colspan={canPreview ? 7 : 6}
                     className="px-4 py-8 text-xs text-slate-500"
                   >
                     No columns match the current filter.
@@ -1484,6 +1535,7 @@ function TableRuleEditor({
                   if (!item) return null;
                   const { name, catalogLabel, rule: col } = item;
                   const selected = isRowSelected(name);
+                  const isPreviewing = previewColumn === name;
                   return (
                     <div
                       key={name}
@@ -1498,8 +1550,12 @@ function TableRuleEditor({
                         height: `${virtualRow.size}px`,
                         transform: `translateY(${virtualRow.start}px)`,
                       }}
-                      className={`grid grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px] items-center border-b border-slate-100 px-3 ${
-                        selected ? 'bg-indigo-50/70' : 'hover:bg-slate-50/90'
+                      className={`grid ${
+                        canPreview
+                          ? 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px_64px]'
+                          : 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_144px]'
+                      } items-center border-b border-slate-100 px-3 ${
+                        selected || isPreviewing ? 'bg-indigo-50/70' : 'hover:bg-slate-50/90'
                       }`}
                     >
                       <div role="cell" aria-colindex={1}>
@@ -1532,7 +1588,9 @@ function TableRuleEditor({
                       <div
                         role="cell"
                         aria-colindex={3}
-                        className="pr-2 min-w-0 font-mono truncate"
+                        className={`pr-2 min-w-0 font-mono truncate ${
+                          isPreviewing ? 'font-semibold text-indigo-900' : ''
+                        }`}
                       >
                         {name}
                       </div>
@@ -1622,6 +1680,30 @@ function TableRuleEditor({
                           </span>
                         )}
                       </div>
+                      {canPreview && (
+                        <div role="cell" aria-colindex={7} className="flex justify-center">
+                          {col ? (
+                            <button
+                              type="button"
+                              aria-label={`Preview ${name}`}
+                              aria-pressed={isPreviewing}
+                              title={isPreviewing ? `Previewing ${name}` : `Preview ${name}`}
+                              onClick={() => onPreviewColumn?.(name)}
+                              className={`inline-flex items-center justify-center rounded-md p-1.5 transition-colors ${
+                                isPreviewing
+                                  ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300'
+                                  : 'text-slate-500 hover:bg-indigo-50 hover:text-indigo-700'
+                              }`}
+                            >
+                              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          ) : (
+                            <span className="text-slate-400" aria-hidden="true">
+                              —
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

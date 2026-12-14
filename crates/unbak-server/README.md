@@ -117,12 +117,22 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment validation:** `validate_policy_definition_with_catalog` and
-  `is_lower_env_action_forbidden` require every selected column in a `lower-env` policy to carry a
+- **Lower-environment validation:** `validate_policy_definition_with_catalog`,
+  `is_lower_env_action_forbidden`, and `PolicyCompiler::compile_preview` (used by
+  `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
   classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
   caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
   `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
   `secret` columns — both on base column rules and in row-rule `column_overrides`.
+- **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
+  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array`, `redact_array`,
+  `generalize_array`, `null_array`, `cast_array`) with deterministic ephemeral keys derived via
+  `unbak-keys` (never touching production key material) over cached `masked_samples` (capped at 10
+  values per column, with deterministic type-matched synthetic fallback when a column has no
+  suggestion). Requires `samples:view_masked` plus `policies:author` or `policies:approve`; opt-in
+  unmasked previews additionally require `samples:unmask` and a mandatory business reason, record a
+  `sample.preview_unmasked` audit event (metadata only), and never broadcast sample values over
+  real-time events.
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on

@@ -716,4 +716,115 @@ describe('PolicyEditorScreen', () => {
     expect(overrideColumn).toHaveValue('');
     expect(within(overrideColumn).queryByRole('option', { name: 'mrn' })).not.toBeInTheDocument();
   });
+
+  it('opens Column Preview drawer, updates live on action/key edits, surfaces warnings, and falls back to synthetic inputs', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
+    await user.click(previewMrnButton);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.mrn',
+    );
+    expect(within(drawer).getByTestId('column-preview-badge')).toHaveTextContent(
+      'tokenize · phi.direct',
+    );
+
+    // Wait for debounced preview response with masked catalog samples.
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /masked catalog samples/i,
+    );
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /raw phi is never exposed/i,
+    );
+    const firstTokenCell = within(drawer)
+      .getByTestId('column-preview-table')
+      .querySelector('tbody tr:first-child td:last-child');
+    const initialToken = firstTokenCell?.textContent ?? '';
+    expect(initialToken).toMatch(/^tok_[0-9a-f]{12}$/);
+
+    // Steward does not have samples:unmask, so audited unmasked preview is not shown.
+    expect(
+      within(drawer).queryByRole('region', { name: /audited unmasked preview/i }),
+    ).not.toBeInTheDocument();
+
+    // Changing Key name triggers a live debounced update with a different token output.
+    const keyInput = screen.getByLabelText(/key name for mrn/i);
+    await user.clear(keyInput);
+    await user.type(keyInput, 'alternate-mrn-key');
+    await waitFor(() => {
+      const updatedToken =
+        within(drawer)
+          .getByTestId('column-preview-table')
+          .querySelector('tbody tr:first-child td:last-child')?.textContent ?? '';
+      expect(updatedToken).toMatch(/^tok_[0-9a-f]{12}$/);
+      expect(updatedToken).not.toBe(initialToken);
+    });
+
+    // Changing Action to `keep` on phi.direct in lower-env surfaces validation warnings without failing preview.
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
+    const warningsBox = await within(drawer).findByTestId('column-preview-warnings');
+    expect(warningsBox).toHaveTextContent(/cannot use action `keep` in lower-env/i);
+    expect(
+      within(drawer)
+        .getByTestId('column-preview-table')
+        .querySelector('tbody tr:first-child td:last-child'),
+    ).toHaveTextContent('MRN-****-4821');
+
+    // Switching to date_of_birth (no cached samples) uses deterministic synthetic fallback.
+    await user.click(screen.getByRole('button', { name: /^preview date_of_birth$/i }));
+    const dobDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(await within(dobDrawer).findByText('Synthetic Input')).toBeInTheDocument();
+    expect(within(dobDrawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /no cached samples for this column/i,
+    );
+
+    // Close drawer via Close button.
+    await user.click(within(dobDrawer).getByRole('button', { name: /close column preview/i }));
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('allows approvers to run audited unmasked previews with a mandatory reason and hides preview from viewers', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('morgan.approver', 'policies');
+
+    await screen.findByText('v3');
+    await user.click(await screen.findByRole('button', { name: /^preview mrn$/i }));
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+
+    // Blank reason shows validation alert.
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+    expect(within(unmaskSection).getByRole('alert')).toHaveTextContent(/enter a business reason/i);
+
+    // Valid reason runs audited unmasked preview and displays audit entry ID.
+    await user.type(
+      within(unmaskSection).getByLabelText(/unmasked preview reason/i),
+      'Approver verification of MRN tokenization format',
+    );
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+
+    expect(await within(drawer).findByText('Unmasked Input')).toBeInTheDocument();
+    expect(within(drawer).getByText('MRN-8820-4821')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(/audit /i);
+
+    // Returning to masked samples switches back cleanly.
+    await user.click(within(unmaskSection).getByRole('button', { name: /use masked samples/i }));
+    expect(await within(drawer).findByText('Masked Input')).toBeInTheDocument();
+    unmount();
+
+    // Viewer lacks policies:author / policies:approve and does not see preview triggers.
+    renderAppAs('pat.viewer', 'policies');
+    await screen.findByText('v3');
+    expect(screen.queryByRole('button', { name: /^preview mrn$/i })).not.toBeInTheDocument();
+  });
 });

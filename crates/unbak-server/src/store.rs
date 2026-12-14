@@ -366,6 +366,20 @@ pub trait MetadataStore: Send + Sync {
     /// Export a policy and its latest approved (or requested) version.
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport>;
 
+    /// Load catalog column metadata, reviewed classifications, and cached samples (masked by
+    /// default; audited unmasked only when `req.use_unmasked` is `true`) for a stateless column
+    /// preview request.
+    ///
+    /// When `req.use_unmasked` is `true`, callers MUST already have verified
+    /// [`Permission::SamplesUnmask`]; this method validates a non-empty `req.reason` and records
+    /// a `sample.preview_unmasked` hash-chained audit entry (metadata only — never sample values).
+    async fn load_policy_preview_context(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPreviewRequest,
+    ) -> Result<crate::preview::PolicyPreviewContext>;
+
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 

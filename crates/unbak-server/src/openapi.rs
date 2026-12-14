@@ -462,6 +462,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/policies/{id}/preview",
+        json!({
+            "post": op(
+                "previewPolicyColumns",
+                "policies",
+                "Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked (or audited unmasked) samples",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("PolicyPreviewRequest")),
+                "200",
+                ref_schema("PolicyPreviewResponse")
+            )
+        }),
+    );
+    add(
         "/api/pipelines",
         json!({
             "get": op("listPipelines", "pipelines", "List configured pipelines", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Pipeline") })),
@@ -1560,6 +1575,88 @@ fn build_schemas() -> Value {
                 "policy": ref_schema("Policy"),
                 "version": ref_schema("PolicyVersion"),
                 "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") }
+            }
+        }),
+    );
+    add(
+        "PreviewSampleSource",
+        json!({
+            "type": "string",
+            "enum": ["catalog_masked", "catalog_unmasked", "synthetic"]
+        }),
+    );
+    add(
+        "PolicyPreviewRequest",
+        json!({
+            "type": "object",
+            "required": ["table_rule"],
+            "properties": {
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "table_rule": ref_schema("PolicyTableRule"),
+                "column": { "type": ["string", "null"] },
+                "use_unmasked": { "type": "boolean" },
+                "reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PreviewSamplePair",
+        json!({
+            "type": "object",
+            "required": ["input", "output"],
+            "properties": {
+                "input": { "type": "string" },
+                "output": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ColumnPreviewResult",
+        json!({
+            "type": "object",
+            "required": [
+                "column",
+                "action",
+                "classification",
+                "logical_type",
+                "key_name",
+                "sample_source",
+                "samples",
+                "dropped",
+                "warnings"
+            ],
+            "properties": {
+                "column": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "logical_type": { "type": "string" },
+                "key_name": { "type": ["string", "null"] },
+                "sample_source": ref_schema("PreviewSampleSource"),
+                "samples": { "type": "array", "items": ref_schema("PreviewSamplePair") },
+                "dropped": { "type": "boolean" },
+                "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "PolicyPreviewResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "snapshot_id",
+                "schema_name",
+                "table_name",
+                "columns",
+                "audit_entry_id"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
+                "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );

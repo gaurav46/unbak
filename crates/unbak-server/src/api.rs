@@ -333,6 +333,7 @@ pub fn build_router(mut state: AppState) -> Router {
             post(reject_policy_version),
         )
         .route("/api/policies/{id}/export", get(export_policy))
+        .route("/api/policies/{id}/preview", post(preview_policy_columns))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
@@ -1363,6 +1364,33 @@ async fn export_policy(
     Ok(Json(
         state.store.export_policy(policy_id, query.version).await?,
     ))
+}
+
+async fn preview_policy_columns(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<crate::models::PolicyPreviewRequest>,
+) -> Result<Json<crate::models::PolicyPreviewResponse>> {
+    user.require_permission(Permission::SamplesViewMasked)?;
+    if !user.has_permission(Permission::PoliciesAuthor)
+        && !user.has_permission(Permission::PoliciesApprove)
+    {
+        return Err(ServerError::Forbidden(
+            "endpoint requires permission `policies:author` or `policies:approve`".to_owned(),
+        ));
+    }
+    if req.use_unmasked {
+        user.require_permission(Permission::SamplesUnmask)?;
+    }
+
+    // Stateless preview: never mutates policy versions and never broadcasts sample values over WS.
+    let ctx = state
+        .store
+        .load_policy_preview_context(&user, policy_id, &req)
+        .await?;
+    let resp = crate::preview::execute_policy_preview(&req, &ctx)?;
+    Ok(Json(resp))
 }
 
 async fn list_pipelines(

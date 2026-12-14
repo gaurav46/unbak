@@ -3551,6 +3551,222 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn load_policy_preview_context(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPreviewRequest,
+    ) -> Result<crate::preview::PolicyPreviewContext> {
+        use crate::models::{MAX_PREVIEW_SAMPLES, PreviewSampleSource};
+        use crate::preview::{ColumnCachedSamples, PolicyPreviewContext};
+
+        if req.use_unmasked
+            && req
+                .reason
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
+            return Err(ServerError::Validation(
+                "unmasked preview requires a non-empty business reason".to_owned(),
+            ));
+        }
+
+        let target_col_names: Vec<String> = if let Some(ref col) = req.column {
+            vec![col.clone()]
+        } else {
+            req.table_rule
+                .columns
+                .iter()
+                .map(|c| c.column.clone())
+                .collect()
+        };
+        let table_ref = format!(
+            "{}.{}",
+            req.table_rule.schema_name, req.table_rule.table_name
+        );
+
+        let (
+            environment,
+            snapshot_id,
+            catalog_columns,
+            catalog_classifications,
+            column_samples,
+            unmasked_access_records,
+        ) = {
+            let guard = self.read()?;
+            let policy = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+
+            let snapshot_id = match req.snapshot_id {
+                Some(sid) => {
+                    if !guard.snapshots.contains_key(&sid) {
+                        return Err(ServerError::NotFound {
+                            resource: "snapshot",
+                            id: sid.to_string(),
+                        });
+                    }
+                    Some(sid)
+                }
+                None => guard
+                    .snapshots
+                    .values()
+                    .filter(|s| s.connection_id == policy.connection_id)
+                    .max_by_key(|s| s.discovered_at)
+                    .map(|s| s.id),
+            };
+
+            let mut catalog_columns = BTreeMap::new();
+            let mut catalog_classifications = BTreeMap::new();
+            if let Some(sid) = snapshot_id
+                && let Some(tables) = guard.catalog_tables.get(&sid)
+                && let Some(tbl) = tables.iter().find(|t| {
+                    t.schema_name == req.table_rule.schema_name
+                        && t.table_name == req.table_rule.table_name
+                })
+            {
+                for col in &tbl.columns {
+                    let mut dto = col.clone();
+                    if let Some(approved) = guard.latest_classification_for_column(col.id) {
+                        dto.classification_label = Some(approved.label.as_str().to_owned());
+                        catalog_classifications.insert(col.name.clone(), approved.label);
+                    } else if let Some(label) = col
+                        .classification_label
+                        .as_deref()
+                        .and_then(|s| s.parse::<ClassificationLabel>().ok())
+                    {
+                        catalog_classifications.insert(col.name.clone(), label);
+                    }
+                    catalog_columns.insert(col.name.clone(), dto);
+                }
+            }
+
+            let mut column_samples = BTreeMap::new();
+            let mut unmasked_access_records: Vec<(Uuid, String, usize)> = Vec::new();
+            if let Some(sid) = snapshot_id {
+                for suggestion in guard
+                    .suggestions
+                    .values()
+                    .filter(|s| s.snapshot_id == sid && s.table_ref == table_ref)
+                {
+                    if !target_col_names
+                        .iter()
+                        .any(|c| c == &suggestion.column_name)
+                    {
+                        continue;
+                    }
+                    if req.use_unmasked
+                        && let Some(unmasked) = guard.unmasked_samples.get(&suggestion.id)
+                    {
+                        let vals: Vec<String> = unmasked
+                            .expose_secret()
+                            .iter()
+                            .take(MAX_PREVIEW_SAMPLES)
+                            .cloned()
+                            .collect();
+                        if !vals.is_empty() {
+                            unmasked_access_records.push((
+                                suggestion.id,
+                                suggestion.column_name.clone(),
+                                vals.len(),
+                            ));
+                            column_samples.insert(
+                                suggestion.column_name.clone(),
+                                ColumnCachedSamples {
+                                    source: PreviewSampleSource::CatalogUnmasked,
+                                    values: vals,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    if !suggestion.masked_samples.is_empty() {
+                        let vals: Vec<String> = suggestion
+                            .masked_samples
+                            .iter()
+                            .take(MAX_PREVIEW_SAMPLES)
+                            .cloned()
+                            .collect();
+                        column_samples.insert(
+                            suggestion.column_name.clone(),
+                            ColumnCachedSamples {
+                                source: PreviewSampleSource::CatalogMasked,
+                                values: vals,
+                            },
+                        );
+                    }
+                }
+            }
+
+            (
+                policy.environment,
+                snapshot_id,
+                catalog_columns,
+                catalog_classifications,
+                column_samples,
+                unmasked_access_records,
+            )
+        };
+
+        let audit_entry_id = if req.use_unmasked {
+            let reason = req.reason.as_deref().map(str::trim).unwrap_or_default();
+            let accessed_columns: Vec<&str> = unmasked_access_records
+                .iter()
+                .map(|(_, col, _)| col.as_str())
+                .collect();
+            let total_samples: usize = unmasked_access_records.iter().map(|(_, _, n)| *n).sum();
+            // Audit metadata records identifiers, counts, and reason — NEVER sample inputs or outputs!
+            let audit_entry = self
+                .append_audit_event(AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "sample.preview_unmasked".to_owned(),
+                    resource_kind: "policy".to_owned(),
+                    resource_id: policy_id.to_string(),
+                    metadata: json!({
+                        "table": table_ref,
+                        "columns": accessed_columns,
+                        "sample_count": total_samples,
+                        "reason": reason,
+                    }),
+                })
+                .await?;
+
+            let accessed_at = Timestamp::now();
+            if !unmasked_access_records.is_empty() {
+                let mut guard = self.write()?;
+                for (suggestion_id, _, _) in unmasked_access_records {
+                    guard.sample_accesses.push(StoredSampleAccess {
+                        _id: Uuid::new_v4(),
+                        _suggestion_id: suggestion_id,
+                        _accessor_id: actor.id(),
+                        _reason: reason.to_owned(),
+                        _audit_entry_id: audit_entry.id,
+                        _accessed_at: accessed_at,
+                    });
+                }
+            }
+            Some(audit_entry.id)
+        } else {
+            None
+        };
+
+        Ok(PolicyPreviewContext {
+            policy_id,
+            environment,
+            snapshot_id,
+            catalog_columns,
+            catalog_classifications,
+            column_samples,
+            audit_entry_id,
+        })
+    }
+
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         let guard = self.read()?;
         Ok(guard.pipelines.values().cloned().collect())
