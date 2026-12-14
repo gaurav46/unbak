@@ -14,8 +14,8 @@ use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 
 use crate::entity::{
-    DOMAIN_DATE_SHIFT, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
-    FramedHmacPrefix, hmac_sha256_framed,
+    DOMAIN_DATE_SHIFT, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
+    EntityLinkMap, FramedHmacPrefix, hmac_sha256_framed,
 };
 use crate::error::{DeidError, Result};
 
@@ -136,13 +136,12 @@ impl DateShiftPrefixes {
     fn offset_for(
         &self,
         entity_type: &EntityType,
-        entity_opt: Option<&Sensitive<String>>,
+        entity_opt: Option<&str>,
         links: Option<&EntityLinkMap>,
     ) -> i32 {
-        let Some(entity) = entity_opt else {
+        let Some(ekey) = entity_opt else {
             return self.absent_offset;
         };
-        let ekey = entity.expose_secret().as_str();
         let (eff_entity, eff_key) = match links {
             Some(map) => map.resolve_for_date_shift(entity_type, ekey),
             None => (entity_type, ekey),
@@ -159,31 +158,102 @@ impl DateShiftPrefixes {
     }
 }
 
+/// Precomputed reference-date calendar components and Safe Harbor 90+ bucket day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DateShiftRef {
+    pub(crate) ref_civil: (i32, u32, u32),
+    pub(crate) top_code_days: i32,
+}
+
+impl DateShiftRef {
+    #[must_use]
+    pub(crate) fn from_reference_date_days(reference_date_days: i32) -> Self {
+        let ref_civil = civil_from_days(reference_date_days);
+        let top_code_days = days_from_civil(ref_civil.0 - 90, 1, 1);
+        Self {
+            ref_civil,
+            top_code_days,
+        }
+    }
+}
+
+/// Test-only counters verifying per-batch date-shift offset caching.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DateShiftLookupStats {
+    pub(crate) computations: usize,
+    pub(crate) cache_hits: usize,
+}
+
+struct OffsetLookup<'a> {
+    entity_type: &'a EntityType,
+    entity_keys: &'a EntityKeyColumn<'a>,
+    key: &'a SecretBytes,
+    max_days: u16,
+    links: Option<&'a EntityLinkMap>,
+    prefixes: Option<DateShiftPrefixes>,
+    cached_offsets: Option<&'a mut Vec<i32>>,
+    #[cfg(test)]
+    stats: Option<&'a mut DateShiftLookupStats>,
+}
+
+impl OffsetLookup<'_> {
+    fn offset_for_row(&mut self, orig_row: usize) -> i32 {
+        if let Some(cache) = self.cached_offsets.as_deref_mut()
+            && let Some(slot) = cache.get_mut(orig_row)
+        {
+            if *slot != 0 {
+                #[cfg(test)]
+                if let Some(stats) = self.stats.as_deref_mut() {
+                    stats.cache_hits += 1;
+                }
+                return *slot;
+            }
+            let prefixes = self.prefixes.get_or_insert_with(|| {
+                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days, self.links)
+            });
+            let offset =
+                prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links);
+            *slot = offset;
+            #[cfg(test)]
+            if let Some(stats) = self.stats.as_deref_mut() {
+                stats.computations += 1;
+            }
+            return offset;
+        }
+        let prefixes = self.prefixes.get_or_insert_with(|| {
+            DateShiftPrefixes::new(self.key, self.entity_type, self.max_days, self.links)
+        });
+        #[cfg(test)]
+        if let Some(stats) = self.stats.as_deref_mut() {
+            stats.computations += 1;
+        }
+        prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shift_timestamp_value(
     column: &str,
     value: i64,
     units_per_day: i64,
-    entity_type: &EntityType,
-    entity_opt: Option<&Sensitive<String>>,
-    prefixes: &DateShiftPrefixes,
+    orig_row: usize,
+    lookup: &mut OffsetLookup<'_>,
     generalize_over_89: bool,
-    reference_date_days: i32,
-    top_code_days: i32,
-    links: Option<&EntityLinkMap>,
+    date_ref: DateShiftRef,
 ) -> Result<i64> {
     let day =
         i32::try_from(value.div_euclid(units_per_day)).map_err(|_| DeidError::DateOverflow {
             column: column.to_owned(),
         })?;
-    if generalize_over_89 && is_age_over_89(day, reference_date_days) {
-        return i64::from(top_code_days)
+    if generalize_over_89 && is_age_over_89_with_ref(day, date_ref.ref_civil) {
+        return i64::from(date_ref.top_code_days)
             .checked_mul(units_per_day)
             .ok_or_else(|| DeidError::DateOverflow {
                 column: column.to_owned(),
             });
     }
-    let offset = prefixes.offset_for(entity_type, entity_opt, links);
+    let offset = lookup.offset_for_row(orig_row);
     let delta = i64::from(offset)
         .checked_mul(units_per_day)
         .ok_or_else(|| DeidError::DateOverflow {
@@ -219,12 +289,49 @@ pub fn date_shift_array(
     reference_date_days: i32,
     links: Option<&EntityLinkMap>,
 ) -> Result<ArrayRef> {
+    let keys = EntityKeyColumn::from_slice(entity_keys);
+    let date_ref = DateShiftRef::from_reference_date_days(reference_date_days);
+    date_shift_array_with_cache(
+        column,
+        array,
+        entity_type,
+        &keys,
+        None,
+        key,
+        max_days,
+        generalize_over_89,
+        date_ref,
+        links,
+        None,
+        #[cfg(test)]
+        None,
+    )
+}
+
+/// Apply per-entity date shift using a borrowed [`EntityKeyColumn`], hoisted [`DateShiftRef`],
+/// optional sparse `row_indices`, and optional per-batch offset cache (`0_i32` sentinel).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn date_shift_array_with_cache(
+    column: &str,
+    array: &dyn Array,
+    entity_type: &EntityType,
+    entity_keys: &EntityKeyColumn<'_>,
+    row_indices: Option<&[usize]>,
+    key: &SecretBytes,
+    max_days: u16,
+    generalize_over_89: bool,
+    date_ref: DateShiftRef,
+    links: Option<&EntityLinkMap>,
+    cached_offsets: Option<&mut Vec<i32>>,
+    #[cfg(test)] stats: Option<&mut DateShiftLookupStats>,
+) -> Result<ArrayRef> {
     let n = array.len();
-    if entity_keys.len() != n {
+    let actual_key_len = row_indices.map_or_else(|| entity_keys.len(), <[usize]>::len);
+    if actual_key_len != n {
         return Err(DeidError::LengthMismatch {
             column: column.to_owned(),
             expected: n,
-            actual: entity_keys.len(),
+            actual: actual_key_len,
         });
     }
     if !matches!(
@@ -237,22 +344,35 @@ pub fn date_shift_array(
             data_type: format!("{:?}", array.data_type()),
         });
     }
-    let top_code_days = safe_harbor_over_89_bucket_day(reference_date_days);
-    let prefixes = DateShiftPrefixes::new(key, entity_type, max_days, links);
+
+    let mut lookup = OffsetLookup {
+        entity_type,
+        entity_keys,
+        key,
+        max_days,
+        links,
+        prefixes: None,
+        cached_offsets,
+        #[cfg(test)]
+        stats,
+    };
 
     match array.data_type() {
         DataType::Date32 => {
             let typed = downcast::<Date32Array>(array, column)?;
             let mut builder = Date32Builder::with_capacity(n);
-            for (i, entity_opt) in entity_keys.iter().enumerate() {
+            for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
                     let day = typed.value(i);
-                    if generalize_over_89 && is_age_over_89(day, reference_date_days) {
-                        builder.append_value(top_code_days);
+                    if generalize_over_89 && is_age_over_89_with_ref(day, date_ref.ref_civil) {
+                        builder.append_value(date_ref.top_code_days);
                     } else {
-                        let offset = prefixes.offset_for(entity_type, entity_opt.as_ref(), links);
+                        let orig_row = row_indices
+                            .and_then(|rows| rows.get(i).copied())
+                            .unwrap_or(i);
+                        let offset = lookup.offset_for_row(orig_row);
                         let shifted =
                             day.checked_add(offset)
                                 .ok_or_else(|| DeidError::DateOverflow {
@@ -267,21 +387,21 @@ pub fn date_shift_array(
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
             let typed = downcast::<TimestampMicrosecondArray>(array, column)?;
             let mut builder = TimestampMicrosecondBuilder::with_capacity(n);
-            for (i, entity_opt) in entity_keys.iter().enumerate() {
+            for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
+                    let orig_row = row_indices
+                        .and_then(|rows| rows.get(i).copied())
+                        .unwrap_or(i);
                     let shifted = shift_timestamp_value(
                         column,
                         typed.value(i),
                         MICROS_PER_DAY,
-                        entity_type,
-                        entity_opt.as_ref(),
-                        &prefixes,
+                        orig_row,
+                        &mut lookup,
                         generalize_over_89,
-                        reference_date_days,
-                        top_code_days,
-                        links,
+                        date_ref,
                     )?;
                     builder.append_value(shifted);
                 }
@@ -291,21 +411,21 @@ pub fn date_shift_array(
         DataType::Timestamp(TimeUnit::Nanosecond, None) => {
             let typed = downcast::<TimestampNanosecondArray>(array, column)?;
             let mut builder = TimestampNanosecondBuilder::with_capacity(n);
-            for (i, entity_opt) in entity_keys.iter().enumerate() {
+            for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
+                    let orig_row = row_indices
+                        .and_then(|rows| rows.get(i).copied())
+                        .unwrap_or(i);
                     let shifted = shift_timestamp_value(
                         column,
                         typed.value(i),
                         NANOS_PER_DAY,
-                        entity_type,
-                        entity_opt.as_ref(),
-                        &prefixes,
+                        orig_row,
+                        &mut lookup,
                         generalize_over_89,
-                        reference_date_days,
-                        top_code_days,
-                        links,
+                        date_ref,
                     )?;
                     builder.append_value(shifted);
                 }
@@ -321,16 +441,25 @@ pub fn date_shift_array(
 }
 
 /// Returns `true` if a date of birth `dob_days` represents an age strictly greater than 89 years
-/// relative to `reference_date_days` (HIPAA Safe Harbor §164.514(b)(2)(i)(C)).
+/// relative to a precomputed `(ref_y, ref_m, ref_d)` proleptic Gregorian reference date.
 #[must_use]
-pub fn is_age_over_89(dob_days: i32, reference_date_days: i32) -> bool {
+pub(crate) fn is_age_over_89_with_ref(
+    dob_days: i32,
+    (ref_y, ref_m, ref_d): (i32, u32, u32),
+) -> bool {
     let (dob_y, dob_m, dob_d) = civil_from_days(dob_days);
-    let (ref_y, ref_m, ref_d) = civil_from_days(reference_date_days);
     let mut age = ref_y - dob_y;
     if (ref_m, ref_d) < (dob_m, dob_d) {
         age -= 1;
     }
     age > 89
+}
+
+/// Returns `true` if a date of birth `dob_days` represents an age strictly greater than 89 years
+/// relative to `reference_date_days` (HIPAA Safe Harbor §164.514(b)(2)(i)(C)).
+#[must_use]
+pub fn is_age_over_89(dob_days: i32, reference_date_days: i32) -> bool {
+    is_age_over_89_with_ref(dob_days, civil_from_days(reference_date_days))
 }
 
 /// Safe Harbor 90+ bucket sentinel date: January 1st of `(reference_year - 90)`.
@@ -386,4 +515,48 @@ fn downcast<'a, T: 'static>(arr: &'a dyn Array, column: &str) -> Result<&'a T> {
             operation: "date_shift",
             data_type: format!("{:?}", arr.data_type()),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_age_over_89_with_ref_matches_is_age_over_89_across_leap_years_and_boundaries() {
+        let reference_dates = [
+            days_from_civil(2026, 1, 1),
+            days_from_civil(2026, 2, 28),
+            days_from_civil(2026, 3, 1),
+            days_from_civil(2024, 2, 29),
+            days_from_civil(2025, 2, 28),
+            days_from_civil(2025, 3, 1),
+        ];
+        let dob_dates = [
+            days_from_civil(1936, 1, 1),
+            days_from_civil(1936, 1, 2),
+            days_from_civil(1936, 2, 28),
+            days_from_civil(1936, 2, 29),
+            days_from_civil(1936, 3, 1),
+            days_from_civil(1935, 12, 31),
+            days_from_civil(1934, 2, 28),
+            days_from_civil(1934, 3, 1),
+            days_from_civil(1932, 2, 29),
+            days_from_civil(1990, 6, 15),
+        ];
+
+        for ref_days in reference_dates {
+            let date_ref = DateShiftRef::from_reference_date_days(ref_days);
+            assert_eq!(
+                date_ref.top_code_days,
+                safe_harbor_over_89_bucket_day(ref_days)
+            );
+            for dob in dob_dates {
+                assert_eq!(
+                    is_age_over_89_with_ref(dob, date_ref.ref_civil),
+                    is_age_over_89(dob, ref_days),
+                    "mismatch for dob={dob} ref_days={ref_days}"
+                );
+            }
+        }
+    }
 }

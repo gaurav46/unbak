@@ -1,6 +1,7 @@
 //! Null, partial redaction, HIPAA Safe Harbor ZIP3 generalization, year-only date truncation,
 //! numeric bucketing, and Arrow type casting (plan §3.4).
 
+use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::{
@@ -17,9 +18,33 @@ use arrow_schema::{DataType, TimeUnit};
 use unbak_core::Sensitive;
 use unbak_policy::GeneralizeMode;
 use unbak_types::LogicalType;
+use zeroize::Zeroizing;
 
 use crate::date_shift::{MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days, days_from_civil};
 use crate::error::{DeidError, Result};
+
+/// Redacted, automatically zeroized per-batch scratch buffer for string redaction.
+struct RedactedScratch(Zeroizing<String>);
+
+impl RedactedScratch {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Zeroizing::new(String::with_capacity(cap)))
+    }
+
+    fn as_mut_string(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl fmt::Debug for RedactedScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedactedScratch(<redacted>)")
+    }
+}
 
 /// Official 17 HIPAA Safe Harbor low-population 3-digit ZIP prefixes (population <= 20,000) that
 /// MUST be generalized to `"000"`.
@@ -34,6 +59,25 @@ pub fn null_array(array: &dyn Array) -> ArrayRef {
     new_null_array(array.data_type(), array.len())
 }
 
+fn redact_str_into(value: &str, mask_char: char, keep_last: usize, out: &mut String) {
+    out.clear();
+    let char_count = value.chars().count();
+    let keep = if char_count <= keep_last {
+        0
+    } else {
+        keep_last
+    };
+    let mask_end = char_count - keep;
+    out.reserve(value.len());
+    for (idx, ch) in value.chars().enumerate() {
+        if idx < mask_end && ch.is_alphanumeric() {
+            out.push(mask_char);
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
 /// Partially redact a single string using `mask_char`, keeping the last `keep_last` characters
 /// only when the string is strictly longer than `keep_last`.
 ///
@@ -43,25 +87,8 @@ pub fn null_array(array: &dyn Array) -> ArrayRef {
 /// can never leak unmasked.
 #[must_use]
 pub fn redact_str(value: &str, mask_char: char, keep_last: usize) -> String {
-    let chars: Vec<char> = value.chars().collect();
-    let keep = if chars.len() <= keep_last {
-        0
-    } else {
-        keep_last
-    };
-    let mask_end = chars.len() - keep;
     let mut out = String::with_capacity(value.len());
-    for (idx, &ch) in chars.iter().enumerate() {
-        if idx < mask_end {
-            if ch.is_alphanumeric() {
-                out.push(mask_char);
-            } else {
-                out.push(ch);
-            }
-        } else {
-            out.push(ch);
-        }
-    }
+    redact_str_into(value, mask_char, keep_last, &mut out);
     out
 }
 
@@ -76,6 +103,7 @@ pub fn redact_array(
     keep_last: usize,
 ) -> Result<ArrayRef> {
     let n = array.len();
+    let mut scratch = RedactedScratch::with_capacity(64);
     match array.data_type() {
         DataType::Utf8 => {
             let typed = downcast::<StringArray>(array, column, "redact")?;
@@ -85,7 +113,13 @@ pub fn redact_array(
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    builder.append_value(redact_str(val.expose_secret(), mask_char, keep_last));
+                    redact_str_into(
+                        val.expose_secret(),
+                        mask_char,
+                        keep_last,
+                        scratch.as_mut_string(),
+                    );
+                    builder.append_value(scratch.as_str());
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -98,7 +132,13 @@ pub fn redact_array(
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    builder.append_value(redact_str(val.expose_secret(), mask_char, keep_last));
+                    redact_str_into(
+                        val.expose_secret(),
+                        mask_char,
+                        keep_last,
+                        scratch.as_mut_string(),
+                    );
+                    builder.append_value(scratch.as_str());
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -111,18 +151,41 @@ pub fn redact_array(
     }
 }
 
+/// Extract up to 3 ASCII digits into a stack buffer and apply HIPAA Safe Harbor low-population
+/// ZIP3 generalization without heap allocation.
+fn generalize_zip3_bytes(value: &str) -> [u8; 3] {
+    let mut digits = [0_u8; 3];
+    let mut count = 0_usize;
+    for b in value.bytes() {
+        if b.is_ascii_digit()
+            && let Some(slot) = digits.get_mut(count)
+        {
+            *slot = b;
+            count += 1;
+            if count == 3 {
+                break;
+            }
+        }
+    }
+    if count < 3 {
+        return *b"000";
+    }
+    if let Ok(prefix) = std::str::from_utf8(&digits)
+        && !HIPAA_LOW_POP_ZIP3.contains(&prefix)
+    {
+        return digits;
+    }
+    *b"000"
+}
+
 /// Apply HIPAA Safe Harbor ZIP→3 generalization to a single ZIP string.
 ///
 /// Extracts the first 3 ASCII digits; if fewer than 3 digits exist or the 3-digit prefix is in
 /// [`HIPAA_LOW_POP_ZIP3`], returns `"000"`.
 #[must_use]
 pub fn generalize_zip3_safe_harbor(value: &str) -> String {
-    let prefix: String = value.chars().filter(char::is_ascii_digit).take(3).collect();
-    if prefix.len() < 3 || HIPAA_LOW_POP_ZIP3.contains(&prefix.as_str()) {
-        "000".to_owned()
-    } else {
-        prefix
-    }
+    let zip3 = generalize_zip3_bytes(value);
+    std::str::from_utf8(&zip3).unwrap_or("000").to_owned()
 }
 
 /// Apply a [`GeneralizeMode`] to an Arrow array.
@@ -157,7 +220,8 @@ fn generalize_zip_array(column: &str, array: &dyn Array) -> Result<ArrayRef> {
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    builder.append_value(generalize_zip3_safe_harbor(val.expose_secret()));
+                    let zip3 = generalize_zip3_bytes(val.expose_secret());
+                    builder.append_value(std::str::from_utf8(&zip3).unwrap_or("000"));
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -170,7 +234,8 @@ fn generalize_zip_array(column: &str, array: &dyn Array) -> Result<ArrayRef> {
                     builder.append_null();
                 } else {
                     let val = Sensitive::new(typed.value(i));
-                    builder.append_value(generalize_zip3_safe_harbor(val.expose_secret()));
+                    let zip3 = generalize_zip3_bytes(val.expose_secret());
+                    builder.append_value(std::str::from_utf8(&zip3).unwrap_or("000"));
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -391,4 +456,104 @@ fn downcast<'a, T: 'static>(
             operation,
             data_type: format!("{:?}", arr.data_type()),
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_array_matches_redact_str_for_ascii_unicode_short_and_nulls() {
+        let values = vec![
+            Some("900-00-0001"),
+            Some("1234"),
+            Some("ab"),
+            Some(""),
+            None,
+            Some("café-1234"),
+            Some("日本語-9876"),
+            Some("a-b-c-d-e"),
+        ];
+
+        let utf8 = StringArray::from(values.clone());
+        let out_utf8 = redact_array("ssn", &utf8, '*', 4).expect("redact utf8");
+        let out_utf8 = out_utf8
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+
+        let large_arr = LargeStringArray::from(values.clone());
+        let large_out = redact_array("ssn", &large_arr, '*', 4).expect("redact large utf8");
+        let large_out = large_out
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("large utf8");
+
+        for (i, raw) in values.iter().enumerate() {
+            match raw {
+                None => {
+                    assert!(out_utf8.is_null(i));
+                    assert!(large_out.is_null(i));
+                }
+                Some(s) => {
+                    let expected = redact_str(s, '*', 4);
+                    assert_eq!(out_utf8.value(i), expected);
+                    assert_eq!(large_out.value(i), expected);
+                }
+            }
+        }
+
+        let mut scratch = RedactedScratch::with_capacity(16);
+        scratch.as_mut_string().push_str("secret-value");
+        let dbg = format!("{scratch:?}");
+        assert_eq!(dbg, "RedactedScratch(<redacted>)");
+        assert!(!dbg.contains("secret-value"));
+    }
+
+    #[test]
+    fn generalize_zip_array_matches_reference_for_low_pop_short_unicode_and_nulls() {
+        let mut values: Vec<Option<String>> = HIPAA_LOW_POP_ZIP3
+            .iter()
+            .map(|p| Some(format!("{p}99")))
+            .collect();
+        values.extend([
+            Some("02115-1234".to_owned()),
+            Some("94107".to_owned()),
+            Some("12".to_owned()),
+            Some(String::new()),
+            Some("〒123-4567".to_owned()),
+            Some("ZIP: 036-99".to_owned()),
+            None,
+        ]);
+
+        let utf8 = StringArray::from(values.clone());
+        let out_utf8 =
+            generalize_array("zip", &utf8, GeneralizeMode::Zip3SafeHarbor).expect("zip utf8");
+        let out_utf8 = out_utf8
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+
+        let large_arr = LargeStringArray::from(values.clone());
+        let large_out = generalize_array("zip", &large_arr, GeneralizeMode::Zip3SafeHarbor)
+            .expect("zip large utf8");
+        let large_out = large_out
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("large utf8");
+
+        for (i, raw) in values.iter().enumerate() {
+            match raw {
+                None => {
+                    assert!(out_utf8.is_null(i));
+                    assert!(large_out.is_null(i));
+                }
+                Some(s) => {
+                    let expected = generalize_zip3_safe_harbor(s);
+                    assert_eq!(out_utf8.value(i), expected);
+                    assert_eq!(large_out.value(i), expected);
+                }
+            }
+        }
+    }
 }
