@@ -439,7 +439,15 @@ async fn open_confined_local_bak(
         ));
     }
 
-    if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("file:") && !raw[5..].starts_with("//") {
+    if raw
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+        && !raw
+            .as_bytes()
+            .get(5..)
+            .is_some_and(|rest| rest.starts_with(b"//"))
+    {
         return Err(WorkerError::LocalSourceUnavailable(
             "malformed file: URI".to_owned(),
         ));
@@ -458,9 +466,10 @@ async fn open_confined_local_bak(
                 "invalid file:// backup URI".to_owned(),
             ));
         }
-        let stripped = if rest.len() >= "localhost/".len()
-            && rest[..9].eq_ignore_ascii_case("localhost")
-            && rest.as_bytes().get(9) == Some(&b'/')
+        let stripped = if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
         {
             &rest[9..]
         } else {
@@ -755,6 +764,9 @@ mod tests {
             json!({"uri": "s3://bucket/a.bak"}),
             json!({"uri": "valid.bak\0.txt"}),
             json!({"uri": "."}),
+            json!({"uri": "🔥🔥"}),
+            json!({"uri": "file://🔥🔥🔥/a.bak"}),
+            json!({"uri": "FILE:/etc/passwd"}),
         ] {
             let err = open_confined_local_bak(&bad_cfg, Some(&backups))
                 .await

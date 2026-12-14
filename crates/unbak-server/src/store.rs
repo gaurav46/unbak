@@ -1241,9 +1241,14 @@ fn validate_mssql_bak_location(
     }
 
     // Reject `file:` without `://` (e.g., `file:/etc/passwd`).
-    if trimmed.len() >= 5
-        && trimmed[..5].eq_ignore_ascii_case("file:")
-        && !trimmed[5..].starts_with("//")
+    if trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+        && !trimmed
+            .as_bytes()
+            .get(5..)
+            .is_some_and(|rest| rest.starts_with(b"//"))
     {
         return Err(ServerError::Validation(format!(
             "mssql-bak config `{field_name}` uses a malformed `file:` URI"
@@ -1266,9 +1271,10 @@ fn validate_mssql_bak_location(
                         .to_owned(),
                 ));
             }
-            let stripped = if rest.len() >= "localhost/".len()
-                && rest[..9].eq_ignore_ascii_case("localhost")
-                && rest.as_bytes().get(9) == Some(&b'/')
+            let stripped = if rest
+                .as_bytes()
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"localhost/"))
             {
                 &rest[9..]
             } else {
@@ -1341,7 +1347,7 @@ pub fn validate_connection_config(
     config: &serde_json::Value,
     allowed_backup_prefix: Option<&Path>,
 ) -> Result<()> {
-    if kind != "mssql-bak" {
+    if kind.trim() != "mssql-bak" {
         return Ok(());
     }
     let Some(obj) = config.as_object() else {
@@ -2366,6 +2372,33 @@ mod tests {
                 "expected {bad_cfg} to be rejected"
             );
         }
+
+        // Multi-byte UTF-8 paths and URIs must never panic on byte-index prefix checks.
+        for ok_utf8 in [
+            json!({"uri": "🔥🔥"}),
+            json!({"uri": "file://🔥🔥🔥/a.bak"}),
+            json!({"uri": "FILE://LOCALHOST/var/lib/unbak/backups/clinic.bak"}),
+        ] {
+            validate_connection_config("mssql-bak", &ok_utf8, Some(prefix)).unwrap_or_else(|e| {
+                panic!("expected UTF-8/case-insensitive {ok_utf8} to pass: {e}")
+            });
+        }
+        assert!(
+            validate_connection_config(
+                " mssql-bak ",
+                &json!({"uri": "file://🔥🔥🔥/../escape.bak"}),
+                Some(prefix),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_connection_config(
+                "mssql-bak",
+                &json!({"uri": "FILE:/etc/passwd"}),
+                Some(prefix)
+            )
+            .is_err()
+        );
 
         // Non-mssql-bak kinds are unaffected.
         assert!(
