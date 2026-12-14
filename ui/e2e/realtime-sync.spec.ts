@@ -154,9 +154,12 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await patCard.getByRole('menuitem', { name: /revoke sessions/i }).click();
     await patCard.getByRole('button', { name: /confirm revoke/i }).click();
     await expect(viewerPage.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
-    await expect(viewerPage.getByRole('main').getByRole('status')).toContainText(
-      /session expired or was revoked/i,
-    );
+    await expect(
+      viewerPage
+        .getByRole('main')
+        .getByRole('status')
+        .filter({ hasText: /session expired or was revoked/i }),
+    ).toBeVisible();
   });
 
   test('Live Activity dialog manages focus, exposes role="group" sync pill, and persists Keep toasts open', async ({

@@ -13,7 +13,6 @@
 //! - Cooperative cancellation via [`tokio_util::sync::CancellationToken`].
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::Read as _;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -29,24 +28,24 @@ use unbak_core::{
 };
 
 use crate::arrow_builder::ProjectedBatchBuilder;
-use crate::catalog::{DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog};
+use crate::catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
 use crate::container::{
-    BakContainer, ChunkKind, ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES,
-    decompress_mssqlbak_v2_with_permit,
+    BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, ChunkKind, ContainerFormat,
+    MAX_TOTAL_UNCOMPRESSED_BYTES,
 };
 use crate::error::{BakError, BakResult};
-use crate::fuzzy::{FuzzyBackupReport, measure_fuzzy_backup};
+use crate::fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
 use crate::lob::{DEFAULT_MAX_LOB_BYTES, LobPageIndex, LobPageStore, LobStoreRef};
-use crate::mtf::{extract_mqda_pages, iter_mqda_pages_with_offsets};
+use crate::mtf::{MTF_CARRY_BUFFER_BYTES, MtfStreamParser, iter_mqda_pages_with_offsets};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
 use crate::page_compression::{PageCompressionInfo, is_page_compressed};
 use crate::reader::{BakReadAt, BakReader};
 use crate::record::parse_record;
 use crate::record_cd::{is_cd_record, parse_cd_record, parse_cd_record_page};
 use crate::selective::{
-    AllocationIndex, DecompressedChunkRun, ExtentRange, PageId, SelectedChunksPlan,
-    SelectiveReadStats, chunks_overlapping_page, decompress_selected_chunks_with_permit,
-    plan_selected_chunks, slice_page_from_runs,
+    AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, PageId,
+    SelectedChunksPlan, SelectiveReadStats, chunks_overlapping_page,
+    decompress_selected_chunks_with_permit, plan_selected_chunks, slice_page_from_runs,
 };
 use crate::xpress::XpressHuffmanDecoder;
 use crate::zstd_codec::ZstdChunkDecoder;
@@ -249,90 +248,6 @@ impl MssqlBakSource {
         })
     }
 
-    /// Load the raw `.bak` bytes under `ctx.budget()` and `ctx.cancel()`.
-    async fn load_raw_input(&self, ctx: &Ctx) -> CoreResult<(Arc<[u8]>, BudgetPermit)> {
-        if ctx.is_cancelled() {
-            return Err(CoreError::Cancelled);
-        }
-
-        match &self.input {
-            BakInput::Bytes(bytes) => {
-                let permit = ctx
-                    .budget()
-                    .acquire_cancellable(bytes.len(), ctx.cancel())
-                    .await?;
-                Ok((Arc::clone(bytes), permit))
-            }
-            BakInput::Path(path) => {
-                let open_path = path.clone();
-                let (file, file_len) = tokio::task::spawn_blocking(
-                    move || -> std::io::Result<(std::fs::File, u64)> {
-                        let file = std::fs::File::open(&open_path)?;
-                        let len = file.metadata()?.len();
-                        Ok((file, len))
-                    },
-                )
-                .await
-                .map_err(|_| CoreError::transient("source_mssql_bak", "file open task aborted"))?
-                .map_err(CoreError::Io)?;
-
-                let len_usize = usize::try_from(file_len).map_err(|_| {
-                    CoreError::data("source_mssql_bak", "backup file length exceeds usize")
-                })?;
-
-                let permit = ctx
-                    .budget()
-                    .acquire_cancellable(len_usize, ctx.cancel())
-                    .await?;
-
-                let (raw, permit) =
-                    tokio::task::spawn_blocking(move || -> CoreResult<(Vec<u8>, BudgetPermit)> {
-                        let mut buf = Vec::with_capacity(len_usize);
-                        // Read at most `file_len + 1` bytes from the already-open file descriptor
-                        // so concurrent file growth cannot exceed the ByteBudget reservation.
-                        file.take(file_len.saturating_add(1))
-                            .read_to_end(&mut buf)
-                            .map_err(CoreError::Io)?;
-                        if buf.len() != len_usize {
-                            return Err(CoreError::data(
-                                "source_mssql_bak",
-                                "backup file size changed while reading",
-                            ));
-                        }
-                        Ok((buf, permit))
-                    })
-                    .await
-                    .map_err(|_| {
-                        CoreError::transient("source_mssql_bak", "file read task aborted")
-                    })??;
-
-                Ok((Arc::from(raw), permit))
-            }
-            BakInput::Custom(reader) => {
-                let total_u64 = reader.len();
-                let len_usize = usize::try_from(total_u64).map_err(|_| {
-                    CoreError::data("source_mssql_bak", "backup reader length exceeds usize")
-                })?;
-                let permit = ctx
-                    .budget()
-                    .acquire_cancellable(len_usize, ctx.cancel())
-                    .await?;
-                let reader_clone = Arc::clone(reader);
-                let (raw, permit) = tokio::task::spawn_blocking(
-                    move || -> std::io::Result<(Vec<u8>, BudgetPermit)> {
-                        let mut buf = vec![0u8; len_usize];
-                        reader_clone.read_exact_at(0, &mut buf)?;
-                        Ok((buf, permit))
-                    },
-                )
-                .await
-                .map_err(|_| CoreError::transient("source_mssql_bak", "reader task aborted"))?
-                .map_err(CoreError::Io)?;
-                Ok((Arc::from(raw), permit))
-            }
-        }
-    }
-
     /// Open a safe random-access [`BakReader`] for range reads without loading the full `.bak`.
     async fn open_reader(&self, ctx: &Ctx) -> CoreResult<BakReader> {
         if ctx.is_cancelled() {
@@ -353,233 +268,220 @@ impl MssqlBakSource {
         }
     }
 
-    /// Re-read a `BakInput::Path` backup under a pre-acquired combined [`BudgetPermit`], re-parse
-    /// its container header, and verify that both file length and decompression plan match the
-    /// reserved budget.
-    async fn reload_path_under_combined_permit(
-        path: PathBuf,
-        expected_raw_bytes: usize,
-        expected_plan: crate::container::V2DecompressionPlan,
-        max_uncompressed_bytes: usize,
-        combined_permit: BudgetPermit,
-    ) -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
-        tokio::task::spawn_blocking(
-            move || -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
-                let file = std::fs::File::open(&path).map_err(CoreError::Io)?;
-                let file_len = file.metadata().map_err(CoreError::Io)?.len();
-                let expected_u64 = u64::try_from(expected_raw_bytes).map_err(|_| {
-                    CoreError::data("source_mssql_bak", "backup file length exceeds u64")
-                })?;
-                if file_len != expected_u64 {
-                    return Err(CoreError::data(
-                        "source_mssql_bak",
-                        "backup file size changed while reloading",
-                    ));
-                }
-                let mut buf = Vec::with_capacity(expected_raw_bytes);
-                file.take(expected_u64.saturating_add(1))
-                    .read_to_end(&mut buf)
-                    .map_err(CoreError::Io)?;
-                if buf.len() != expected_raw_bytes {
-                    return Err(CoreError::data(
-                        "source_mssql_bak",
-                        "backup file size changed while reloading",
-                    ));
-                }
-                let container = BakContainer::parse(&buf).map_err(CoreError::from)?;
-                let reloaded_plan = container
-                    .plan_v2_decompression(max_uncompressed_bytes)
-                    .map_err(CoreError::from)?;
-                if reloaded_plan != expected_plan {
-                    return Err(CoreError::data(
-                        "source_mssql_bak",
-                        "backup file changed while reloading",
-                    ));
-                }
-                Ok((Arc::from(buf), container, combined_permit))
-            },
-        )
-        .await
-        .map_err(|_| CoreError::transient("source_mssql_bak", "file reload task aborted"))?
-    }
-
-    /// Re-read a `BakInput::Custom` backup under a pre-acquired combined [`BudgetPermit`], re-parse
-    /// its container header, and verify that both length and decompression plan match the reserved
-    /// budget.
-    async fn reload_custom_under_combined_permit(
-        reader: Arc<dyn BakReadAt>,
-        expected_raw_bytes: usize,
-        expected_plan: crate::container::V2DecompressionPlan,
-        max_uncompressed_bytes: usize,
-        combined_permit: BudgetPermit,
-    ) -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
-        tokio::task::spawn_blocking(
-            move || -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
-                let expected_u64 = u64::try_from(expected_raw_bytes).map_err(|_| {
-                    CoreError::data("source_mssql_bak", "backup reader length exceeds u64")
-                })?;
-                if reader.len() != expected_u64 {
-                    return Err(CoreError::data(
-                        "source_mssql_bak",
-                        "backup reader size changed while reloading",
-                    ));
-                }
-                let mut buf = vec![0u8; expected_raw_bytes];
-                reader.read_exact_at(0, &mut buf).map_err(CoreError::Io)?;
-                let reloaded_container = BakContainer::parse(&buf).map_err(CoreError::from)?;
-                let reloaded_plan = reloaded_container
-                    .plan_v2_decompression(max_uncompressed_bytes)
-                    .map_err(CoreError::from)?;
-                if reloaded_plan != expected_plan {
-                    return Err(CoreError::data(
-                        "source_mssql_bak",
-                        "backup reader changed while reloading",
-                    ));
-                }
-                Ok((Arc::from(buf), reloaded_container, combined_permit))
-            },
-        )
-        .await
-        .map_err(|_| {
-            CoreError::transient("source_mssql_bak", "custom reader reload task aborted")
-        })?
-    }
-
-    /// Materialize the uncompressed MTF byte buffer (either zero-copy view for `TAPE` or
-    /// budgeted decompression for `MSSQLBAK` v2), plus the parsed [`BakContainer`].
+    /// Index the container and perform a single-pass, bounded-window MTF metadata scan backed by
+    /// [`BakReader`], accounting for all header, scratch, window, and MTF carry buffers under
+    /// `ctx.budget()` with a single upfront permit per window and cooperative cancellation.
     #[allow(clippy::too_many_lines)]
-    async fn load_mtf_stream(
-        &self,
-        ctx: &Ctx,
-    ) -> CoreResult<(BakContainer, MtfBuffer, BudgetPermit)> {
-        let (raw, raw_permit) = self.load_raw_input(ctx).await?;
-        // Move both `raw` and `raw_permit` into the blocking parse task so `raw_permit` stays
-        // bound to `raw`'s lifetime if the awaiting future is dropped or aborted.
-        let (raw, container, raw_permit) = tokio::task::spawn_blocking(
-            move || -> CoreResult<(Arc<[u8]>, BakContainer, BudgetPermit)> {
-                let container = BakContainer::parse(&raw).map_err(CoreError::from)?;
-                Ok((raw, container, raw_permit))
-            },
-        )
-        .await
-        .map_err(|_| CoreError::transient("source_mssql_bak", "container parse task aborted"))??;
-
-        match container.format {
-            ContainerFormat::MtfUncompressed => Ok((container, MtfBuffer::Shared(raw), raw_permit)),
-            ContainerFormat::MssqlBakV2 { .. } => {
-                let plan = container
-                    .plan_v2_decompression(self.config.max_uncompressed_bytes)
-                    .map_err(CoreError::from)?;
-                let capacity = ctx.budget().capacity();
-                let raw_bytes = raw_permit.bytes();
-                let Some(combined) = raw_bytes.checked_add(plan.total_with_scratch) else {
-                    drop(raw);
-                    drop(raw_permit);
-                    return Err(CoreError::BudgetExceeded {
-                        requested: usize::MAX,
-                        capacity,
-                    });
-                };
-                if combined > capacity {
-                    drop(raw);
-                    drop(raw_permit);
-                    return Err(CoreError::BudgetExceeded {
-                        requested: combined,
-                        capacity,
-                    });
-                }
-                if ctx.is_cancelled() {
-                    return Err(CoreError::Cancelled);
-                }
-
-                // Attempt a non-blocking acquisition for the decompression working set first.
-                // If permits are not immediately free, release `raw_permit` (and `raw` itself on
-                // `BakInput::Path` so parked tasks do not retain unbudgeted buffers in RAM) and
-                // acquire a single combined permit so no task ever holds one permit while awaiting
-                // another on the same `ByteBudget`.
-                let (raw, container, combined_permit) = if let Some(decomp_permit) =
-                    ctx.budget().try_acquire(plan.total_with_scratch)?
-                {
-                    let mut permit = raw_permit;
-                    permit.merge(decomp_permit)?;
-                    (raw, container, permit)
-                } else {
-                    match &self.input {
-                        BakInput::Path(path) => {
-                            drop(raw);
-                            drop(raw_permit);
-                            drop(container);
-                            let combined_permit = ctx
-                                .budget()
-                                .acquire_cancellable(combined, ctx.cancel())
-                                .await?;
-                            Self::reload_path_under_combined_permit(
-                                path.clone(),
-                                raw_bytes,
-                                plan,
-                                self.config.max_uncompressed_bytes,
-                                combined_permit,
-                            )
-                            .await?
-                        }
-                        BakInput::Bytes(_) => {
-                            drop(raw_permit);
-                            let combined_permit = ctx
-                                .budget()
-                                .acquire_cancellable(combined, ctx.cancel())
-                                .await?;
-                            (raw, container, combined_permit)
-                        }
-                        BakInput::Custom(reader) => {
-                            drop(raw);
-                            drop(raw_permit);
-                            drop(container);
-                            let combined_permit = ctx
-                                .budget()
-                                .acquire_cancellable(combined, ctx.cancel())
-                                .await?;
-                            Self::reload_custom_under_combined_permit(
-                                Arc::clone(reader),
-                                raw_bytes,
-                                plan,
-                                self.config.max_uncompressed_bytes,
-                                combined_permit,
-                            )
-                            .await?
-                        }
-                    }
-                };
-
-                let cancel = ctx.cancel().clone();
-                let (container, mtf_vec, permit) = tokio::task::spawn_blocking(
-                    move || -> CoreResult<(BakContainer, Vec<u8>, BudgetPermit)> {
-                        let (mtf_vec, mut permit) = decompress_mssqlbak_v2_with_permit(
-                            &container,
-                            &plan,
-                            &raw,
-                            combined_permit,
-                            &cancel,
-                        )
-                        .map_err(CoreError::from)?;
-
-                        // Drop the compressed input buffer and release its permit bytes inside the
-                        // blocking closure so permit accounting matches resident memory even if the
-                        // awaiting future is dropped.
-                        drop(raw);
-                        if raw_bytes > 0 {
-                            permit.release(raw_bytes)?;
-                        }
-                        Ok((container, mtf_vec, permit))
-                    },
-                )
-                .await
-                .map_err(|_| {
-                    CoreError::transient("source_mssql_bak", "decompression task aborted")
-                })??;
-
-                Ok((container, MtfBuffer::Owned(mtf_vec), permit))
-            }
+    async fn scan_metadata_windowed(&self, ctx: &Ctx) -> CoreResult<CachedBackupMetadata> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
         }
+
+        let reader = Arc::new(self.open_reader(ctx).await?);
+
+        // Phase 1: Index container headers (`TAPE` or `MSSQLBAK` v2) without reading payloads.
+        let header_permit = ctx
+            .budget()
+            .acquire_cancellable(CONTAINER_HEADER_READ_BUF_BYTES, ctx.cancel())
+            .await?;
+        let reader_for_hdr = Arc::clone(&reader);
+        let cancel_for_hdr = ctx.cancel().clone();
+        let container = tokio::task::spawn_blocking(move || -> BakResult<BakContainer> {
+            let _permit = header_permit;
+            BakContainer::parse_from_reader(reader_for_hdr.as_ref(), Some(&cancel_for_hdr))
+        })
+        .await
+        .map_err(|_| CoreError::transient("source_mssql_bak", "container parse task aborted"))?
+        .map_err(CoreError::from)?;
+
+        // Phase 2: Stream MTF windows through the incremental parser into fused page accumulators.
+        let mut scan_state = Box::new(MetadataScanState::new());
+        let container = match container.format {
+            ContainerFormat::MssqlBakV2 { algorithm, .. } => {
+                let container_arc = Arc::new(container);
+                let max_chunk_cap = algorithm.max_chunk_output();
+                let window_uncomp_cap =
+                    DEFAULT_STREAMING_WINDOW_BYTES.min(self.config.max_uncompressed_bytes);
+                let budget_cap = ctx.budget().capacity();
+                let mut w_start = 0usize;
+
+                while w_start < container_arc.chunks.len() {
+                    if ctx.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+
+                    let plan = plan_metadata_v2_window(
+                        &container_arc,
+                        w_start,
+                        max_chunk_cap,
+                        self.config.max_uncompressed_bytes,
+                        window_uncomp_cap,
+                        budget_cap,
+                    )
+                    .map_err(CoreError::from)?;
+
+                    let window_permit = ctx
+                        .budget()
+                        .acquire_cancellable(plan.permit_bytes, ctx.cancel())
+                        .await?;
+
+                    let reader_win = Arc::clone(&reader);
+                    let container_win = Arc::clone(&container_arc);
+                    let cancel_win = ctx.cancel().clone();
+                    let mut state = scan_state;
+
+                    scan_state = tokio::task::spawn_blocking(
+                        move || -> BakResult<Box<MetadataScanState>> {
+                            let _permit = window_permit;
+                            if cancel_win.is_cancelled() {
+                                return Err(BakError::Core(CoreError::Cancelled));
+                            }
+
+                            let mut comp_scratch = Vec::with_capacity(plan.max_payload_len);
+                            let mut uncomp_scratch = Vec::with_capacity(plan.max_chunk_uncomp);
+                            let mut window_buf = Vec::with_capacity(plan.window_uncomp);
+
+                            container_win.decompress_chunk_range_from_reader(
+                                reader_win.as_ref(),
+                                plan.w_start,
+                                plan.w_end,
+                                plan.window_uncomp,
+                                &mut state.xpress_decoder,
+                                &mut state.zstd_decoder,
+                                &mut comp_scratch,
+                                &mut uncomp_scratch,
+                                &mut window_buf,
+                                Some(&cancel_win),
+                            )?;
+
+                            drop(comp_scratch);
+                            drop(uncomp_scratch);
+
+                            if cancel_win.is_cancelled() {
+                                return Err(BakError::Core(CoreError::Cancelled));
+                            }
+
+                            let _ = state
+                                .mtf_parser
+                                .push(window_buf.as_slice(), &mut |off, raw_page| {
+                                    state.acc.observe_page(off, raw_page)
+                                })?;
+                            drop(window_buf);
+                            Ok(state)
+                        },
+                    )
+                    .await
+                    .map_err(|_| {
+                        CoreError::transient("source_mssql_bak", "metadata window task aborted")
+                    })?
+                    .map_err(CoreError::from)?;
+
+                    w_start = plan.w_end;
+                }
+
+                Arc::try_unwrap(container_arc).unwrap_or_else(|arc| (*arc).clone())
+            }
+            ContainerFormat::MtfUncompressed => {
+                let total_len = reader.len();
+                let max_budget_window = ctx
+                    .budget()
+                    .capacity()
+                    .saturating_sub(MTF_CARRY_BUFFER_BYTES);
+                let aligned_window =
+                    (DEFAULT_UNCOMPRESSED_READ_WINDOW_BYTES.min(max_budget_window) / PAGE_SIZE)
+                        * PAGE_SIZE;
+                let window_read_bytes = aligned_window.max(PAGE_SIZE);
+                let window_read_u64 = u64::try_from(window_read_bytes).map_err(|_| {
+                    CoreError::data("source_mssql_bak", "window read size exceeds u64")
+                })?;
+
+                let mut off = 0u64;
+                while off < total_len {
+                    if ctx.is_cancelled() {
+                        return Err(CoreError::Cancelled);
+                    }
+
+                    let remaining = total_len.saturating_sub(off);
+                    let read_len =
+                        usize::try_from(remaining.min(window_read_u64)).map_err(|_| {
+                            CoreError::data("source_mssql_bak", "window length exceeds usize")
+                        })?;
+                    let permit_bytes =
+                        read_len
+                            .checked_add(MTF_CARRY_BUFFER_BYTES)
+                            .ok_or_else(|| {
+                                CoreError::from(BakError::Overflow {
+                                    context: "mtf_metadata_window_permit",
+                                })
+                            })?;
+
+                    let window_permit = ctx
+                        .budget()
+                        .acquire_cancellable(permit_bytes, ctx.cancel())
+                        .await?;
+
+                    let reader_win = Arc::clone(&reader);
+                    let cancel_win = ctx.cancel().clone();
+                    let mut state = scan_state;
+
+                    scan_state = tokio::task::spawn_blocking(
+                        move || -> BakResult<Box<MetadataScanState>> {
+                            let _permit = window_permit;
+                            if cancel_win.is_cancelled() {
+                                return Err(BakError::Core(CoreError::Cancelled));
+                            }
+
+                            let mut window_buf = vec![0u8; read_len];
+                            reader_win.read_range_checked(
+                                off,
+                                window_buf.as_mut_slice(),
+                                "mtf_metadata_window",
+                            )?;
+
+                            if cancel_win.is_cancelled() {
+                                return Err(BakError::Core(CoreError::Cancelled));
+                            }
+
+                            let _ = state.mtf_parser.push(
+                                window_buf.as_slice(),
+                                &mut |page_off, raw_page| {
+                                    state.acc.observe_page(page_off, raw_page)
+                                },
+                            )?;
+                            drop(window_buf);
+                            Ok(state)
+                        },
+                    )
+                    .await
+                    .map_err(|_| {
+                        CoreError::transient("source_mssql_bak", "metadata window task aborted")
+                    })?
+                    .map_err(CoreError::from)?;
+
+                    let read_u64 = u64::try_from(read_len).map_err(|_| {
+                        CoreError::from(BakError::Overflow {
+                            context: "mtf_metadata_window_advance",
+                        })
+                    })?;
+                    off = off.checked_add(read_u64).ok_or_else(|| {
+                        CoreError::from(BakError::Overflow {
+                            context: "mtf_metadata_window_off",
+                        })
+                    })?;
+                }
+
+                container
+            }
+        };
+
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        // Phase 3: Finalize MTF framing and resolve catalog, fuzzy report, and allocation index.
+        let state = *scan_state;
+        state.mtf_parser.finish().map_err(CoreError::from)?;
+        state.acc.finish(container).map_err(CoreError::from)
     }
 
     /// Discover and cache immutable catalog, IAM/PFS allocation index, and fuzzy-LSN metadata.
@@ -590,70 +492,7 @@ impl MssqlBakSource {
         let cached = self
             .metadata_cache
             .get_or_try_init(|| async {
-                let (container, mtf_buf, mtf_permit) = self.load_mtf_stream(ctx).await?;
-                let meta =
-                    tokio::task::spawn_blocking(move || -> BakResult<CachedBackupMetadata> {
-                        let mtf = mtf_buf.as_slice();
-                        let pages = extract_mqda_pages(mtf)?;
-                        let discovered = discover_catalog(&pages)?;
-                        let fuzzy_report = measure_fuzzy_backup(&pages, &discovered, None)?;
-
-                        let mut relevant_aus = HashSet::new();
-                        for layout in discovered.layouts.values() {
-                            for &au in &layout.allocation_unit_ids {
-                                relevant_aus.insert(au);
-                            }
-                            for &au in &layout.lob_allocation_unit_ids {
-                                relevant_aus.insert(au);
-                            }
-                        }
-
-                        let mut page_offsets = Vec::with_capacity(pages.len());
-                        let mut mqda_spans: Vec<(u64, u64)> = Vec::new();
-                        let mut lob_page_offsets_by_au: HashMap<u64, Vec<u64>> = HashMap::new();
-                        iter_mqda_pages_with_offsets(mtf, |off, raw_page| {
-                            page_offsets.push((off, raw_page));
-                            let page_end = off.saturating_add(PAGE_SIZE as u64);
-                            if let Some((_, last_end)) = mqda_spans.last_mut()
-                                && *last_end == off
-                            {
-                                *last_end = page_end;
-                            } else {
-                                mqda_spans.push((off, page_end));
-                            }
-                            if raw_page.len() == PAGE_SIZE
-                                && !is_zeroed_page(raw_page)
-                                && let Ok(page) = Page::parse(raw_page)
-                            {
-                                let hdr = page.header();
-                                if matches!(hdr.page_type, PageType::TextMix | PageType::TextTree)
-                                    && relevant_aus.contains(&hdr.allocation_unit_id())
-                                {
-                                    lob_page_offsets_by_au
-                                        .entry(hdr.allocation_unit_id())
-                                        .or_default()
-                                        .push(off);
-                                }
-                            }
-                            Ok(ControlFlow::Continue(()))
-                        })?;
-                        let alloc_index =
-                            AllocationIndex::from_mtf_pages_for_aus(page_offsets, &relevant_aus)?;
-
-                        Ok(CachedBackupMetadata {
-                            container,
-                            discovered,
-                            alloc_index,
-                            mqda_spans,
-                            lob_page_offsets_by_au,
-                            fuzzy_report,
-                        })
-                    })
-                    .await
-                    .map_err(|_| CoreError::transient("source_mssql_bak", "metadata task aborted"))?
-                    .map_err(CoreError::from)?;
-
-                drop(mtf_permit);
+                let meta = self.scan_metadata_windowed(ctx).await?;
                 Ok::<Arc<CachedBackupMetadata>, CoreError>(Arc::new(meta))
             })
             .await?;
@@ -1224,7 +1063,6 @@ fn read_uncompressed_lob_pages_into(
 struct StreamingV2WindowPlan {
     page_offsets: Vec<u64>,
     decomp_end: usize,
-    window_uncomp: usize,
     decomp_uncomp: usize,
     max_payload_len: usize,
     max_chunk_uncomp: usize,
@@ -1265,30 +1103,11 @@ fn build_streaming_v2_window_plan(
         })?
         .min(end_off);
 
-    let win_slice =
-        meta.container
-            .chunks
-            .get(w_start..w_end)
-            .ok_or(BakError::InvalidContainer {
-                offset: 0,
-                detail: "streaming window chunk slice out of bounds",
-            })?;
-    let mut window_uncomp = 0usize;
-    for chunk in win_slice {
-        window_uncomp =
-            window_uncomp
-                .checked_add(chunk.uncompressed_len)
-                .ok_or(BakError::Overflow {
-                    context: "streaming_window_uncomp",
-                })?;
-    }
-
     let page_offsets = collect_mqda_page_offsets(&meta.mqda_spans, win_start_off, win_end_off);
     if page_offsets.is_empty() {
         return Ok(StreamingV2WindowPlan {
             page_offsets,
             decomp_end: w_end,
-            window_uncomp,
             decomp_uncomp: 0,
             max_payload_len: 0,
             max_chunk_uncomp: 0,
@@ -1367,7 +1186,6 @@ fn build_streaming_v2_window_plan(
     Ok(StreamingV2WindowPlan {
         page_offsets,
         decomp_end,
-        window_uncomp,
         decomp_uncomp,
         max_payload_len,
         max_chunk_uncomp,
@@ -2206,7 +2024,6 @@ struct StreamingV2Source<'a> {
     max_uncomp: usize,
     avail_for_windows: usize,
     window_target: usize,
-    cumulative_uncomp: usize,
     xpress_decoder: XpressHuffmanDecoder,
     zstd_decoder: Option<ZstdChunkDecoder>,
     next_w_start: usize,
@@ -2246,7 +2063,6 @@ impl<'a> StreamingV2Source<'a> {
             max_uncomp,
             avail_for_windows,
             window_target,
-            cumulative_uncomp: 0,
             xpress_decoder: XpressHuffmanDecoder::new(),
             zstd_decoder: None,
             next_w_start: bounds.start_block,
@@ -2313,16 +2129,10 @@ impl<'a> StreamingV2Source<'a> {
             return Ok(false);
         }
 
-        self.cumulative_uncomp = self
-            .cumulative_uncomp
-            .checked_add(win_plan.window_uncomp)
-            .ok_or(BakError::Overflow {
-                context: "streaming_cumulative_uncomp",
-            })?;
-        if self.cumulative_uncomp > self.max_uncomp || win_plan.decomp_uncomp > self.max_uncomp {
+        if win_plan.decomp_uncomp > self.max_uncomp {
             return Err(BakError::DecompressionBomb {
                 context: "streaming_v2_window",
-                actual: self.cumulative_uncomp.max(win_plan.decomp_uncomp),
+                actual: win_plan.decomp_uncomp,
                 limit: self.max_uncomp,
             });
         }
@@ -2964,16 +2774,223 @@ fn forward_stream_error(
     }
 }
 
-enum MtfBuffer {
-    Shared(Arc<[u8]>),
-    Owned(Vec<u8>),
+/// Planned `MSSQLBAK` v2 chunk window for metadata scanning.
+#[derive(Debug, Clone, Copy)]
+struct MetadataV2WindowPlan {
+    w_start: usize,
+    w_end: usize,
+    window_uncomp: usize,
+    max_payload_len: usize,
+    max_chunk_uncomp: usize,
+    permit_bytes: usize,
 }
 
-impl MtfBuffer {
-    fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Shared(s) => s,
-            Self::Owned(v) => v,
+/// Plan the next bounded `MSSQLBAK` v2 chunk window `[w_start..w_end)` for metadata scanning,
+/// enforcing per-chunk and per-window decompression-bomb limits and dynamic `ByteBudget` clamping.
+fn plan_metadata_v2_window(
+    container: &BakContainer,
+    w_start: usize,
+    max_chunk_cap: usize,
+    max_uncompressed_bytes: usize,
+    window_uncomp_cap: usize,
+    budget_cap: usize,
+) -> BakResult<MetadataV2WindowPlan> {
+    let first = container
+        .chunks
+        .get(w_start)
+        .ok_or(BakError::InvalidContainer {
+            offset: 0,
+            detail: "metadata window start chunk index out of bounds",
+        })?;
+    validate_metadata_v2_chunk(first, max_chunk_cap, max_uncompressed_bytes)?;
+
+    let mut w_end = w_start.checked_add(1).ok_or(BakError::Overflow {
+        context: "metadata_v2_window_end",
+    })?;
+    let mut window_uncomp = first.uncompressed_len;
+    let mut max_payload_len = first.payload_len;
+    let mut max_chunk_uncomp = if first.kind == ChunkKind::Compressed {
+        first.uncompressed_len
+    } else {
+        0
+    };
+
+    while let Some(next_chunk) = container.chunks.get(w_end) {
+        let Some(cand_uncomp) = window_uncomp.checked_add(next_chunk.uncompressed_len) else {
+            break;
+        };
+        if cand_uncomp > window_uncomp_cap {
+            break;
+        }
+        let cand_payload = max_payload_len.max(next_chunk.payload_len);
+        let cand_chunk_uncomp = if next_chunk.kind == ChunkKind::Compressed {
+            max_chunk_uncomp.max(next_chunk.uncompressed_len)
+        } else {
+            max_chunk_uncomp
+        };
+        let Some(cand_permit) = cand_uncomp
+            .checked_add(cand_payload)
+            .and_then(|v| v.checked_add(cand_chunk_uncomp))
+            .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES))
+        else {
+            break;
+        };
+        if cand_permit > budget_cap {
+            break;
+        }
+
+        validate_metadata_v2_chunk(next_chunk, max_chunk_cap, max_uncompressed_bytes)?;
+        window_uncomp = cand_uncomp;
+        max_payload_len = cand_payload;
+        max_chunk_uncomp = cand_chunk_uncomp;
+        w_end += 1;
+    }
+
+    let permit_bytes = window_uncomp
+        .checked_add(max_payload_len)
+        .and_then(|v| v.checked_add(max_chunk_uncomp))
+        .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES))
+        .ok_or(BakError::Overflow {
+            context: "metadata_v2_window_permit",
+        })?;
+
+    Ok(MetadataV2WindowPlan {
+        w_start,
+        w_end,
+        window_uncomp,
+        max_payload_len,
+        max_chunk_uncomp,
+        permit_bytes,
+    })
+}
+
+fn validate_metadata_v2_chunk(
+    chunk: &crate::container::CompressedChunkDesc,
+    max_chunk_cap: usize,
+    max_uncompressed_bytes: usize,
+) -> BakResult<()> {
+    if chunk.uncompressed_len > max_chunk_cap {
+        return Err(BakError::DecompressionBomb {
+            context: "mssqlbak_chunk_uncomp_len",
+            actual: chunk.uncompressed_len,
+            limit: max_chunk_cap,
+        });
+    }
+    if chunk.uncompressed_len > max_uncompressed_bytes {
+        return Err(BakError::DecompressionBomb {
+            context: "mssqlbak_metadata_window",
+            actual: chunk.uncompressed_len,
+            limit: max_uncompressed_bytes,
+        });
+    }
+    if matches!(chunk.kind, ChunkKind::Uncompressed | ChunkKind::Sfmb)
+        && chunk.payload_len != chunk.uncompressed_len
+    {
+        return Err(BakError::InvalidContainer {
+            offset: chunk.payload_offset,
+            detail: "uncompressed chunk payload length does not match uncompressed length",
+        });
+    }
+    Ok(())
+}
+
+/// Fused single-pass page accumulator collecting catalog, fuzzy-LSN, `mqda_spans`, LOB offsets,
+/// and allocation index metadata without retaining raw 8 KiB page bytes.
+struct MetadataScanAccumulator {
+    catalog: CatalogAccumulator,
+    fuzzy: StreamingFuzzyLsnAccumulator,
+    alloc_index: AllocationIndexBuilder,
+    mqda_spans: Vec<(u64, u64)>,
+    lob_page_offsets_by_au: HashMap<u64, Vec<u64>>,
+}
+
+impl MetadataScanAccumulator {
+    fn new() -> Self {
+        Self {
+            catalog: CatalogAccumulator::new(),
+            fuzzy: StreamingFuzzyLsnAccumulator::new(),
+            alloc_index: AllocationIndexBuilder::new(),
+            mqda_spans: Vec::new(),
+            lob_page_offsets_by_au: HashMap::new(),
+        }
+    }
+
+    fn observe_page(&mut self, off: u64, raw_page: &[u8]) -> BakResult<ControlFlow<()>> {
+        let page_end = off.saturating_add(PAGE_SIZE as u64);
+        if let Some((_, last_end)) = self.mqda_spans.last_mut()
+            && *last_end == off
+        {
+            *last_end = page_end;
+        } else {
+            self.mqda_spans.push((off, page_end));
+        }
+
+        if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
+            return Ok(ControlFlow::Continue(()));
+        }
+
+        let page = Page::parse(raw_page)?;
+        self.catalog.observe_page(&page)?;
+        if let Some(cp) = self.catalog.checkpoint_lsn() {
+            self.fuzzy.set_checkpoint_lsn(cp);
+        }
+        let hdr = page.header();
+        self.fuzzy.observe_page(hdr);
+        self.alloc_index.observe_page(off, &page)?;
+
+        if matches!(hdr.page_type, PageType::TextMix | PageType::TextTree) {
+            self.lob_page_offsets_by_au
+                .entry(hdr.allocation_unit_id())
+                .or_default()
+                .push(off);
+        }
+
+        Ok(ControlFlow::Continue(()))
+    }
+
+    fn finish(mut self, container: BakContainer) -> BakResult<CachedBackupMetadata> {
+        let discovered = self.catalog.finish()?;
+        let fuzzy_report = self.fuzzy.finish(&discovered, None);
+
+        let mut relevant_aus = HashSet::new();
+        for layout in discovered.layouts.values() {
+            for &au in &layout.allocation_unit_ids {
+                relevant_aus.insert(au);
+            }
+            for &au in &layout.lob_allocation_unit_ids {
+                relevant_aus.insert(au);
+            }
+        }
+
+        self.lob_page_offsets_by_au
+            .retain(|au, _| relevant_aus.contains(au));
+        let alloc_index = self.alloc_index.finish(Some(&relevant_aus));
+
+        Ok(CachedBackupMetadata {
+            container,
+            discovered,
+            alloc_index,
+            mqda_spans: self.mqda_spans,
+            lob_page_offsets_by_au: self.lob_page_offsets_by_au,
+            fuzzy_report,
+        })
+    }
+}
+
+struct MetadataScanState {
+    mtf_parser: MtfStreamParser,
+    acc: MetadataScanAccumulator,
+    xpress_decoder: XpressHuffmanDecoder,
+    zstd_decoder: Option<ZstdChunkDecoder>,
+}
+
+impl MetadataScanState {
+    fn new() -> Self {
+        Self {
+            mtf_parser: MtfStreamParser::new(),
+            acc: MetadataScanAccumulator::new(),
+            xpress_decoder: XpressHuffmanDecoder::new(),
+            zstd_decoder: None,
         }
     }
 }
@@ -3450,8 +3467,12 @@ mod tests {
             .checked_mul(512)
             .expect("payload_len overflow");
         let mut payload = vec![0u8; payload_len];
-        if payload.len() >= 4 {
+        if payload.len() >= 84 {
             payload[0..4].copy_from_slice(b"TAPE");
+            payload[8..10].copy_from_slice(&60u16.to_le_bytes());
+            payload[60..64].copy_from_slice(b"SPAD");
+            let spad_len = u64::try_from(payload.len() - 82).expect("spad_len");
+            payload[68..76].copy_from_slice(&spad_len.to_le_bytes());
         }
         buf.extend_from_slice(&payload);
 
@@ -3528,20 +3549,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mssqlbak_v2_load_mtf_stream_releases_raw_permit_under_contention() {
-        // 16 sectors = 8 KiB uncompressed, raw file = 12 KiB, combined = 20 KiB.
+    async fn mssqlbak_v2_ensure_metadata_waits_cleanly_under_contention() {
+        // 16 sectors = 8 KiB uncompressed; single window needs 8 KiB + 8 KiB + 8 KiB carry = 24 KiB.
         let container_bytes = build_synthetic_v2_uncompressed_container(16);
-        let raw_len = container_bytes.len();
-        let total_uncomp = 16 * 512;
-        let combined = raw_len + total_uncomp;
-        let capacity = combined + 4096;
+        let capacity = 32 * 1024;
 
         let budget = Arc::new(ByteBudget::new(capacity).expect("create ByteBudget"));
-        // Hold enough bytes so `load_raw_input` (raw_len) succeeds, but `try_acquire(total_uncomp)`
-        // returns `None`, exercising the drop-raw-permit + combined `acquire_cancellable` path.
-        let contender_bytes = capacity - raw_len - (total_uncomp / 2);
+        // Hold 20 KiB so container header read (4 KiB) succeeds, then the window acquisition
+        // (24 KiB) must wait cooperatively without holding the header permit.
         let contender_permit = budget
-            .acquire(contender_bytes)
+            .acquire(20 * 1024)
             .await
             .expect("acquire contender permit");
 
@@ -3553,31 +3570,27 @@ mod tests {
         );
         let source = MssqlBakSource::from_bytes(container_bytes);
 
-        let release_handle = tokio::task::spawn_blocking(move || {
-            std::thread::sleep(Duration::from_millis(50));
+        let release_handle = tokio::spawn(async move {
+            // Yield so the metadata scan enters the ByteBudget wait queue, then release.
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
             drop(contender_permit);
         });
 
-        let (_, mtf_buf, mtf_permit) =
-            with_timeout(Duration::from_secs(2), source.load_mtf_stream(&ctx))
-                .await
-                .expect("load_mtf_stream must not deadlock under contention")
-                .expect("load_mtf_stream should succeed once contender releases");
+        let meta = with_timeout(Duration::from_secs(2), source.ensure_metadata(&ctx))
+            .await
+            .expect("ensure_metadata must not deadlock under contention")
+            .expect("ensure_metadata should succeed once contender releases");
         release_handle.await.expect("contender task finished");
 
-        assert_eq!(mtf_buf.as_slice().len(), total_uncomp);
-        assert_eq!(mtf_permit.bytes(), total_uncomp);
-        drop(mtf_permit);
+        assert_eq!(meta.container.chunks.len(), 1);
         assert_eq!(budget.stats().in_use, 0);
     }
 
     #[tokio::test]
-    async fn mssqlbak_v2_path_contention_drops_raw_and_reloads_under_combined_permit() {
+    async fn mssqlbak_v2_path_ensure_metadata_under_contention_releases_permits() {
         let container_bytes = build_synthetic_v2_uncompressed_container(16);
-        let raw_len = container_bytes.len();
-        let total_uncomp = 16 * 512;
-        let combined = raw_len + total_uncomp;
-        let capacity = combined + 4096;
+        let capacity = 32 * 1024;
 
         let fixture_path = std::env::temp_dir().join(format!(
             "unbak_v2_path_contention_{}_{}.bak",
@@ -3591,11 +3604,8 @@ mod tests {
         let _guard = TempFileGuard(fixture_path.clone());
 
         let budget = Arc::new(ByteBudget::new(capacity).expect("create ByteBudget"));
-        // Hold enough bytes so initial `load_raw_input` succeeds, but `try_acquire(total_uncomp)`
-        // returns `None`, triggering the drop-`raw` + drop-`raw_permit` + reload path.
-        let contender_bytes = capacity - raw_len - (total_uncomp / 2);
         let contender_permit = budget
-            .acquire(contender_bytes)
+            .acquire(20 * 1024)
             .await
             .expect("acquire contender permit");
 
@@ -3607,104 +3617,56 @@ mod tests {
         );
         let source = MssqlBakSource::from_path(&fixture_path);
 
-        let release_handle = tokio::task::spawn_blocking(move || {
-            std::thread::sleep(Duration::from_millis(50));
+        let release_handle = tokio::spawn(async move {
+            tokio::task::yield_now().await;
             drop(contender_permit);
         });
 
-        let (_, mtf_buf, mtf_permit) =
-            with_timeout(Duration::from_secs(2), source.load_mtf_stream(&ctx))
-                .await
-                .expect("path load_mtf_stream must not deadlock under contention")
-                .expect("path load_mtf_stream should reload and succeed once contender releases");
+        let meta = with_timeout(Duration::from_secs(2), source.ensure_metadata(&ctx))
+            .await
+            .expect("path ensure_metadata must not deadlock under contention")
+            .expect("path ensure_metadata should succeed once contender releases");
         release_handle.await.expect("contender task finished");
 
-        assert_eq!(mtf_buf.as_slice().len(), total_uncomp);
-        assert_eq!(mtf_permit.bytes(), total_uncomp);
-        drop(mtf_permit);
+        assert_eq!(meta.container.chunks.len(), 1);
         assert_eq!(budget.stats().in_use, 0);
     }
 
-    fn build_multi_chunk_xpress_bak(num_chunks: usize, chunk_sectors: u32) -> (Vec<u8>, Vec<u8>) {
-        let chunk_len = usize::try_from(chunk_sectors).expect("usize") * 512;
-        let mut table = [0u8; 256];
-        let sym = usize::from(b'A');
-        let byte_idx = sym / 2;
-        if sym % 2 == 0 {
-            table[byte_idx] |= 1;
-        } else {
-            table[byte_idx] |= 1 << 4;
-        }
-        let mut payload = table.to_vec();
-        payload.resize(table.len() + (chunk_len / 8) + 4, 0);
-        let comp_len = u32::try_from(payload.len()).expect("payload len fits u16");
-
-        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
-        buf[0..8].copy_from_slice(b"MSSQLBAK");
-        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
-        buf[12..16].copy_from_slice(&3u32.to_le_bytes()); // XPRESS
-
-        for _ in 0..num_chunks {
-            let w0: u32 = 0x21u32 | (chunk_sectors << 8) | (comp_len << 16);
-            buf.extend_from_slice(&w0.to_le_bytes());
-            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
-            buf.extend_from_slice(&payload);
-        }
-        buf.extend_from_slice(&0x24u32.to_le_bytes());
-        let rem = buf.len() % 4096;
-        if rem != 0 {
-            buf.resize(buf.len() + (4096 - rem), 0);
-        }
-
-        let expected = vec![b'A'; chunk_len * num_chunks];
-        (buf, expected)
-    }
-
-    fn build_multi_chunk_zstd_bak(num_chunks: usize, chunk_sectors: u32) -> (Vec<u8>, Vec<u8>) {
-        use ruzstd::encoding::{CompressionLevel, compress_to_vec};
-
-        let chunk_len = usize::try_from(chunk_sectors).expect("usize") * 512;
-        let mut plain = vec![0u8; chunk_len];
-        for (i, b) in plain.iter_mut().enumerate() {
-            *b = u8::try_from((i * 31 + 17) & 0xff).expect("u8");
-        }
-        let comp = compress_to_vec(plain.as_slice(), CompressionLevel::Fastest);
-        let comp_len = u32::try_from(comp.len()).expect("comp len fits u16");
-
-        let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
-        buf[0..8].copy_from_slice(b"MSSQLBAK");
-        buf[8..12].copy_from_slice(&2u32.to_le_bytes());
-        buf[12..16].copy_from_slice(&4u32.to_le_bytes()); // ZSTD
-
-        for _ in 0..num_chunks {
-            let w0: u32 = 0x21u32 | (chunk_sectors << 8) | (comp_len << 16);
-            buf.extend_from_slice(&w0.to_le_bytes());
-            buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
-            buf.extend_from_slice(&comp);
-        }
-        buf.extend_from_slice(&0x24u32.to_le_bytes());
-        let rem = buf.len() % 4096;
-        if rem != 0 {
-            buf.resize(buf.len() + (4096 - rem), 0);
-        }
-
-        let mut expected = Vec::with_capacity(chunk_len * num_chunks);
-        for _ in 0..num_chunks {
-            expected.extend_from_slice(&plain);
-        }
-        (buf, expected)
-    }
-
     #[tokio::test(flavor = "current_thread")]
-    async fn load_mtf_stream_offloads_xpress_and_zstd_and_cancels_cleanly() {
+    async fn ensure_metadata_offloads_xpress_and_zstd_and_cancels_cleanly() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-        let fixtures = [
-            build_multi_chunk_xpress_bak(32, 16), // 32 * 8 KiB = 256 KiB XPRESS
-            build_multi_chunk_zstd_bak(32, 16),   // 32 * 8 KiB = 256 KiB ZSTD
-        ];
+        let fixture = build_four_mode_lob_fixture();
+        // Build ZSTD-compressed variant of the same valid MTF stream.
+        let zstd_bak = {
+            use ruzstd::encoding::{CompressionLevel, compress_to_vec};
+            let mut buf = vec![0u8; MSSQLBAK_HEADER_SIZE];
+            buf[0..8].copy_from_slice(b"MSSQLBAK");
+            buf[8..12].copy_from_slice(&2u32.to_le_bytes());
+            buf[12..16].copy_from_slice(&4u32.to_le_bytes()); // ZSTD
+            for chunk in fixture.mtf.chunks(16 * 1024) {
+                let mut padded = chunk.to_vec();
+                let rem = padded.len() % 512;
+                if rem != 0 {
+                    padded.resize(padded.len() + (512 - rem), 0);
+                }
+                let sectors = u32::try_from(padded.len() / 512).expect("sectors");
+                let comp = compress_to_vec(padded.as_slice(), CompressionLevel::Fastest);
+                let comp_len = u32::try_from(comp.len()).expect("comp len fits u16");
+                let w0: u32 = 0x21u32 | (sectors << 8) | (comp_len << 16);
+                buf.extend_from_slice(&w0.to_le_bytes());
+                buf.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+                buf.extend_from_slice(&comp);
+            }
+            buf.extend_from_slice(&0x24u32.to_le_bytes());
+            let rem = buf.len() % 4096;
+            if rem != 0 {
+                buf.resize(buf.len() + (4096 - rem), 0);
+            }
+            buf
+        };
 
-        for (bak, expected) in fixtures {
+        for bak in [fixture.v2.clone(), zstd_bak] {
             let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
             let cancel = CancellationToken::new();
             let ctx = Ctx::new(RunId::new("test-offload"), Arc::clone(&budget), cancel);
@@ -3721,21 +3683,16 @@ mod tests {
                 }
             });
 
-            let (container, mtf_buf, mtf_permit) =
-                source.load_mtf_stream(&ctx).await.expect("load_mtf_stream");
+            let meta = source.ensure_metadata(&ctx).await.expect("ensure_metadata");
             done.store(true, Ordering::Relaxed);
             hb.await.expect("heartbeat task");
 
             assert!(
                 ticks.load(Ordering::Relaxed) > 0,
-                "heartbeat task must tick while load_mtf_stream parses and decompresses"
+                "heartbeat task must tick while ensure_metadata indexes and scans"
             );
-            assert_eq!(container.chunks.len(), 32);
-            assert_eq!(mtf_buf.as_slice(), expected.as_slice());
-            // Compressed input permit must already be released; only the decompressed MTF permit remains.
-            assert_eq!(mtf_permit.bytes(), expected.len());
-            assert_eq!(budget.stats().in_use, expected.len());
-            drop(mtf_permit);
+            assert_ne!(meta.container.chunks.len(), 0);
+            assert_eq!(meta.discovered.catalog.tables.len(), 1);
             assert_eq!(budget.stats().in_use, 0);
 
             // Cancelled context stops cleanly with zero leaked budget.
@@ -3746,7 +3703,8 @@ mod tests {
                 Arc::clone(&budget),
                 cancelled,
             );
-            let err = source.load_mtf_stream(&cancelled_ctx).await;
+            let fresh_source = MssqlBakSource::from_bytes(bak);
+            let err = fresh_source.ensure_metadata(&cancelled_ctx).await;
             assert!(matches!(err, Err(CoreError::Cancelled)));
             assert_eq!(budget.stats().in_use, 0);
         }

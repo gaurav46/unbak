@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
@@ -140,5 +140,79 @@ describe('KeysSecretsScreen', () => {
     expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
       /rotated "patient-token-key" to v2 under kek kek-2026-q4/i,
     );
+  });
+
+  it('traps Tab/Shift+Tab in Rotate Key dialog, restores focus on backdrop close, and blocks dismissal while rotating', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+    const rotateTrigger = screen.getByRole('button', { name: /rotate key patient-token-key/i });
+    await user.click(rotateTrigger);
+
+    const dialog = await screen.findByRole('dialog');
+    const kekInput = within(dialog).getByLabelText(/target kek id/i);
+    const confirmBtn = within(dialog).getByRole('button', { name: /confirm rotation/i });
+
+    expect(kekInput).toHaveFocus();
+
+    // Shift+Tab from first control wraps to Confirm Rotation.
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(confirmBtn).toHaveFocus();
+
+    // Tab from last control wraps back to Target KEK ID.
+    await user.keyboard('{Tab}');
+    expect(kekInput).toHaveFocus();
+
+    // Backdrop mousedown closes dialog and restores focus to Rotate button.
+    fireEvent.mouseDown(screen.getByRole('presentation'));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(rotateTrigger).toHaveFocus();
+
+    // Verify preventClose while rotateKey.isPending is true.
+    let resolveRotate!: () => void;
+    const pendingRotate = new Promise<void>((resolve) => {
+      resolveRotate = resolve;
+    });
+    server.use(
+      http.post(`${API_BASE}/keys/:secretId/rotate`, async () => {
+        await pendingRotate;
+        return HttpResponse.json({
+          id: 'sec-token-patient',
+          name: 'patient-token-key',
+          purpose: 'tokenization',
+          kek_id: 'kek-2027-q1',
+          algorithm: 'AES-256-GCM',
+          version: 2,
+          created_by: 'u-admin',
+          created_at: new Date().toISOString(),
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    await user.click(rotateTrigger);
+    const pendingDialog = await screen.findByRole('dialog');
+    await user.type(within(pendingDialog).getByLabelText(/rotation reason/i), 'Annual rotation');
+    await user.click(within(pendingDialog).getByRole('button', { name: /confirm rotation/i }));
+
+    await waitFor(() => {
+      expect(within(pendingDialog).getByRole('button', { name: /rotating/i })).toBeDisabled();
+    });
+
+    await user.keyboard('{Escape}');
+    fireEvent.mouseDown(screen.getByRole('presentation'));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    await user.keyboard('{Tab}');
+    expect(pendingDialog.contains(document.activeElement)).toBe(true);
+
+    resolveRotate();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(rotateTrigger).toHaveFocus();
   });
 });

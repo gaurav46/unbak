@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
-use crate::reader::{BakReadAt, read_range_checked};
+use crate::reader::{BakReadAt, SliceReader, read_range_checked};
 use crate::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
 use crate::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZstdChunkDecoder};
 
@@ -33,6 +33,10 @@ const SECTOR_SIZE: usize = 512;
 
 /// Tape block alignment size for `SFMB` blocks and segment padding (4 KiB).
 const TAPE_BLOCK_ALIGN: usize = 4096;
+
+/// Bounded read-scratch buffer size used by [`BakContainer::parse_from_reader`] for container
+/// headers, seek-index trailer batches, and trailing zero-padding validation (4 KiB).
+pub const CONTAINER_HEADER_READ_BUF_BYTES: usize = TAPE_BLOCK_ALIGN;
 
 /// Supported `MSSQLBAK` container version.
 const MSSQLBAK_VERSION_2: u32 = 2;
@@ -197,25 +201,71 @@ impl BakContainer {
     /// # Errors
     /// Returns [`BakError`] if the container header, chunk framing, or bomb caps are violated.
     pub fn parse(data: &[u8]) -> BakResult<Self> {
-        let format = detect_format(data)?;
+        Self::parse_from_reader(&SliceReader(data), None)
+    }
+
+    /// Parse and index the top-level container structure from a random-access [`BakReadAt`] reader
+    /// without loading compressed or uncompressed chunk payloads into memory.
+    ///
+    /// Reads only the 16-byte container magic header, 4-byte chunk control words, `SFMB` markers,
+    /// `0x2c` seek-index trailers, and up to 4 KiB trailing zero-padding blocks. Cooperatively
+    /// observes `cancel` on every container header block and seek-index batch.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if reading fails, `cancel` is triggered, or the container header,
+    /// chunk framing, or bomb caps are violated.
+    pub fn parse_from_reader<R: BakReadAt + ?Sized>(
+        reader: &R,
+        cancel: Option<&CancellationToken>,
+    ) -> BakResult<Self> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+
+        let total_len = reader.len();
+        if total_len < 4 {
+            return Err(BakError::UnexpectedEof {
+                context: "container_magic",
+                offset: 0,
+                needed: 16,
+            });
+        }
+
+        let prefix_len = usize::try_from(total_len.min(16)).map_err(|_| BakError::Overflow {
+            context: "container_magic_len",
+        })?;
+        let mut magic_buf = [0u8; 16];
+        let prefix = magic_buf.get_mut(..prefix_len).ok_or(BakError::Overflow {
+            context: "container_magic_slice",
+        })?;
+        read_range_checked(reader, 0, prefix, "container_magic")?;
+        let format = detect_format(prefix)?;
+
         match format {
             ContainerFormat::MtfUncompressed => Ok(Self {
                 format,
                 chunks: Vec::new(),
                 seek_index: Vec::new(),
-                total_uncompressed_bytes: u64::try_from(data.len()).map_err(|_| {
-                    BakError::Overflow {
-                        context: "mtf_total_len",
-                    }
-                })?,
+                total_uncompressed_bytes: total_len,
             }),
-            ContainerFormat::MssqlBakV2 { .. } => Self::parse_mssqlbak_v2(data, format),
+            ContainerFormat::MssqlBakV2 { .. } => {
+                Self::parse_mssqlbak_v2_from_reader(reader, format, cancel)
+            }
         }
     }
 
     #[allow(clippy::too_many_lines)]
-    fn parse_mssqlbak_v2(data: &[u8], format: ContainerFormat) -> BakResult<Self> {
-        if data.len() < MSSQLBAK_HEADER_SIZE {
+    fn parse_mssqlbak_v2_from_reader<R: BakReadAt + ?Sized>(
+        reader: &R,
+        format: ContainerFormat,
+        cancel: Option<&CancellationToken>,
+    ) -> BakResult<Self> {
+        let total_len = reader.len();
+        let header_size_u64 =
+            u64::try_from(MSSQLBAK_HEADER_SIZE).map_err(|_| BakError::Overflow {
+                context: "mssqlbak_header_size_u64",
+            })?;
+        if total_len < header_size_u64 {
             return Err(BakError::UnexpectedEof {
                 context: "mssqlbak_v2_header",
                 offset: 0,
@@ -227,13 +277,24 @@ impl BakContainer {
             ContainerFormat::MssqlBakV2 { algorithm, .. } => algorithm.max_chunk_output(),
             ContainerFormat::MtfUncompressed => MAX_XPRESS_CHUNK_OUTPUT,
         };
+        let tape_align_u64 = u64::try_from(TAPE_BLOCK_ALIGN).map_err(|_| BakError::Overflow {
+            context: "tape_block_align_u64",
+        })?;
+        let chunk_header_u64 =
+            u64::try_from(CHUNK_HEADER_SIZE).map_err(|_| BakError::Overflow {
+                context: "chunk_header_size_u64",
+            })?;
 
         let mut chunks = Vec::new();
         let mut seek_index = Vec::new();
-        let mut off = MSSQLBAK_HEADER_SIZE;
+        let mut off = header_size_u64;
         let mut uncomp_off = 0u64;
+        let mut read_scratch = [0u8; CONTAINER_HEADER_READ_BUF_BYTES];
 
-        while off < data.len() {
+        while off < total_len {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(BakError::Core(CoreError::Cancelled));
+            }
             if chunks.len() >= MAX_CHUNKS {
                 return Err(BakError::DecompressionBomb {
                     context: "mssqlbak_chunk_count",
@@ -242,48 +303,44 @@ impl BakContainer {
                 });
             }
 
-            // Uncompressed 4 KiB Soft Filemark Block (`SFMB`) separating compressed segments.
-            let magic_end = off.checked_add(4).ok_or(BakError::Overflow {
-                context: "mssqlbak_magic_end",
+            let off_usize = usize::try_from(off).map_err(|_| BakError::Overflow {
+                context: "mssqlbak_offset_usize",
             })?;
-            if data.get(off..magic_end) == Some(SFMB_MAGIC.as_slice()) {
-                let end = off
-                    .checked_add(TAPE_BLOCK_ALIGN)
-                    .ok_or(BakError::Overflow {
-                        context: "sfmb_block_end",
-                    })?;
-                if end > data.len() {
+
+            // Read 4-byte marker / chunk control word.
+            let mut w0_bytes = [0u8; 4];
+            read_range_checked(reader, off, &mut w0_bytes, "mssqlbak_chunk_control")?;
+
+            // Uncompressed 4 KiB Soft Filemark Block (`SFMB`) separating compressed segments.
+            if &w0_bytes == SFMB_MAGIC {
+                let end = off.checked_add(tape_align_u64).ok_or(BakError::Overflow {
+                    context: "sfmb_block_end",
+                })?;
+                if end > total_len {
                     return Err(BakError::UnexpectedEof {
                         context: "mssqlbak_sfmb",
-                        offset: off,
+                        offset: off_usize,
                         needed: TAPE_BLOCK_ALIGN,
                     });
                 }
                 chunks.push(CompressedChunkDesc {
                     index: chunks.len(),
                     kind: ChunkKind::Sfmb,
-                    payload_offset: off,
+                    payload_offset: off_usize,
                     payload_len: TAPE_BLOCK_ALIGN,
                     uncompressed_offset: uncomp_off,
                     uncompressed_len: TAPE_BLOCK_ALIGN,
                 });
-                let sfmb_u64 = u64::try_from(TAPE_BLOCK_ALIGN).map_err(|_| BakError::Overflow {
-                    context: "sfmb_align_u64",
-                })?;
-                uncomp_off = uncomp_off.checked_add(sfmb_u64).ok_or(BakError::Overflow {
-                    context: "sfmb_uncomp_off",
-                })?;
+                uncomp_off = uncomp_off
+                    .checked_add(tape_align_u64)
+                    .ok_or(BakError::Overflow {
+                        context: "sfmb_uncomp_off",
+                    })?;
                 off = end;
                 continue;
             }
 
-            // Read 4-byte chunk control word.
-            let w0_bytes = data.get(off..magic_end).ok_or(BakError::UnexpectedEof {
-                context: "mssqlbak_chunk_control",
-                offset: off,
-                needed: 4,
-            })?;
-            let w0 = u32::from_le_bytes([w0_bytes[0], w0_bytes[1], w0_bytes[2], w0_bytes[3]]);
+            let w0 = u32::from_le_bytes(w0_bytes);
             let flags = u8::try_from(w0 & 0xff).map_err(|_| BakError::Overflow {
                 context: "chunk_flags",
             })?;
@@ -311,18 +368,25 @@ impl BakContainer {
                             limit: max_chunk_output,
                         });
                     }
-                    let payload_offset =
-                        off.checked_add(CHUNK_HEADER_SIZE)
+                    let payload_offset_u64 =
+                        off.checked_add(chunk_header_u64)
                             .ok_or(BakError::Overflow {
                                 context: "chunk_payload_offset",
                             })?;
+                    let comp_len_u64 = u64::try_from(comp_len).map_err(|_| BakError::Overflow {
+                        context: "chunk_comp_len_u64",
+                    })?;
                     let next_off =
-                        payload_offset
-                            .checked_add(comp_len)
+                        payload_offset_u64
+                            .checked_add(comp_len_u64)
                             .ok_or(BakError::Overflow {
                                 context: "chunk_payload_end",
                             })?;
-                    if next_off > data.len() {
+                    let payload_offset =
+                        usize::try_from(payload_offset_u64).map_err(|_| BakError::Overflow {
+                            context: "chunk_payload_offset_usize",
+                        })?;
+                    if next_off > total_len {
                         return Err(BakError::UnexpectedEof {
                             context: "mssqlbak_compressed_chunk",
                             offset: payload_offset,
@@ -361,18 +425,25 @@ impl BakContainer {
                             limit: max_chunk_output,
                         });
                     }
-                    let payload_offset =
-                        off.checked_add(CHUNK_HEADER_SIZE)
+                    let payload_offset_u64 =
+                        off.checked_add(chunk_header_u64)
                             .ok_or(BakError::Overflow {
                                 context: "raw_chunk_payload_offset",
                             })?;
+                    let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
+                        context: "raw_chunk_uncomp_u64",
+                    })?;
                     let next_off =
-                        payload_offset
-                            .checked_add(uncomp_len)
+                        payload_offset_u64
+                            .checked_add(uncomp_u64)
                             .ok_or(BakError::Overflow {
                                 context: "raw_chunk_payload_end",
                             })?;
-                    if next_off > data.len() {
+                    let payload_offset =
+                        usize::try_from(payload_offset_u64).map_err(|_| BakError::Overflow {
+                            context: "raw_chunk_payload_offset_usize",
+                        })?;
+                    if next_off > total_len {
                         return Err(BakError::UnexpectedEof {
                             context: "mssqlbak_uncompressed_chunk",
                             offset: payload_offset,
@@ -387,9 +458,6 @@ impl BakContainer {
                         uncompressed_offset: uncomp_off,
                         uncompressed_len: uncomp_len,
                     });
-                    let uncomp_u64 = u64::try_from(uncomp_len).map_err(|_| BakError::Overflow {
-                        context: "raw_chunk_uncomp_u64",
-                    })?;
                     uncomp_off = uncomp_off
                         .checked_add(uncomp_u64)
                         .ok_or(BakError::Overflow {
@@ -399,18 +467,24 @@ impl BakContainer {
                 }
                 FLAG_SEGMENT_END => {
                     // Advance to next 4 KiB tape-block boundary (strictly advancing).
-                    off = align_up_strict(off, TAPE_BLOCK_ALIGN)?;
+                    off = align_up_strict_u64(off, tape_align_u64)?;
                 }
                 FLAG_SEGMENT_END_WITH_INDEX => {
-                    let entries_end = parse_seek_index_trailer(data, off, &mut seek_index)?;
+                    let entries_end = parse_seek_index_trailer_from_reader(
+                        reader,
+                        off,
+                        &mut seek_index,
+                        &mut read_scratch,
+                        cancel,
+                    )?;
                     // Advance strictly past the entire seek-index payload to the next 4 KiB
                     // boundary (`entries_end >= off + 40`, so `next_off >= entries_end > off`),
                     // preventing overlapping 0x2c trailers from re-parsing the same bytes.
                     let next_off =
-                        align_up_strict(entries_end.saturating_sub(1), TAPE_BLOCK_ALIGN)?;
+                        align_up_strict_u64(entries_end.saturating_sub(1), tape_align_u64)?;
                     if next_off < entries_end || next_off <= off {
                         return Err(BakError::InvalidContainer {
-                            offset: off,
+                            offset: off_usize,
                             detail: "seek-index trailer failed to advance past its own payload",
                         });
                     }
@@ -418,22 +492,28 @@ impl BakContainer {
                 }
                 0 => {
                     // Trailing zero-padding to the next 4 KiB boundary or EOF.
-                    let next = align_up_strict(off, TAPE_BLOCK_ALIGN)?.min(data.len());
-                    if data
-                        .get(off..next)
-                        .is_some_and(|pad| pad.iter().all(|&b| b == 0))
-                    {
+                    let next = align_up_strict_u64(off, tape_align_u64)?.min(total_len);
+                    let pad_len = usize::try_from(next.saturating_sub(off)).map_err(|_| {
+                        BakError::Overflow {
+                            context: "zero_pad_len",
+                        }
+                    })?;
+                    let pad_buf = read_scratch.get_mut(..pad_len).ok_or(BakError::Overflow {
+                        context: "zero_pad_slice",
+                    })?;
+                    read_range_checked(reader, off, pad_buf, "mssqlbak_zero_padding")?;
+                    if pad_buf.iter().all(|&b| b == 0) {
                         off = next;
                     } else {
                         return Err(BakError::InvalidContainer {
-                            offset: off,
+                            offset: off_usize,
                             detail: "unexpected zero chunk control byte followed by non-zero data",
                         });
                     }
                 }
                 _ => {
                     return Err(BakError::InvalidContainer {
-                        offset: off,
+                        offset: off_usize,
                         detail: "unrecognized MSSQLBAK v2 chunk control flag",
                     });
                 }
@@ -674,11 +754,13 @@ impl BakContainer {
     }
 }
 
-fn parse_seek_index_trailer(
-    data: &[u8],
-    off: usize,
+fn parse_seek_index_trailer_from_reader<R: BakReadAt + ?Sized>(
+    reader: &R,
+    off: u64,
     seek_index: &mut Vec<SeekIndexEntry>,
-) -> BakResult<usize> {
+    read_scratch: &mut [u8; CONTAINER_HEADER_READ_BUF_BYTES],
+    cancel: Option<&CancellationToken>,
+) -> BakResult<u64> {
     // 0x2c trailer layout observed in SQL Server 2022 MSSQLBAK v2:
     //   +0..24  : trailer header (0x2c, zeros)
     //   +24..28 : version / flags (0x0001_0001)
@@ -689,11 +771,8 @@ fn parse_seek_index_trailer(
     let hdr_end = off.checked_add(40).ok_or(BakError::Overflow {
         context: "seek_index_header_end",
     })?;
-    let hdr = data.get(off..hdr_end).ok_or(BakError::UnexpectedEof {
-        context: "mssqlbak_seek_index_header",
-        offset: off,
-        needed: 40,
-    })?;
+    let mut hdr = [0u8; 40];
+    read_range_checked(reader, off, &mut hdr, "mssqlbak_seek_index_header")?;
 
     let count = usize::try_from(u32::from_le_bytes([hdr[28], hdr[29], hdr[30], hdr[31]])).map_err(
         |_| BakError::Overflow {
@@ -717,39 +796,99 @@ fn parse_seek_index_trailer(
     let entries_bytes = count.checked_mul(16).ok_or(BakError::Overflow {
         context: "seek_index_bytes",
     })?;
+    let entries_bytes_u64 = u64::try_from(entries_bytes).map_err(|_| BakError::Overflow {
+        context: "seek_index_bytes_u64",
+    })?;
     let entries_end = hdr_end
-        .checked_add(entries_bytes)
+        .checked_add(entries_bytes_u64)
         .ok_or(BakError::Overflow {
             context: "seek_index_end",
         })?;
-    let raw = data
-        .get(hdr_end..entries_end)
-        .ok_or(BakError::UnexpectedEof {
+    if entries_end > reader.len() {
+        return Err(BakError::UnexpectedEof {
             context: "mssqlbak_seek_index_entries",
-            offset: hdr_end,
+            offset: usize::try_from(hdr_end).unwrap_or(usize::MAX),
             needed: entries_bytes,
-        })?;
-
-    for pair in raw.as_chunks::<16>().0 {
-        let uncompressed_offset = u64::from_le_bytes([
-            pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
-        ]);
-        let compressed_offset = u64::from_le_bytes([
-            pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
-        ]);
-        seek_index.push(SeekIndexEntry {
-            uncompressed_offset,
-            compressed_offset,
         });
+    }
+
+    // Read seek-index entries in bounded 16-byte-aligned batches using `read_scratch`.
+    let batch_cap = (read_scratch.len() / 16) * 16;
+    let mut cursor = hdr_end;
+    let mut remaining = entries_bytes;
+    while remaining > 0 {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        let step = remaining.min(batch_cap);
+        let buf = read_scratch.get_mut(..step).ok_or(BakError::Overflow {
+            context: "seek_index_batch_slice",
+        })?;
+        read_range_checked(reader, cursor, buf, "mssqlbak_seek_index_entries")?;
+        for pair in buf.as_chunks::<16>().0 {
+            let uncompressed_offset = u64::from_le_bytes([
+                pair[0], pair[1], pair[2], pair[3], pair[4], pair[5], pair[6], pair[7],
+            ]);
+            let compressed_offset = u64::from_le_bytes([
+                pair[8], pair[9], pair[10], pair[11], pair[12], pair[13], pair[14], pair[15],
+            ]);
+            seek_index.push(SeekIndexEntry {
+                uncompressed_offset,
+                compressed_offset,
+            });
+        }
+        let step_u64 = u64::try_from(step).map_err(|_| BakError::Overflow {
+            context: "seek_index_step_u64",
+        })?;
+        cursor = cursor.checked_add(step_u64).ok_or(BakError::Overflow {
+            context: "seek_index_cursor",
+        })?;
+        remaining -= step;
     }
 
     Ok(entries_end)
 }
 
-fn align_up_strict(offset: usize, align: usize) -> BakResult<usize> {
+fn align_up_strict_u64(offset: u64, align: u64) -> BakResult<u64> {
     let rem = offset % align;
     let delta = if rem == 0 { align } else { align - rem };
     offset.checked_add(delta).ok_or(BakError::Overflow {
+        context: "align_up_strict",
+    })
+}
+
+#[cfg(test)]
+fn parse_seek_index_trailer(
+    data: &[u8],
+    off: usize,
+    seek_index: &mut Vec<SeekIndexEntry>,
+) -> BakResult<usize> {
+    let mut scratch = [0u8; CONTAINER_HEADER_READ_BUF_BYTES];
+    let end = parse_seek_index_trailer_from_reader(
+        &SliceReader(data),
+        u64::try_from(off).map_err(|_| BakError::Overflow {
+            context: "seek_index_off_u64",
+        })?,
+        seek_index,
+        &mut scratch,
+        None,
+    )?;
+    usize::try_from(end).map_err(|_| BakError::Overflow {
+        context: "seek_index_end_usize",
+    })
+}
+
+#[cfg(test)]
+fn align_up_strict(offset: usize, align: usize) -> BakResult<usize> {
+    let aligned = align_up_strict_u64(
+        u64::try_from(offset).map_err(|_| BakError::Overflow {
+            context: "align_up_strict",
+        })?,
+        u64::try_from(align).map_err(|_| BakError::Overflow {
+            context: "align_up_strict",
+        })?,
+    )?;
+    usize::try_from(aligned).map_err(|_| BakError::Overflow {
         context: "align_up_strict",
     })
 }
@@ -1501,5 +1640,167 @@ mod tests {
         .await;
         assert!(matches!(err, Err(BakError::InvalidContainer { .. })));
         assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn parse_from_reader_skips_chunk_payloads_and_reads_only_headers_sfmb_and_trailers() {
+        use std::sync::Mutex;
+
+        #[derive(Debug)]
+        struct RecordingReader {
+            data: Vec<u8>,
+            ranges: Mutex<Vec<(u64, usize)>>,
+        }
+
+        impl BakReadAt for RecordingReader {
+            fn len(&self) -> u64 {
+                u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let start = usize::try_from(offset)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+                let end = start.checked_add(buf.len()).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
+                })?;
+                let slice = self
+                    .data
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+                buf.copy_from_slice(slice);
+                self.ranges.lock().expect("lock").push((offset, buf.len()));
+                Ok(())
+            }
+        }
+
+        // Build an MSSQLBAK v2 container with 4 compressed XPRESS chunks, a 0x2c seek-index
+        // trailer with 4 entries, and a trailing 4 KiB SFMB block.
+        let (mut buf, _) = build_multi_chunk_xpress_bak(4, 16);
+        // Replace the 0x24 segment-end marker with a 0x2c trailer containing 4 entries.
+        let base_parsed = BakContainer::parse(&buf).expect("parse base");
+        let last_chunk = base_parsed.chunks.last().expect("last chunk");
+        let seg_end_off = last_chunk.payload_offset + last_chunk.payload_len;
+        buf.truncate(seg_end_off);
+
+        let mut trailer = vec![0u8; 40 + 4 * 16];
+        trailer[0] = FLAG_SEGMENT_END_WITH_INDEX;
+        trailer[28..32].copy_from_slice(&4u32.to_le_bytes());
+        for (i, chunk) in base_parsed.chunks.iter().enumerate().take(4) {
+            let entry_off = 40 + i * 16;
+            let uncomp_off = u64::try_from(i * 8192).expect("u64");
+            let comp_off = u64::try_from(chunk.payload_offset).expect("u64");
+            trailer[entry_off..entry_off + 8].copy_from_slice(&uncomp_off.to_le_bytes());
+            trailer[entry_off + 8..entry_off + 16].copy_from_slice(&comp_off.to_le_bytes());
+        }
+        buf.extend_from_slice(&trailer);
+        let aligned = align_up_strict(buf.len() - 1, TAPE_BLOCK_ALIGN).expect("align");
+        buf.resize(aligned, 0);
+
+        let mut sfmb = vec![0u8; 4096];
+        sfmb[0..4].copy_from_slice(b"SFMB");
+        buf.extend_from_slice(&sfmb);
+
+        let expected = BakContainer::parse(&buf).expect("slice parse");
+        let reader = RecordingReader {
+            data: buf.clone(),
+            ranges: Mutex::new(Vec::new()),
+        };
+        let streamed = BakContainer::parse_from_reader(&reader, None).expect("reader parse");
+
+        assert_eq!(streamed.format, expected.format);
+        assert_eq!(streamed.chunks, expected.chunks);
+        assert_eq!(streamed.seek_index, expected.seek_index);
+        assert_eq!(
+            streamed.total_uncompressed_bytes,
+            expected.total_uncompressed_bytes
+        );
+
+        let recorded = reader.ranges.lock().expect("lock").clone();
+        let total_bytes_read: usize = recorded.iter().map(|(_, len)| *len).sum();
+        let compressed_payload_bytes: usize = streamed
+            .chunks
+            .iter()
+            .filter(|c| c.kind == ChunkKind::Compressed)
+            .map(|c| c.payload_len)
+            .sum();
+        assert!(compressed_payload_bytes > 0);
+        assert!(
+            total_bytes_read < buf.len().saturating_sub(compressed_payload_bytes),
+            "parse_from_reader read {total_bytes_read} bytes, expected far less than {} (payloads = {compressed_payload_bytes})",
+            buf.len()
+        );
+
+        // Assert zero reads intersect any compressed chunk payload byte range.
+        for chunk in streamed
+            .chunks
+            .iter()
+            .filter(|c| c.kind == ChunkKind::Compressed)
+        {
+            let p_start = u64::try_from(chunk.payload_offset).expect("u64");
+            let p_end = p_start + u64::try_from(chunk.payload_len).expect("u64");
+            for &(r_off, r_len) in &recorded {
+                let r_end = r_off + u64::try_from(r_len).expect("u64");
+                assert!(
+                    r_end <= p_start || r_off >= p_end,
+                    "read [{r_off}..{r_end}) overlapped compressed payload [{p_start}..{p_end})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parse_from_reader_observes_cancellation_mid_index() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CancellingReader {
+            data: Vec<u8>,
+            cancel: CancellationToken,
+            reads: AtomicUsize,
+            cancel_on_read: usize,
+        }
+
+        impl BakReadAt for CancellingReader {
+            fn len(&self) -> u64 {
+                u64::try_from(self.data.len()).unwrap_or(u64::MAX)
+            }
+
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == self.cancel_on_read {
+                    self.cancel.cancel();
+                }
+                let start = usize::try_from(offset)
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "offset"))?;
+                let end = start.checked_add(buf.len()).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "overflow")
+                })?;
+                let slice = self
+                    .data
+                    .get(start..end)
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof"))?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+
+        let (bak, _) = build_multi_chunk_xpress_bak(16, 16);
+        let cancel = CancellationToken::new();
+        let reader = CancellingReader {
+            data: bak,
+            cancel: cancel.clone(),
+            reads: AtomicUsize::new(0),
+            cancel_on_read: 3,
+        };
+
+        let err = BakContainer::parse_from_reader(&reader, Some(&cancel));
+        assert!(
+            matches!(err, Err(BakError::Core(CoreError::Cancelled))),
+            "expected Cancelled, got {err:?}"
+        );
+        assert!(
+            reader.reads.load(Ordering::SeqCst) < 16,
+            "parser should stop promptly after cancellation"
+        );
     }
 }

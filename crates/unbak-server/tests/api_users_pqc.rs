@@ -1603,6 +1603,228 @@ async fn pqc_credential_envelopes_reject_replay_missing_unknown_expired_and_rota
 }
 
 #[tokio::test]
+async fn pqc_challenge_flood_cannot_evict_legitimate_challenge_and_enforces_route_limits() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // 1. Issue legitimate challenge C_legit.
+    let victim = fetch_pqc_challenge(&app).await;
+
+    // 2. Flood 4,096 unauthenticated POST /api/crypto/pqc-challenge requests.
+    for _ in 0..4096 {
+        let _ = fetch_pqc_challenge(&app).await;
+    }
+
+    // 3. Submit a tampered version of C_legit -> rejected with HTTP 422 without consuming C_legit.
+    let mut tampered = victim.challenge.clone();
+    let tail = tampered.pop().expect("non-empty challenge");
+    tampered.push(if tail == 'A' { 'B' } else { 'A' });
+    let tampered_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &tampered,
+        "synthetic-admin-pass-1",
+    );
+    let (st_tampered, body_tampered) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": tampered_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_tampered,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "tampered challenge must be rejected: {body_tampered}"
+    );
+
+    // 4. Submit C_legit on POST /api/auth/login -> still valid after 4,096 flood requests!
+    let victim_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &victim.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_victim, body_victim) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": victim_env
+        })),
+    )
+    .await;
+    assert!(
+        !body_victim
+            .to_string()
+            .contains("invalid, expired, or already-used PQC challenge token"),
+        "legitimate challenge must not be evicted by flood: {body_victim}"
+    );
+    assert_eq!(
+        st_victim,
+        StatusCode::OK,
+        "legitimate login with pre-flood challenge must succeed: {body_victim}"
+    );
+
+    // 5. Re-using C_legit with a fresh envelope is rejected with HTTP 422 (strict single-use).
+    let reused_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &victim.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_reused, body_reused) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": reused_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_reused,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "reused challenge with new ciphertext must be rejected: {body_reused}"
+    );
+
+    // 6. Oversized body on POST /api/crypto/pqc-challenge is rejected with HTTP 413.
+    let oversized_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/crypto/pqc-challenge")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            "x".repeat(unbak_server::PQC_CHALLENGE_MAX_BODY_BYTES + 128),
+        ))
+        .expect("build oversized request");
+    let oversized_resp = app.clone().oneshot(oversized_req).await.expect("oneshot");
+    assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn pqc_corrupt_ciphertext_cannot_consume_challenge_and_concurrent_replay_is_rejected() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(
+        AppState::new(store.clone())
+            .with_login_concurrency_limit(4)
+            .with_argon2_limiter(unbak_server::Argon2Limiter::new(4)),
+    );
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // 1. Corrupt KEM ciphertext with a valid challenge fails at decapsulate_open WITHOUT consuming
+    //    the challenge nonce (so unauthenticated corrupt-ciphertext floods cannot churn
+    //    `consumed_challenges`).
+    let fresh = fetch_pqc_challenge(&app).await;
+    let corrupt_env = unbak_keys::PqcEncryptedEnvelope {
+        key_id: keys.credential_kem.key_id.clone(),
+        algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+        kem_ciphertext_b64: STANDARD.encode([0x42u8; 32]),
+        nonce_b64: STANDARD.encode([0x11u8; 12]),
+        ciphertext_b64: STANDARD.encode([0x22u8; 32]),
+        challenge: Some(fresh.challenge.clone()),
+    };
+    let (st_corrupt, body_corrupt) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": corrupt_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_corrupt,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "corrupt ciphertext must fail decapsulation: {body_corrupt}"
+    );
+    assert!(
+        body_corrupt.to_string().contains("failed to decapsulate"),
+        "expected decapsulation failure, got: {body_corrupt}"
+    );
+
+    // 2. Because Phase 1 did not consume `fresh`, a subsequent legitimate login with `fresh`
+    //    still succeeds.
+    let valid_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &fresh.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_valid, body_valid) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": valid_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_valid,
+        StatusCode::OK,
+        "legitimate login after failed decapsulation on same challenge must succeed: {body_valid}"
+    );
+
+    // 3. Concurrent submission of the same valid challenge with two distinct valid envelopes:
+    //    atomic Phase 2 re-check ensures at most one succeeds and the other returns HTTP 422.
+    let race_challenge = fetch_pqc_challenge(&app).await;
+    let env_a = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &race_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let env_b = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &race_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (res_a, res_b) = tokio::join!(
+        send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "username": "casey.admin",
+                "pqc_encrypted_password": env_a
+            })),
+        ),
+        send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "username": "casey.admin",
+                "pqc_encrypted_password": env_b
+            })),
+        ),
+    );
+    let statuses = [res_a.0, res_b.0];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::UNPROCESSABLE_ENTITY),
+        "exactly one concurrent redemption must succeed and the other must fail with 422: {res_a:?}, {res_b:?}"
+    );
+}
+
+#[tokio::test]
 async fn scoped_approver_delegation_lifecycle_and_four_eyes() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));

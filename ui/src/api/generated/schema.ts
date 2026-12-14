@@ -97,7 +97,7 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Create or update data dictionary documentation (DataSteward/Admin) */
+        /** Create or update data dictionary documentation (docs:write) */
         put: operations["upsertCatalogDoc"];
         post?: never;
         delete?: never;
@@ -115,7 +115,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Accept, reject, or override a classification suggestion (DataSteward/Approver/Admin) */
+        /** Accept, reject, or override a classification suggestion (classifications:review) */
         post: operations["reviewClassification"];
         delete?: never;
         options?: never;
@@ -133,7 +133,7 @@ export interface paths {
         /** List configured source connections */
         get: operations["listConnections"];
         put?: never;
-        /** Create a source connection (Operator/Admin) */
+        /** Create a source connection (connections:manage) */
         post: operations["createConnection"];
         delete?: never;
         options?: never;
@@ -319,10 +319,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List envelope-encrypted secret references (Admin/Approver; never plaintext) */
+        /** List envelope-encrypted secret references (keys:read; never plaintext) */
         get: operations["listKeys"];
         put?: never;
-        /** Create or register an envelope-encrypted secret (Admin) */
+        /** Create or register an envelope-encrypted secret (keys:manage) */
         post: operations["createKey"];
         delete?: never;
         options?: never;
@@ -339,7 +339,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Rotate an envelope-encrypted secret version/KEK (Admin) */
+        /** Rotate an envelope-encrypted secret version/KEK (keys:manage) */
         post: operations["rotateKey"];
         delete?: never;
         options?: never;
@@ -408,7 +408,7 @@ export interface paths {
         /** List configured pipelines */
         get: operations["listPipelines"];
         put?: never;
-        /** Create a pipeline referencing an approved policy version (Operator/Admin) */
+        /** Create a pipeline referencing an approved policy version (pipelines:manage) */
         post: operations["createPipeline"];
         delete?: never;
         options?: never;
@@ -425,7 +425,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Compute deterministic read plan and cost estimates (DataSteward/Operator/Admin) */
+        /** Compute deterministic read plan and cost estimates (pipelines:dry_run) */
         post: operations["dryRunPipeline"];
         delete?: never;
         options?: never;
@@ -442,7 +442,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Start a pipeline run and emit deterministic partitions (Operator/Admin) */
+        /** Start a pipeline run and emit deterministic partitions (runs:execute) */
         post: operations["startRun"];
         delete?: never;
         options?: never;
@@ -460,7 +460,7 @@ export interface paths {
         /** List governance policies */
         get: operations["listPolicies"];
         put?: never;
-        /** Create a governance policy (DataSteward/Admin) */
+        /** Create a governance policy (policies:author) */
         post: operations["createPolicy"];
         delete?: never;
         options?: never;
@@ -495,7 +495,7 @@ export interface paths {
         /** List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state */
         get: operations["listPolicyVersions"];
         put?: never;
-        /** Draft a new immutable policy version (DataSteward/Admin) */
+        /** Draft a new immutable policy version (policies:author) */
         post: operations["createPolicyVersion"];
         delete?: never;
         options?: never;
@@ -512,7 +512,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Approve a submitted policy version (Approver-only, enforces four-eyes) */
+        /** Approve a submitted policy version (policies:approve; enforces four-eyes) */
         post: operations["approvePolicyVersion"];
         delete?: never;
         options?: never;
@@ -529,7 +529,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Reject a submitted policy version (Approver-only) */
+        /** Reject a submitted policy version (policies:approve) */
         post: operations["rejectPolicyVersion"];
         delete?: never;
         options?: never;
@@ -546,7 +546,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Submit a draft policy version for four-eyes review (DataSteward/Admin) */
+        /** Submit a draft policy version for four-eyes review (policies:author) */
         post: operations["submitPolicyVersion"];
         delete?: never;
         options?: never;
@@ -633,7 +633,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Abort an uncommitted run (Operator/Admin) */
+        /** Abort an uncommitted run (runs:execute) */
         post: operations["abortRun"];
         delete?: never;
         options?: never;
@@ -650,7 +650,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Commit a completed run and generate immutable compliance report (Operator/Admin) */
+        /** Commit a completed run and generate immutable compliance report (runs:execute) */
         post: operations["commitRun"];
         delete?: never;
         options?: never;
@@ -701,7 +701,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Unmask sample values (Approver-only, mandatory reason, audited) */
+        /** Unmask sample values (samples:unmask; mandatory reason, audited) */
         post: operations["unmaskSample"];
         delete?: never;
         options?: never;
@@ -719,7 +719,7 @@ export interface paths {
         /** List configured target sinks */
         get: operations["listSinks"];
         put?: never;
-        /** Create a target sink (Operator/Admin) */
+        /** Create a target sink (connections:manage) */
         post: operations["createSink"];
         delete?: never;
         options?: never;
@@ -803,7 +803,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List classification suggestions (masked samples omitted for Viewer) */
+        /** List classification suggestions (catalog:read; masked samples require samples:view_masked) */
         get: operations["listClassifications"];
         put?: never;
         post?: never;
@@ -960,7 +960,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Lease the next available partition via SKIP LOCKED semantics (Operator/Admin) */
+        /** Lease the next available partition via SKIP LOCKED semantics (runs:execute) */
         post: operations["leasePartition"];
         delete?: never;
         options?: never;
@@ -977,7 +977,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Idempotently complete a leased partition with write manifest and lineage (Operator/Admin) */
+        /** Idempotently complete a leased partition with write manifest and lineage (runs:execute) */
         post: operations["completePartition"];
         delete?: never;
         options?: never;
@@ -994,7 +994,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Report a partition failure for retry or termination (Operator/Admin) */
+        /** Report a partition failure for retry or termination (runs:execute) */
         post: operations["failPartition"];
         delete?: never;
         options?: never;
@@ -1011,7 +1011,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Extend a partition lease and persist value-free checkpoint (Operator/Admin) */
+        /** Extend a partition lease and persist value-free checkpoint (runs:execute) */
         post: operations["heartbeatPartition"];
         delete?: never;
         options?: never;
@@ -1082,11 +1082,11 @@ export interface components {
         AuditListResponse: {
             chain_valid: boolean;
             entries: components["schemas"]["AuditEntry"][];
-            has_more?: boolean;
-            limit?: number;
-            offset?: number;
+            has_more: boolean;
+            limit: number;
+            offset: number;
             pqc_verified: boolean;
-            total?: number;
+            total: number;
         };
         AuditVerifyResponse: {
             algorithm: string;
@@ -1950,6 +1950,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2109,6 +2116,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2187,6 +2201,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 10 s login timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2195,6 +2216,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Payload Too Large (login request body exceeds 16 KiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation error */
             422: {
@@ -2262,6 +2290,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -2331,6 +2366,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -2404,6 +2446,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2468,6 +2517,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -2538,6 +2594,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2606,6 +2669,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -2684,6 +2754,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2756,6 +2833,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2823,6 +2907,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -2901,6 +2992,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -2969,6 +3067,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3036,6 +3141,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3111,6 +3223,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 10 s challenge timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3120,9 +3239,27 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Payload Too Large (challenge request body exceeds 1 KiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation error */
             422: {
                 headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent PQC challenge requests (load shed); retry after the indicated delay */
+            429: {
+                headers: {
+                    /** @description Suggested delay in seconds before retrying the challenge request */
+                    "Retry-After"?: number;
                     [name: string]: unknown;
                 };
                 content: {
@@ -3175,6 +3312,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3245,6 +3389,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3274,7 +3425,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth) */
+            /** @description Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401) */
             101: {
                 headers: {
                     [name: string]: unknown;
@@ -3283,8 +3434,8 @@ export interface operations {
                     "application/json": components["schemas"]["RealtimeEvent"];
                 };
             };
-            /** @description Unauthorized */
-            401: {
+            /** @description Forbidden (disallowed WebSocket Origin header) */
+            403: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3294,6 +3445,15 @@ export interface operations {
             };
             /** @description WebSocket concurrent connection limit exceeded (includes Retry-After) */
             429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Service Unavailable (server is shutting down) */
+            503: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -3347,6 +3507,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3416,6 +3583,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3489,6 +3663,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3548,6 +3729,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
         };
     };
     getOpenApi: {
@@ -3594,6 +3782,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3660,6 +3855,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3724,6 +3926,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3794,6 +4003,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3861,6 +4077,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -3934,6 +4157,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -3998,6 +4228,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4067,6 +4304,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4139,6 +4383,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -4209,6 +4460,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4281,6 +4539,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4356,6 +4621,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -4430,6 +4702,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -4500,6 +4779,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -4564,6 +4850,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4634,6 +4927,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -4701,6 +5001,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4773,6 +5080,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4848,6 +5162,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -4915,6 +5236,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -4988,6 +5316,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5060,6 +5395,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5128,6 +5470,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5195,6 +5544,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -5268,6 +5624,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5332,6 +5695,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -5402,6 +5772,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5470,6 +5847,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -5548,6 +5932,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5620,6 +6011,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5687,6 +6085,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -5765,6 +6170,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5833,6 +6245,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -5897,6 +6316,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -5967,6 +6393,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6034,6 +6467,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -6107,6 +6547,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6179,6 +6626,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6246,6 +6700,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -6315,6 +6776,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -6388,6 +6856,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6459,6 +6934,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -6532,6 +7014,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6600,6 +7089,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -6673,6 +7169,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6744,6 +7247,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
@@ -6817,6 +7327,13 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description State or uniqueness conflict */
             409: {
                 headers: {
@@ -6881,6 +7398,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description State or uniqueness conflict */
             409: {
