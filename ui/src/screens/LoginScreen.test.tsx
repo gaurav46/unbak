@@ -1,0 +1,221 @@
+import { focusManager } from '@tanstack/react-query';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it } from 'vitest';
+import { App } from '../App';
+import { API_BASE, SERVER_UNREACHABLE_MESSAGE } from '../api/client';
+import { server } from '../mocks/server';
+
+const PQC_KEYS_URL = `${API_BASE}/crypto/pqc-keys`;
+const PQC_CHALLENGE_URL = `${API_BASE}/crypto/pqc-challenge`;
+
+describe('LoginScreen', () => {
+  it('shows neutral loading status and disables Sign in until the PQC key loads', async () => {
+    let releaseKeys!: () => void;
+    const keysGate = new Promise<void>((resolve) => {
+      releaseKeys = resolve;
+    });
+
+    server.use(
+      http.get(PQC_KEYS_URL, async ({ request }) => {
+        await keysGate;
+        return HttpResponse.json(
+          {
+            credential_kem: {
+              algorithm: 'ML-KEM-768',
+              key_id: 'kem-2026-01',
+              public_key_b64: 'AAAA',
+              fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+            },
+            audit_signature: {
+              algorithm: 'ML-DSA-65',
+              key_id: 'dsa-2026-01',
+              public_key_b64: 'BBBB',
+              fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+            },
+          },
+          { status: 200, headers: { 'X-Seen': request.method } },
+        );
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
+    expect(statusRegion).toHaveClass('bg-slate-50');
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    expect(statusRegion).toHaveTextContent(/fetching nist fips 203 public key/i);
+    expect(statusRegion).not.toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeDisabled();
+
+    releaseKeys();
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    });
+    expect(statusRegion).toHaveClass('bg-emerald-50');
+    expect(statusRegion).toHaveTextContent(/kem-2026-01/);
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
+  });
+
+  it('shows an offline alert with Retry, disables Retry while refetching, and recovers when the server comes back', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+    let releaseRetry: (() => void) | null = null;
+
+    server.use(
+      http.get(PQC_KEYS_URL, async () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        if (releaseRetry === null) {
+          await new Promise<void>((resolve) => {
+            releaseRetry = resolve;
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', {
+      name: /post-quantum transport status/i,
+    });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(statusRegion).toHaveTextContent(
+      /cannot reach unbak-server to fetch the encryption key/i,
+    );
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeDisabled();
+
+    // Bring the server back, click Retry, and verify the Retrying… disabled state before recovery.
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      const retryingButton = within(statusRegion).getByRole('button', { name: /retrying…/i });
+      expect(retryingButton).toBeDisabled();
+    });
+
+    releaseRetry!();
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    });
+    expect(statusRegion).toHaveClass('bg-emerald-50');
+    expect(statusRegion).toHaveTextContent(/kem-recovered/);
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
+  });
+
+  it('recovers automatically on window focus when the server becomes reachable', async () => {
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse(null, { status: 502 });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-focus-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-focus-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    offline = false;
+    focusManager.setFocused(false);
+    focusManager.setFocused(true);
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    });
+    expect(statusRegion).toHaveTextContent(/kem-focus-recovered/);
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
+  });
+
+  it('shows the formatted offline message in the form alert on mid-submit disconnect and clears it when retry succeeds', async () => {
+    const user = userEvent.setup();
+
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    });
+
+    await user.type(screen.getByLabelText(/username/i), 'casey.admin');
+    await user.type(screen.getByLabelText(/password/i), 'demo-password');
+
+    // Simulate unbak-server going offline right before submit.
+    server.use(
+      http.get(
+        PQC_KEYS_URL,
+        () =>
+          new HttpResponse('<html>502 Bad Gateway</html>', {
+            status: 502,
+            headers: { 'Content-Type': 'text/html' },
+          }),
+      ),
+      http.post(PQC_CHALLENGE_URL, () => new HttpResponse(null, { status: 502 })),
+    );
+
+    await user.click(screen.getByRole('button', { name: /sign in/i }));
+
+    const form = screen.getByRole('form', { name: /sign in/i });
+    await waitFor(() => {
+      expect(within(form).getByRole('alert')).toHaveTextContent(SERVER_UNREACHABLE_MESSAGE);
+    });
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+
+    // Server recovers -> clicking Retry clears the stale form submit error.
+    server.resetHandlers();
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    });
+    expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+  });
+});

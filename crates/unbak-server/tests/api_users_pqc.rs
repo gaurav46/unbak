@@ -1001,7 +1001,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
     assert_eq!(st_v3b, StatusCode::FORBIDDEN, "vector 3b body: {body_v3b}");
 
     // Cross-user target-dominance in update_user & delete_user:
-    // user_only_mgr cannot modify or delete bootadmin, and bootadmin cannot modify, reset, or delete bootapprover.
+    // user_only_mgr (lacks non-delegable permissions) cannot modify, reset, or delete bootadmin or bootapprover.
     let (st, _) = send_json(
         &app,
         Method::PATCH,
@@ -1026,7 +1026,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::PATCH,
         &format!("/api/users/{}", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         Some(json!({ "active": false })),
     )
     .await;
@@ -1036,7 +1036,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::POST,
         &format!("/api/users/{}/reset-password", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         Some(json!({ "password": "Takeover-Approver-99!" })),
     )
     .await;
@@ -1046,7 +1046,7 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::DELETE,
         &format!("/api/users/{}", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         None,
     )
     .await;
@@ -1149,14 +1149,14 @@ async fn rbac_blocks_privilege_escalation_self_escalation_and_target_dominance_v
         &app,
         Method::POST,
         &format!("/api/users/{}/revoke-sessions", approver.id),
-        Some(&admin_tok),
+        Some(&user_only_tok),
         None,
     )
     .await;
     assert_eq!(
         st,
         StatusCode::FORBIDDEN,
-        "bootadmin must not revoke bootapprover sessions: {body}"
+        "user_only_mgr must not revoke bootapprover sessions: {body}"
     );
 
     // Legitimate least-privilege administration still succeeds:
@@ -1600,4 +1600,1087 @@ async fn pqc_credential_envelopes_reject_replay_missing_unknown_expired_and_rota
         body.to_string().contains("has expired"),
         "expected specific expired-challenge error message, got: {body}"
     );
+}
+
+#[tokio::test]
+async fn pqc_challenge_flood_cannot_evict_legitimate_challenge_and_enforces_route_limits() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // 1. Issue legitimate challenge C_legit.
+    let victim = fetch_pqc_challenge(&app).await;
+
+    // 2. Flood 4,096 unauthenticated POST /api/crypto/pqc-challenge requests.
+    for _ in 0..4096 {
+        let _ = fetch_pqc_challenge(&app).await;
+    }
+
+    // 3. Submit a tampered version of C_legit -> rejected with HTTP 422 without consuming C_legit.
+    let mut tampered = victim.challenge.clone();
+    let tail = tampered.pop().expect("non-empty challenge");
+    tampered.push(if tail == 'A' { 'B' } else { 'A' });
+    let tampered_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &tampered,
+        "synthetic-admin-pass-1",
+    );
+    let (st_tampered, body_tampered) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": tampered_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_tampered,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "tampered challenge must be rejected: {body_tampered}"
+    );
+
+    // 4. Submit C_legit on POST /api/auth/login -> still valid after 4,096 flood requests!
+    let victim_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &victim.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_victim, body_victim) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": victim_env
+        })),
+    )
+    .await;
+    assert!(
+        !body_victim
+            .to_string()
+            .contains("invalid, expired, or already-used PQC challenge token"),
+        "legitimate challenge must not be evicted by flood: {body_victim}"
+    );
+    assert_eq!(
+        st_victim,
+        StatusCode::OK,
+        "legitimate login with pre-flood challenge must succeed: {body_victim}"
+    );
+
+    // 5. Re-using C_legit with a fresh envelope is rejected with HTTP 422 (strict single-use).
+    let reused_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &victim.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_reused, body_reused) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": reused_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_reused,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "reused challenge with new ciphertext must be rejected: {body_reused}"
+    );
+
+    // 6. Oversized body on POST /api/crypto/pqc-challenge is rejected with HTTP 413.
+    let oversized_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/crypto/pqc-challenge")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            "x".repeat(unbak_server::PQC_CHALLENGE_MAX_BODY_BYTES + 128),
+        ))
+        .expect("build oversized request");
+    let oversized_resp = app.clone().oneshot(oversized_req).await.expect("oneshot");
+    assert_eq!(oversized_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn pqc_corrupt_ciphertext_cannot_consume_challenge_and_concurrent_replay_is_rejected() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(
+        AppState::new(store.clone())
+            .with_login_concurrency_limit(4)
+            .with_argon2_limiter(unbak_server::Argon2Limiter::new(4)),
+    );
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    // 1. Corrupt KEM ciphertext with a valid challenge fails at decapsulate_open WITHOUT consuming
+    //    the challenge nonce (so unauthenticated corrupt-ciphertext floods cannot churn
+    //    `consumed_challenges`).
+    let fresh = fetch_pqc_challenge(&app).await;
+    let corrupt_env = unbak_keys::PqcEncryptedEnvelope {
+        key_id: keys.credential_kem.key_id.clone(),
+        algorithm: unbak_keys::PQC_CREDENTIAL_ENVELOPE_ALGORITHM.to_owned(),
+        kem_ciphertext_b64: STANDARD.encode([0x42u8; 32]),
+        nonce_b64: STANDARD.encode([0x11u8; 12]),
+        ciphertext_b64: STANDARD.encode([0x22u8; 32]),
+        challenge: Some(fresh.challenge.clone()),
+    };
+    let (st_corrupt, body_corrupt) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": corrupt_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_corrupt,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "corrupt ciphertext must fail decapsulation: {body_corrupt}"
+    );
+    assert!(
+        body_corrupt.to_string().contains("failed to decapsulate"),
+        "expected decapsulation failure, got: {body_corrupt}"
+    );
+
+    // 2. Because Phase 1 did not consume `fresh`, a subsequent legitimate login with `fresh`
+    //    still succeeds.
+    let valid_env = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &fresh.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (st_valid, body_valid) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "casey.admin",
+            "pqc_encrypted_password": valid_env
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_valid,
+        StatusCode::OK,
+        "legitimate login after failed decapsulation on same challenge must succeed: {body_valid}"
+    );
+
+    // 3. Concurrent submission of the same valid challenge with two distinct valid envelopes:
+    //    atomic Phase 2 re-check ensures at most one succeeds and the other returns HTTP 422.
+    let race_challenge = fetch_pqc_challenge(&app).await;
+    let env_a = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &race_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let env_b = seal_password_pqc_with_challenge(
+        &keys,
+        "auth.login:casey.admin",
+        &race_challenge.challenge,
+        "synthetic-admin-pass-1",
+    );
+    let (res_a, res_b) = tokio::join!(
+        send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "username": "casey.admin",
+                "pqc_encrypted_password": env_a
+            })),
+        ),
+        send_json(
+            &app,
+            Method::POST,
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "username": "casey.admin",
+                "pqc_encrypted_password": env_b
+            })),
+        ),
+    );
+    let statuses = [res_a.0, res_b.0];
+    assert!(
+        statuses.contains(&StatusCode::OK) && statuses.contains(&StatusCode::UNPROCESSABLE_ENTITY),
+        "exactly one concurrent redemption must succeed and the other must fail with 422: {res_a:?}, {res_b:?}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_approver_delegation_lifecycle_and_four_eyes() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    // Bootstrap Administrator (mirrors main.rs: Admin + Operator + DataSteward; no Approver).
+    let admin_hash = hash_password_async(secret_string("synthetic-admin-pass-1"))
+        .await
+        .expect("hash");
+    let admin = store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Bootstrap Administrator".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin, Role::Operator, Role::DataSteward],
+        })
+        .await
+        .expect("create bootstrap admin");
+
+    let keys = fetch_pqc_keys(&app).await;
+    let (_, admin_login_val) = pqc_login(&app, &keys, "admin", "synthetic-admin-pass-1").await;
+    let admin_tok = serde_json::from_value::<LoginResponse>(admin_login_val)
+        .expect("admin login")
+        .access_token;
+
+    // 1. Self-escalation remains blocked (cannot grant Approver or approver permissions to self).
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&admin_tok),
+        Some(json!({ "roles": ["admin", "operator", "data_steward", "approver"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "admin must not self-assign approver: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", admin.id),
+        Some(&admin_tok),
+        Some(json!({
+            "permission_overrides": [
+                { "permission": "policies:approve", "effect": "grant" },
+                { "permission": "samples:unmask", "effect": "grant" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "admin must not self-grant approver permissions: {body}"
+    );
+
+    // 2. Admin provisions a new Approver user via POST /api/users with ML-KEM-768 encrypted password.
+    let env_create = seal_password_pqc(
+        &app,
+        &keys,
+        "users.create:morgan.new",
+        "Synthetic-Approver-Pass-1!",
+    )
+    .await;
+    let (st, created_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "morgan.new",
+            "display_name": "Morgan Approver",
+            "pqc_encrypted_password": env_create,
+            "roles": ["approver", "viewer"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "admin should create approver via scoped delegation: {created_val}"
+    );
+    let created: UserProfile = serde_json::from_value(created_val).expect("parse created approver");
+    assert!(created.permissions.contains(&Permission::PoliciesApprove));
+    assert!(created.permissions.contains(&Permission::SamplesUnmask));
+
+    // 3. New Approver signs in and approves a policy version submitted by admin (four-eyes intact).
+    let (_, approver_login_val) =
+        pqc_login(&app, &keys, "morgan.new", "Synthetic-Approver-Pass-1!").await;
+    let approver_tok = serde_json::from_value::<LoginResponse>(approver_login_val)
+        .expect("approver login")
+        .access_token;
+
+    let (st, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "delegation-src",
+            "kind": "mssql_bak",
+            "config": { "bucket": "backups", "prefix": "prod/" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create connection: {conn_val}");
+    let conn_id = conn_val["id"].as_str().expect("conn id");
+
+    let (st, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "delegation-sink",
+            "kind": "iceberg",
+            "config": { "warehouse": "s3://lake/warehouse" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sink: {sink_val}");
+    let sink_id = sink_val["id"].as_str().expect("sink id");
+
+    let (st, pol_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "delegation-policy",
+            "description": "Delegation four-eyes verification",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy: {pol_val}");
+    let policy_id = pol_val["id"].as_str().expect("policy id");
+
+    let (st, ver_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&admin_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [
+                            {
+                                "column": "status",
+                                "classification": "public",
+                                "action": "keep"
+                            }
+                        ]
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy version: {ver_val}");
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Admin cannot approve their own policy version.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&admin_tok),
+        Some(json!({ "comment": "self approval attempt" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Newly provisioned Approver approves the submitted policy version.
+    let (st, approve_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "four-eyes sign-off by delegated approver" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approver should approve: {approve_val}");
+
+    // 4. Lifecycle management: reset password, revoke sessions, deactivate, reactivate, delete.
+    let env_reset = seal_password_pqc(
+        &app,
+        &keys,
+        &format!("users.reset-password:{}", created.id),
+        "Synthetic-Approver-Pass-2!",
+    )
+    .await;
+    let (st, reset_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", created.id),
+        Some(&admin_tok),
+        Some(json!({ "pqc_encrypted_password": env_reset })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reset approver password: {reset_val}");
+    assert_eq!(reset_val["revoked_count"], 1);
+
+    // Approver logs in with new password, then admin revokes sessions.
+    let (_, approver_login2) =
+        pqc_login(&app, &keys, "morgan.new", "Synthetic-Approver-Pass-2!").await;
+    let approver_tok2 = serde_json::from_value::<LoginResponse>(approver_login2)
+        .expect("approver re-login")
+        .access_token;
+
+    let (st, revoke_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", created.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "revoke approver sessions: {revoke_val}");
+    assert_eq!(revoke_val["revoked_count"], 1);
+
+    // Revoked token is immediately invalid.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&approver_tok2),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Deactivate & reactivate approver.
+    let (st, deact_val) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", created.id),
+        Some(&admin_tok),
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "deactivate approver: {deact_val}");
+    assert_eq!(deact_val["active"], false);
+
+    let (st, act_val) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", created.id),
+        Some(&admin_tok),
+        Some(json!({ "active": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "reactivate approver: {act_val}");
+    assert_eq!(act_val["active"], true);
+
+    // Delete approver.
+    let (st, del_val) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", created.id),
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "delete approver: {del_val}");
+    assert_eq!(del_val["deleted"], true);
+
+    // 5. Verify every approver provisioning and lifecycle audit entry has `high_risk: true`
+    //    and the ML-DSA-65 signed audit chain verifies cleanly.
+    let (st, audit_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit_val["entries"]
+        .as_array()
+        .expect("audit entries array");
+    let created_id_str = created.id.to_string();
+    let expected_actions = [
+        "user.create",
+        "user.password_reset",
+        "user.sessions_revoke",
+        "user.update",
+        "user.delete",
+    ];
+    for action in expected_actions {
+        let matching: Vec<&Value> = entries
+            .iter()
+            .filter(|e| {
+                e["action"].as_str() == Some(action)
+                    && e["resource_id"].as_str() == Some(created_id_str.as_str())
+            })
+            .collect();
+        assert!(
+            !matching.is_empty(),
+            "expected audit entry for action `{action}` on approver"
+        );
+        for entry in matching {
+            assert_eq!(
+                entry["metadata"]["high_risk"].as_bool(),
+                Some(true),
+                "expected high_risk: true for `{action}` audit entry: {entry}"
+            );
+        }
+    }
+
+    let (st, verify_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit verify: {verify_val}");
+    let verify: AuditVerifyResponse = serde_json::from_value(verify_val).expect("parse verify");
+    assert!(verify.chain_valid);
+    assert!(verify.pqc_signatures_valid);
+    assert_eq!(verify.entries_checked, verify.signed_entries);
+    assert!(verify.error.is_none());
+}
+
+#[tokio::test]
+async fn users_manage_only_actor_cannot_delegate_approver_permissions() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin_hash = hash_password_async(secret_string("Admin-Pqc-Pass-1!"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "bootadmin".to_owned(),
+            display_name: "Bootstrap Administrator".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create bootstrap admin");
+
+    let keys = fetch_pqc_keys(&app).await;
+    let (_, admin_login_val) = pqc_login(&app, &keys, "bootadmin", "Admin-Pqc-Pass-1!").await;
+    let admin_tok = serde_json::from_value::<LoginResponse>(admin_login_val)
+        .expect("admin login")
+        .access_token;
+
+    // Create a narrow helpdesk role holding ONLY `users:manage` (no `roles:manage`).
+    let (st, role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "helpdesk_users_only",
+            "display_name": "Helpdesk Users Only",
+            "description": "Narrow user management role without roles:manage",
+            "permissions": ["users:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create helpdesk role: {role_val}");
+
+    // Provision a narrow helpdesk user with ONLY `users:manage`.
+    let (st, helpdesk_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "helpdesk.narrow",
+            "display_name": "Narrow Helpdesk",
+            "password": "Helpdesk-Pass-1!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create helpdesk user: {helpdesk_val}"
+    );
+    let (_, helpdesk_login_val) =
+        pqc_login(&app, &keys, "helpdesk.narrow", "Helpdesk-Pass-1!").await;
+    let helpdesk_tok = serde_json::from_value::<LoginResponse>(helpdesk_login_val)
+        .expect("helpdesk login")
+        .access_token;
+
+    // 1. `users:manage`-only actor cannot create a user granting `policies:approve` via override.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "rogue.approver1",
+            "display_name": "Rogue Approver 1",
+            "password": "Rogue-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "policies:approve", "effect": "grant", "reason": "attempt" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not grant policies:approve on create: {body}"
+    );
+
+    // 2. `users:manage`-only actor cannot create a user granting `samples:unmask` via override.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "rogue.approver2",
+            "display_name": "Rogue Approver 2",
+            "password": "Rogue-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "samples:unmask", "effect": "grant", "reason": "attempt" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not grant samples:unmask on create: {body}"
+    );
+
+    // 3. Create a target user that `helpdesk.narrow` dominates and verify `helpdesk.narrow`
+    //    still cannot grant `policies:approve` or `samples:unmask` via PATCH overrides.
+    let (st, target_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "minimal.target",
+            "display_name": "Minimal Target",
+            "password": "Target-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create minimal target: {target_val}"
+    );
+    let target: UserProfile = serde_json::from_value(target_val).expect("parse minimal target");
+
+    for perm in ["policies:approve", "samples:unmask"] {
+        let (st, body) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/users/{}", target.id),
+            Some(&helpdesk_tok),
+            Some(json!({
+                "permission_overrides": [
+                    { "permission": perm, "effect": "grant", "reason": "escalation attempt" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "users:manage-only actor must not grant {perm} via override update: {body}"
+        );
+    }
+
+    // 4. Full admin creates a minimal approver-only user holding ONLY `{policies:approve, samples:unmask}`
+    //    (using `helpdesk_users_only` with `users:manage` denied so the user's effective permissions
+    //    are strictly `{policies:approve, samples:unmask}`); `helpdesk.narrow` must be blocked from
+    //    updating, resetting password, revoking sessions, or deleting that approver-only user.
+    let (st, approver_only_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "approver.only",
+            "display_name": "Approver Only",
+            "password": "ApproverOnly-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "users:manage", "effect": "deny", "reason": "approver only" },
+                { "permission": "policies:approve", "effect": "grant", "reason": "delegated" },
+                { "permission": "samples:unmask", "effect": "grant", "reason": "delegated" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "full admin should create approver-only user: {approver_only_val}"
+    );
+    let approver_only: UserProfile =
+        serde_json::from_value(approver_only_val).expect("parse approver_only");
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", approver_only.id),
+        Some(&helpdesk_tok),
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not modify approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", approver_only.id),
+        Some(&helpdesk_tok),
+        Some(json!({ "password": "Hijack-Approver-99!" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not reset password of approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", approver_only.id),
+        Some(&helpdesk_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not revoke sessions of approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", approver_only.id),
+        Some(&helpdesk_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not delete approver-only user: {body}"
+    );
+}
+
+#[tokio::test]
+async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
+    use axum::body::to_bytes;
+    use axum::http::header;
+    use jiff::{SignedDuration, Timestamp};
+    use unbak_server::AuditEvent;
+    use unbak_server::models::{AuditEntry, AuditListResponse};
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin = bootstrap_admin(&store, "audit.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+    let (st, login_val) = pqc_login(&app, &keys, "audit.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_value(login_val).expect("admin login");
+
+    // Create a viewer (who lacks audit:read) to verify RBAC enforcement on /api/audit/export.
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_login.access_token),
+        Some(json!({
+            "username": "audit.viewer",
+            "display_name": "Audit Viewer",
+            "password": "Synthetic-Viewer-Pass-1!",
+            "roles": ["viewer"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, viewer_login_val) =
+        pqc_login(&app, &keys, "audit.viewer", "Synthetic-Viewer-Pass-1!").await;
+    assert_eq!(st, StatusCode::OK);
+    let viewer_login: LoginResponse =
+        serde_json::from_value(viewer_login_val).expect("viewer login");
+
+    // Append a controlled audit entry containing a spreadsheet formula payload.
+    let formula_entry = store
+        .append_audit(AuditEvent {
+            actor_id: Some(admin.id),
+            actor_role: "admin".to_owned(),
+            action: "policy.approve".to_owned(),
+            resource_kind: "policy".to_owned(),
+            resource_id: "=HYPERLINK(\"http://evil.invalid\")".to_owned(),
+            metadata: json!({"note": "+cmd|' /C calc'!A0"}),
+        })
+        .await
+        .expect("append formula entry");
+
+    // 1. RBAC: viewer without audit:read gets 403 on /api/audit/export.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv")
+        .header(
+            "Authorization",
+            format!("Bearer {}", viewer_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build viewer export request");
+    let resp = app.clone().oneshot(req).await.expect("viewer export");
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Invalid date range (from > to) returns 400 on both /api/audit and /api/audit/export.
+    let future_ts = Timestamp::now() + SignedDuration::from_hours(2);
+    let past_ts = Timestamp::now() - SignedDuration::from_hours(2);
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/audit?from={future_ts}&to={past_ts}"),
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "/api/audit/export?format=csv&from={future_ts}&to={past_ts}"
+        ))
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build invalid range export request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("invalid range export");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Invalid format returns 400.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=xml")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build invalid format request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("invalid format export");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Filtered GET /api/audit returns exact matching entries and preserves global chain status.
+    let (st, filtered_val) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/audit?actor_id={}&actor_role=admin&action=policy.&resource_kind=policy&from={past_ts}&to={future_ts}",
+            admin.id
+        ),
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let filtered: AuditListResponse =
+        serde_json::from_value(filtered_val).expect("parse filtered audit list");
+    assert!(filtered.chain_valid);
+    assert!(filtered.pqc_verified);
+    assert_eq!(filtered.total, 1);
+    assert!(!filtered.has_more);
+    assert_eq!(filtered.entries[0].id, formula_entry.id);
+
+    // 4. GET /api/audit/export?format=csv downloads escaped CSV and records audit.export.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv&action=policy.approve&resource_kind=policy")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build csv export request");
+    let resp = app.clone().oneshot(req).await.expect("csv export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("attachment") && v.contains(".csv"))
+    );
+    let csv_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect csv body");
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).expect("utf8 csv");
+    assert!(csv_text.starts_with("seq,id,occurred_at,actor_id,"));
+    assert!(
+        csv_text.contains("\"'=HYPERLINK(\"\"http://evil.invalid\"\")\""),
+        "formula cell must be prefixed with single quote and RFC 4180 escaped: {csv_text}"
+    );
+
+    // 5. GET /api/audit/export?format=json downloads JSON array and records another audit.export.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=json&action=policy.approve")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build json export request");
+    let resp = app.clone().oneshot(req).await.expect("json export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("application/json; charset=utf-8")
+    );
+    assert!(
+        resp.headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("attachment") && v.contains(".json"))
+    );
+    let json_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect json body");
+    let json_text = String::from_utf8(json_bytes.to_vec()).expect("utf8 json");
+    assert!(
+        !json_text.contains('\n'),
+        "JSON audit export must be compact without pretty-print newlines"
+    );
+    let exported_entries: Vec<AuditEntry> =
+        serde_json::from_slice(&json_bytes).expect("parse exported json entries");
+    assert_eq!(exported_entries.len(), 1);
+    assert_eq!(exported_entries[0].id, formula_entry.id);
+
+    // 6. Malformed timestamp returns 422 Unprocessable Entity on both /api/audit and /api/audit/export.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?from=not-a-timestamp",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv&from=not-a-timestamp")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build malformed timestamp export request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("malformed timestamp export");
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Byte-bounded export sets X-Audit-Export-Truncated: true when capped below total matches.
+    let capped_app = build_router(AppState::new(store.clone()).with_audit_export_max_bytes(512));
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=json")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build byte-capped export request");
+    let resp = capped_app.oneshot(req).await.expect("byte-capped export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-audit-export-truncated")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let capped_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect capped json body");
+    let capped_entries: Vec<AuditEntry> =
+        serde_json::from_slice(&capped_bytes).expect("parse capped json entries");
+    assert_eq!(capped_entries.len(), 1);
+
+    // Verify all three audit.export entries were appended to the audit log.
+    let (st, export_events_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=audit.export",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let export_events: AuditListResponse =
+        serde_json::from_value(export_events_val).expect("parse audit.export events");
+    assert_eq!(export_events.total, 3);
+    assert!(export_events.chain_valid);
+    assert!(export_events.pqc_verified);
 }
