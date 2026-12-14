@@ -1,5 +1,8 @@
 import {
   CheckSquare,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Database,
   FileCheck2,
   FolderTree,
@@ -11,7 +14,15 @@ import {
   SlidersHorizontal,
   UserCog,
 } from 'lucide-react';
-import { useLayoutEffect, useRef, type MouseEvent, type ReactNode } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type MouseEvent,
+  type ReactNode,
+} from 'react';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
@@ -130,11 +141,89 @@ export function AppShell({
   const mainRef = useRef<HTMLElement | null>(null);
   const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
   const headerRef = useRef<HTMLElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+  const [navScrollState, setNavScrollState] = useState({
+    canScrollLeft: false,
+    canScrollRight: false,
+  });
+
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const mobileMenuContainerRef = useRef<HTMLDivElement | null>(null);
+  const mobileMenuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const mobileMenuPanelRef = useRef<HTMLDivElement | null>(null);
+
+  const updateNavScrollCue = useCallback(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+    const canScrollLeft = nav.scrollLeft > 1;
+    const canScrollRight = nav.scrollLeft + nav.clientWidth < nav.scrollWidth - 1;
+    setNavScrollState((prev) =>
+      prev.canScrollLeft === canScrollLeft && prev.canScrollRight === canScrollRight
+        ? prev
+        : { canScrollLeft, canScrollRight },
+    );
+  }, []);
+
+  const scrollNavBy = useCallback(
+    (delta: number) => {
+      const nav = navRef.current;
+      if (!nav) return;
+      if (typeof nav.scrollBy === 'function') {
+        nav.scrollBy({ left: delta, behavior: 'smooth' });
+      } else {
+        nav.scrollLeft += delta;
+      }
+      updateNavScrollCue();
+    },
+    [updateNavScrollCue],
+  );
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav) return;
+
+    const rafId = window.requestAnimationFrame(updateNavScrollCue);
+    nav.addEventListener('scroll', updateNavScrollCue, { passive: true });
+    window.addEventListener('resize', updateNavScrollCue);
+
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      nav.removeEventListener('scroll', updateNavScrollCue);
+      window.removeEventListener('resize', updateNavScrollCue);
+    };
+  }, [updateNavScrollCue]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    mobileMenuPanelRef.current?.focus();
+
+    const handlePointerDown = (ev: globalThis.MouseEvent) => {
+      if (
+        mobileMenuContainerRef.current &&
+        !mobileMenuContainerRef.current.contains(ev.target as Node)
+      ) {
+        setMobileMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setMobileMenuOpen(false);
+        mobileMenuButtonRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [mobileMenuOpen]);
 
   useLayoutEffect(() => {
     const header = headerRef.current;
     if (!header) return;
 
+    const nav = navRef.current;
     const root = document.documentElement;
     const updateHeaderOffset = () => {
       const isSticky = window.getComputedStyle(header).position === 'sticky';
@@ -149,8 +238,14 @@ export function AppShell({
     updateHeaderOffset();
 
     const observer =
-      typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateHeaderOffset) : null;
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            updateHeaderOffset();
+            updateNavScrollCue();
+          })
+        : null;
     observer?.observe(header);
+    if (nav) observer?.observe(nav);
     window.addEventListener('resize', updateHeaderOffset);
 
     return () => {
@@ -158,7 +253,7 @@ export function AppShell({
       window.removeEventListener('resize', updateHeaderOffset);
       root.style.removeProperty('--app-header-offset');
     };
-  }, []);
+  }, [updateNavScrollCue]);
 
   return (
     <div className="min-h-screen bg-surface text-on-surface flex flex-col lg:flex-row">
@@ -183,48 +278,82 @@ export function AppShell({
             <div className="hidden lg:block text-xs font-bold tracking-tight">unbak</div>
           </div>
 
-          <nav
-            aria-label="Primary navigation"
-            className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain"
+          <div
+            data-testid="primary-nav-scroll-wrapper"
+            data-can-scroll-left={String(navScrollState.canScrollLeft)}
+            data-can-scroll-right={String(navScrollState.canScrollRight)}
+            className="relative flex min-w-0 flex-1 lg:flex-none lg:w-full lg:flex-col"
           >
-            {NAV_ITEMS.map((item) => {
-              const Icon = item.icon;
-              const isActive = item.id === activeScreen;
-              const href = hrefForScreen
-                ? hrefForScreen(item.id)
-                : serializeRoute({ screen: item.id, params: {} });
-              return (
-                <a
-                  key={item.id}
-                  href={href}
-                  aria-current={isActive ? 'page' : undefined}
-                  aria-label={item.label}
-                  title={item.label}
-                  onClick={(event) => {
-                    if (isModifiedClick(event)) return;
-                    event.preventDefault();
-                    onSelectScreen(item.id);
-                  }}
-                  className={`group flex w-[76px] sm:w-20 shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
-                    isActive
-                      ? 'font-bold text-on-surface'
-                      : 'font-medium text-on-surface-variant hover:text-on-surface'
-                  }`}
+            {navScrollState.canScrollLeft && (
+              <div className="lg:hidden pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-0.5 pr-5 bg-gradient-to-r from-surface-container-low via-surface-container-low/95 to-transparent">
+                <button
+                  type="button"
+                  aria-label="Scroll navigation left"
+                  onClick={() => scrollNavBy(-160)}
+                  className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-full border border-outline bg-white text-on-surface-variant hover:bg-surface-container transition-colors"
                 >
-                  <span
-                    className={`flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                  <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+
+            <nav
+              ref={navRef}
+              aria-label="Primary navigation"
+              className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain scroll-pr-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            >
+              {NAV_ITEMS.map((item) => {
+                const Icon = item.icon;
+                const isActive = item.id === activeScreen;
+                const href = hrefForScreen
+                  ? hrefForScreen(item.id)
+                  : serializeRoute({ screen: item.id, params: {} });
+                return (
+                  <a
+                    key={item.id}
+                    href={href}
+                    aria-current={isActive ? 'page' : undefined}
+                    aria-label={item.label}
+                    title={item.label}
+                    onClick={(event) => {
+                      if (isModifiedClick(event)) return;
+                      event.preventDefault();
+                      onSelectScreen(item.id);
+                    }}
+                    className={`group flex w-[76px] sm:w-20 lg:w-full shrink-0 flex-col items-center justify-center gap-1 rounded-xl min-h-11 py-1 lg:min-h-0 lg:py-0.5 text-center text-[11px] leading-tight transition-colors ${
                       isActive
-                        ? 'bg-secondary-container text-on-secondary-container'
-                        : 'group-hover:bg-surface-container-high'
+                        ? 'font-bold text-on-surface'
+                        : 'font-medium text-on-surface-variant hover:text-on-surface'
                     }`}
                   >
-                    <Icon className="h-5 w-5" aria-hidden="true" />
-                  </span>
-                  {item.shortLabel}
-                </a>
-              );
-            })}
-          </nav>
+                    <span
+                      className={`flex h-8 w-14 items-center justify-center rounded-full transition-colors ${
+                        isActive
+                          ? 'bg-secondary-container text-on-secondary-container'
+                          : 'group-hover:bg-surface-container-high'
+                      }`}
+                    >
+                      <Icon className="h-5 w-5" aria-hidden="true" />
+                    </span>
+                    {item.shortLabel}
+                  </a>
+                );
+              })}
+            </nav>
+
+            {navScrollState.canScrollRight && (
+              <div className="lg:hidden pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pl-5 pr-0.5 bg-gradient-to-l from-surface-container-low via-surface-container-low/95 to-transparent">
+                <button
+                  type="button"
+                  aria-label="Scroll navigation right"
+                  onClick={() => scrollNavBy(160)}
+                  className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-full border border-outline bg-white text-on-surface-variant hover:bg-surface-container transition-colors"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </div>
+            )}
+          </div>
 
           <div
             className="mt-auto hidden lg:flex flex-col items-center gap-1 px-2 text-center text-[10px] leading-tight text-on-surface-variant"
@@ -239,11 +368,11 @@ export function AppShell({
       <div className="flex-1 flex flex-col min-w-0">
         <header
           ref={headerRef}
-          className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-4 py-2.5 sm:px-6 sm:py-3"
+          className="sm:sticky sm:top-0 z-20 bg-surface/95 backdrop-blur border-b border-slate-200 px-3.5 py-2.5 sm:px-6 sm:py-3"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2.5 sm:gap-4">
-            <div className="min-w-0">
-              <h1 className="text-lg sm:text-[22px] leading-6 sm:leading-7 font-medium text-on-surface">
+          <div className="flex items-center justify-between gap-2 sm:flex-wrap sm:gap-4">
+            <div className="min-w-0 flex-1 sm:flex-initial">
+              <h1 className="text-base sm:text-[22px] leading-6 sm:leading-7 font-semibold sm:font-medium text-on-surface truncate">
                 {activeNav.label}
               </h1>
               <p className="hidden sm:block text-sm text-on-surface-variant">
@@ -251,41 +380,115 @@ export function AppShell({
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            <div className="flex shrink-0 sm:flex-wrap items-center gap-1.5 sm:gap-3">
               <RealtimeHeaderControls onNavigate={handleRouteNavigate} />
-              <ThemeSwitcher />
+              <div className="hidden sm:inline-flex">
+                <ThemeSwitcher />
+              </div>
               <div
+                ref={mobileMenuContainerRef}
                 role="region"
                 aria-label="Signed-in user"
-                className="flex flex-wrap items-center gap-2"
+                className="relative flex items-center gap-2"
               >
-                <div className="flex items-center gap-2 text-sm text-on-surface">
+                <div className="hidden sm:flex flex-wrap items-center gap-2">
+                  <div className="flex items-center gap-2 text-sm text-on-surface">
+                    <span
+                      aria-hidden="true"
+                      className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                    >
+                      {initials(user.username)}
+                    </span>
+                    <span className="font-medium">{user.username}</span>
+                  </div>
+                  <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
+                    {user.roles.map((role) => (
+                      <li
+                        key={role}
+                        className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
+                      >
+                        {formatRoleLabel(role)}
+                      </li>
+                    ))}
+                  </ul>
+                  <button
+                    type="button"
+                    onClick={logout}
+                    className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                    Sign out
+                  </button>
+                </div>
+
+                <button
+                  ref={mobileMenuButtonRef}
+                  type="button"
+                  aria-expanded={mobileMenuOpen}
+                  aria-haspopup="dialog"
+                  aria-controls="mobile-user-menu"
+                  aria-label={`Account and theme menu for ${user.username}`}
+                  onClick={() => setMobileMenuOpen((open) => !open)}
+                  className="sm:hidden inline-flex h-9 items-center gap-1 rounded-full border border-outline-variant bg-surface-container-low pl-1 pr-2 text-xs font-semibold text-on-surface hover:bg-surface-container transition-colors"
+                >
                   <span
                     aria-hidden="true"
-                    className="flex h-8 w-8 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                    className="flex h-7 w-7 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-[11px] font-bold uppercase"
                   >
                     {initials(user.username)}
                   </span>
-                  <span className="font-medium">{user.username}</span>
-                </div>
-                <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
-                  {user.roles.map((role) => (
-                    <li
-                      key={role}
-                      className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
-                    >
-                      {formatRoleLabel(role)}
-                    </li>
-                  ))}
-                </ul>
-                <button
-                  type="button"
-                  onClick={logout}
-                  className="inline-flex h-10 sm:h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
-                >
-                  <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                  Sign out
+                  <ChevronDown className="h-3.5 w-3.5 text-on-surface-variant" aria-hidden="true" />
                 </button>
+
+                {mobileMenuOpen && (
+                  <div
+                    ref={mobileMenuPanelRef}
+                    id="mobile-user-menu"
+                    role="dialog"
+                    aria-label="Account and theme menu"
+                    tabIndex={-1}
+                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline-variant bg-white shadow-lg p-3 space-y-3 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                  >
+                    <div className="space-y-2 border-b border-slate-200 pb-2.5">
+                      <div className="flex items-center gap-2 text-sm text-on-surface">
+                        <span
+                          aria-hidden="true"
+                          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-sky-50 text-sky-800 text-xs font-bold uppercase"
+                        >
+                          {initials(user.username)}
+                        </span>
+                        <span className="font-medium truncate">{user.username}</span>
+                      </div>
+                      <ul aria-label="Roles" className="flex flex-wrap items-center gap-1">
+                        {user.roles.map((role) => (
+                          <li
+                            key={role}
+                            className="rounded-lg border border-outline-variant px-2 py-0.5 text-xs font-medium text-on-surface-variant"
+                          >
+                            {formatRoleLabel(role)}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="space-y-1.5 border-b border-slate-200 pb-2.5">
+                      <p className="text-[11px] font-medium text-on-surface-variant">Theme</p>
+                      <ThemeSwitcher />
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMobileMenuOpen(false);
+                        logout();
+                      }}
+                      className="w-full inline-flex h-10 items-center gap-2 rounded-lg px-2.5 text-xs font-semibold text-primary hover:bg-indigo-50 whitespace-nowrap"
+                    >
+                      <LogOut className="h-4 w-4" aria-hidden="true" />
+                      Sign out
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           </div>
