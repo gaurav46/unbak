@@ -31,7 +31,7 @@ and land the result in ClickHouse, all from the UI.
 | Workstream | Agent | Scope |
 |---|---|---|
 | W1.1 `.bak` source v1 | `mssql-format` | Uncompressed and XPRESS backups, NONE/ROW data compression, the common types, in-row and row-overflow LOBs, catalog discovery, selective mode, PFS/IAM filtering, fuzzy-page measurement, sampling, **partition planning** |
-| W1.2 Policy & de-id engine | `governance` | Policy model and compiler, row predicates (DataFusion expressions), all four de-id techniques, **patient and member entity types**, lower-env validation |
+| W1.2 Policy & de-id engine | `governance` | Policy model and compiler, row predicates (custom `unbak-policy` row-predicate parser and evaluator), all four de-id techniques, **patient and member entity types**, lower-env validation |
 | W1.3 Classifier v1 | `governance` | Name and type rules, value profilers, the HIPAA-18 and secrets packs, scoring |
 | W1.4 Control plane v1 | `control-plane` | Axum API + OpenAPI, Postgres schema and migrations, the run planner and partition queue with leases, the worker, **encrypted key store (KEK from file/env)**, local auth with basic roles, the audit log, the CLI |
 | W1.5 ClickHouse sink v1 | `sink-engineer` | RAW mode DDL, stage → `REPLACE PARTITION`/`EXCHANGE TABLES`, dedup tokens, a least-privilege user, several workers writing into one stage |
@@ -49,7 +49,7 @@ and land the result in ClickHouse, all from the UI.
 ## P2 · Scale-out, lake sink, governance depth · ~35–45 pw
 
 - **Distributed runs at target scale**: streaming partitions per stripe and block range, cross-partition LOB fetch, an autoscaled worker pool, shard-aware ClickHouse writers, and chaos tests. Exit includes a 1 TB nightly run scaling linearly and a first 10 TB run.
-- **Iceberg sink**: iceberg-rust with Parquet (ZSTD), the **SQL catalog in unbak's Postgres**, object stores S3/Azure/GCS/local, a coordinator snapshot commit, partition spec from the policy, `unbak lake views` for DuckDB, and a DuckDB verification test.
+- **Iceberg sink**: pure-Rust `parquet` writer (ZSTD), the **SQL catalog in unbak's Postgres**, object stores S3/Azure/GCS/local, a coordinator snapshot commit, partition spec from the policy, `unbak lake views` for DuckDB, and a DuckDB verification test.
 - **Docs and lineage**: the data dictionary, a lineage graph, Markdown/HTML export.
 - **Compliance**: hash-chained audit, report export, retention policies.
 - **Auth**: OIDC, group-to-role mapping, four-eyes approvals.

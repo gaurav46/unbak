@@ -7,7 +7,7 @@
 /crates/unbak-keys/                 @gaurav46
 /crates/unbak-deid/                 @gaurav46
 /crates/unbak-policy/               @gaurav46
-/crates/unbak-server/src/auth/      @gaurav46
+/crates/unbak-server/src/auth.rs    @gaurav46
 /fuzz/                              @gaurav46
 /.github/                           @gaurav46
 /deny.toml                          @gaurav46

@@ -6,7 +6,7 @@
 |---|---|---|
 | G1 | Read SQL Server `.bak` files **without a restore and without a SQL Server instance**. | The oracle suite: decoded rows equal a restore into a SQL Server container, byte for byte, across the factory matrix. |
 | G2 | **Read only what is selected.** I/O and decode cost scale with the selection, not with the backup. | Selective mode reads ≤ 10% of a 2 TB backup for 3 typical tables. |
-| G3 | **Flat memory per worker.** Each worker's peak RSS is bounded by `--memory-limit`, not by the backup size. | Peak RSS ≤ limit + fixed overhead at 10 GB, 100 GB, 1 TB and 10 TB synthetic backups. |
+| G3 | **Flat memory per worker.** Each worker's peak RSS is bounded by `--memory-limit-bytes`, not by the backup size. | Peak RSS ≤ limit + fixed overhead at 10 GB, 100 GB, 1 TB and 10 TB synthetic backups. |
 | G4 | **Scale out.** A full import of a **10 TB** backup (compressed, all stripes) finishes in **≤ 2 hours** on a sized cluster. | The nightly scale test at 1 TB extrapolates linearly, and a monthly 10 TB run meets the window ([ADR 0010](../adr/0010-distributed-runs.md)). |
 | G5 | **Modular sources and sinks.** A new connector is one crate implementing stable traits, with no changes to core. | Adding the Postgres source in P4 touches no file outside `crates/source-postgres` and the registry. |
 | G6 | **Nothing sensitive leaves unless a human approved it.** | Deny by default. The leak scan over every test sink output finds 0 unapproved PHI or secret values. |
