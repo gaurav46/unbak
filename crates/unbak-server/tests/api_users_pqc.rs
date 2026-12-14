@@ -1714,7 +1714,11 @@ async fn pqc_challenge_flood_cannot_evict_legitimate_challenge_and_enforces_rout
 #[tokio::test]
 async fn pqc_corrupt_ciphertext_cannot_consume_challenge_and_concurrent_replay_is_rejected() {
     let store = Arc::new(InMemoryStore::new());
-    let app = build_router(AppState::new(store.clone()));
+    let app = build_router(
+        AppState::new(store.clone())
+            .with_login_concurrency_limit(4)
+            .with_argon2_limiter(unbak_server::Argon2Limiter::new(4)),
+    );
     bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
     let keys = fetch_pqc_keys(&app).await;
 
