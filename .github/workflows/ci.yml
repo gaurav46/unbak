@@ -30,6 +30,7 @@ jobs:
     outputs:
       rust: ${{ steps.d.outputs.rust }}
       fuzz: ${{ steps.d.outputs.fuzz }}
+      fuzz_targets: ${{ steps.d.outputs.fuzz_targets }}
       ui: ${{ steps.d.outputs.ui }}
     steps:
       - uses: actions/checkout@v7
@@ -39,6 +40,19 @@ jobs:
         run: |
           echo "rust=$([ -f Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "fuzz=$([ -f fuzz/Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          fuzz_targets=$(python3 - <<'PY'
+          import json, pathlib, tomllib
+          p = pathlib.Path("fuzz/Cargo.toml")
+          if p.is_file():
+              with p.open("rb") as f:
+                  data = tomllib.load(f)
+              targets = [b["name"] for b in data.get("bin", []) if isinstance(b, dict) and b.get("name")]
+          else:
+              targets = []
+          print(json.dumps(targets, separators=(",", ":")))
+          PY
+          )
+          echo "fuzz_targets=$fuzz_targets" >> "$GITHUB_OUTPUT"
           echo "ui=$([ -f ui/package.json ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
 
   rust:
@@ -110,12 +124,16 @@ jobs:
           command: check
           arguments: --all-features --config deny.toml
 
-  fuzz-smoke:
-    name: Fuzz smoke (60 s per target)
+  fuzz-smoke-target:
+    name: Fuzz smoke · ${{ matrix.target }}
     needs: detect
-    if: needs.detect.outputs.fuzz == 'true'
+    if: needs.detect.outputs.fuzz == 'true' && needs.detect.outputs.fuzz_targets != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.detect.outputs.fuzz_targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -127,19 +145,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - name: Run each fuzz target
-        run: |
-          for t in $(cargo +nightly fuzz list); do
-            echo "::group::$t"
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=60 -rss_limit_mb=2048
-            echo "::endgroup::"
-          done
+          shared-key: fuzz
+      - name: Run fuzz target
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$FUZZ_TARGET" -- -max_total_time=60 -rss_limit_mb=2048
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts
-          path: fuzz/artifacts/
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
           retention-days: 14
+
+  fuzz-smoke:
+    name: Fuzz smoke (60 s per target)
+    needs: [detect, fuzz-smoke-target]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check fuzz smoke results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          FUZZ_ENABLED: ${{ needs.detect.outputs.fuzz }}
+          FUZZ_RESULT: ${{ needs.fuzz-smoke-target.result }}
+        run: |
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
+            exit 1
+          fi
+          if [ "$FUZZ_ENABLED" != "true" ]; then
+            echo "Fuzzing not enabled; skipping."
+            exit 0
+          fi
+          if [ "$FUZZ_RESULT" = "success" ]; then
+            echo "All fuzz smoke targets passed."
+            exit 0
+          fi
+          echo "::error::Fuzz smoke matrix did not succeed (result: $FUZZ_RESULT)"
+          exit 1
 
   ui:
     name: UI · lint, typecheck, test, build, e2e
