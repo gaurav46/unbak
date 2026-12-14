@@ -6,7 +6,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
-import { apiCall } from './client';
+import { apiCall, apiDownload } from './client';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
@@ -758,22 +758,74 @@ export function useDeleteRole() {
   });
 }
 
-export interface AuditLogPageParams {
+export interface AuditLogFilterParams {
+  actor_id?: string;
+  actor_role?: string;
+  action?: string;
+  resource_kind?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface AuditLogPageParams extends AuditLogFilterParams {
   limit?: number;
   offset?: number;
 }
 
+function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | undefined {
+  if (!params) return undefined;
+  const query: AuditLogPageParams = {};
+  if (params.limit !== undefined) query.limit = params.limit;
+  if (params.offset !== undefined) query.offset = params.offset;
+  if (params.actor_id?.trim()) query.actor_id = params.actor_id.trim();
+  if (params.actor_role?.trim()) query.actor_role = params.actor_role.trim();
+  if (params.action?.trim()) query.action = params.action.trim();
+  if (params.resource_kind?.trim()) query.resource_kind = params.resource_kind.trim();
+  if (params.from?.trim()) query.from = params.from.trim();
+  if (params.to?.trim()) query.to = params.to.trim();
+  return Object.keys(query).length > 0 ? query : undefined;
+}
+
 export function useAuditLog(enabled = true, params?: AuditLogPageParams) {
-  const limit = params?.limit;
-  const offset = params?.offset;
+  const query = compactAuditQuery(params);
   return useQuery({
-    queryKey: ['audit', { limit, offset }],
+    queryKey: ['audit', query ?? {}],
     enabled,
     queryFn: ({ signal }) =>
       apiCall('get', '/audit', {
-        query: limit !== undefined || offset !== undefined ? { limit, offset } : undefined,
+        query,
         signal,
       }),
+  });
+}
+
+export function useExportAuditLog() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      format,
+      filters,
+    }: {
+      format: 'csv' | 'json';
+      filters?: AuditLogFilterParams;
+    }) => {
+      const compact = compactAuditQuery(filters);
+      return apiDownload('get', '/audit/export', {
+        query: {
+          format,
+          actor_id: compact?.actor_id,
+          actor_role: compact?.actor_role,
+          action: compact?.action,
+          resource_kind: compact?.resource_kind,
+          from: compact?.from,
+          to: compact?.to,
+        },
+        accept: format === 'json' ? 'application/json' : 'text/csv',
+      });
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }
 

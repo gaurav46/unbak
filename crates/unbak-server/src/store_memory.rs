@@ -59,17 +59,52 @@ use crate::models::{
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
-    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
-    has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_RUNS_PAGE_LIMIT, MetadataStore,
+    NewClassificationSuggestion, NewUser, RunListParams, has_full_admin_permissions,
+    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_error_detail, validate_object_store_url, validate_policy_definition_with_catalog,
+    validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
+    if let Some(actor_id) = params.actor_id
+        && entry.actor_id != Some(actor_id)
+    {
+        return false;
+    }
+    if let Some(ref actor_role) = params.actor_role
+        && !entry.actor_role.eq_ignore_ascii_case(actor_role)
+    {
+        return false;
+    }
+    if let Some(ref action) = params.action
+        && !entry.action.starts_with(action.as_str())
+    {
+        return false;
+    }
+    if let Some(ref resource_kind) = params.resource_kind
+        && !entry.resource_kind.eq_ignore_ascii_case(resource_kind)
+    {
+        return false;
+    }
+    if let Some(from) = params.from
+        && entry.occurred_at < from
+    {
+        return false;
+    }
+    if let Some(to) = params.to
+        && entry.occurred_at > to
+    {
+        return false;
+    }
+    true
+}
 
 /// Documented cap on concurrently active (`pending` or `leased`) snapshot discovery jobs.
 pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
@@ -4613,6 +4648,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_audit(&self, params: AuditListParams) -> Result<AuditListResponse> {
+        let params = params.normalized()?;
         let limit = params
             .limit
             .unwrap_or(DEFAULT_AUDIT_PAGE_LIMIT)
@@ -4621,19 +4657,25 @@ impl MetadataStore for InMemoryStore {
 
         let (entries, total, has_more, checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
-            let total = log.entries.len();
+            let full_total = log.entries.len();
+            let matching: Vec<&AuditEntry> = log
+                .entries
+                .iter()
+                .filter(|entry| matches_audit_filters(entry, &params))
+                .collect();
+            let total = matching.len();
             let start = offset.min(total);
             let end = start.saturating_add(limit).min(total);
-            let entries = log.entries[start..end].to_vec();
+            let entries = matching[start..end].iter().map(|e| (*e).clone()).collect();
             let has_more = end < total;
-            let checkpoint = if log.checkpoint.verified_len <= total {
+            let checkpoint = if log.checkpoint.verified_len <= full_total {
                 log.checkpoint.clone()
             } else {
                 AuditVerifyCheckpoint::default()
             };
             let captured_epoch = log.mutation_epoch;
-            let suffix = if checkpoint.verified_len < total {
-                log.entries[checkpoint.verified_len..total].to_vec()
+            let suffix = if checkpoint.verified_len < full_total {
+                log.entries[checkpoint.verified_len..full_total].to_vec()
             } else {
                 Vec::new()
             };
@@ -4710,6 +4752,31 @@ impl MetadataStore for InMemoryStore {
             limit: u64::try_from(limit).unwrap_or(u64::MAX),
             offset: u64::try_from(offset).unwrap_or(u64::MAX),
             has_more,
+        })
+    }
+
+    async fn list_audit_export(
+        &self,
+        params: AuditListParams,
+        max_rows: usize,
+    ) -> Result<AuditExportResult> {
+        let params = params.normalized()?;
+        let cap = max_rows.clamp(1, MAX_AUDIT_EXPORT_LIMIT);
+        let log = self.audit_read()?;
+        let mut entries = Vec::new();
+        let mut total_matching: usize = 0;
+        for entry in &log.entries {
+            if matches_audit_filters(entry, &params) {
+                total_matching = total_matching.saturating_add(1);
+                if entries.len() < cap {
+                    entries.push(entry.clone());
+                }
+            }
+        }
+        Ok(AuditExportResult {
+            truncated: total_matching > entries.len(),
+            total_matching: u64::try_from(total_matching).unwrap_or(u64::MAX),
+            entries,
         })
     }
 
@@ -6676,6 +6743,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(5),
                 offset: Some(0),
+                ..Default::default()
             })
             .await
             .expect("page 1");
@@ -6693,6 +6761,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(5),
                 offset: Some(10),
+                ..Default::default()
             })
             .await
             .expect("page 3");
@@ -6709,6 +6778,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(0),
                 offset: Some(999),
+                ..Default::default()
             })
             .await
             .expect("clamped low");
@@ -6720,6 +6790,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(MAX_AUDIT_PAGE_LIMIT + 100),
                 offset: Some(0),
+                ..Default::default()
             })
             .await
             .expect("clamped high");
@@ -6749,6 +6820,7 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(5),
                 offset: Some(10),
+                ..Default::default()
             })
             .await
             .expect("after append");
@@ -6763,11 +6835,113 @@ mod tests {
             .list_audit(AuditListParams {
                 limit: Some(5),
                 offset: Some(0),
+                ..Default::default()
             })
             .await
             .expect("after tamper");
         assert!(!tampered.chain_valid);
         assert!(!tampered.pqc_verified);
+    }
+
+    #[tokio::test]
+    async fn list_audit_filters_and_export_preserve_global_chain_integrity() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "filter_admin", vec![Role::Admin]).await;
+        let steward = mk_user(&store, "filter_steward", vec![Role::DataSteward]).await;
+
+        let e1 = store
+            .append_audit(AuditEvent {
+                actor_id: Some(admin.id()),
+                actor_role: "admin".to_owned(),
+                action: "policy.approve".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: "pol-1".to_owned(),
+                metadata: json!({"version": 1}),
+            })
+            .await
+            .expect("append e1");
+        let e2 = store
+            .append_audit(AuditEvent {
+                actor_id: Some(steward.id()),
+                actor_role: "data_steward".to_owned(),
+                action: "doc.upsert".to_owned(),
+                resource_kind: "doc".to_owned(),
+                resource_id: "dbo.patients".to_owned(),
+                metadata: json!({}),
+            })
+            .await
+            .expect("append e2");
+        let e3 = store
+            .append_audit(AuditEvent {
+                actor_id: Some(admin.id()),
+                actor_role: "admin".to_owned(),
+                action: "policy.create".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: "pol-2".to_owned(),
+                metadata: json!({}),
+            })
+            .await
+            .expect("append e3");
+
+        // Invalid date range returns BadRequest (400).
+        let invalid = store
+            .list_audit(AuditListParams {
+                from: Some(e3.occurred_at + SignedDuration::from_secs(60)),
+                to: Some(e1.occurred_at),
+                ..Default::default()
+            })
+            .await;
+        assert!(matches!(invalid, Err(ServerError::BadRequest(_))));
+
+        // Filter by actor_id + action prefix + resource_kind + actor_role (case-insensitive).
+        let filtered = store
+            .list_audit(AuditListParams {
+                limit: Some(1),
+                offset: Some(0),
+                actor_id: Some(admin.id()),
+                actor_role: Some("ADMIN".to_owned()),
+                action: Some("policy.".to_owned()),
+                resource_kind: Some("POLICY".to_owned()),
+                from: Some(e1.occurred_at),
+                to: Some(e3.occurred_at),
+            })
+            .await
+            .expect("filtered list");
+        assert!(filtered.chain_valid);
+        assert!(filtered.pqc_verified);
+        assert_eq!(filtered.total, 2);
+        assert!(filtered.has_more);
+        assert_eq!(filtered.entries.len(), 1);
+        assert_eq!(filtered.entries[0].id, e1.id);
+
+        // Export enforces bounded cap and reports truncation accurately.
+        let exported = store
+            .list_audit_export(
+                AuditListParams {
+                    action: Some("policy.".to_owned()),
+                    ..Default::default()
+                },
+                1,
+            )
+            .await
+            .expect("bounded export");
+        assert_eq!(exported.entries.len(), 1);
+        assert_eq!(exported.total_matching, 2);
+        assert!(exported.truncated);
+
+        // Tampering an entry outside the filtered subset still flips global chain_valid to false.
+        let e2_idx = usize::try_from(e2.seq - 1).expect("seq index");
+        store.tamper_audit_for_test(e2_idx, "tampered.outside.filter");
+        let after_tamper = store
+            .list_audit(AuditListParams {
+                action: Some("policy.".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("filtered after tamper");
+        assert_eq!(after_tamper.total, 2);
+        assert!(!after_tamper.chain_valid);
+        assert!(!after_tamper.pqc_verified);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
