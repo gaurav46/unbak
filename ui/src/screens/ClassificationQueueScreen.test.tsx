@@ -683,4 +683,70 @@ describe('ClassificationQueueScreen', () => {
     expect(new URLSearchParams(window.location.search).get('table')).toBeNull();
     expect(new URLSearchParams(window.location.search).get('column')).toBeNull();
   });
+
+  it('scopes per-card Accepting… pending feedback to the clicked suggestion while keeping sibling cards interactive', async () => {
+    const user = userEvent.setup();
+    let resolveReview!: () => void;
+    server.use(
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params }) => {
+        await new Promise<void>((r) => {
+          resolveReview = r;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8011-000000000077',
+          column_id: '00000000-0000-4000-8006-000000000001',
+          suggestion_id: String(params.id),
+          label: 'phi.direct',
+          rationale: null,
+          reviewed_by: '00000000-0000-4000-8001-000000000002',
+          version: 1,
+          created_at: '2026-12-06T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    const ssnCard = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const firstNameCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.first_name/i,
+    });
+
+    await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+
+    const acceptingBtn = await within(ssnCard).findByRole('button', { name: /accepting…/i });
+    expect(acceptingBtn).toBeDisabled();
+    expect(acceptingBtn).toHaveAttribute('aria-busy', 'true');
+    // Sibling card's Accept button remains enabled.
+    expect(within(firstNameCard).getByRole('button', { name: /^accept$/i })).toBeEnabled();
+
+    resolveReview();
+    await waitFor(() =>
+      expect(
+        within(ssnCard).queryByRole('button', { name: /accepting…/i }),
+      ).not.toBeInTheDocument(),
+    );
+  });
+
+  it('renders EmptyState with navigation to Connections & Snapshots when no snapshot is selected', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    expect(
+      await screen.findByRole('heading', { level: 2, name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+    const goButton = screen.getByRole('button', { name: /go to connections & snapshots/i });
+    await user.click(goButton);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i }),
+    ).toBeInTheDocument();
+  });
 });

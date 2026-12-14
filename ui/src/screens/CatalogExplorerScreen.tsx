@@ -10,9 +10,11 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
 import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
+import { AsyncSection } from '../components/AsyncSection';
 import { DetailPopover } from '../components/DetailPopover';
+import { EmptyState } from '../components/EmptyState';
 import { Checkbox, TextInput } from '../components/FormControls';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
@@ -305,72 +307,88 @@ export function CatalogExplorerScreen({
           </div>
 
           <div className="p-3 space-y-3">
-            {catalogQuery.isLoading && (
-              <div className="text-xs text-slate-500 px-2 py-4">Loading catalog tree…</div>
-            )}
-            {catalogQuery.error && (
-              <QueryErrorBanner
+            {!selection.snapshotId ? (
+              <EmptyState
+                compact
+                icon={<FolderTree className="h-4 w-4" />}
+                title="Select a snapshot."
+                description="Choose a source connection and snapshot above to browse schemas and tables."
+              />
+            ) : (
+              <AsyncSection
+                isLoading={catalogQuery.isLoading}
                 error={catalogQuery.error}
-                title="Unable to load catalog."
+                isEmpty={tables.length === 0}
                 onRetry={() => void catalogQuery.refetch()}
                 isRetrying={catalogQuery.isFetching}
-              />
+                loadingLabel="Loading catalog tree…"
+                loadingClassName="px-2 py-4 text-xs"
+                errorTitle="Unable to load catalog."
+                empty={
+                  <EmptyState
+                    compact
+                    icon={<Table2 className="h-4 w-4" />}
+                    title="No tables in this snapshot"
+                    description="Discovery completed without cataloging any tables for this snapshot."
+                  />
+                }
+              >
+                {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
+                  <div key={schema}>
+                    <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                      {schema}
+                    </div>
+                    <ul className="mt-1 space-y-1">
+                      {schemaTables.map((tbl) => {
+                        const isSelected = activeTable?.id === tbl.id;
+                        return (
+                          <li key={tbl.id}>
+                            <button
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={() => setSelectedTableId(tbl.id)}
+                              className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
+                                isSelected
+                                  ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                                  : 'hover:bg-slate-50 text-slate-800'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
+                                  <Table2
+                                    className="h-3.5 w-3.5 shrink-0 text-slate-400"
+                                    aria-hidden="true"
+                                  />
+                                  <span className="truncate" title={tbl.table_name}>
+                                    {tbl.table_name}
+                                  </span>
+                                </span>
+                                <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                                  {formatNumber(tbl.columns.length)} cols
+                                </span>
+                              </div>
+                              <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
+                                <span>
+                                  {tbl.estimated_rows != null
+                                    ? `${formatNumber(tbl.estimated_rows)} rows`
+                                    : 'rows unknown'}
+                                </span>
+                                <span>
+                                  {tbl.estimated_bytes != null
+                                    ? formatBytes(tbl.estimated_bytes)
+                                    : ''}
+                                </span>
+                              </div>
+                              <UnsupportedCount table={tbl} />
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                ))}
+              </AsyncSection>
             )}
-            {!selection.snapshotId && !catalogQuery.isLoading && (
-              <div className="text-xs text-slate-500 px-2 py-4">Select a snapshot.</div>
-            )}
-            {Object.entries(tablesBySchema).map(([schema, schemaTables]) => (
-              <div key={schema}>
-                <div className="px-2 py-1 text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                  {schema}
-                </div>
-                <ul className="mt-1 space-y-1">
-                  {schemaTables.map((tbl) => {
-                    const isSelected = activeTable?.id === tbl.id;
-                    return (
-                      <li key={tbl.id}>
-                        <button
-                          type="button"
-                          aria-pressed={isSelected}
-                          onClick={() => setSelectedTableId(tbl.id)}
-                          className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
-                            isSelected
-                              ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                              : 'hover:bg-slate-50 text-slate-800'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
-                              <Table2
-                                className="h-3.5 w-3.5 shrink-0 text-slate-400"
-                                aria-hidden="true"
-                              />
-                              <span className="truncate" title={tbl.table_name}>
-                                {tbl.table_name}
-                              </span>
-                            </span>
-                            <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                              {formatNumber(tbl.columns.length)} cols
-                            </span>
-                          </div>
-                          <div className="mt-1 flex items-center justify-between text-[11px] text-slate-500">
-                            <span>
-                              {tbl.estimated_rows != null
-                                ? `${formatNumber(tbl.estimated_rows)} rows`
-                                : 'rows unknown'}
-                            </span>
-                            <span>
-                              {tbl.estimated_bytes != null ? formatBytes(tbl.estimated_bytes) : ''}
-                            </span>
-                          </div>
-                          <UnsupportedCount table={tbl} />
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))}
           </div>
         </aside>
 
@@ -501,7 +519,47 @@ export function CatalogExplorerScreen({
                       aria-colspan={tableColumns.length}
                       className="px-5 py-8 text-sm text-slate-500"
                     >
-                      Loading columns…
+                      <LoadingStatus>Loading columns…</LoadingStatus>
+                    </div>
+                  </div>
+                </div>
+              ) : catalogQuery.error ? (
+                <div role="rowgroup">
+                  <div role="row" aria-rowindex={2}>
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={tableColumns.length}
+                      className="px-5 py-8 text-sm text-rose-700"
+                    >
+                      Unable to display columns because the catalog failed to load. Use Retry in the
+                      schema panel to try again.
+                    </div>
+                  </div>
+                </div>
+              ) : !selection.snapshotId ? (
+                <div role="rowgroup">
+                  <div role="row" aria-rowindex={2}>
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={tableColumns.length}
+                      className="px-5 py-8 text-sm text-slate-500"
+                    >
+                      Select a snapshot to inspect its tables and columns.
+                    </div>
+                  </div>
+                </div>
+              ) : tables.length === 0 ? (
+                <div role="rowgroup">
+                  <div role="row" aria-rowindex={2}>
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={tableColumns.length}
+                      className="px-5 py-8 text-sm text-slate-500"
+                    >
+                      No tables were discovered in this snapshot.
                     </div>
                   </div>
                 </div>

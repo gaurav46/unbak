@@ -438,7 +438,10 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       >
         <Suspense fallback={<ScreenLoadingFallback />}>
           {activeScreen === 'connections' && (
-            <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
+            <ConnectionsSnapshotsScreen
+              onInspectSnapshot={handleInspectSnapshot}
+              onSelectScreen={handleSelectScreen}
+            />
           )}
           {activeScreen === 'catalog' && (
             <CatalogExplorerScreen
@@ -455,6 +458,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               selectedColumn={route.params.column ?? null}
               onChangeSelection={handleChangeSnapshot}
               onClearDeepLinkFilter={handleClearClassificationDeepLink}
+              onSelectScreen={handleSelectScreen}
             />
           )}
           {activeScreen === 'policies' && (
@@ -479,6 +483,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             <PipelinesRunsScreen
               selectedRunId={route.params.runId ?? null}
               onSelectRun={handleSelectRun}
+              onSelectScreen={handleSelectScreen}
             />
           )}
           {activeScreen === 'keys' && <KeysSecretsScreen />}

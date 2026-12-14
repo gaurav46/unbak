@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, CheckSquare, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useClassifications, useReviewClassifications, useUnmaskSample } from '../api/hooks';
+import {
+  useClassifications,
+  useConnections,
+  useReviewClassifications,
+  useUnmaskSample,
+} from '../api/hooks';
 import type {
   ClassificationLabel,
   ClassificationSuggestion,
@@ -9,15 +14,19 @@ import type {
   SuggestionStatus,
   UnmaskSampleResponse,
 } from '../api/types';
-import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
-import { InlineDisclosure } from '../components/InlineDisclosure';
+import type { ScreenId } from '../components/AppShell';
+import { AsyncSection } from '../components/AsyncSection';
+import { EmptyState } from '../components/EmptyState';
 import {
-  LiveStatusRegion,
-  LoadingStatus,
-  type LiveStatusTone,
-} from '../components/LiveStatusRegion';
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../components/FormControls';
+import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -91,6 +100,7 @@ interface ClassificationQueueScreenProps {
   selectedColumn?: string | null;
   onChangeSelection: (next: SnapshotSelection) => void;
   onClearDeepLinkFilter?: () => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 const EMPTY_SELECTED_IDS = new Set<string>();
@@ -126,12 +136,14 @@ export function ClassificationQueueScreen({
   selectedColumn = null,
   onChangeSelection,
   onClearDeepLinkFilter,
+  onSelectScreen,
 }: ClassificationQueueScreenProps) {
   const { hasPermission } = useSession();
   // UI hints only; the server enforces both rules.
   const canReview = hasPermission('classifications:review');
   const canUnmask = hasPermission('samples:unmask');
 
+  const connectionsQuery = useConnections();
   const suggestionsQuery = useClassifications(selection.snapshotId);
   const review = useReviewClassifications(selection.snapshotId);
 
@@ -141,6 +153,10 @@ export function ClassificationQueueScreen({
   const [labelFilter, setLabelFilter] = useState<'' | ClassificationLabel>('');
   const [minScore, setMinScore] = useState(0);
   const [bulkOverrideLabel, setBulkOverrideLabel] = useState<ClassificationLabel>('phi.quasi');
+  const [pendingBulkDecision, setPendingBulkDecision] = useState<ReviewDecision | null>(null);
+  const [pendingCardDecisions, setPendingCardDecisions] = useState<
+    ReadonlyMap<string, ReviewDecision>
+  >(() => new Map());
 
   const routeFilterKey = `${selectedTable ?? ''}\0${selectedColumn ?? ''}`;
   const [trackedRouteFilterKey, setTrackedRouteFilterKey] = useState(routeFilterKey);
@@ -305,6 +321,7 @@ export function ClassificationQueueScreen({
     ids: readonly string[],
     decision: ReviewDecision,
     label?: ClassificationLabel,
+    scope: 'bulk' | 'single' = 'single',
   ) => {
     const reviewedIdSet = new Set(ids);
     const reviewedItems = suggestions.filter((s) => reviewedIdSet.has(s.id));
@@ -326,6 +343,15 @@ export function ClassificationQueueScreen({
     const startGen = viewGenRef.current;
     const startSnapshotId = selection.snapshotId;
     const startStatusFilter = statusFilter;
+
+    if (scope === 'bulk') {
+      setPendingBulkDecision(decision);
+    }
+    setPendingCardDecisions((prev) => {
+      const next = new Map(prev);
+      for (const id of ids) next.set(id, decision);
+      return next;
+    });
 
     setQueueState((prev) => ({
       snapshotId: selection.snapshotId,
@@ -390,6 +416,16 @@ export function ClassificationQueueScreen({
           } else {
             focusHandoff.requestFocus(['empty-state', 'filter-group'], { waitForRemoval: ids });
           }
+        },
+        onSettled: () => {
+          if (scope === 'bulk') {
+            setPendingBulkDecision(null);
+          }
+          setPendingCardDecisions((prev) => {
+            const next = new Map(prev);
+            for (const id of ids) next.delete(id);
+            return next;
+          });
         },
       },
     );
@@ -473,24 +509,36 @@ export function ClassificationQueueScreen({
               >
                 Toggle Select All ({selectedIds.size})
               </OutlinedButton>
-              <button
-                type="button"
-                disabled={!canReview || selectedIds.size === 0 || review.isPending}
-                onClick={() => runReviews([...selectedIds], 'accept')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+              <ActionButton
+                tone="success"
+                disabled={
+                  !canReview ||
+                  selectedIds.size === 0 ||
+                  (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
+                }
+                pending={pendingBulkDecision === 'accept'}
+                pendingLabel="Accepting…"
+                onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
+                icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3 py-1.5 text-xs font-semibold"
               >
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Accept Selected ({selectedIds.size})
-              </button>
-              <button
-                type="button"
-                disabled={!canReview || selectedIds.size === 0 || review.isPending}
-                onClick={() => runReviews([...selectedIds], 'reject')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+              </ActionButton>
+              <ActionButton
+                tone="danger"
+                disabled={
+                  !canReview ||
+                  selectedIds.size === 0 ||
+                  (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
+                }
+                pending={pendingBulkDecision === 'reject'}
+                pendingLabel="Rejecting…"
+                onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
+                icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3 py-1.5 text-xs font-semibold"
               >
-                <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                 Reject Selected ({selectedIds.size})
-              </button>
+              </ActionButton>
               <div className="inline-flex flex-wrap items-center gap-1.5">
                 <label htmlFor="bulk-override-label" className="sr-only">
                   Bulk override label
@@ -498,7 +546,7 @@ export function ClassificationQueueScreen({
                 <Select
                   id="bulk-override-label"
                   aria-label="Bulk override label"
-                  disabled={!canReview || selectedIds.size === 0 || review.isPending}
+                  disabled={!canReview || selectedIds.size === 0 || pendingBulkDecision !== null}
                   value={bulkOverrideLabel}
                   onChange={(e) => setBulkOverrideLabel(e.target.value as ClassificationLabel)}
                   className="rounded-md px-2 py-1 text-xs"
@@ -509,14 +557,22 @@ export function ClassificationQueueScreen({
                     </option>
                   ))}
                 </Select>
-                <OutlinedButton
-                  tone="primary"
-                  disabled={!canReview || selectedIds.size === 0 || review.isPending}
-                  onClick={() => runReviews([...selectedIds], 'override', bulkOverrideLabel)}
-                  className="rounded-full px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+                <ActionButton
+                  tone="outlined-primary"
+                  disabled={
+                    !canReview ||
+                    selectedIds.size === 0 ||
+                    (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
+                  }
+                  pending={pendingBulkDecision === 'override'}
+                  pendingLabel="Overriding…"
+                  onClick={() =>
+                    runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
+                  }
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
                   Override Selected ({selectedIds.size})
-                </OutlinedButton>
+                </ActionButton>
               </div>
             </div>
           </div>
@@ -624,44 +680,62 @@ export function ClassificationQueueScreen({
       </div>
 
       <div className="space-y-3">
-        {suggestionsQuery.isLoading && (
-          <LoadingStatus className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
-            Loading classification suggestions…
-          </LoadingStatus>
-        )}
-        {suggestionsQuery.error && (
-          <QueryErrorBanner
+        {!selection.snapshotId && !connectionsQuery.isLoading ? (
+          <EmptyState
+            icon={CheckSquare}
+            headingLevel="h2"
+            title="No snapshot selected"
+            description="Register a source connection and discover a snapshot to review classification suggestions."
+            action={
+              onSelectScreen
+                ? {
+                    label: 'Go to Connections & Snapshots',
+                    onClick: () => onSelectScreen('connections'),
+                    variant: 'primary',
+                  }
+                : undefined
+            }
+            className="shadow-xs"
+          />
+        ) : (
+          <AsyncSection
+            isLoading={suggestionsQuery.isLoading}
             error={suggestionsQuery.error}
-            title="Unable to load classification suggestions."
+            isEmpty={suggestionsQuery.isSuccess && suggestions.length === 0}
             onRetry={() => void suggestionsQuery.refetch()}
             isRetrying={suggestionsQuery.isFetching}
-          />
+            loadingLabel="Loading classification suggestions…"
+            loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+            errorTitle="Unable to load classification suggestions."
+            empty={
+              <EmptyState
+                headingAs="h2"
+                headingRef={focusHandoff.register('empty-state')}
+                headingTabIndex={-1}
+                title="No suggestions for this snapshot and filter."
+                description={
+                  hasActiveFilters || statusFilter !== 'all'
+                    ? 'Try adjusting or clearing the active filters above.'
+                    : 'Scan a source snapshot to generate automated classification suggestions.'
+                }
+              />
+            }
+          >
+            {suggestions.map((sug) => (
+              <SuggestionCard
+                key={sug.id}
+                suggestion={sug}
+                checked={selectedIds.has(sug.id)}
+                onToggle={() => toggleSelect(sug.id)}
+                canReview={canReview}
+                canUnmask={canUnmask}
+                pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
+                headingRef={focusHandoff.register(sug.id)}
+                onReview={(decision, label) => runReviews([sug.id], decision, label, 'single')}
+              />
+            ))}
+          </AsyncSection>
         )}
-        {suggestionsQuery.isSuccess && suggestions.length === 0 && (
-          <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
-            <h2
-              ref={focusHandoff.register('empty-state')}
-              tabIndex={-1}
-              className="inline-block rounded-sm text-sm font-medium text-slate-600"
-            >
-              No suggestions for this snapshot and filter.
-            </h2>
-          </div>
-        )}
-
-        {suggestions.map((sug) => (
-          <SuggestionCard
-            key={sug.id}
-            suggestion={sug}
-            checked={selectedIds.has(sug.id)}
-            onToggle={() => toggleSelect(sug.id)}
-            canReview={canReview}
-            canUnmask={canUnmask}
-            reviewPending={review.isPending}
-            headingRef={focusHandoff.register(sug.id)}
-            onReview={(decision, label) => runReviews([sug.id], decision, label)}
-          />
-        ))}
       </div>
     </div>
   );
@@ -673,7 +747,7 @@ interface SuggestionCardProps {
   onToggle: () => void;
   canReview: boolean;
   canUnmask: boolean;
-  reviewPending: boolean;
+  pendingDecision: ReviewDecision | null;
   headingRef: (node: HTMLElement | null) => void;
   onReview: (decision: ReviewDecision, label?: ClassificationLabel) => void;
 }
@@ -684,10 +758,11 @@ function SuggestionCard({
   onToggle,
   canReview,
   canUnmask,
-  reviewPending,
+  pendingDecision,
   headingRef,
   onReview,
 }: SuggestionCardProps) {
+  const isCardPending = pendingDecision !== null;
   const unmask = useUnmaskSample();
   const announce = useLiveAnnounce();
   const [overrideLabel, setOverrideLabel] = useState<ClassificationLabel>(sug.suggested_label);
@@ -790,27 +865,32 @@ function SuggestionCard({
 
       {canReview && (
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={reviewPending}
+          <ActionButton
+            tone="soft-success"
+            disabled={isCardPending && pendingDecision !== 'accept'}
+            pending={pendingDecision === 'accept'}
+            pendingLabel="Accepting…"
             onClick={() => onReview('accept')}
-            className="rounded-full border border-emerald-600 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+            className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
             Accept
-          </button>
-          <button
-            type="button"
-            disabled={reviewPending}
+          </ActionButton>
+          <ActionButton
+            tone="soft-danger"
+            disabled={isCardPending && pendingDecision !== 'reject'}
+            pending={pendingDecision === 'reject'}
+            pendingLabel="Rejecting…"
             onClick={() => onReview('reject')}
-            className="rounded-full border border-rose-600 bg-rose-50 px-2.5 py-1 text-xs font-semibold text-rose-800 hover:bg-rose-100 disabled:opacity-50"
+            className="rounded-full px-2.5 py-1 text-xs font-semibold"
           >
             Reject
-          </button>
+          </ActionButton>
           <label htmlFor={`override-${sug.id}`} className="sr-only">
             Override label for {qualifiedName}
           </label>
           <Select
             id={`override-${sug.id}`}
+            disabled={isCardPending}
             value={overrideLabel}
             onChange={(e) => setOverrideLabel(e.target.value as ClassificationLabel)}
             className="rounded-md px-2 py-1 text-xs"
@@ -821,13 +901,16 @@ function SuggestionCard({
               </option>
             ))}
           </Select>
-          <OutlinedButton
-            disabled={reviewPending}
+          <ActionButton
+            tone="outlined"
+            disabled={isCardPending && pendingDecision !== 'override'}
+            pending={pendingDecision === 'override'}
+            pendingLabel="Overriding…"
             onClick={() => onReview('override', overrideLabel)}
             className="rounded-full px-3 py-1 text-xs font-semibold hover:bg-slate-100"
           >
             Override
-          </OutlinedButton>
+          </ActionButton>
         </div>
       )}
 
@@ -905,14 +988,16 @@ function SuggestionCard({
                       onChange={(e) => setReason(e.target.value)}
                       className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md px-2.5 py-1.5 text-xs"
                     />
-                    <button
-                      type="button"
-                      disabled={unmask.isPending || reason.trim().length === 0}
+                    <ActionButton
+                      tone="danger"
+                      disabled={reason.trim().length === 0}
+                      pending={unmask.isPending}
+                      pendingLabel="Unmasking…"
                       onClick={confirmUnmask}
-                      className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-800 disabled:cursor-not-allowed disabled:opacity-50"
+                      className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold hover:bg-rose-800"
                     >
                       Confirm Audited Unmask
-                    </button>
+                    </ActionButton>
                     <OutlinedButton
                       onClick={() => setPromptOpen(false)}
                       className="rounded-md px-2.5 py-1.5 text-xs"

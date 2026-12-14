@@ -14,9 +14,10 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '../api/hooks';
-import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
-import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { AsyncSection } from '../components/AsyncSection';
+import { EmptyState } from '../components/EmptyState';
+import { ActionButton, Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
+import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -159,51 +160,54 @@ export function ApprovalsScreen({
         />
       </div>
 
-      {isLoading && (
-        <LoadingStatus className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
-          Loading approval queue…
-        </LoadingStatus>
-      )}
-      {error && (
-        <QueryErrorBanner
-          error={error}
-          title="Unable to load approval queue."
-          onRetry={() => void refetch()}
-          isRetrying={isFetching}
-        />
-      )}
-      {!isLoading && !error && visible.length === 0 && (
-        <div className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
-          No policy versions are waiting for review.
-        </div>
-      )}
-
-      <div className="space-y-5">
-        {visible.map((entry) => (
-          <ApprovalCard
-            key={entry.current.version.id}
-            entry={entry}
-            currentUserId={user.id}
-            highlighted={matchedEntry?.current.version.id === entry.current.version.id}
-            copiedLinkUrl={copiedLinkUrl}
-            onCopyLink={(url, label) => {
-              copyLink(url);
-              announce(`Copied link to ${label}`);
-            }}
-            onOpenPolicy={onOpenPolicy}
-            headingRef={focusHandoff.register(entry.current.version.id)}
-            onDecisionStart={() => setStatusMessage(null)}
-            onDecided={(id, policyName, versionNumber, kind) => {
-              setDecidedIds((prev) => new Set(prev).add(id));
-              setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
-              setLastDecidedId(id);
-              const verb = kind === 'approve' ? 'Approved' : 'Rejected';
-              setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);
-              focusHandoff.requestFocus([id]);
-            }}
+      <AsyncSection
+        isLoading={isLoading && visible.length === 0}
+        error={error}
+        isEmpty={visible.length === 0}
+        onRetry={() => void refetch()}
+        isRetrying={isFetching}
+        loadingLabel="Loading approval queue…"
+        loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+        errorTitle="Unable to load approval queue."
+        empty={
+          <EmptyState
+            icon={<ShieldCheck className="h-5 w-5" />}
+            title="No policy versions are waiting for review."
+            description={
+              showAll
+                ? 'No policy versions have been created yet.'
+                : 'Submitted policy versions will appear here for four-eyes approval.'
+            }
           />
-        ))}
-      </div>
+        }
+      >
+        <div className="space-y-5">
+          {visible.map((entry) => (
+            <ApprovalCard
+              key={entry.current.version.id}
+              entry={entry}
+              currentUserId={user.id}
+              highlighted={matchedEntry?.current.version.id === entry.current.version.id}
+              copiedLinkUrl={copiedLinkUrl}
+              onCopyLink={(url, label) => {
+                copyLink(url);
+                announce(`Copied link to ${label}`);
+              }}
+              onOpenPolicy={onOpenPolicy}
+              headingRef={focusHandoff.register(entry.current.version.id)}
+              onDecisionStart={() => setStatusMessage(null)}
+              onDecided={(id, policyName, versionNumber, kind) => {
+                setDecidedIds((prev) => new Set(prev).add(id));
+                setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
+                setLastDecidedId(id);
+                const verb = kind === 'approve' ? 'Approved' : 'Rejected';
+                setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);
+                focusHandoff.requestFocus([id]);
+              }}
+            />
+          ))}
+        </div>
+      </AsyncSection>
     </div>
   );
 }
@@ -244,6 +248,7 @@ function ApprovalCard({
   const decision = usePolicyDecision();
   const [comment, setComment] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
 
   const { policy, current, previous } = entry;
   const version = current.version;
@@ -272,6 +277,7 @@ function ApprovalCard({
 
   const submit = (kind: 'approve' | 'reject') => {
     setFeedback(null);
+    setPendingDecision(kind);
     onDecisionStart();
     decision.mutate(
       {
@@ -286,6 +292,7 @@ function ApprovalCard({
           onDecided(version.id, policy.name, version.version, kind);
         },
         onError: (err) => setFeedback(errorMessage(err, 'Decision failed.')),
+        onSettled: () => setPendingDecision(null),
       },
     );
   };
@@ -486,24 +493,28 @@ function ApprovalCard({
               className="w-full rounded-lg px-3 py-2 text-sm"
             />
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={!canDecide || decision.isPending}
+              <ActionButton
+                tone="success"
+                disabled={!canDecide || (decision.isPending && pendingDecision !== 'approve')}
+                pending={decision.isPending && pendingDecision === 'approve'}
+                pendingLabel="Approving…"
                 onClick={() => submit('approve')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+                icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3.5 py-2 text-xs font-semibold"
               >
-                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
                 Approve Policy v{version.version}
-              </button>
-              <button
-                type="button"
-                disabled={!canDecide || decision.isPending}
+              </ActionButton>
+              <ActionButton
+                tone="danger"
+                disabled={!canDecide || (decision.isPending && pendingDecision !== 'reject')}
+                pending={decision.isPending && pendingDecision === 'reject'}
+                pendingLabel="Rejecting…"
                 onClick={() => submit('reject')}
-                className="inline-flex items-center gap-1.5 rounded-full bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+                icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3.5 py-2 text-xs font-semibold"
               >
-                <XCircle className="h-3.5 w-3.5" aria-hidden="true" />
                 Reject Policy v{version.version}
-              </button>
+              </ActionButton>
             </div>
           </div>
         )}

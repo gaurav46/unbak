@@ -468,9 +468,13 @@ describe('PipelinesRunsScreen', () => {
       within(detail).getByText('sink write timeout after 30s on stage_9f4a21c8'),
     ).toBeInTheDocument();
 
-    // Copy Run ID button provides immediate feedback.
+    // Copy Run ID button provides immediate visual feedback and announces politely via LiveAnnouncerProvider.
     await user.click(within(detail).getByRole('button', { name: /copy run id/i }));
     expect(within(detail).getByRole('button', { name: /copied/i })).toBeInTheDocument();
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer).toHaveAttribute('role', 'status');
+    expect(announcer).toHaveAttribute('aria-live', 'polite');
+    expect(announcer).toHaveTextContent(new RegExp(`copied run id ${failedRunId}`, 'i'));
 
     // Filtering by pipeline keeps the active run selected when it still matches.
     await screen.findByRole('option', { name: 'clinical-lowerenv-to-clickhouse' });
@@ -668,6 +672,84 @@ describe('PipelinesRunsScreen', () => {
     expect(newPipelineBtn).toHaveFocus();
   });
 
+  it('scopes Starting… pending feedback to the clicked pipeline card while keeping sibling cards interactive and shows No run selected yet', async () => {
+    const user = userEvent.setup();
+    let resolveStart!: () => void;
+    const startGate = new Promise<void>((r) => {
+      resolveStart = r;
+    });
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async () => {
+        await startGate;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // Runs section shows the structured empty state before any run is started/selected.
+    expect(screen.getByText(/no run selected yet/i)).toBeInTheDocument();
+
+    const clinicalCard = screen
+      .getByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' })
+      .closest('div.rounded-xl') as HTMLElement;
+    const claimsCard = screen
+      .getByRole('heading', { name: 'claims-to-iceberg-lake' })
+      .closest('div.rounded-xl') as HTMLElement;
+
+    await user.click(within(clinicalCard).getByRole('button', { name: /start run/i }));
+
+    // Triggered card shows Starting… with aria-busy; sibling card stays interactive.
+    const startingBtn = await within(clinicalCard).findByRole('button', {
+      name: /starting run clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(startingBtn).toHaveTextContent('Starting…');
+    expect(startingBtn).toBeDisabled();
+    expect(startingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(within(claimsCard).getByRole('button', { name: /start run/i })).toBeEnabled();
+    expect(within(claimsCard).getByRole('button', { name: /dry run/i })).toBeEnabled();
+
+    resolveStart();
+    await waitFor(() =>
+      expect(within(clinicalCard).getByRole('button', { name: /start run/i })).toBeEnabled(),
+    );
+  });
+
+  it('renders EmptyState directing to Policy Editor when zero policies and zero pipelines exist', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /open policy editor/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders EmptyState with Create First Pipeline when policies exist and respects pipelines:manage RBAC', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const { unmount } = renderAppAs('riley.operator', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /create first pipeline/i }));
+    expect(screen.getByRole('form', { name: /create pipeline/i })).toBeInTheDocument();
+    unmount();
+
+    renderAppAs('pat.viewer', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /create first pipeline/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it('exports committed run compliance report (CSV/JSON/Print PDF) and column lineage (CSV/JSON)', async () => {
     const user = userEvent.setup();
     const committedRunId = '00000000-0000-4000-800d-000000000888';
@@ -753,10 +835,12 @@ describe('PipelinesRunsScreen', () => {
         await screen.findByRole('heading', { name: /column lineage/i })
       ).closest('section')!;
 
-      await user.click(within(complianceSection).getByRole('button', { name: /export csv/i }));
+      await user.click(
+        await within(complianceSection).findByRole('button', { name: /export csv/i }),
+      );
       await user.click(within(complianceSection).getByRole('button', { name: /export json/i }));
       await user.click(within(complianceSection).getByRole('button', { name: /print pdf/i }));
-      await user.click(within(lineageSection).getByRole('button', { name: /export csv/i }));
+      await user.click(await within(lineageSection).findByRole('button', { name: /export csv/i }));
       await user.click(within(lineageSection).getByRole('button', { name: /export json/i }));
 
       expect(printSpy).toHaveBeenCalledTimes(1);
