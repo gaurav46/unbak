@@ -92,6 +92,7 @@ python3 deploy/helm/verify_render.py
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
+python3 .github/scripts/check_container_pins.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 

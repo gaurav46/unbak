@@ -12,7 +12,7 @@
 | `ci.yml` · **ui** | same | `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` and every external `uses:` action is pinned to a 40-character commit SHA | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, and every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -22,7 +22,7 @@
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
-| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`) and GitHub Actions | Yes |
+| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/`), and Docker Compose (`/deploy`) | Yes |
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
@@ -37,12 +37,19 @@ Verify locally before pushing:
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
+python3 .github/scripts/check_container_pins.py
 ```
 
 **Action SHA pinning.** Every external `uses:` reference across `.github/workflows/*.yml` is pinned
 to a full 40-character lowercase commit SHA with a trailing version comment (for example, `# v7.0.1`)
 so upstream tag retargeting cannot inject code into CI or release runners while Dependabot continues
 to open weekly SHA update PRs.
+
+**Container image digest pinning.** Every external image reference in `Dockerfile` (including
+`# syntax=`, `ARG`-backed `FROM` defaults, and runtime stages) and `deploy/docker-compose.yml` is
+pinned to both a tag and a multi-arch (`linux/amd64` + `linux/arm64`) `@sha256:` manifest list
+digest so builds are reproducible and immune to upstream tag drift while Dependabot updates tags
+and digests weekly.
 
 All workflows default to top-level `permissions: contents: read` (granting narrower job-level
 permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
@@ -92,6 +99,7 @@ python3 deploy/helm/verify_render.py
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
+python3 .github/scripts/check_container_pins.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 

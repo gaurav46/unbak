@@ -34,3 +34,19 @@ updates:
       actions:
         patterns: ["*"]
     commit-message: { prefix: "ci(deps)" }
+
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups:
+      docker:
+        patterns: ["*"]
+    commit-message: { prefix: "build(docker)" }
+
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule: { interval: weekly, day: monday }
+    groups:
+      docker-compose:
+        patterns: ["*"]
+    commit-message: { prefix: "build(compose)" }
