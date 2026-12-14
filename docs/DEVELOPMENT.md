@@ -75,7 +75,7 @@ rustc --version   # rustc 1.100.0
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
