@@ -36,7 +36,7 @@ export function Tabs<T extends string>({
   const resolvedActiveTab: T = tabs.some((t) => t.id === activeTab) ? activeTab : tabs[0]!.id;
 
   const handleKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
-    let nextIndex: number | null = null;
+    let nextIndex: number;
     switch (event.key) {
       case 'ArrowRight':
         nextIndex = (currentIndex + 1) % tabs.length;

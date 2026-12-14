@@ -11,13 +11,13 @@ The work runs two ways at once, as you chose:
 
 | Agent | Owns | Writes code? | Typical model need |
 |---|---|---|---|
-| `architect` | `unbak-core`, `unbak-types`, ADRs, cross-crate API review | Yes (core only) | Deep reasoning |
-| `mssql-format` | `source-mssql-bak`, `fuzz/` decoder targets, format notes in `docs/formats/` | Yes | Deep reasoning |
-| `sink-engineer` | `sink-clickhouse`, `sink-iceberg`, later `sink-delta` | Yes | Standard |
-| `governance` | `unbak-policy`, `unbak-deid`, `unbak-classify` | Yes | Standard |
-| `control-plane` | `unbak-server`, `unbak-worker`, `unbak-cli`, migrations | Yes | Standard |
+| `architect` | `crates/unbak-core/`, `crates/unbak-types/`, `docs/adr/`, `Cargo.toml` (workspace), cross-crate API review | Yes (core only) | Deep reasoning |
+| `mssql-format` | `crates/source-mssql-bak/`, `fuzz/` decoder targets, format notes in `docs/formats/` (note: `crates/source-postgres/` is a merged P4 source crate alongside `crates/source-mssql-bak/`) | Yes | Deep reasoning |
+| `sink-engineer` | `crates/sink-clickhouse/`, `crates/sink-iceberg/`, later `sink-delta` | Yes | Standard |
+| `governance` | `crates/unbak-policy/`, `crates/unbak-deid/`, `crates/unbak-classify/` | Yes | Standard |
+| `control-plane` | `crates/unbak-server/`, `crates/unbak-worker/`, `crates/unbak-cli/`, `crates/unbak-keys/`, `migrations/`, `deploy/` | Yes | Standard |
 | `frontend` | `ui/` | Yes | Standard |
-| `test-factory` | `unbak-testkit`, factory scripts, oracle/round-trip/E2E suites | Yes | Standard |
+| `test-factory` | `crates/unbak-testkit/`, `testdata/`, `.github/workflows/`, `ui/e2e/`, factory scripts, oracle/round-trip/E2E suites | Yes | Standard |
 | `security-reviewer` | Reviews only: decoders, key paths, PHI in logs, deps, unsafe | No (read-only + report) | Deep reasoning |
 
 Each definition lists the agent's **ownership boundary** (paths it may edit), its **contracts**
