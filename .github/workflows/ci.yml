@@ -209,6 +209,10 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - run: npm ci
+      - name: Generated API schema matches OpenAPI spec
+        run: |
+          npm run gen:api:check \
+            || { echo "::error::ui/src/api/generated/schema.ts is stale. Run: (cd ui && npm run gen:api)"; exit 1; }
       - run: npm run format:check
       - run: npm run lint
       - run: npm run typecheck

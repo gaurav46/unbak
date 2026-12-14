@@ -45,9 +45,9 @@ freshness, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, a
 PR titles use Conventional Commits (CI checks this). Before pushing, run the canonical CI-enforced
 checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
 [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
-(Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run format:check`,
-lint, typecheck, tests, build, and Playwright E2E, Helm render verification, workflow policy checks,
-deck build, and offline `lychee` link checks).
+(Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run gen:api:check`,
+`npm run format:check`, lint, typecheck, tests, build, and Playwright E2E, Helm render verification,
+workflow policy checks, deck build, and offline `lychee` link checks).
 
 Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
 Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml` to publish cross-platform binaries, multi-arch GHCR distroless images (`ghcr.io/gaurav46/unbak-server` and `unbak-worker`), `SHA256SUMS`, SBOMs, keyless `cosign` signatures, and SLSA build provenance.
