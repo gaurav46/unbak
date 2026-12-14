@@ -43,15 +43,31 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       screen.getByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
     ).toBeInTheDocument();
 
+    const clientStatus = screen.getByTestId('client-verify-status');
+    expect(clientStatus).toHaveAttribute('role', 'status');
+    expect(clientStatus).toHaveAttribute('aria-live', 'polite');
+    expect(clientStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(clientStatus).toBeEmptyDOMElement();
+
+    const serverStatus = screen.getByTestId('server-verify-status');
+    expect(serverStatus).toHaveAttribute('role', 'status');
+    expect(serverStatus).toHaveAttribute('aria-live', 'polite');
+    expect(serverStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(serverStatus).toBeEmptyDOMElement();
+
     await user.click(
       screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
     );
-    expect(
-      await screen.findByText(/audit signatures verified locally in browser/i),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(clientStatus).toHaveTextContent(/audit signatures verified locally in browser/i);
+    });
+    expect(screen.getByTestId('client-verify-status')).toBe(clientStatus);
 
     await user.click(screen.getByRole('button', { name: /server verify/i }));
-    expect(await screen.findByText(/server cryptographic audit verification/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(serverStatus).toHaveTextContent(/server cryptographic audit verification/i);
+    });
+    expect(screen.getByTestId('server-verify-status')).toBe(serverStatus);
   });
 
   it('lets Admin rotate ML-KEM-768 & ML-DSA-65 keys and verify all pre- and post-rotation audit signatures locally', async () => {
@@ -507,5 +523,27 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       revokeObjectUrlSpy.mockRestore();
       anchorClickSpy.mockRestore();
     }
+  });
+
+  it('exposes LoadingStatus with role="status" while audit log loads', async () => {
+    server.use(
+      http.get(`${API_BASE}/audit`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json({
+          entries: [],
+          total: 0,
+          limit: 50,
+          offset: 0,
+          chain_valid: true,
+          pqc_verified: true,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditLoading = await screen.findByText(/loading audit log…/i);
+    expect(auditLoading).toHaveAttribute('role', 'status');
+    expect(auditLoading).toHaveAttribute('aria-live', 'polite');
+    expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
   });
 });

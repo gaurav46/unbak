@@ -32,6 +32,7 @@ import type {
 } from '../../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
+import { LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { formatTimestamp } from '../../lib/format';
@@ -200,7 +201,11 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
   };
 
   if (usersQuery.isLoading) {
-    return <p className="text-sm text-slate-600">Loading user directory…</p>;
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-600">
+        Loading user directory…
+      </LoadingStatus>
+    );
   }
   if (usersQuery.error) {
     return (
@@ -688,7 +693,7 @@ function UserRowActionMenu({
             type="button"
             role="menuitem"
             onClick={() => runItem(onResetPassword)}
-            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none"
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
           >
             Reset password
           </button>
@@ -696,7 +701,7 @@ function UserRowActionMenu({
             type="button"
             role="menuitem"
             onClick={() => runItem(onRevokeSessions)}
-            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none"
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
           >
             Revoke sessions
           </button>
@@ -708,7 +713,7 @@ function UserRowActionMenu({
               disabled={isSelf}
               title={isSelf ? 'Self-lockout protection prevents deactivating yourself' : undefined}
               onClick={() => runItem(onDeactivate)}
-              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
             >
               Deactivate
             </button>
@@ -717,9 +722,13 @@ function UserRowActionMenu({
               type="button"
               role="menuitem"
               disabled={isSelf || activatePending}
-              title={isSelf ? 'Self-lockout protection prevents deactivating yourself' : undefined}
+              title={
+                isSelf
+                  ? 'Self-lockout protection prevents changing your own active state'
+                  : undefined
+              }
               onClick={() => runItem(onActivate)}
-              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
             >
               Activate
             </button>
@@ -730,7 +739,7 @@ function UserRowActionMenu({
             disabled={isSelf}
             title={isSelf ? 'Self-lockout protection prevents deleting yourself' : undefined}
             onClick={() => runItem(onDelete)}
-            className="w-full px-3.5 py-2 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 focus:bg-rose-50 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 focus:bg-rose-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
           >
             Delete
           </button>

@@ -785,4 +785,48 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(attemptRes.status).toBe(403);
     }
   });
+
+  it('exposes LoadingStatus with role="status" while user directory and role definitions load', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/users`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/roles`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    const usersLoading = await screen.findByText(/loading user directory…/i);
+    expect(usersLoading).toHaveAttribute('role', 'status');
+    expect(usersLoading).toHaveAttribute('aria-live', 'polite');
+    expect(usersLoading).toHaveAttribute('aria-atomic', 'true');
+
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    const rolesLoading = await screen.findByText(/loading role definitions…/i);
+    expect(rolesLoading).toHaveAttribute('role', 'status');
+    expect(rolesLoading).toHaveAttribute('aria-live', 'polite');
+    expect(rolesLoading).toHaveAttribute('aria-atomic', 'true');
+  });
+
+  it('preserves inset focus-visible rings on all UserRowActionMenu menuitem buttons', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    const menu = await openMoreMenu(user, alexCard);
+    const items = within(menu).getAllByRole('menuitem');
+    expect(items.length).toBeGreaterThanOrEqual(4);
+    for (const item of items) {
+      expect(item).not.toHaveClass('focus:outline-none');
+      expect(item).toHaveClass(
+        'focus-visible:outline-2',
+        'focus-visible:outline-offset-[-2px]',
+        'focus-visible:outline-primary',
+      );
+    }
+  });
 });

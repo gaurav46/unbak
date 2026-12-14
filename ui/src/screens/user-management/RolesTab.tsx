@@ -6,6 +6,7 @@ import type { Permission, PermissionInfo, RoleRecord } from '../../api/types';
 import { OutlinedButton, TextInput } from '../../components/FormControls';
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
+import { LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatTimestamp } from '../../lib/format';
 import {
@@ -45,7 +46,11 @@ export function RolesTab({ permissions }: RolesTabProps) {
   const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
   if (rolesQuery.isLoading) {
-    return <p className="text-sm text-slate-600">Loading role definitions…</p>;
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-600">
+        Loading role definitions…
+      </LoadingStatus>
+    );
   }
   if (rolesQuery.error) {
     return (
