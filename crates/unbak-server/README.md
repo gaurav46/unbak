@@ -111,6 +111,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
   as `phi.direct` (rejected as a validation error).
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
+  - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
+    `version DESC` with an optional `state` filter (`draft`, `in_review`, `approved`, `rejected`).
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.

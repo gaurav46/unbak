@@ -51,6 +51,51 @@ describe('PipelinesRunsScreen', () => {
     expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
   });
 
+  it('surfaces server-side errors from POST /pipelines in CreatePipelineForm', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'pipeline name already exists' } },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'duplicate-pipeline');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /pipeline name already exists/i,
+    );
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'validation',
+              message: 'pipeline must reference an approved policy version',
+            },
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /must reference an approved policy version/i,
+    );
+  });
+
   it('displays dry-run warnings, dry-run errors, start-run errors, and pipelines load errors', async () => {
     const user = userEvent.setup();
     server.use(

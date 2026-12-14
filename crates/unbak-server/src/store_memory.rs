@@ -3105,13 +3105,13 @@ impl MetadataStore for InMemoryStore {
                 id: policy_id.to_string(),
             });
         }
-        let mut versions: Vec<PolicyVersion> = guard
+        let versions = guard
             .policy_versions
-            .iter()
-            .filter(|((pid, _), pv)| *pid == policy_id && state.is_none_or(|s| pv.state == s))
+            .range((policy_id, 0)..=(policy_id, u32::MAX))
+            .rev()
+            .filter(|(_, pv)| state.is_none_or(|s| pv.state == s))
             .map(|(_, pv)| pv.clone())
             .collect();
-        versions.sort_by_key(|a| std::cmp::Reverse(a.version));
         Ok(versions)
     }
 
