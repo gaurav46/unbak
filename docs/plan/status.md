@@ -110,6 +110,8 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 
 ### Deliverables ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md))
 
+> **Historical snapshot (2026-12-07):** This table records the original milestone deliverable when the console had 7 screens and a 3-tab `Users & Access` view. For the current 9-screen layout (dedicated `Keys & Secrets` and `Security & Audit` screens) and test counts, see **Final Verified Workspace Snapshot** below and [ui/README.md](../../ui/README.md).
+
 | Scope | Files / Crates | Highlights |
 |---|---|---|
 | **PQC primitives & v2 hybrid envelopes** | `crates/unbak-keys` (`pqc.rs`, `envelope.rs`, `tests/pqc_props.rs`) | Pure-Rust `#![forbid(unsafe_code)]` RustCrypto **NIST FIPS 203 `ML-KEM-768`** + `HKDF-SHA256` + `AES-256-GCM` credential encapsulation, **NIST FIPS 204 `ML-DSA-65`** domain-separated signing/verification, and hybrid v2 `ML-KEM-768+AES-256-GCM` DEK wrapping (`wrap_secret_pqc`, `unwrap_secret_pqc`, `rewrap_dek_pqc`). Deterministic cross-language FIPS 203/204 vectors verified byte-for-byte against `@noble/post-quantum`. |
@@ -121,6 +123,8 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 ## Post-P4 Milestone · Real-Time WebSockets inside a SharedWorker & Live UI Notifications — **COMPLETE** (2026-12-08)
 
 ### Deliverables ([ADR 0013](../adr/0013-realtime-websockets-sharedworker.md))
+
+> **Historical snapshot (2026-12-08):** This table records the original milestone deliverable (7 screens and client-side `SESSION_RUNS_KEY`). The console now has 9 authenticated screens and uses `resolveRealtimeInvalidations` with `GET /api/runs`; see **Final Verified Workspace Snapshot** below and [ui/README.md](../../ui/README.md).
 
 | Scope | Files / Crates | Highlights |
 |---|---|---|
@@ -140,7 +144,7 @@ Because `unbak` is a public open-source repository (ADR 0009), real backups are 
 | Formatting, linting & docs | **PASS** | `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked` |
 | Supply chain & clean-room (ADR 0007 / 0009) | **PASS** | `cargo deny --all-features --locked check` (`advisories ok, bans ok, licenses ok, sources ok`), pure-Rust PQC (`ml-kem`, `ml-dsa`, `hkdf`), zero `openssl`, zero GPL/AGPL, zero internal names or host paths |
 | Fuzzing (`cargo-fuzz`, 60 s per target in CI) | **PASS** | **7 fuzz targets** (`mssql_type_mapping`, `mssql_xpress`, `mssql_container`, `mssql_page_record`, `mssql_cd_record`, `mssql_page_compression`, `postgres_copy_binary`) |
-| Governance UI (`ui/`) | **PASS** | Prettier `format:check`, ESLint, TypeScript `strict` typecheck, **289 Vitest tests** (45 files), Vite production build (incl. `SharedWorker` bundle), **47 Playwright E2E tests** (11 files covering smoke, governance flows, PQC admin console, multi-tab real-time sync & revocation, accessibility, routing/drafts, and responsive viewports across all 8 authenticated screens) |
+| Governance UI (`ui/`) | **PASS** | Prettier `format:check`, ESLint, TypeScript `strict` typecheck, **54 Vitest test files**, Vite production build (incl. `SharedWorker` bundle), **13 Playwright E2E spec files** (covering smoke, governance flows, PQC admin/security flows, multi-tab real-time sync & revocation, accessibility, modal focus traps, scrollable regions, routing/drafts, and responsive viewports across all **9 authenticated screens**; see [ui/README.md](../../ui/README.md)) |
 | Documentation & links | **PASS** | `lychee --offline` (`0 Errors`), ADR `0001`–`0013` current, presentation deck in sync |
 
 ### Optional Future Ecosystem Extensions (Post-P4)
