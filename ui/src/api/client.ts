@@ -135,7 +135,7 @@ function isHtmlBody(text: string, contentType: string | null): boolean {
 export async function toClientError(response: Response): Promise<ApiClientError> {
   let code = 'HTTP_ERROR';
   let message = `Request failed with status ${response.status}`;
-  let rawText = '';
+  let rawText: string;
   try {
     rawText = (await response.text()).trim();
   } catch {
