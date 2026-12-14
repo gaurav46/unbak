@@ -792,6 +792,24 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
         /separation of duties enforced: you cannot assign approver to yourself/i,
       ),
     ).toBeInTheDocument();
+
+    // Stripping both delegated approver permissions with deny overrides hides the notice.
+    await user.selectOptions(within(createForm).getByLabelText(/override effect/i), 'deny');
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'policies:approve',
+    );
+    await user.click(within(createForm).getByRole('button', { name: /add override/i }));
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'samples:unmask',
+    );
+    await user.click(within(createForm).getByRole('button', { name: /add override/i }));
+    expect(
+      within(createForm).queryByText(
+        /separation of duties enforced: you cannot assign approver to yourself/i,
+      ),
+    ).not.toBeInTheDocument();
     await user.click(within(createForm).getByRole('button', { name: /cancel/i }));
 
     // 2. EditUserAccessPanel on caller's own row disables Approver and unheld grant overrides.
@@ -888,6 +906,60 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
         (e) => e.action === action && e.resource_id === createdApprover.id,
       );
       expect(entry?.metadata.high_risk).toBe(true);
+    }
+
+    // 5. A narrow `users:manage`-only actor (without `roles:manage`) receives HTTP 403 when
+    //    attempting to delegate `policies:approve` or `samples:unmask` via overrides.
+    const narrowRoleRes = await fetch(`${API_BASE}/roles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'helpdesk_only',
+        display_name: 'Helpdesk Only',
+        description: 'Only users:manage',
+        permissions: ['users:manage'],
+      }),
+    });
+    expect(narrowRoleRes.status).toBe(201);
+
+    const narrowUserRes = await fetch(`${API_BASE}/users`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        username: 'msw.helpdesk',
+        display_name: 'MSW Helpdesk',
+        password: 'demo-password-3',
+        roles: ['helpdesk_only'],
+        permission_overrides: [],
+      }),
+    });
+    expect(narrowUserRes.status).toBe(201);
+
+    const narrowLoginRes = await fetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'msw.helpdesk', password: 'demo-password-3' }),
+    });
+    expect(narrowLoginRes.status).toBe(200);
+    const narrowLoginBody = (await narrowLoginRes.json()) as { access_token: string };
+    const narrowHeaders = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${narrowLoginBody.access_token}`,
+    };
+
+    for (const perm of ['policies:approve', 'samples:unmask'] as const) {
+      const attemptRes = await fetch(`${API_BASE}/users`, {
+        method: 'POST',
+        headers: narrowHeaders,
+        body: JSON.stringify({
+          username: `rogue.${perm.replace(':', '_')}`,
+          display_name: 'Rogue Approver',
+          password: 'demo-password-4',
+          roles: ['helpdesk_only'],
+          permission_overrides: [{ permission: perm, effect: 'grant', reason: 'attempt' }],
+        }),
+      });
+      expect(attemptRes.status).toBe(403);
     }
   });
 });

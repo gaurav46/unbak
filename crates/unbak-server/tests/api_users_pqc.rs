@@ -1946,3 +1946,245 @@ async fn scoped_approver_delegation_lifecycle_and_four_eyes() {
     assert_eq!(verify.entries_checked, verify.signed_entries);
     assert!(verify.error.is_none());
 }
+
+#[tokio::test]
+async fn users_manage_only_actor_cannot_delegate_approver_permissions() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin_hash = hash_password_async(secret_string("Admin-Pqc-Pass-1!"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "bootadmin".to_owned(),
+            display_name: "Bootstrap Administrator".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create bootstrap admin");
+
+    let keys = fetch_pqc_keys(&app).await;
+    let (_, admin_login_val) = pqc_login(&app, &keys, "bootadmin", "Admin-Pqc-Pass-1!").await;
+    let admin_tok = serde_json::from_value::<LoginResponse>(admin_login_val)
+        .expect("admin login")
+        .access_token;
+
+    // Create a narrow helpdesk role holding ONLY `users:manage` (no `roles:manage`).
+    let (st, role_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "helpdesk_users_only",
+            "display_name": "Helpdesk Users Only",
+            "description": "Narrow user management role without roles:manage",
+            "permissions": ["users:manage"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create helpdesk role: {role_val}");
+
+    // Provision a narrow helpdesk user with ONLY `users:manage`.
+    let (st, helpdesk_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "helpdesk.narrow",
+            "display_name": "Narrow Helpdesk",
+            "password": "Helpdesk-Pass-1!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create helpdesk user: {helpdesk_val}"
+    );
+    let (_, helpdesk_login_val) =
+        pqc_login(&app, &keys, "helpdesk.narrow", "Helpdesk-Pass-1!").await;
+    let helpdesk_tok = serde_json::from_value::<LoginResponse>(helpdesk_login_val)
+        .expect("helpdesk login")
+        .access_token;
+
+    // 1. `users:manage`-only actor cannot create a user granting `policies:approve` via override.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "rogue.approver1",
+            "display_name": "Rogue Approver 1",
+            "password": "Rogue-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "policies:approve", "effect": "grant", "reason": "attempt" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not grant policies:approve on create: {body}"
+    );
+
+    // 2. `users:manage`-only actor cannot create a user granting `samples:unmask` via override.
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "rogue.approver2",
+            "display_name": "Rogue Approver 2",
+            "password": "Rogue-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "samples:unmask", "effect": "grant", "reason": "attempt" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not grant samples:unmask on create: {body}"
+    );
+
+    // 3. Create a target user that `helpdesk.narrow` dominates and verify `helpdesk.narrow`
+    //    still cannot grant `policies:approve` or `samples:unmask` via PATCH overrides.
+    let (st, target_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&helpdesk_tok),
+        Some(json!({
+            "username": "minimal.target",
+            "display_name": "Minimal Target",
+            "password": "Target-Pass-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create minimal target: {target_val}"
+    );
+    let target: UserProfile = serde_json::from_value(target_val).expect("parse minimal target");
+
+    for perm in ["policies:approve", "samples:unmask"] {
+        let (st, body) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/users/{}", target.id),
+            Some(&helpdesk_tok),
+            Some(json!({
+                "permission_overrides": [
+                    { "permission": perm, "effect": "grant", "reason": "escalation attempt" }
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "users:manage-only actor must not grant {perm} via override update: {body}"
+        );
+    }
+
+    // 4. Full admin creates a minimal approver-only user holding ONLY `{policies:approve, samples:unmask}`
+    //    (using `helpdesk_users_only` with `users:manage` denied so the user's effective permissions
+    //    are strictly `{policies:approve, samples:unmask}`); `helpdesk.narrow` must be blocked from
+    //    updating, resetting password, revoking sessions, or deleting that approver-only user.
+    let (st, approver_only_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        Some(json!({
+            "username": "approver.only",
+            "display_name": "Approver Only",
+            "password": "ApproverOnly-123!",
+            "roles": ["helpdesk_users_only"],
+            "permission_overrides": [
+                { "permission": "users:manage", "effect": "deny", "reason": "approver only" },
+                { "permission": "policies:approve", "effect": "grant", "reason": "delegated" },
+                { "permission": "samples:unmask", "effect": "grant", "reason": "delegated" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "full admin should create approver-only user: {approver_only_val}"
+    );
+    let approver_only: UserProfile =
+        serde_json::from_value(approver_only_val).expect("parse approver_only");
+
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", approver_only.id),
+        Some(&helpdesk_tok),
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not modify approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/reset-password", approver_only.id),
+        Some(&helpdesk_tok),
+        Some(json!({ "password": "Hijack-Approver-99!" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not reset password of approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/{}/revoke-sessions", approver_only.id),
+        Some(&helpdesk_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not revoke sessions of approver-only user: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/users/{}", approver_only.id),
+        Some(&helpdesk_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "users:manage-only actor must not delete approver-only user: {body}"
+    );
+}

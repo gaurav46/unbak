@@ -4557,16 +4557,19 @@ impl MetadataStore for InMemoryStore {
     }
 }
 
-/// Scoped approver permissions that an active administrator holding `users:manage` may delegate
-/// to (or manage on) *another* user account without holding those permissions themselves.
+/// Scoped approver permissions that an active full administrator holding both `users:manage`
+/// and `roles:manage` may delegate to (or manage on) *another* user account without holding
+/// those permissions themselves.
+///
 /// Strict non-self-escalation and unconditional four-eyes enforcement still prevent an admin
-/// from ever granting these permissions to themselves or approving their own policy versions.
+/// from ever granting these permissions to themselves or approving their own policy versions,
+/// and narrow `users:manage`-only roles (without `roles:manage`) receive no delegation.
 const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] =
     &[Permission::SamplesUnmask, Permission::PoliciesApprove];
 
 fn delegable_permissions_for(actor_perms: &[Permission]) -> Vec<Permission> {
     let mut set: BTreeSet<Permission> = actor_perms.iter().copied().collect();
-    if set.contains(&Permission::UsersManage) {
+    if has_full_admin_permissions(actor_perms) {
         set.extend(DELEGABLE_APPROVER_PERMISSIONS.iter().copied());
     }
     set.into_iter().collect()

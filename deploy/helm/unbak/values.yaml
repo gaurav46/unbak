@@ -108,18 +108,6 @@ server:
   # flags to unbak-server (empty = same-origin only).
   corsOrigins: []
 
-  # Optional bootstrap approver account (disabled by default). When enabled,
-  # passes --bootstrap-approver-user and --bootstrap-approver-password-file to
-  # unbak-server using a dedicated pre-created Kubernetes Secret mounted read-only
-  # in a sibling directory separate from kek.mountPath.
-  bootstrapApprover:
-    enabled: false
-    username: ""
-    existingSecretName: ""
-    keyName: "approver-password"
-    mountPath: "/run/secrets/unbak/bootstrap-approver/password"
-    defaultMode: 288
-
   service:
     type: ClusterIP
     port: 8080

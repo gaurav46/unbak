@@ -395,8 +395,12 @@ pub trait MetadataStore: Send + Sync {
     /// # Security invariants
     /// Implementations must enforce the privilege-subset check atomically with the mutation
     /// (inside the store write lock / transaction): the new user's effective permissions must be a
-    /// subset of `actor`'s current effective permissions (`granted_permissions ⊆ actor.permissions`),
-    /// returning [`ServerError::Forbidden`] naming any unauthorized permissions.
+    /// subset of `actor`'s delegable permissions (`granted_permissions ⊆ delegable_permissions(actor)`),
+    /// where `delegable_permissions(actor)` is `actor.permissions ∪ {samples:unmask, policies:approve}`
+    /// when `actor` is an active full administrator holding both `users:manage` and `roles:manage`,
+    /// and `actor.permissions` otherwise (narrow `users:manage`-only callers receive no delegation).
+    /// Returns [`ServerError::Forbidden`] naming any unauthorized permissions and records
+    /// `high_risk: true` in the signed audit log whenever high-risk or approver permissions are granted.
     #[allow(clippy::too_many_arguments)]
     async fn create_user_admin(
         &self,
@@ -418,12 +422,17 @@ pub trait MetadataStore: Send + Sync {
     /// Implementations must enforce all of the following atomically with the mutation (inside the
     /// store write lock / transaction), returning [`ServerError::Forbidden`] on violation:
     /// - **Non-self-escalation:** When `user_id == actor.id()`, `next_perms` must not add any
-    ///   permission absent from `prev_perms`.
-    /// - **Target-dominance:** When `user_id != actor.id()`, the target user's current effective
-    ///   permissions must be a subset of `actor`'s current effective permissions
-    ///   (`target_prev_perms ⊆ actor.permissions`).
-    /// - **Privilege-subset:** The target user's resulting effective permissions must be a subset
-    ///   of `actor`'s current effective permissions (`next_perms ⊆ actor.permissions`).
+    ///   permission absent from `prev_perms` and must satisfy `next_perms ⊆ actor.permissions`
+    ///   (scoped approver delegation never applies to the caller's own account).
+    /// - **Target-dominance (with scoped approver delegation for full admins):** When
+    ///   `user_id != actor.id()`, the target user's current effective permissions must be a subset
+    ///   of `delegable_permissions(actor)` (`target_prev_perms ⊆ delegable_permissions(actor)`),
+    ///   where `delegable_permissions(actor)` extends `actor.permissions` with
+    ///   `{samples:unmask, policies:approve}` only when `actor` holds both `users:manage` and
+    ///   `roles:manage`.
+    /// - **Privilege-subset:** When `user_id != actor.id()`, the target user's resulting effective
+    ///   permissions must satisfy `next_perms ⊆ delegable_permissions(actor)`. Mutations touching
+    ///   approver permissions must record `high_risk: true` in the signed audit log.
     async fn update_user(
         &self,
         actor: &AuthUser,
@@ -434,10 +443,18 @@ pub trait MetadataStore: Send + Sync {
     /// Replace a user's Argon2id password hash and immediately revoke all active sessions.
     ///
     /// # Security invariants
-    /// Implementations must enforce target-dominance atomically with the mutation: the target
-    /// user's current effective permissions must be a subset of `actor`'s current effective
-    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
-    /// if the target holds any permission `actor` lacks.
+    /// Implementations must enforce target-dominance atomically with the mutation:
+    /// - For self (`user_id == actor.id()`): `target_prev_perms ⊆ actor.permissions`.
+    /// - For other accounts (`user_id != actor.id()`): `target_prev_perms ⊆ delegable_permissions(actor)`,
+    ///   where `delegable_permissions(actor)` adds `{samples:unmask, policies:approve}` only for
+    ///   active full administrators holding both `users:manage` and `roles:manage`.
+    ///
+    /// **Local-auth trade-off (ADR 0012):** Because local accounts have no external IdP recovery
+    /// path, this scoped exception permits a full administrator to reset another local approver's
+    /// password (an intentional exception to unconditional `#64` target-dominance). It is mitigated
+    /// by mandatory `high_risk: true` `ML-DSA-65`-signed audit logging, immediate session revocation,
+    /// strict non-self-escalation, and unconditional four-eyes policy enforcement (`author_id != approver_id`).
+    /// Returns [`ServerError::Forbidden`] if the target holds any permission outside the allowed set.
     async fn reset_user_password(
         &self,
         actor: &AuthUser,
@@ -451,10 +468,12 @@ pub trait MetadataStore: Send + Sync {
     /// # Security invariants
     /// Implementations must re-verify `actor` atomically under the write lock / transaction
     /// (failing closed with [`ServerError::Unauthorized`] if deleted/inactive and
-    /// [`ServerError::Forbidden`] if lacking `users:manage`) and enforce target-dominance: the
-    /// target user's current effective permissions must be a subset of `actor`'s current effective
-    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
-    /// if the target holds any permission `actor` lacks.
+    /// [`ServerError::Forbidden`] if lacking `users:manage`) and enforce target-dominance:
+    /// `target_prev_perms ⊆ actor.permissions` for self, or
+    /// `target_prev_perms ⊆ delegable_permissions(actor)` for other accounts (allowing full
+    /// administrators holding both `users:manage` and `roles:manage` to revoke sessions on other
+    /// approver accounts, with `high_risk: true` recorded in the signed audit log). Returns
+    /// [`ServerError::Forbidden`] if the target holds any permission outside the allowed set.
     async fn revoke_user_sessions(
         &self,
         actor: &AuthUser,
@@ -464,10 +483,12 @@ pub trait MetadataStore: Send + Sync {
     /// Permanently delete a local user account (rejects self-deletion and last-active-admin deletion).
     ///
     /// # Security invariants
-    /// Implementations must enforce cross-user target-dominance atomically with the mutation: the
-    /// target user's current effective permissions must be a subset of `actor`'s current effective
-    /// permissions (`target_prev_perms ⊆ actor.permissions`), returning [`ServerError::Forbidden`]
-    /// if the target holds any permission `actor` lacks.
+    /// Implementations must enforce cross-user target-dominance atomically with the mutation:
+    /// `target_prev_perms ⊆ delegable_permissions(actor)`, where `delegable_permissions(actor)`
+    /// adds `{samples:unmask, policies:approve}` only when `actor` is an active full administrator
+    /// holding both `users:manage` and `roles:manage` (documenting the scoped local-auth lifecycle
+    /// exception in ADR 0012, audited with `high_risk: true`). Returns [`ServerError::Forbidden`]
+    /// if the target holds any permission outside the allowed set.
     async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse>;
 
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.

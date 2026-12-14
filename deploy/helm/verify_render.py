@@ -279,32 +279,6 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
     )
     assert not (extract_flag_names(worker_args) - worker_flags)
 
-    # Optional bootstrap approver configuration
-    approver_docs = render_chart(
-        [
-            "server.bootstrapApprover.enabled=true",
-            "server.bootstrapApprover.username=approver",
-            "server.bootstrapApprover.existingSecretName=unbak-bootstrap-approver",
-        ]
-    )
-    approver_server = find_deployment(approver_docs, "-server")
-    approver_container = approver_server["spec"]["template"]["spec"]["containers"][0]
-    approver_args = approver_container["args"]
-    assert approver_args == [
-        "--bind=0.0.0.0:8080",
-        "--bootstrap-approver-user=approver",
-        "--bootstrap-approver-password-file=/run/secrets/unbak/bootstrap-approver/password",
-    ], f"unexpected bootstrap approver server args: {approver_args}"
-    assert not (extract_flag_names(approver_args) - server_flags)
-    approver_mounts = {m["name"]: m for m in approver_container["volumeMounts"]}
-    assert approver_mounts["bootstrap-approver"]["mountPath"] == "/run/secrets/unbak/bootstrap-approver"
-    assert approver_mounts["bootstrap-approver"]["readOnly"] is True
-    assert "subPath" not in approver_mounts["bootstrap-approver"]
-    assert not paths_overlap(
-        approver_mounts["kek"]["mountPath"],
-        approver_mounts["bootstrap-approver"]["mountPath"],
-    )
-
 
 def verify_fail_closed_guards() -> None:
     # Identical parent directories
@@ -390,23 +364,6 @@ def verify_fail_closed_guards() -> None:
     render_chart_expect_failure(
         ["worker.auth.existingSecretName=unbak-kek"],
         "Risk R7 violation",
-    )
-    render_chart_expect_failure(
-        [
-            "server.bootstrapApprover.enabled=true",
-            "server.bootstrapApprover.username=approver",
-            "server.bootstrapApprover.existingSecretName=unbak-kek",
-        ],
-        "Risk R7 violation",
-    )
-    render_chart_expect_failure(
-        [
-            "server.bootstrapApprover.enabled=true",
-            "server.bootstrapApprover.username=approver",
-            "server.bootstrapApprover.existingSecretName=unbak-bootstrap-approver",
-            "server.bootstrapApprover.mountPath=/run/secrets/unbak/kek/approver-pw",
-        ],
-        "Secret mount path collision",
     )
 
 

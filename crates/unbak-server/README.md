@@ -21,11 +21,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
   overrides (`deny` always wins).
 - **Admin safety guardrails:**
-  - **Privilege-subset, non-self-escalation & target-dominance:** user and role mutations
-    re-verify the caller's live permissions under the store write lock (failing closed if deleted
-    or demoted), reject granting any permission the caller does not hold, block self-escalation on
-    one's own account or assigned roles, and require `target_prev_perms ⊆ actor_perms` before
-    modifying/deleting/resetting/revoking sessions on another user or modifying/deleting a role.
+  - **Privilege-subset, non-self-escalation, target-dominance & scoped approver delegation:** user
+    and role mutations re-verify the caller's live permissions under the store write lock (failing
+    closed if deleted or demoted), block self-escalation on one's own account or assigned roles,
+    and enforce `granted_permissions ⊆ actor_perms` and `target_prev_perms ⊆ actor_perms` across
+    all role mutations (`create_role`, `update_role`, `delete_role`) and all non-admin callers.
+    As a scoped local-auth exception, active full administrators holding **both** `users:manage`
+    and `roles:manage` may delegate `{samples:unmask, policies:approve}` to (and manage/reset
+    passwords/revoke sessions/delete) *other* user accounts without holding those permissions
+    themselves; narrow `users:manage`-only roles receive no delegation. Every approver provisioning
+    and lifecycle mutation records `high_risk: true` in the `ML-DSA-65`-signed audit log, while
+    non-self-escalation and unconditional four-eyes enforcement (`author_id != approver_id`) remain
+    strictly enforced.
   - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
     provisions an initial admin without `policies:approve` or `samples:unmask`;
     `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial

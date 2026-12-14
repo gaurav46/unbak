@@ -77,6 +77,10 @@ const HIGH_RISK_PERMISSIONS = new Set<Permission>([
 
 const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>(['samples:unmask', 'policies:approve']);
 
+function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
+  return perms.includes('users:manage') && perms.includes('roles:manage');
+}
+
 function canGrantPermission(
   callerPermissions: readonly Permission[],
   perm: Permission,
@@ -85,7 +89,7 @@ function canGrantPermission(
   if (callerPermissions.includes(perm)) return true;
   return (
     !isSelf &&
-    callerPermissions.includes('users:manage') &&
+    hasFullAdminPermissions(callerPermissions) &&
     DELEGABLE_APPROVER_PERMISSIONS.has(perm)
   );
 }
@@ -103,7 +107,7 @@ function isDelegatedApproverRole(
   callerPermissions: readonly Permission[],
   isSelf: boolean,
 ): boolean {
-  if (isSelf || !callerPermissions.includes('users:manage')) return false;
+  if (isSelf || !hasFullAdminPermissions(callerPermissions)) return false;
   const usesDelegation = role.permissions.some(
     (p) => !callerPermissions.includes(p) && DELEGABLE_APPROVER_PERMISSIONS.has(p),
   );
@@ -819,11 +823,14 @@ function CreateUserForm({
   );
   const includesDelegatedApprover = useMemo(
     () =>
-      selectedRoles.includes('approver') ||
+      hasFullAdminPermissions(callerPermissions) &&
       [...effectiveMap.entries()].some(
-        ([perm, src]) => src !== 'deny' && DELEGABLE_APPROVER_PERMISSIONS.has(perm),
+        ([perm, src]) =>
+          src !== 'deny' &&
+          DELEGABLE_APPROVER_PERMISSIONS.has(perm) &&
+          !callerPermissions.includes(perm),
       ),
-    [selectedRoles, effectiveMap],
+    [callerPermissions, effectiveMap],
   );
   const canApplyOverride =
     overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, false);
@@ -1181,8 +1188,13 @@ function EditUserAccessPanel({
     [effectiveMap, user.permissions],
   );
   const newlyGrantsApprover = useMemo(
-    () => newlyGrantedHighRisk.some((perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm)),
-    [newlyGrantedHighRisk],
+    () =>
+      !isSelf &&
+      hasFullAdminPermissions(callerPermissions) &&
+      newlyGrantedHighRisk.some(
+        (perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm) && !callerPermissions.includes(perm),
+      ),
+    [isSelf, callerPermissions, newlyGrantedHighRisk],
   );
   const canApplyOverride =
     overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);

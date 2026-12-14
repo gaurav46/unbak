@@ -352,7 +352,7 @@ const HIGH_RISK_PERMISSIONS = new Set<Permission>([
 
 function delegablePermissionsFor(callerPerms: readonly Permission[]): Set<Permission> {
   const allowed = new Set<Permission>(callerPerms);
-  if (allowed.has('users:manage')) {
+  if (hasFullAdminPermissions(callerPerms)) {
     for (const p of DELEGABLE_APPROVER_PERMISSIONS) allowed.add(p);
   }
   return allowed;

@@ -137,21 +137,7 @@ at render time (ADR 0008 & Risk R7).
 {{- if and .Values.worker.auth.existingSecretName (eq $kek .Values.worker.auth.existingSecretName) -}}
 {{- fail "Risk R7 violation: kek.existingSecretName must not equal worker.auth.existingSecretName (keep KEK and worker auth token in separate Secrets)" -}}
 {{- end -}}
-{{- if and .Values.server.bootstrapApprover.enabled .Values.server.bootstrapApprover.existingSecretName (eq $kek .Values.server.bootstrapApprover.existingSecretName) -}}
-{{- fail "Risk R7 violation: kek.existingSecretName must not equal server.bootstrapApprover.existingSecretName (keep KEK and bootstrap approver credentials in separate Secrets)" -}}
-{{- end -}}
 {{- $kek }}
-{{- end }}
-
-{{/*
-Enforce dedicated external bootstrap approver Secret reference when enabled.
-*/}}
-{{- define "unbak.server.bootstrapApproverSecretName" -}}
-{{- $secret := required "server.bootstrapApprover.existingSecretName is required when server.bootstrapApprover.enabled is true" .Values.server.bootstrapApprover.existingSecretName -}}
-{{- if and .Values.kek.existingSecretName (eq $secret .Values.kek.existingSecretName) -}}
-{{- fail "Risk R7 violation: server.bootstrapApprover.existingSecretName must not equal kek.existingSecretName" -}}
-{{- end -}}
-{{- $secret }}
 {{- end }}
 
 {{/*
@@ -198,17 +184,6 @@ directories cause kubelet mount failures at startup.
 {{- $authPrefix := printf "%s/" (trimSuffix "/" $authDir) -}}
 {{- if or (eq $kekDir $authDir) (hasPrefix $kekPrefix $authDir) (hasPrefix $authPrefix $kekDir) -}}
 {{- fail (printf "Secret mount path collision: kek.mountPath parent directory (%s) and worker.auth.mountPath parent directory (%s) must not be identical or nested inside each other because both Secrets are mounted read-only without subPath. Configure sibling directories such as kek.mountPath=/run/secrets/unbak/kek/kek.json and worker.auth.mountPath=/run/secrets/unbak/worker/token." $kekDir $authDir) -}}
-{{- end -}}
-{{- if .Values.server.bootstrapApprover.enabled -}}
-{{- $approverPath := required "server.bootstrapApprover.mountPath must not be empty when server.bootstrapApprover.enabled is true" .Values.server.bootstrapApprover.mountPath -}}
-{{- if or (not (hasPrefix "/" $approverPath)) (hasSuffix "/" $approverPath) (eq (clean $approverPath) "/") -}}
-{{- fail (printf "Invalid server.bootstrapApprover.mountPath (%s): must be an absolute file path without a trailing slash" $approverPath) -}}
-{{- end -}}
-{{- $approverDir := dir (clean $approverPath) -}}
-{{- $approverPrefix := printf "%s/" (trimSuffix "/" $approverDir) -}}
-{{- if or (eq $kekDir $approverDir) (hasPrefix $kekPrefix $approverDir) (hasPrefix $approverPrefix $kekDir) -}}
-{{- fail (printf "Secret mount path collision: kek.mountPath parent directory (%s) and server.bootstrapApprover.mountPath parent directory (%s) must not be identical or nested inside each other because both Secrets are mounted read-only without subPath." $kekDir $approverDir) -}}
-{{- end -}}
 {{- end -}}
 {{- end }}
 
