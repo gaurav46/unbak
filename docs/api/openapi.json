@@ -437,6 +437,69 @@
         ],
         "type": "object"
       },
+      "ClassificationRulePackRecord": {
+        "properties": {
+          "built_in": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnRule"
+            },
+            "type": "array"
+          },
+          "updated_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "updated_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "version",
+          "description",
+          "rules",
+          "enabled",
+          "built_in",
+          "created_at",
+          "updated_at"
+        ],
+        "type": "object"
+      },
       "ClassificationSuggestion": {
         "properties": {
           "approved_classification": {
@@ -582,6 +645,63 @@
           "warnings"
         ],
         "type": "object"
+      },
+      "ColumnRule": {
+        "properties": {
+          "base_score": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "description": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "$ref": "#/components/schemas/ClassificationLabel"
+          },
+          "name_pattern": {
+            "type": "string"
+          },
+          "preferred_types": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnTypeClass"
+            },
+            "type": "array"
+          },
+          "required_types": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnTypeClass"
+            },
+            "type": "array"
+          },
+          "type_match_bonus": {
+            "maximum": 0.5,
+            "minimum": 0.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "id",
+          "description",
+          "label",
+          "name_pattern",
+          "base_score"
+        ],
+        "type": "object"
+      },
+      "ColumnTypeClass": {
+        "enum": [
+          "any",
+          "string",
+          "date_or_timestamp",
+          "integer",
+          "binary",
+          "uuid"
+        ],
+        "type": "string"
       },
       "CommitRunRequest": {
         "properties": {
@@ -852,6 +972,37 @@
         ],
         "type": "object"
       },
+      "CreateClassificationRulePackRequest": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnRule"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "rules"
+        ],
+        "type": "object"
+      },
       "CreateConnectionRequest": {
         "properties": {
           "config": {},
@@ -1096,6 +1247,22 @@
           "username",
           "display_name",
           "roles"
+        ],
+        "type": "object"
+      },
+      "DeleteClassificationRulePackResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deleted"
         ],
         "type": "object"
       },
@@ -1569,13 +1736,20 @@
           "connection": {
             "$ref": "#/components/schemas/Connection"
           },
+          "custom_rule_packs": {
+            "items": {
+              "$ref": "#/components/schemas/RulePack"
+            },
+            "type": "array"
+          },
           "job": {
             "$ref": "#/components/schemas/DiscoveryJob"
           }
         },
         "required": [
           "job",
-          "connection"
+          "connection",
+          "custom_rule_packs"
         ],
         "type": "object"
       },
@@ -1734,6 +1908,7 @@
           "connections:manage",
           "docs:write",
           "classifications:review",
+          "classifications:rules_manage",
           "samples:view_masked",
           "samples:unmask",
           "policies:author",
@@ -2523,6 +2698,9 @@
           "snapshot_discovered",
           "catalog_doc_updated",
           "classification_reviewed",
+          "classification_rule_pack_created",
+          "classification_rule_pack_updated",
+          "classification_rule_pack_deleted",
           "sample_unmasked",
           "policy_created",
           "policy_version_created",
@@ -2781,6 +2959,32 @@
         "required": [
           "kek_id",
           "reason"
+        ],
+        "type": "object"
+      },
+      "RulePack": {
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "rules": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnRule"
+            },
+            "type": "array"
+          },
+          "version": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "version",
+          "description",
+          "rules"
         ],
         "type": "object"
       },
@@ -3244,6 +3448,48 @@
           "unmasked_samples",
           "accessed_at"
         ],
+        "type": "object"
+      },
+      "UpdateClassificationRulePackRequest": {
+        "properties": {
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/ColumnRule"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "UpdateConnectionRequest": {
@@ -4189,6 +4435,383 @@
         "summary": "Create or update data dictionary documentation (docs:write)",
         "tags": [
           "catalog"
+        ]
+      }
+    },
+    "/api/classification-rules": {
+      "get": {
+        "operationId": "listClassificationRulePacks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ClassificationRulePackRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List read-only built-in and custom sensitivity classification rule packs (catalog:read)",
+        "tags": [
+          "classification"
+        ]
+      },
+      "post": {
+        "operationId": "createClassificationRulePack",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateClassificationRulePackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassificationRulePackRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate and create a custom sensitivity classification rule pack (classifications:rules_manage)",
+        "tags": [
+          "classification"
+        ]
+      }
+    },
+    "/api/classification-rules/{id}": {
+      "delete": {
+        "operationId": "deleteClassificationRulePack",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteClassificationRulePackResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a custom sensitivity classification rule pack (classifications:rules_manage)",
+        "tags": [
+          "classification"
+        ]
+      },
+      "patch": {
+        "operationId": "updateClassificationRulePack",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateClassificationRulePackRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClassificationRulePackRecord"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Validate and update or toggle a custom sensitivity classification rule pack (classifications:rules_manage)",
+        "tags": [
+          "classification"
         ]
       }
     },

@@ -18,6 +18,7 @@ import {
   serializeRoute,
   type AccessTab,
   type AppRoute,
+  type ClassificationTab,
 } from './lib/router';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
@@ -309,6 +310,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           {
             screen: current.screen,
             params: {
+              ...(current.screen === 'classifications' && current.params.tab
+                ? { tab: current.params.tab }
+                : {}),
               ...(next.connectionId ? { connectionId: next.connectionId } : {}),
               ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
             },
@@ -370,6 +374,23 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     [commitRoute],
   );
 
+  const handleSelectClassificationTab = useCallback(
+    (tab: ClassificationTab) => {
+      commitRoute(
+        {
+          screen: 'classifications',
+          params: {
+            ...(tab === 'rules' ? { tab } : {}),
+            ...(savedSnapshot.connectionId ? { connectionId: savedSnapshot.connectionId } : {}),
+            ...(savedSnapshot.snapshotId ? { snapshotId: savedSnapshot.snapshotId } : {}),
+          },
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute, savedSnapshot.connectionId, savedSnapshot.snapshotId],
+  );
+
   if (!user) {
     return <LoginScreen />;
   }
@@ -406,6 +427,12 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               selection={snapshotSelection}
               onChangeSelection={handleChangeSnapshot}
               onSelectScreen={handleSelectScreen}
+              selectedTab={
+                route.params.tab === 'rules' || route.params.tab === 'queue'
+                  ? route.params.tab
+                  : null
+              }
+              onSelectTab={handleSelectClassificationTab}
             />
           )}
           {activeScreen === 'policies' && (
@@ -435,7 +462,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
           {activeScreen === 'keys' && <KeysSecretsScreen />}
           {activeScreen === 'users' && (
             <UserManagementScreen
-              selectedTab={route.params.tab ?? null}
+              selectedTab={
+                route.params.tab === 'users' || route.params.tab === 'roles'
+                  ? route.params.tab
+                  : null
+              }
               onSelectTab={handleSelectAccessTab}
             />
           )}

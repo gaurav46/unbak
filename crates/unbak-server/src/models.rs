@@ -10,6 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_keys::PqcEncryptedEnvelope;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -27,6 +28,9 @@ pub enum Permission {
     /// Accept, reject, or override column sensitivity classifications.
     #[serde(rename = "classifications:review")]
     ClassificationsReview,
+    /// Create, edit, enable/disable, and delete custom sensitivity classification rule packs.
+    #[serde(rename = "classifications:rules_manage")]
+    ClassificationsRulesManage,
     /// Inspect masked sample previews during classification review.
     #[serde(rename = "samples:view_masked")]
     SamplesViewMasked,
@@ -66,12 +70,13 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// All 16 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 16] = [
+    /// All 17 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 17] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
         Self::ClassificationsReview,
+        Self::ClassificationsRulesManage,
         Self::SamplesViewMasked,
         Self::SamplesUnmask,
         Self::PoliciesAuthor,
@@ -93,6 +98,7 @@ impl Permission {
             Self::ConnectionsManage => "connections:manage",
             Self::DocsWrite => "docs:write",
             Self::ClassificationsReview => "classifications:review",
+            Self::ClassificationsRulesManage => "classifications:rules_manage",
             Self::SamplesViewMasked => "samples:view_masked",
             Self::SamplesUnmask => "samples:unmask",
             Self::PoliciesAuthor => "policies:author",
@@ -112,9 +118,10 @@ impl Permission {
     pub const fn category(self) -> &'static str {
         match self {
             Self::CatalogRead | Self::ConnectionsManage | Self::DocsWrite => "Catalog & Sources",
-            Self::ClassificationsReview | Self::SamplesViewMasked | Self::SamplesUnmask => {
-                "Classification & Samples"
-            }
+            Self::ClassificationsReview
+            | Self::ClassificationsRulesManage
+            | Self::SamplesViewMasked
+            | Self::SamplesUnmask => "Classification & Samples",
             Self::PoliciesAuthor | Self::PoliciesApprove => "Governance & Policies",
             Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
                 "Pipelines & Execution"
@@ -131,6 +138,7 @@ impl Permission {
             Self::ConnectionsManage => "Manage Connections & Sinks",
             Self::DocsWrite => "Edit Documentation",
             Self::ClassificationsReview => "Review Classifications",
+            Self::ClassificationsRulesManage => "Manage Custom Classification Rules",
             Self::SamplesViewMasked => "View Masked Samples",
             Self::SamplesUnmask => "Unmask Sensitive Samples",
             Self::PoliciesAuthor => "Author Policies",
@@ -158,6 +166,9 @@ impl Permission {
             Self::DocsWrite => "Create and edit table, column, and glossary documentation.",
             Self::ClassificationsReview => {
                 "Accept, reject, or override automated PHI/PII classification suggestions."
+            }
+            Self::ClassificationsRulesManage => {
+                "Create, edit, toggle, and delete custom sensitivity classification rule packs."
             }
             Self::SamplesViewMasked => {
                 "Inspect masked value previews while reviewing column classifications."
@@ -351,6 +362,7 @@ impl Role {
                 Permission::CatalogRead,
                 Permission::DocsWrite,
                 Permission::ClassificationsReview,
+                Permission::ClassificationsRulesManage,
                 Permission::SamplesViewMasked,
                 Permission::PoliciesAuthor,
                 Permission::PipelinesDryRun,
@@ -376,6 +388,7 @@ impl Role {
                 Permission::ConnectionsManage,
                 Permission::DocsWrite,
                 Permission::ClassificationsReview,
+                Permission::ClassificationsRulesManage,
                 Permission::SamplesViewMasked,
                 Permission::PoliciesAuthor,
                 Permission::PipelinesManage,
@@ -1277,6 +1290,86 @@ pub struct ReviewClassificationRequest {
     pub rationale: Option<String>,
 }
 
+/// Persisted custom or read-only built-in sensitivity classification rule pack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClassificationRulePackRecord {
+    /// Unique rule pack identifier (deterministic UUID for built-in packs).
+    pub id: Uuid,
+    /// Pack identifier (for example `"hipaa-18"`, `"secrets"`, or `"clinical-custom-ids"`).
+    pub name: String,
+    /// Semantic version of the rule pack.
+    pub version: String,
+    /// Human-readable pack description.
+    pub description: String,
+    /// Ordered list of column classification rules in this pack.
+    pub rules: Vec<ColumnRule>,
+    /// Whether this rule pack is applied during worker discovery scans.
+    pub enabled: bool,
+    /// `true` for read-only built-in packs (`hipaa-18`, `secrets`); `false` for custom packs.
+    pub built_in: bool,
+    /// User ID that originally created this custom pack (`None` for built-in packs).
+    pub created_by: Option<Uuid>,
+    /// User ID that last updated this custom pack (`None` for built-in packs).
+    pub updated_by: Option<Uuid>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+impl ClassificationRulePackRecord {
+    /// Convert this record into a portable [`RulePack`] suitable for `unbak-classify`.
+    #[must_use]
+    pub fn to_rule_pack(&self) -> RulePack {
+        RulePack {
+            name: self.name.clone(),
+            version: self.version.clone(),
+            description: self.description.clone(),
+            rules: self.rules.clone(),
+        }
+    }
+}
+
+/// Request body for `POST /api/classification-rules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateClassificationRulePackRequest {
+    /// Unique pack identifier (cannot collide with built-in packs `hipaa-18` or `secrets`).
+    pub name: String,
+    /// Semantic version string (for example `"1.0.0"`).
+    pub version: String,
+    /// Human-readable pack description.
+    #[serde(default)]
+    pub description: String,
+    /// Ordered list of column classification rules (validated with `RulePack::compile`).
+    pub rules: Vec<ColumnRule>,
+    /// Whether the pack is immediately enabled for discovery scans (defaults to `true`).
+    pub enabled: Option<bool>,
+}
+
+/// Request body for `PATCH /api/classification-rules/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateClassificationRulePackRequest {
+    /// Updated pack identifier.
+    pub name: Option<String>,
+    /// Updated semantic version string.
+    pub version: Option<String>,
+    /// Updated pack description.
+    pub description: Option<String>,
+    /// Updated ordered list of column classification rules.
+    pub rules: Option<Vec<ColumnRule>>,
+    /// Updated enabled flag.
+    pub enabled: Option<bool>,
+}
+
+/// Response returned by `DELETE /api/classification-rules/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteClassificationRulePackResponse {
+    /// Deleted custom rule pack identifier.
+    pub id: Uuid,
+    /// Always `true` when deletion succeeds.
+    pub deleted: bool,
+}
+
 /// Request body for `POST /api/samples/{id}/unmask` (Approver-only, audited).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnmaskSampleRequest {
@@ -2053,17 +2146,21 @@ pub struct HeartbeatDiscoveryJobRequest {
     pub lease_ttl_secs: Option<i64>,
 }
 
-/// A leased discovery job paired with its non-secret source connection descriptor.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A leased discovery job paired with its non-secret source connection descriptor and enabled
+/// custom classification rule packs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LeasedDiscoveryJob {
     /// Leased discovery job metadata.
     pub job: DiscoveryJob,
     /// Non-secret source connection descriptor (`secret_id` reference only, never plaintext).
     pub connection: Connection,
+    /// Enabled organization-defined classification rule packs to apply alongside built-in packs.
+    #[serde(default)]
+    pub custom_rule_packs: Vec<RulePack>,
 }
 
 /// Response returned by `POST /api/worker/discovery/lease`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct LeaseDiscoveryJobResponse {
     /// Leased discovery job and connection metadata, or `null` if the queue is empty.
     pub lease: Option<LeasedDiscoveryJob>,
@@ -2288,8 +2385,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 16 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 16);
+        // All 17 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 17);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);

@@ -106,6 +106,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/classification-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List read-only built-in and custom sensitivity classification rule packs (catalog:read) */
+        get: operations["listClassificationRulePacks"];
+        put?: never;
+        /** Validate and create a custom sensitivity classification rule pack (classifications:rules_manage) */
+        post: operations["createClassificationRulePack"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/classification-rules/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a custom sensitivity classification rule pack (classifications:rules_manage) */
+        delete: operations["deleteClassificationRulePack"];
+        options?: never;
+        head?: never;
+        /** Validate and update or toggle a custom sensitivity classification rule pack (classifications:rules_manage) */
+        patch: operations["updateClassificationRulePack"];
+        trace?: never;
+    };
     "/api/classifications/{id}/review": {
         parameters: {
             query?: never;
@@ -1166,6 +1202,24 @@ export interface components {
             suggestion_id?: string | null;
             version: number;
         };
+        ClassificationRulePackRecord: {
+            built_in: boolean;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by?: string | null;
+            description: string;
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            name: string;
+            rules: components["schemas"]["ColumnRule"][];
+            /** Format: date-time */
+            updated_at: string;
+            /** Format: uuid */
+            updated_by?: string | null;
+            version: string;
+        };
         ClassificationSuggestion: {
             approved_classification?: components["schemas"]["ClassificationRecord"] | null;
             /** Format: uuid */
@@ -1197,6 +1251,18 @@ export interface components {
             samples: components["schemas"]["PreviewSamplePair"][];
             warnings: string[];
         };
+        ColumnRule: {
+            base_score: number;
+            description: string;
+            id: string;
+            label: components["schemas"]["ClassificationLabel"];
+            name_pattern: string;
+            preferred_types?: components["schemas"]["ColumnTypeClass"][];
+            required_types?: components["schemas"]["ColumnTypeClass"][];
+            type_match_bonus?: number;
+        };
+        /** @enum {string} */
+        ColumnTypeClass: "any" | "string" | "date_or_timestamp" | "integer" | "binary" | "uuid";
         CommitRunRequest: {
             commit_id: string;
             fuzzy_pages_measured?: number;
@@ -1268,6 +1334,13 @@ export interface components {
             steps: components["schemas"]["ProbeStepResult"][];
             total_latency_ms: number;
         };
+        CreateClassificationRulePackRequest: {
+            description?: string;
+            enabled?: boolean | null;
+            name: string;
+            rules: components["schemas"]["ColumnRule"][];
+            version: string;
+        };
         CreateConnectionRequest: {
             config?: unknown;
             kind: string;
@@ -1330,6 +1403,11 @@ export interface components {
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             roles: string[];
             username: string;
+        };
+        DeleteClassificationRulePackResponse: {
+            deleted: boolean;
+            /** Format: uuid */
+            id: string;
         };
         DeleteConnectionResponse: {
             /** Format: uuid */
@@ -1451,6 +1529,7 @@ export interface components {
         };
         LeasedDiscoveryJob: {
             connection: components["schemas"]["Connection"];
+            custom_rule_packs: components["schemas"]["RulePack"][];
             job: components["schemas"]["DiscoveryJob"];
         };
         LineageEdge: {
@@ -1493,7 +1572,7 @@ export interface components {
             rows_out: number;
         };
         /** @enum {string} */
-        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage";
+        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage";
         /** @enum {string} */
         PermissionEffect: "grant" | "deny";
         PermissionInfo: {
@@ -1692,7 +1771,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "catalog_doc_updated" | "classification_reviewed" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
         ReportedClassificationSuggestion: {
             column_name: string;
             detector: string;
@@ -1750,6 +1829,12 @@ export interface components {
         RotateSecretRequest: {
             kek_id: string;
             reason: string;
+        };
+        RulePack: {
+            description: string;
+            name: string;
+            rules: components["schemas"]["ColumnRule"][];
+            version: string;
         };
         Run: {
             bytes_written: number;
@@ -1876,6 +1961,13 @@ export interface components {
             /** Format: uuid */
             sample_id: string;
             unmasked_samples: string[];
+        };
+        UpdateClassificationRulePackRequest: {
+            description?: string | null;
+            enabled?: boolean | null;
+            name?: string | null;
+            rules?: components["schemas"]["ColumnRule"][] | null;
+            version?: string | null;
         };
         UpdateConnectionRequest: {
             config?: unknown;
@@ -2391,6 +2483,326 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["DocEntry"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listClassificationRulePacks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassificationRulePackRecord"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createClassificationRulePack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateClassificationRulePackRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassificationRulePackRecord"];
+                };
+            };
+            /** @description Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deleteClassificationRulePack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeleteClassificationRulePackResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updateClassificationRulePack: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateClassificationRulePackRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClassificationRulePackRecord"];
+                };
+            };
+            /** @description Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

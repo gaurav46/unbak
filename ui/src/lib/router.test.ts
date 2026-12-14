@@ -70,6 +70,17 @@ describe('router', () => {
     expect(parseRoute('/users', '?tab=invalid')).toEqual({ screen: 'users', params: {} });
     expect(parseRoute('/users', '?tab=pqc')).toEqual({ screen: 'security', params: {} });
 
+    const rulesRoute = parseRoute('/classifications', '?tab=rules');
+    expect(rulesRoute).toEqual({
+      screen: 'classifications',
+      params: { tab: 'rules' },
+    });
+    expect(serializeRoute(rulesRoute)).toBe('/classifications?tab=rules');
+    expect(parseRoute('/classifications', '?tab=roles')).toEqual({
+      screen: 'classifications',
+      params: {},
+    });
+
     const securityRoute = parseRoute('/security', '');
     expect(securityRoute).toEqual({ screen: 'security', params: {} });
     expect(serializeRoute(securityRoute)).toBe('/security');
@@ -160,6 +171,21 @@ describe('router', () => {
     ).toEqual({
       screen: 'security',
       params: {},
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'classification_rule_pack_created',
+          screen: 'classifications',
+          resource_kind: 'classification_rule_pack',
+          resource_id: 'pack-1',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'classifications',
+      params: { tab: 'rules' },
     });
 
     expect(

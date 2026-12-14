@@ -9,6 +9,7 @@ import type {
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
+  ClassificationRulePackRecord,
   ClassificationSuggestion,
   ComplianceReport,
   Connection,
@@ -70,6 +71,7 @@ const ID = {
   role: 18,
   discoveryJob: 19,
   secret: 20,
+  rulePack: 21,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -106,6 +108,13 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
     category: 'Classification & Samples',
     label: 'Review Classifications',
     description: 'Accept, reject, or override automated PHI/PII classification suggestions.',
+    high_risk: false,
+  },
+  {
+    permission: 'classifications:rules_manage',
+    category: 'Classification & Samples',
+    label: 'Manage Custom Rule Packs',
+    description: 'Create, edit, toggle, and delete custom classification rule packs.',
     high_risk: false,
   },
   {
@@ -220,6 +229,7 @@ function createInitialRoles(): RoleRecord[] {
         'connections:manage',
         'docs:write',
         'classifications:review',
+        'classifications:rules_manage',
         'samples:view_masked',
         'policies:author',
         'pipelines:manage',
@@ -266,6 +276,7 @@ function createInitialRoles(): RoleRecord[] {
         'catalog:read',
         'docs:write',
         'classifications:review',
+        'classifications:rules_manage',
         'samples:view_masked',
         'policies:author',
         'pipelines:dry_run',
@@ -1020,6 +1031,7 @@ export interface MockState {
   discoveryJobs: DiscoveryJob[];
   catalogs: Map<string, MockCatalog>;
   suggestions: ClassificationSuggestion[];
+  rulePacks: ClassificationRulePackRecord[];
   /** Server-side only; returned solely through the audited unmask endpoint. */
   unmaskedSamples: Map<string, string[]>;
   policies: Policy[];
@@ -1323,6 +1335,144 @@ export function validatePolicyDefinition(
 export const PIPELINE_CLINICAL = mockId(ID.pipeline, 1);
 export const PIPELINE_CLAIMS = mockId(ID.pipeline, 2);
 
+function initialRulePacks(): ClassificationRulePackRecord[] {
+  const builtinTimestamp = '2026-11-01T09:00:00Z';
+  return [
+    {
+      id: '00000000-0000-0000-0000-000000000201',
+      name: 'hipaa-18',
+      version: '1.0.0',
+      description: 'HIPAA Safe Harbor 18 direct and quasi-identifier rules',
+      built_in: true,
+      enabled: true,
+      rules: [
+        {
+          id: 'hipaa18.ssn',
+          description: 'Social Security Number',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)(?:ssn|social_security)(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.95,
+          type_match_bonus: 0.04,
+        },
+        {
+          id: 'hipaa18.mrn',
+          description: 'Medical Record Number',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)(?:mrn|medical_record)(?:$|_)',
+          preferred_types: ['string', 'integer'],
+          required_types: [],
+          base_score: 0.92,
+          type_match_bonus: 0.04,
+        },
+        {
+          id: 'hipaa18.dob',
+          description: 'Date of Birth',
+          label: 'phi.quasi',
+          name_pattern: '(?:^|_)(?:dob|birth_date|date_of_birth)(?:$|_)',
+          preferred_types: ['date_or_timestamp'],
+          required_types: [],
+          base_score: 0.9,
+          type_match_bonus: 0.05,
+        },
+      ],
+      created_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: '00000000-0000-0000-0000-000000000202',
+      name: 'secrets',
+      version: '1.0.0',
+      description: 'Credentials, API keys, private keys, and authentication tokens',
+      built_in: true,
+      enabled: true,
+      rules: [
+        {
+          id: 'secrets.api_key',
+          description: 'API key or bearer token',
+          label: 'secret',
+          name_pattern: '(?:^|_)(?:api_key|secret_key|access_token)(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.94,
+          type_match_bonus: 0.04,
+        },
+        {
+          id: 'secrets.password',
+          description: 'Password or credential hash',
+          label: 'secret',
+          name_pattern: '(?:^|_)(?:password|passwd|pwd_hash)(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.95,
+          type_match_bonus: 0.03,
+        },
+      ],
+      created_by: null,
+      created_at: builtinTimestamp,
+      updated_at: builtinTimestamp,
+    },
+    {
+      id: mockId(ID.rulePack, 1),
+      name: 'clinical-custom-ids',
+      version: '1.2.0',
+      description: 'Internal hospital MRN, chart identifiers, and regional payer codes',
+      built_in: false,
+      enabled: true,
+      rules: [
+        {
+          id: 'custom.member_mrn_ext',
+          description: 'External member medical record number or clinic chart identifier',
+          label: 'phi.direct',
+          name_pattern: '(?:^|_)(?:member_mrn_ext|clinic_chart_id)(?:$|_)',
+          preferred_types: ['string', 'integer'],
+          required_types: [],
+          base_score: 0.88,
+          type_match_bonus: 0.05,
+        },
+        {
+          id: 'custom.payer_group_ref',
+          description: 'Regional payer group identifier',
+          label: 'phi.quasi',
+          name_pattern: '(?:^|_)(?:payer_group_id|plan_member_ref)(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.82,
+          type_match_bonus: 0.04,
+        },
+      ],
+      created_by: STEWARD,
+      created_at: '2026-11-15T10:30:00Z',
+      updated_at: '2026-11-28T16:15:00Z',
+    },
+    {
+      id: mockId(ID.rulePack, 2),
+      name: 'regional-billing-codes',
+      version: '1.0.0',
+      description: 'Legacy billing and regional claims account numbers',
+      built_in: false,
+      enabled: false,
+      rules: [
+        {
+          id: 'custom.legacy_billing_acct',
+          description: 'Legacy regional billing account number',
+          label: 'pii',
+          name_pattern: '(?:^|_)(?:billing_acct_no|legacy_guarantor_id)(?:$|_)',
+          preferred_types: ['string'],
+          required_types: [],
+          base_score: 0.85,
+          type_match_bonus: 0.03,
+        },
+      ],
+      created_by: STEWARD,
+      created_at: '2026-11-18T14:00:00Z',
+      updated_at: '2026-11-18T14:00:00Z',
+    },
+  ];
+}
+
 export function createInitialMockState(): MockState {
   idCounter = 1000;
   const snapshots = initialSnapshots();
@@ -1491,6 +1641,7 @@ export function createInitialMockState(): MockState {
     discoveryJobs,
     catalogs,
     suggestions,
+    rulePacks: initialRulePacks(),
     unmaskedSamples,
     policies,
     policyVersions,

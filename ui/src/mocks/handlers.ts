@@ -18,10 +18,12 @@ import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
   ClassificationLabel,
+  ClassificationRulePackRecord,
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
   ConnectionTestResponse,
+  CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -58,6 +60,7 @@ import type {
   TestConnectionRequest,
   TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
@@ -115,6 +118,7 @@ interface MockStateSyncSnapshot {
   discoveryJobs: MockState['discoveryJobs'];
   catalogs: [string, NonNullable<ReturnType<MockState['catalogs']['get']>>][];
   suggestions: MockState['suggestions'];
+  rulePacks: MockState['rulePacks'];
   policies: MockState['policies'];
   policyVersions: MockState['policyVersions'];
   approvals: MockState['approvals'];
@@ -162,6 +166,14 @@ function serializeStateSync(): MockStateSyncSnapshot {
       },
     ]),
     suggestions: state.suggestions.map((s) => ({ ...s })),
+    rulePacks: state.rulePacks.map((p) => ({
+      ...p,
+      rules: p.rules.map((r) => ({
+        ...r,
+        preferred_types: [...(r.preferred_types ?? [])],
+        required_types: [...(r.required_types ?? [])],
+      })),
+    })),
     policies: state.policies.map((p) => ({ ...p })),
     policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
     approvals: state.approvals.map((a) => ({ ...a })),
@@ -194,6 +206,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
     state.catalogs = new Map(snap.catalogs);
   }
   state.suggestions = snap.suggestions;
+  if (Array.isArray(snap.rulePacks)) {
+    state.rulePacks = snap.rulePacks;
+  }
   state.policies = snap.policies;
   state.policyVersions = snap.policyVersions;
   state.approvals = snap.approvals;
@@ -218,6 +233,9 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   snapshot_discovered: 'connections',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
+  classification_rule_pack_created: 'classifications',
+  classification_rule_pack_updated: 'classifications',
+  classification_rule_pack_deleted: 'classifications',
   sample_unmasked: 'classifications',
   policy_created: 'policies',
   policy_version_created: 'policies',
@@ -382,6 +400,57 @@ const badRequest = (detail: string) =>
   new MockHttpError(400, 'bad_request', `bad request: ${detail}`);
 const validation = (detail: string) =>
   new MockHttpError(422, 'validation_error', `validation error: ${detail}`);
+
+function validateMockRulePack(
+  name: string,
+  rules:
+    | readonly {
+        id: string;
+        name_pattern: string;
+        base_score: number;
+        type_match_bonus?: number;
+      }[]
+    | undefined,
+): void {
+  if (!name) {
+    throw badRequest('rule pack name must be non-empty');
+  }
+  if (!rules || rules.length === 0) {
+    throw badRequest('rule pack must contain at least one rule');
+  }
+  const seenIds = new Set<string>();
+  for (const rule of rules) {
+    const id = rule.id?.trim() ?? '';
+    if (!id) {
+      throw badRequest('every rule must have a non-empty rule id');
+    }
+    if (seenIds.has(id)) {
+      throw badRequest(`rule \`${id}\`: duplicate rule id within pack`);
+    }
+    seenIds.add(id);
+    if (!rule.name_pattern?.trim()) {
+      throw badRequest(`rule \`${id}\`: name_pattern must be non-empty`);
+    }
+    if (
+      typeof rule.base_score !== 'number' ||
+      !Number.isFinite(rule.base_score) ||
+      rule.base_score < 0 ||
+      rule.base_score > 1
+    ) {
+      throw badRequest(`rule \`${id}\`: base_score must be between 0.0 and 1.0`);
+    }
+    const bonus = rule.type_match_bonus ?? 0;
+    if (typeof bonus !== 'number' || !Number.isFinite(bonus) || bonus < 0 || bonus > 0.5) {
+      throw badRequest(`rule \`${id}\`: type_match_bonus must be between 0.0 and 0.5`);
+    }
+    try {
+      new RegExp(rule.name_pattern);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'invalid regex';
+      throw badRequest(`rule \`${id}\`: invalid regex pattern: ${msg}`);
+    }
+  }
+}
 
 function filterMockAuditEntries(url: URL) {
   const actorId = url.searchParams.get('actor_id')?.trim() || null;
@@ -2800,6 +2869,145 @@ export const handlers: HttpHandler[] = [
       audit_entry_id: nextAuditId(state),
       accessed_at: new Date().toISOString(),
     };
+  }),
+
+  // --- classification rule packs --------------------------------------------------------------
+  route('get', '/classification-rules', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.rulePacks;
+  }),
+  route(
+    'post',
+    '/classification-rules',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'classifications:rules_manage');
+      const body = await jsonBody<CreateClassificationRulePackRequest>(request);
+      const name = body.name?.trim() ?? '';
+      const version = body.version?.trim() || '1.0.0';
+      const description = body.description?.trim() ?? '';
+      validateMockRulePack(name, body.rules);
+      if (state.rulePacks.some((p) => p.name.toLowerCase() === name.toLowerCase())) {
+        throw conflict(`classification rule pack \`${name}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const created: ClassificationRulePackRecord = {
+        id: nextMockId(MOCK_ID_KIND.rulePack),
+        name,
+        version,
+        description,
+        built_in: false,
+        enabled: body.enabled ?? true,
+        rules: body.rules.map((r) => ({
+          ...r,
+          id: r.id.trim(),
+          description: r.description.trim(),
+          preferred_types: [...(r.preferred_types ?? [])],
+          required_types: [...(r.required_types ?? [])],
+        })),
+        created_by: caller.id,
+        created_at: now,
+        updated_at: now,
+      };
+      state.rulePacks.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: caller.roles[0] ?? 'data_steward',
+        action: 'classification_rule_pack.create',
+        resource_kind: 'classification_rule_pack',
+        resource_id: created.id,
+        metadata: { name: created.name, version: created.version, enabled: created.enabled },
+      });
+      emitMockEvent(caller, {
+        kind: 'classification_rule_pack_created',
+        resourceKind: 'classification_rule_pack',
+        resourceId: created.id,
+        summary: `${caller.username} created rule pack ${created.name}`,
+        severity: 'info',
+      });
+      return created;
+    },
+    { status: 201 },
+  ),
+  route('patch', '/classification-rules/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'classifications:rules_manage');
+    const pack = state.rulePacks.find((p) => p.id === params.id);
+    if (!pack) throw notFound('classification_rule_pack', params.id ?? '');
+    if (pack.built_in) {
+      throw forbidden(`built-in rule pack \`${pack.name}\` is read-only`);
+    }
+    const body = await jsonBody<UpdateClassificationRulePackRequest>(request);
+    const nextName = body.name !== undefined && body.name !== null ? body.name.trim() : pack.name;
+    const nextVersion =
+      body.version !== undefined && body.version !== null ? body.version.trim() : pack.version;
+    const nextDescription =
+      body.description !== undefined && body.description !== null
+        ? body.description.trim()
+        : pack.description;
+    const nextEnabled =
+      body.enabled !== undefined && body.enabled !== null ? body.enabled : pack.enabled;
+    const nextRules = body.rules !== undefined && body.rules !== null ? body.rules : pack.rules;
+    validateMockRulePack(nextName, nextRules);
+    if (
+      state.rulePacks.some(
+        (p) => p.id !== pack.id && p.name.toLowerCase() === nextName.toLowerCase(),
+      )
+    ) {
+      throw conflict(`classification rule pack \`${nextName}\` already exists`);
+    }
+    pack.name = nextName;
+    pack.version = nextVersion || '1.0.0';
+    pack.description = nextDescription;
+    pack.enabled = nextEnabled;
+    pack.rules = nextRules.map((r) => ({
+      ...r,
+      id: r.id.trim(),
+      description: r.description.trim(),
+      preferred_types: [...(r.preferred_types ?? [])],
+      required_types: [...(r.required_types ?? [])],
+    }));
+    pack.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: caller.roles[0] ?? 'data_steward',
+      action: 'classification_rule_pack.update',
+      resource_kind: 'classification_rule_pack',
+      resource_id: pack.id,
+      metadata: { name: pack.name, version: pack.version, enabled: pack.enabled },
+    });
+    emitMockEvent(caller, {
+      kind: 'classification_rule_pack_updated',
+      resourceKind: 'classification_rule_pack',
+      resourceId: pack.id,
+      summary: `${caller.username} updated rule pack ${pack.name}`,
+      severity: 'info',
+    });
+    return { ...pack };
+  }),
+  route('delete', '/classification-rules/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'classifications:rules_manage');
+    const idx = state.rulePacks.findIndex((p) => p.id === params.id);
+    if (idx === -1) throw notFound('classification_rule_pack', params.id ?? '');
+    const pack = state.rulePacks[idx]!;
+    if (pack.built_in) {
+      throw forbidden(`built-in rule pack \`${pack.name}\` cannot be deleted`);
+    }
+    state.rulePacks.splice(idx, 1);
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: caller.roles[0] ?? 'data_steward',
+      action: 'classification_rule_pack.delete',
+      resource_kind: 'classification_rule_pack',
+      resource_id: pack.id,
+      metadata: { name: pack.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'classification_rule_pack_deleted',
+      resourceKind: 'classification_rule_pack',
+      resourceId: pack.id,
+      summary: `${caller.username} deleted rule pack ${pack.name}`,
+      severity: 'warning',
+    });
+    return { id: pack.id, deleted: true };
   }),
 
   // --- policies -------------------------------------------------------------------------------

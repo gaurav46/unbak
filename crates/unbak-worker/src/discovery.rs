@@ -12,7 +12,7 @@ use arrow_array::RecordBatch;
 use futures::StreamExt;
 use source_mssql_bak::{BakReader, MssqlBakSource};
 use tokio_util::sync::CancellationToken;
-use unbak_classify::{Classifier, SampleMasker};
+use unbak_classify::{Classifier, ClassifierConfig, RulePack, SampleMasker};
 use unbak_core::{
     BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source,
 };
@@ -53,6 +53,7 @@ pub const UNIFORM_LOCAL_SOURCE_ERROR: &str = "failed to read or decode source ba
 pub async fn execute_discovery_job(
     worker_id: &str,
     connection: &Connection,
+    custom_rule_packs: &[RulePack],
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
     allowed_backup_dir: Option<&Path>,
@@ -66,7 +67,8 @@ pub async fn execute_discovery_job(
         "mssql-bak" => {
             let reader = open_confined_local_bak(&connection.config, allowed_backup_dir).await?;
             let source = MssqlBakSource::from_reader(Arc::new(reader));
-            discover_and_classify_source(&ctx, worker_id, connection, &source).await
+            discover_and_classify_source(&ctx, worker_id, connection, &source, custom_rule_packs)
+                .await
         }
         "postgres" => Err(WorkerError::InvalidConfig(
             "postgres live discovery requires a configured PostgresBackend driver".to_owned(),
@@ -80,6 +82,9 @@ pub async fn execute_discovery_job(
 /// Discover catalog metadata and run bounded [`Classifier`] + [`SampleMasker`] profiling over any
 /// [`Source`] implementation under `ctx.budget()`.
 ///
+/// Built-in packs (`hipaa-18`, `secrets`) are always loaded alongside any enabled
+/// `custom_rule_packs` dispatched by `unbak-server`.
+///
 /// Raw sample values are budgeted via [`ByteBudget`] permits while retained for classification and
 /// masking, dropped immediately after masking each table, and never included in the returned
 /// request.
@@ -92,10 +97,15 @@ pub async fn discover_and_classify_source(
     worker_id: &str,
     connection: &Connection,
     source: &dyn Source,
+    custom_rule_packs: &[RulePack],
 ) -> Result<CompleteDiscoveryJobRequest> {
     let catalog = source.discover(ctx).await?;
-    let classifier = Classifier::with_builtin_packs().map_err(|_| {
-        WorkerError::InvalidConfig("failed to initialize built-in classification packs".to_owned())
+    let mut packs = Vec::with_capacity(2 + custom_rule_packs.len());
+    packs.push(RulePack::hipaa_18());
+    packs.push(RulePack::secrets());
+    packs.extend(custom_rule_packs.iter().cloned());
+    let classifier = Classifier::new(&packs, ClassifierConfig::default()).map_err(|err| {
+        WorkerError::InvalidConfig(format!("failed to initialize classification packs: {err}"))
     })?;
     let masker = SampleMasker::new();
 
@@ -184,8 +194,8 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
         lease_ttl_secs,
         budget,
         cancel,
-        move |wid, conn, b, c| async move {
-            execute_discovery_job(&wid, &conn, b, c, allowed_dir.as_deref()).await
+        move |wid, conn, custom_packs, b, c| async move {
+            execute_discovery_job(&wid, &conn, &custom_packs, b, c, allowed_dir.as_deref()).await
         },
     )
     .await
@@ -209,7 +219,7 @@ pub async fn poll_discovery_once_with<C, F, Fut>(
 ) -> Result<bool>
 where
     C: DiscoveryLeaseClient,
-    F: FnOnce(String, Connection, Arc<ByteBudget>, CancellationToken) -> Fut,
+    F: FnOnce(String, Connection, Vec<RulePack>, Arc<ByteBudget>, CancellationToken) -> Fut,
     Fut: Future<Output = Result<CompleteDiscoveryJobRequest>>,
 {
     let Some(leased) = client
@@ -243,7 +253,7 @@ async fn process_leased_discovery<C, F, Fut>(
 ) -> Result<()>
 where
     C: DiscoveryLeaseClient,
-    F: FnOnce(String, Connection, Arc<ByteBudget>, CancellationToken) -> Fut,
+    F: FnOnce(String, Connection, Vec<RulePack>, Arc<ByteBudget>, CancellationToken) -> Fut,
     Fut: Future<Output = Result<CompleteDiscoveryJobRequest>>,
 {
     let job_id = leased.job.id;
@@ -251,12 +261,14 @@ where
         job_id = %job_id,
         connection_id = %leased.connection.id,
         source_kind = %leased.connection.kind,
+        custom_rule_packs = leased.custom_rule_packs.len(),
         "leased snapshot discovery job"
     );
 
     let exec_fut = executor(
         worker_id.to_owned(),
         leased.connection,
+        leased.custom_rule_packs,
         budget,
         cancel.clone(),
     );

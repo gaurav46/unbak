@@ -1,14 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, CheckSquare, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  CheckSquare,
+  Eye,
+  EyeOff,
+  Lock,
+  Pencil,
+  Plus,
+  ShieldAlert,
+  ShieldCheck,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
+  useClassificationRulePacks,
   useClassifications,
   useConnections,
+  useCreateClassificationRulePack,
+  useDeleteClassificationRulePack,
   useReviewClassifications,
   useUnmaskSample,
+  useUpdateClassificationRulePack,
 } from '../api/hooks';
 import type {
   ClassificationLabel,
+  ClassificationRulePackRecord,
   ClassificationSuggestion,
   ReviewDecision,
   SuggestionStatus,
@@ -16,6 +33,7 @@ import type {
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
+import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -27,12 +45,23 @@ import {
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
 import { ProgressBar } from '../components/ProgressBar';
+import {
+  RulePackEditorDrawer,
+  type RulePackFormSubmission,
+} from '../components/RulePackEditorDrawer';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge, SuggestionStatusBadge } from '../components/StatusBadge';
+import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatPercent } from '../lib/format';
+import type { ClassificationTab } from '../lib/router';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+
+const CLASSIFICATION_TABS: readonly TabItem<ClassificationTab>[] = [
+  { id: 'queue', label: 'Review Queue' },
+  { id: 'rules', label: 'Custom Rules' },
+];
 
 type StatusFilter = 'all' | SuggestionStatus;
 const STATUS_FILTERS: readonly StatusFilter[] = [
@@ -98,6 +127,8 @@ interface ClassificationQueueScreenProps {
   selection: SnapshotSelection;
   onChangeSelection: (next: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
+  selectedTab?: ClassificationTab | null;
+  onSelectTab?: (tab: ClassificationTab) => void;
 }
 
 const EMPTY_SELECTED_IDS = new Set<string>();
@@ -131,11 +162,21 @@ export function ClassificationQueueScreen({
   selection,
   onChangeSelection,
   onSelectScreen,
+  selectedTab = null,
+  onSelectTab,
 }: ClassificationQueueScreenProps) {
   const { hasPermission } = useSession();
-  // UI hints only; the server enforces both rules.
+  // UI hints only; the server enforces these rules.
   const canReview = hasPermission('classifications:review');
+  const canManageRules = hasPermission('classifications:rules_manage');
   const canUnmask = hasPermission('samples:unmask');
+
+  const [localTab, setLocalTab] = useState<ClassificationTab>(selectedTab ?? 'queue');
+  const activeTab: ClassificationTab = selectedTab ?? localTab;
+  const handleTabChange = (next: ClassificationTab) => {
+    setLocalTab(next);
+    onSelectTab?.(next);
+  };
 
   const connectionsQuery = useConnections();
   const suggestionsQuery = useClassifications(selection.snapshotId);
@@ -435,293 +476,695 @@ export function ClassificationQueueScreen({
         </span>
       </div>
 
-      <div>
-        <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-3">
-          <SnapshotPicker
-            idPrefix="classifications"
-            value={selection}
-            onChange={(next) => {
-              if (next.snapshotId !== selection.snapshotId) {
-                setTableFilter('');
-                viewGenRef.current += 1;
-                currentViewRef.current = {
-                  snapshotId: next.snapshotId,
-                  statusFilter,
-                  searchText,
-                  tableFilter: '',
-                  labelFilter,
-                  minScore,
-                };
-              }
-              focusHandoff.cancelFocus();
-              onChangeSelection(next);
-            }}
-          />
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div
-              ref={focusHandoff.register('filter-group')}
-              tabIndex={-1}
-              className="flex flex-wrap items-center gap-1.5 rounded-lg"
-              role="group"
-              aria-label="Filter by status"
-            >
-              {STATUS_FILTERS.map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  aria-pressed={statusFilter === tab}
-                  onClick={() => {
-                    if (tab !== statusFilter) {
-                      applyFilterChange({ statusFilter: tab });
-                    } else {
+      <Tabs
+        tabs={CLASSIFICATION_TABS}
+        activeTab={activeTab}
+        onTabChange={handleTabChange}
+        ariaLabel="Classification sections"
+        renderPanel={(tabId) =>
+          tabId === 'rules' ? (
+            <CustomRulePacksPanel canManageRules={canManageRules} />
+          ) : (
+            <div className="space-y-5">
+              <div>
+                <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 shadow-xs space-y-3">
+                  <SnapshotPicker
+                    idPrefix="classifications"
+                    value={selection}
+                    onChange={(next) => {
+                      if (next.snapshotId !== selection.snapshotId) {
+                        setTableFilter('');
+                        viewGenRef.current += 1;
+                        currentViewRef.current = {
+                          snapshotId: next.snapshotId,
+                          statusFilter,
+                          searchText,
+                          tableFilter: '',
+                          labelFilter,
+                          minScore,
+                        };
+                      }
                       focusHandoff.cancelFocus();
-                    }
-                  }}
-                  className={`rounded-full px-3 py-2 sm:py-1.5 text-xs font-semibold capitalize transition-colors ${
-                    statusFilter === tab
-                      ? 'bg-indigo-100 text-indigo-900'
-                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  {tab}
-                </button>
-              ))}
-            </div>
+                      onChangeSelection(next);
+                    }}
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-4">
+                    <div
+                      ref={focusHandoff.register('filter-group')}
+                      tabIndex={-1}
+                      className="flex flex-wrap items-center gap-1.5 rounded-lg"
+                      role="group"
+                      aria-label="Filter by status"
+                    >
+                      {STATUS_FILTERS.map((tab) => (
+                        <button
+                          key={tab}
+                          type="button"
+                          aria-pressed={statusFilter === tab}
+                          onClick={() => {
+                            if (tab !== statusFilter) {
+                              applyFilterChange({ statusFilter: tab });
+                            } else {
+                              focusHandoff.cancelFocus();
+                            }
+                          }}
+                          className={`rounded-full px-3 py-2 sm:py-1.5 text-xs font-semibold capitalize transition-colors ${
+                            statusFilter === tab
+                              ? 'bg-indigo-100 text-indigo-900'
+                              : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                          }`}
+                        >
+                          {tab}
+                        </button>
+                      ))}
+                    </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <OutlinedButton
-                onClick={toggleSelectAllVisible}
-                className="rounded-full px-3 py-1.5 text-xs font-medium"
-              >
-                Toggle Select All ({selectedIds.size})
-              </OutlinedButton>
-              <ActionButton
-                tone="success"
-                disabled={
-                  !canReview ||
-                  selectedIds.size === 0 ||
-                  (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
-                }
-                pending={pendingBulkDecision === 'accept'}
-                pendingLabel="Accepting…"
-                onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
-                icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
-                Accept Selected ({selectedIds.size})
-              </ActionButton>
-              <ActionButton
-                tone="danger"
-                disabled={
-                  !canReview ||
-                  selectedIds.size === 0 ||
-                  (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
-                }
-                pending={pendingBulkDecision === 'reject'}
-                pendingLabel="Rejecting…"
-                onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
-                icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
-                Reject Selected ({selectedIds.size})
-              </ActionButton>
-              <div className="inline-flex flex-wrap items-center gap-1.5">
-                <label htmlFor="bulk-override-label" className="sr-only">
-                  Bulk override label
-                </label>
-                <Select
-                  id="bulk-override-label"
-                  aria-label="Bulk override label"
-                  disabled={!canReview || selectedIds.size === 0 || pendingBulkDecision !== null}
-                  value={bulkOverrideLabel}
-                  onChange={(e) => setBulkOverrideLabel(e.target.value as ClassificationLabel)}
-                  className="rounded-md px-2 py-1 text-xs"
-                >
-                  {ALL_LABELS.map((l) => (
-                    <option key={l} value={l}>
-                      {l}
-                    </option>
-                  ))}
-                </Select>
-                <ActionButton
-                  tone="outlined-primary"
-                  disabled={
-                    !canReview ||
-                    selectedIds.size === 0 ||
-                    (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
-                  }
-                  pending={pendingBulkDecision === 'override'}
-                  pendingLabel="Overriding…"
-                  onClick={() =>
-                    runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
-                  }
-                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
-                >
-                  Override Selected ({selectedIds.size})
-                </ActionButton>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <OutlinedButton
+                        onClick={toggleSelectAllVisible}
+                        className="rounded-full px-3 py-1.5 text-xs font-medium"
+                      >
+                        Toggle Select All ({selectedIds.size})
+                      </OutlinedButton>
+                      <ActionButton
+                        tone="success"
+                        disabled={
+                          !canReview ||
+                          selectedIds.size === 0 ||
+                          (pendingBulkDecision !== null && pendingBulkDecision !== 'accept')
+                        }
+                        pending={pendingBulkDecision === 'accept'}
+                        pendingLabel="Accepting…"
+                        onClick={() => runReviews([...selectedIds], 'accept', undefined, 'bulk')}
+                        icon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                        className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                      >
+                        Accept Selected ({selectedIds.size})
+                      </ActionButton>
+                      <ActionButton
+                        tone="danger"
+                        disabled={
+                          !canReview ||
+                          selectedIds.size === 0 ||
+                          (pendingBulkDecision !== null && pendingBulkDecision !== 'reject')
+                        }
+                        pending={pendingBulkDecision === 'reject'}
+                        pendingLabel="Rejecting…"
+                        onClick={() => runReviews([...selectedIds], 'reject', undefined, 'bulk')}
+                        icon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                        className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                      >
+                        Reject Selected ({selectedIds.size})
+                      </ActionButton>
+                      <div className="inline-flex flex-wrap items-center gap-1.5">
+                        <label htmlFor="bulk-override-label" className="sr-only">
+                          Bulk override label
+                        </label>
+                        <Select
+                          id="bulk-override-label"
+                          aria-label="Bulk override label"
+                          disabled={
+                            !canReview || selectedIds.size === 0 || pendingBulkDecision !== null
+                          }
+                          value={bulkOverrideLabel}
+                          onChange={(e) =>
+                            setBulkOverrideLabel(e.target.value as ClassificationLabel)
+                          }
+                          className="rounded-md px-2 py-1 text-xs"
+                        >
+                          {ALL_LABELS.map((l) => (
+                            <option key={l} value={l}>
+                              {l}
+                            </option>
+                          ))}
+                        </Select>
+                        <ActionButton
+                          tone="outlined-primary"
+                          disabled={
+                            !canReview ||
+                            selectedIds.size === 0 ||
+                            (pendingBulkDecision !== null && pendingBulkDecision !== 'override')
+                          }
+                          pending={pendingBulkDecision === 'override'}
+                          pendingLabel="Overriding…"
+                          onClick={() =>
+                            runReviews([...selectedIds], 'override', bulkOverrideLabel, 'bulk')
+                          }
+                          className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                        >
+                          Override Selected ({selectedIds.size})
+                        </ActionButton>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div
+                    role="region"
+                    aria-label="Filter classification suggestions"
+                    className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <TextInput
+                        type="search"
+                        aria-label="Filter suggestions by table or column"
+                        value={searchText}
+                        onChange={(e) => applyFilterChange({ searchText: e.target.value })}
+                        placeholder="Search table or column…"
+                        className="min-w-0 w-full sm:w-52 rounded-md px-2.5 py-1 text-xs"
+                      />
+                      <Select
+                        aria-label="Filter by table"
+                        value={effectiveTableFilter}
+                        onChange={(e) => applyFilterChange({ tableFilter: e.target.value })}
+                        className="rounded-md px-2 py-1 text-xs"
+                      >
+                        <option value="">All tables</option>
+                        {tableOptions.map((tbl) => (
+                          <option key={tbl} value={tbl}>
+                            {tbl}
+                          </option>
+                        ))}
+                      </Select>
+                      <Select
+                        aria-label="Filter by classification label"
+                        value={labelFilter}
+                        onChange={(e) =>
+                          applyFilterChange({
+                            labelFilter: e.target.value as '' | ClassificationLabel,
+                          })
+                        }
+                        className="rounded-md px-2 py-1 text-xs"
+                      >
+                        <option value="">All labels</option>
+                        {ALL_LABELS.map((l) => (
+                          <option key={l} value={l}>
+                            {l}
+                          </option>
+                        ))}
+                      </Select>
+                      <Select
+                        aria-label="Minimum confidence score"
+                        value={String(minScore)}
+                        onChange={(e) => applyFilterChange({ minScore: Number(e.target.value) })}
+                        className="rounded-md px-2 py-1 text-xs"
+                      >
+                        {MIN_SCORE_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </Select>
+                      {hasActiveFilters && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            applyFilterChange({
+                              searchText: '',
+                              tableFilter: '',
+                              labelFilter: '',
+                              minScore: 0,
+                            })
+                          }
+                          className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
+                        >
+                          Clear filters
+                        </button>
+                      )}
+                    </div>
+                    <span
+                      className="text-xs text-slate-600"
+                      data-testid="classification-match-count"
+                    >
+                      Showing {suggestions.length} of {allSuggestions.length}{' '}
+                      {allSuggestions.length === 1 ? 'suggestion' : 'suggestions'}
+                    </span>
+                  </div>
+                </div>
+
+                <LiveStatusRegion
+                  message={reviewMessage}
+                  tone={reviewTone}
+                  testId="classification-status-region"
+                  className="mt-4"
+                  onDismiss={() => {
+                    setQueueState((prev) => ({
+                      snapshotId: selection.snapshotId,
+                      selectedIds:
+                        prev.snapshotId === selection.snapshotId
+                          ? prev.selectedIds
+                          : EMPTY_SELECTED_IDS,
+                      reviewMessage: null,
+                      reviewTone: 'success',
+                    }));
+                    const fallbackTarget = suggestions[0]?.id;
+                    focusHandoff.requestFocus(
+                      fallbackTarget
+                        ? [fallbackTarget, 'empty-state', 'filter-group']
+                        : ['empty-state', 'filter-group'],
+                    );
+                  }}
+                />
+              </div>
+
+              <div className="space-y-3">
+                {!selection.snapshotId && !connectionsQuery.isLoading ? (
+                  <EmptyState
+                    icon={CheckSquare}
+                    headingLevel="h2"
+                    title="No snapshot selected"
+                    description="Register a source connection and discover a snapshot to review classification suggestions."
+                    action={
+                      onSelectScreen
+                        ? {
+                            label: 'Go to Connections & Snapshots',
+                            onClick: () => onSelectScreen('connections'),
+                            variant: 'primary',
+                          }
+                        : undefined
+                    }
+                    className="shadow-xs"
+                  />
+                ) : (
+                  <AsyncSection
+                    isLoading={suggestionsQuery.isLoading}
+                    error={suggestionsQuery.error}
+                    isEmpty={suggestionsQuery.isSuccess && suggestions.length === 0}
+                    onRetry={() => void suggestionsQuery.refetch()}
+                    isRetrying={suggestionsQuery.isFetching}
+                    loadingLabel="Loading classification suggestions…"
+                    loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+                    errorTitle="Unable to load classification suggestions."
+                    empty={
+                      <EmptyState
+                        headingAs="h2"
+                        headingRef={focusHandoff.register('empty-state')}
+                        headingTabIndex={-1}
+                        title="No suggestions for this snapshot and filter."
+                        description={
+                          hasActiveFilters || statusFilter !== 'all'
+                            ? 'Try adjusting or clearing the active filters above.'
+                            : 'Scan a source snapshot to generate automated classification suggestions.'
+                        }
+                      />
+                    }
+                  >
+                    {suggestions.map((sug) => (
+                      <SuggestionCard
+                        key={sug.id}
+                        suggestion={sug}
+                        checked={selectedIds.has(sug.id)}
+                        onToggle={() => toggleSelect(sug.id)}
+                        canReview={canReview}
+                        canUnmask={canUnmask}
+                        pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
+                        headingRef={focusHandoff.register(sug.id)}
+                        onReview={(decision, label) =>
+                          runReviews([sug.id], decision, label, 'single')
+                        }
+                      />
+                    ))}
+                  </AsyncSection>
+                )}
               </div>
             </div>
-          </div>
+          )
+        }
+      />
+    </div>
+  );
+}
 
-          <div
-            role="region"
-            aria-label="Filter classification suggestions"
-            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3"
-          >
-            <div className="flex flex-wrap items-center gap-2">
-              <TextInput
-                type="search"
-                aria-label="Filter suggestions by table or column"
-                value={searchText}
-                onChange={(e) => applyFilterChange({ searchText: e.target.value })}
-                placeholder="Search table or column…"
-                className="min-w-0 w-full sm:w-52 rounded-md px-2.5 py-1 text-xs"
-              />
-              <Select
-                aria-label="Filter by table"
-                value={effectiveTableFilter}
-                onChange={(e) => applyFilterChange({ tableFilter: e.target.value })}
-                className="rounded-md px-2 py-1 text-xs"
-              >
-                <option value="">All tables</option>
-                {tableOptions.map((tbl) => (
-                  <option key={tbl} value={tbl}>
-                    {tbl}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                aria-label="Filter by classification label"
-                value={labelFilter}
-                onChange={(e) =>
-                  applyFilterChange({ labelFilter: e.target.value as '' | ClassificationLabel })
-                }
-                className="rounded-md px-2 py-1 text-xs"
-              >
-                <option value="">All labels</option>
-                {ALL_LABELS.map((l) => (
-                  <option key={l} value={l}>
-                    {l}
-                  </option>
-                ))}
-              </Select>
-              <Select
-                aria-label="Minimum confidence score"
-                value={String(minScore)}
-                onChange={(e) => applyFilterChange({ minScore: Number(e.target.value) })}
-                className="rounded-md px-2 py-1 text-xs"
-              >
-                {MIN_SCORE_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </Select>
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    applyFilterChange({
-                      searchText: '',
-                      tableFilter: '',
-                      labelFilter: '',
-                      minScore: 0,
-                    })
-                  }
-                  className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
-                >
-                  Clear filters
-                </button>
-              )}
-            </div>
-            <span className="text-xs text-slate-600" data-testid="classification-match-count">
-              Showing {suggestions.length} of {allSuggestions.length}{' '}
-              {allSuggestions.length === 1 ? 'suggestion' : 'suggestions'}
-            </span>
-          </div>
+interface CustomRulePacksPanelProps {
+  canManageRules: boolean;
+}
+
+function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
+  const announce = useLiveAnnounce();
+  const packsQuery = useClassificationRulePacks();
+  const createPack = useCreateClassificationRulePack();
+  const updatePack = useUpdateClassificationRulePack();
+  const deletePack = useDeleteClassificationRulePack();
+
+  const [drawerState, setDrawerState] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    pack: ClassificationRulePackRecord | null;
+  }>({ open: false, mode: 'create', pack: null });
+  const [drawerError, setDrawerError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<ClassificationRulePackRecord | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [togglingPackId, setTogglingPackId] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusTone, setStatusTone] = useState<LiveStatusTone>('success');
+
+  const allPacks = useMemo(() => packsQuery.data ?? [], [packsQuery.data]);
+  const builtInPacks = useMemo(() => allPacks.filter((p) => p.built_in), [allPacks]);
+  const customPacks = useMemo(() => allPacks.filter((p) => !p.built_in), [allPacks]);
+
+  const openCreateDrawer = () => {
+    setDrawerError(null);
+    setDrawerState({ open: true, mode: 'create', pack: null });
+  };
+
+  const openEditDrawer = (pack: ClassificationRulePackRecord) => {
+    setDrawerError(null);
+    setDrawerState({ open: true, mode: 'edit', pack });
+  };
+
+  const closeDrawer = () => {
+    if (createPack.isPending || updatePack.isPending) return;
+    setDrawerError(null);
+    setDrawerState((prev) => ({ ...prev, open: false }));
+  };
+
+  const handleDrawerSubmit = (payload: RulePackFormSubmission) => {
+    setDrawerError(null);
+    if (drawerState.mode === 'create') {
+      createPack.mutate(payload, {
+        onSuccess: (created) => {
+          setDrawerState({ open: false, mode: 'create', pack: null });
+          const msg = `Created custom rule pack ${created.name}.`;
+          setStatusMessage(msg);
+          setStatusTone('success');
+          announce(msg);
+        },
+        onError: (err) => {
+          setDrawerError(errorMessage(err));
+        },
+      });
+    } else if (drawerState.pack) {
+      updatePack.mutate(
+        { id: drawerState.pack.id, body: payload },
+        {
+          onSuccess: (updated) => {
+            setDrawerState({ open: false, mode: 'create', pack: null });
+            const msg = `Saved custom rule pack ${updated.name}.`;
+            setStatusMessage(msg);
+            setStatusTone('success');
+            announce(msg);
+          },
+          onError: (err) => {
+            setDrawerError(errorMessage(err));
+          },
+        },
+      );
+    }
+  };
+
+  const handleToggleEnabled = (pack: ClassificationRulePackRecord) => {
+    if (!canManageRules || pack.built_in) return;
+    setTogglingPackId(pack.id);
+    const nextEnabled = !pack.enabled;
+    updatePack.mutate(
+      { id: pack.id, body: { enabled: nextEnabled } },
+      {
+        onSuccess: (updated) => {
+          const msg = `${updated.name} ${updated.enabled ? 'enabled' : 'disabled'} for discovery workers.`;
+          setStatusMessage(msg);
+          setStatusTone('success');
+          announce(msg);
+        },
+        onError: (err) => {
+          const msg = errorMessage(err);
+          setStatusMessage(msg);
+          setStatusTone('error');
+          announce(msg);
+        },
+        onSettled: () => {
+          setTogglingPackId(null);
+        },
+      },
+    );
+  };
+
+  const handleConfirmDelete = () => {
+    if (!deleteTarget) return;
+    setDeleteError(null);
+    const targetName = deleteTarget.name;
+    deletePack.mutate(deleteTarget.id, {
+      onSuccess: () => {
+        setDeleteTarget(null);
+        const msg = `Deleted custom rule pack ${targetName}.`;
+        setStatusMessage(msg);
+        setStatusTone('success');
+        announce(msg);
+      },
+      onError: (err) => {
+        setDeleteError(errorMessage(err));
+      },
+    });
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900">Custom Sensitivity Rule Packs</h2>
+          <p className="mt-0.5 text-sm text-slate-600">
+            Extend built-in HIPAA-18 and secrets detectors with organization-specific column name
+            rules.
+          </p>
         </div>
-
-        <LiveStatusRegion
-          message={reviewMessage}
-          tone={reviewTone}
-          testId="classification-status-region"
-          className="mt-4"
-          onDismiss={() => {
-            setQueueState((prev) => ({
-              snapshotId: selection.snapshotId,
-              selectedIds:
-                prev.snapshotId === selection.snapshotId ? prev.selectedIds : EMPTY_SELECTED_IDS,
-              reviewMessage: null,
-              reviewTone: 'success',
-            }));
-            const fallbackTarget = suggestions[0]?.id;
-            focusHandoff.requestFocus(
-              fallbackTarget
-                ? [fallbackTarget, 'empty-state', 'filter-group']
-                : ['empty-state', 'filter-group'],
-            );
-          }}
-        />
-      </div>
-
-      <div className="space-y-3">
-        {!selection.snapshotId && !connectionsQuery.isLoading ? (
-          <EmptyState
-            icon={CheckSquare}
-            headingLevel="h2"
-            title="No snapshot selected"
-            description="Register a source connection and discover a snapshot to review classification suggestions."
-            action={
-              onSelectScreen
-                ? {
-                    label: 'Go to Connections & Snapshots',
-                    onClick: () => onSelectScreen('connections'),
-                    variant: 'primary',
-                  }
-                : undefined
-            }
-            className="shadow-xs"
-          />
-        ) : (
-          <AsyncSection
-            isLoading={suggestionsQuery.isLoading}
-            error={suggestionsQuery.error}
-            isEmpty={suggestionsQuery.isSuccess && suggestions.length === 0}
-            onRetry={() => void suggestionsQuery.refetch()}
-            isRetrying={suggestionsQuery.isFetching}
-            loadingLabel="Loading classification suggestions…"
-            loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
-            errorTitle="Unable to load classification suggestions."
-            empty={
-              <EmptyState
-                headingAs="h2"
-                headingRef={focusHandoff.register('empty-state')}
-                headingTabIndex={-1}
-                title="No suggestions for this snapshot and filter."
-                description={
-                  hasActiveFilters || statusFilter !== 'all'
-                    ? 'Try adjusting or clearing the active filters above.'
-                    : 'Scan a source snapshot to generate automated classification suggestions.'
-                }
-              />
-            }
+        {canManageRules && (
+          <ActionButton
+            tone="primary"
+            onClick={openCreateDrawer}
+            icon={<Plus className="h-4 w-4" aria-hidden="true" />}
+            className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
           >
-            {suggestions.map((sug) => (
-              <SuggestionCard
-                key={sug.id}
-                suggestion={sug}
-                checked={selectedIds.has(sug.id)}
-                onToggle={() => toggleSelect(sug.id)}
-                canReview={canReview}
-                canUnmask={canUnmask}
-                pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
-                headingRef={focusHandoff.register(sug.id)}
-                onReview={(decision, label) => runReviews([sug.id], decision, label, 'single')}
-              />
-            ))}
-          </AsyncSection>
+            Add Rule Pack
+          </ActionButton>
         )}
       </div>
+
+      {!canManageRules && (
+        <div
+          role="note"
+          className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700"
+        >
+          Read-only view. The <code className="font-mono">classifications:rules_manage</code>{' '}
+          permission is required to create, edit, toggle, or delete custom rule packs.
+        </div>
+      )}
+
+      <LiveStatusRegion
+        message={statusMessage}
+        tone={statusTone}
+        testId="rule-packs-status-region"
+        onDismiss={() => setStatusMessage(null)}
+      />
+
+      <AsyncSection
+        isLoading={packsQuery.isLoading}
+        error={packsQuery.error}
+        isEmpty={false}
+        onRetry={() => void packsQuery.refetch()}
+        isRetrying={packsQuery.isFetching}
+        loadingLabel="Loading classification rule packs…"
+        loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+        errorTitle="Unable to load classification rule packs."
+      >
+        <div className="space-y-5">
+          <section
+            aria-labelledby="builtin-packs-heading"
+            className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-5 py-3">
+              <div className="flex items-center gap-2">
+                <Lock className="h-4 w-4 text-slate-500" aria-hidden="true" />
+                <h3 id="builtin-packs-heading" className="text-sm font-semibold text-slate-900">
+                  Built-in Packs (Read-only)
+                </h3>
+              </div>
+              <span className="rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                Always active on workers
+              </span>
+            </div>
+            <ul className="divide-y divide-slate-200">
+              {builtInPacks.map((pack) => (
+                <li
+                  key={pack.id}
+                  className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm font-semibold text-slate-900">
+                        {pack.name}
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-600">
+                        v{pack.version}
+                      </span>
+                      <span className="text-xs text-slate-500">
+                        {pack.rules.length} {pack.rules.length === 1 ? 'rule' : 'rules'}
+                      </span>
+                    </div>
+                    {pack.description && (
+                      <p className="text-xs text-slate-600">{pack.description}</p>
+                    )}
+                  </div>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-semibold text-emerald-800">
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    Active
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </section>
+
+          <section
+            aria-labelledby="custom-packs-heading"
+            className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/70 px-5 py-3">
+              <h3 id="custom-packs-heading" className="text-sm font-semibold text-slate-900">
+                Organization Rule Packs ({customPacks.length})
+              </h3>
+              <span className="text-xs text-slate-600">
+                Enabled packs are dispatched to workers alongside built-in detectors
+              </span>
+            </div>
+
+            {customPacks.length === 0 ? (
+              <div className="p-5">
+                <EmptyState
+                  headingAs="h3"
+                  title="No custom rule packs yet."
+                  description="Create an organization rule pack to match internal column naming conventions during schema discovery."
+                  action={
+                    canManageRules
+                      ? {
+                          label: 'Add Rule Pack',
+                          onClick: openCreateDrawer,
+                          variant: 'primary',
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            ) : (
+              <ul className="divide-y divide-slate-200">
+                {customPacks.map((pack) => {
+                  const isToggling = togglingPackId === pack.id;
+                  return (
+                    <li
+                      key={pack.id}
+                      className="flex flex-wrap items-center justify-between gap-4 px-5 py-4"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-sm font-semibold text-slate-900">
+                            {pack.name}
+                          </span>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-600">
+                            v{pack.version}
+                          </span>
+                          <span className="text-xs text-slate-500">
+                            {pack.rules.length} {pack.rules.length === 1 ? 'rule' : 'rules'}
+                          </span>
+                        </div>
+                        {pack.description && (
+                          <p className="text-xs text-slate-600">{pack.description}</p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {pack.rules.map((r) => (
+                            <span
+                              key={r.id}
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-xs text-slate-700"
+                            >
+                              {r.id}
+                              <span className="text-slate-500">·</span>
+                              <span className="font-sans font-medium text-indigo-800">
+                                {r.label}
+                              </span>
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={pack.enabled}
+                            aria-label={`Enable ${pack.name}`}
+                            disabled={!canManageRules || isToggling}
+                            onClick={() => handleToggleEnabled(pack)}
+                            className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${
+                              pack.enabled ? 'bg-indigo-600' : 'bg-slate-300'
+                            }`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className={`inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
+                                pack.enabled ? 'translate-x-6' : 'translate-x-1'
+                              }`}
+                            />
+                          </button>
+                          <span className="w-16 text-xs font-medium text-slate-700">
+                            {pack.enabled ? 'Enabled' : 'Disabled'}
+                          </span>
+                        </div>
+
+                        {canManageRules && (
+                          <div className="flex items-center gap-2">
+                            <OutlinedButton
+                              type="button"
+                              onClick={() => openEditDrawer(pack)}
+                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                              aria-label={`Edit ${pack.name}`}
+                            >
+                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                              Edit
+                            </OutlinedButton>
+                            <OutlinedButton
+                              type="button"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setDeleteTarget(pack);
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 hover:text-rose-800"
+                              aria-label={`Delete ${pack.name}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                              Delete
+                            </OutlinedButton>
+                          </div>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </section>
+        </div>
+      </AsyncSection>
+
+      <RulePackEditorDrawer
+        open={drawerState.open}
+        mode={drawerState.mode}
+        initialPack={drawerState.pack}
+        saving={createPack.isPending || updatePack.isPending}
+        serverError={drawerError}
+        onClose={closeDrawer}
+        onSubmit={handleDrawerSubmit}
+      />
+
+      <DeleteResourceDialog
+        open={deleteTarget !== null}
+        resourceLabel="custom rule pack"
+        resourceName={deleteTarget?.name ?? ''}
+        deleting={deletePack.isPending}
+        error={deleteError}
+        onCancel={() => {
+          if (!deletePack.isPending) {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }
+        }}
+        onConfirm={handleConfirmDelete}
+      />
     </div>
   );
 }

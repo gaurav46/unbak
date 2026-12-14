@@ -115,6 +115,26 @@ fn op(
     Value::Object(obj)
 }
 
+fn with_400_response(mut operation: Value, description: &str) -> Value {
+    if let Some(responses) = operation
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": description,
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
+    operation
+}
+
 fn with_429_response(mut operation: Value, description: &str) -> Value {
     if let Some(responses) = operation
         .get_mut("responses")
@@ -447,6 +467,62 @@ fn build_paths() -> Value {
     add(
         "/api/classifications/{id}/review",
         json!({ "post": op("reviewClassification", "classification", "Accept, reject, or override a classification suggestion (classifications:review)", true, json!([id_param.clone()]), Some(req_body("ReviewClassificationRequest")), "200", ref_schema("ClassificationRecord")) }),
+    );
+    add(
+        "/api/classification-rules",
+        json!({
+            "get": op(
+                "listClassificationRulePacks",
+                "classification",
+                "List read-only built-in and custom sensitivity classification rule packs (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ClassificationRulePackRecord") })
+            ),
+            "post": with_400_response(
+                op(
+                    "createClassificationRulePack",
+                    "classification",
+                    "Validate and create a custom sensitivity classification rule pack (classifications:rules_manage)",
+                    true,
+                    json!([]),
+                    Some(req_body("CreateClassificationRulePackRequest")),
+                    "201",
+                    ref_schema("ClassificationRulePackRecord")
+                ),
+                "Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern"
+            )
+        }),
+    );
+    add(
+        "/api/classification-rules/{id}",
+        json!({
+            "patch": with_400_response(
+                op(
+                    "updateClassificationRulePack",
+                    "classification",
+                    "Validate and update or toggle a custom sensitivity classification rule pack (classifications:rules_manage)",
+                    true,
+                    json!([id_param.clone()]),
+                    Some(req_body("UpdateClassificationRulePackRequest")),
+                    "200",
+                    ref_schema("ClassificationRulePackRecord")
+                ),
+                "Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern"
+            ),
+            "delete": op(
+                "deleteClassificationRulePack",
+                "classification",
+                "Delete a custom sensitivity classification rule pack (classifications:rules_manage)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("DeleteClassificationRulePackResponse")
+            )
+        }),
     );
     add(
         "/api/samples/{id}/unmask",
@@ -889,6 +965,7 @@ fn build_schemas() -> Value {
                 "connections:manage",
                 "docs:write",
                 "classifications:review",
+                "classifications:rules_manage",
                 "samples:view_masked",
                 "samples:unmask",
                 "policies:author",
@@ -1573,6 +1650,111 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ColumnTypeClass",
+        json!({
+            "type": "string",
+            "enum": ["any", "string", "date_or_timestamp", "integer", "binary", "uuid"]
+        }),
+    );
+    add(
+        "ColumnRule",
+        json!({
+            "type": "object",
+            "required": ["id", "description", "label", "name_pattern", "base_score"],
+            "properties": {
+                "id": { "type": "string" },
+                "description": { "type": "string" },
+                "label": ref_schema("ClassificationLabel"),
+                "name_pattern": { "type": "string" },
+                "preferred_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
+                "required_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
+                "base_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "type_match_bonus": { "type": "number", "minimum": 0.0, "maximum": 0.5 }
+            }
+        }),
+    );
+    add(
+        "RulePack",
+        json!({
+            "type": "object",
+            "required": ["name", "version", "description", "rules"],
+            "properties": {
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "rules": { "type": "array", "items": ref_schema("ColumnRule") }
+            }
+        }),
+    );
+    add(
+        "ClassificationRulePackRecord",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "name",
+                "version",
+                "description",
+                "rules",
+                "enabled",
+                "built_in",
+                "created_at",
+                "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "rules": { "type": "array", "items": ref_schema("ColumnRule") },
+                "enabled": { "type": "boolean" },
+                "built_in": { "type": "boolean" },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateClassificationRulePackRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "version", "rules"],
+            "properties": {
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "rules": { "type": "array", "items": ref_schema("ColumnRule") },
+                "enabled": { "type": ["boolean", "null"] }
+            }
+        }),
+    );
+    add(
+        "UpdateClassificationRulePackRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "version": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "rules": { "anyOf": [{ "type": "array", "items": ref_schema("ColumnRule") }, { "type": "null" }] },
+                "enabled": { "type": ["boolean", "null"] }
+            }
+        }),
+    );
+    add(
+        "DeleteClassificationRulePackResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "deleted"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "UnmaskSampleRequest",
         json!({
             "type": "object",
@@ -2185,6 +2367,9 @@ fn build_schemas() -> Value {
                 "snapshot_discovered",
                 "catalog_doc_updated",
                 "classification_reviewed",
+                "classification_rule_pack_created",
+                "classification_rule_pack_updated",
+                "classification_rule_pack_deleted",
                 "sample_unmasked",
                 "policy_created",
                 "policy_version_created",
@@ -2319,10 +2504,11 @@ fn build_schemas() -> Value {
         "LeasedDiscoveryJob",
         json!({
             "type": "object",
-            "required": ["job", "connection"],
+            "required": ["job", "connection", "custom_rule_packs"],
             "properties": {
                 "job": ref_schema("DiscoveryJob"),
-                "connection": ref_schema("Connection")
+                "connection": ref_schema("Connection"),
+                "custom_rule_packs": { "type": "array", "items": ref_schema("RulePack") }
             }
         }),
     );

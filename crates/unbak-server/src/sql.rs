@@ -51,6 +51,63 @@ pub const MIGRATION_0006_UP: &str =
 pub const MIGRATION_0006_DOWN: &str =
     include_str!("../../../migrations/0006_audit_log_filter_indexes.down.sql");
 
+/// Embedded SQL for `migrations/0007_custom_rule_packs.up.sql`.
+pub const MIGRATION_0007_UP: &str =
+    include_str!("../../../migrations/0007_custom_rule_packs.up.sql");
+
+/// Embedded SQL for `migrations/0007_custom_rule_packs.down.sql`.
+pub const MIGRATION_0007_DOWN: &str =
+    include_str!("../../../migrations/0007_custom_rule_packs.down.sql");
+
+/// List all persisted custom sensitivity rule packs in deterministic creation order.
+pub const LIST_CUSTOM_RULE_PACKS_SQL: &str = r#"
+SELECT id, name, version, description, rules, enabled,
+       created_by, updated_by, created_at, updated_at
+FROM custom_rule_packs
+ORDER BY created_at ASC, id ASC;
+"#;
+
+/// List enabled custom sensitivity rule packs for dispatch on discovery job lease.
+pub const LIST_ENABLED_CUSTOM_RULE_PACKS_SQL: &str = r#"
+SELECT id, name, version, description, rules, enabled,
+       created_by, updated_by, created_at, updated_at
+FROM custom_rule_packs
+WHERE enabled = TRUE
+ORDER BY created_at ASC, id ASC;
+"#;
+
+/// Insert a validated custom sensitivity rule pack.
+pub const INSERT_CUSTOM_RULE_PACK_SQL: &str = r#"
+INSERT INTO custom_rule_packs (
+    id, name, version, description, rules, enabled,
+    created_by, updated_by, created_at, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id, name, version, description, rules, enabled,
+          created_by, updated_by, created_at, updated_at;
+"#;
+
+/// Update an existing custom sensitivity rule pack.
+pub const UPDATE_CUSTOM_RULE_PACK_SQL: &str = r#"
+UPDATE custom_rule_packs
+SET name = $2,
+    version = $3,
+    description = $4,
+    rules = $5,
+    enabled = $6,
+    updated_by = $7,
+    updated_at = $8
+WHERE id = $1
+RETURNING id, name, version, description, rules, enabled,
+          created_by, updated_by, created_at, updated_at;
+"#;
+
+/// Delete a custom sensitivity rule pack by ID.
+pub const DELETE_CUSTOM_RULE_PACK_SQL: &str = r#"
+DELETE FROM custom_rule_packs
+WHERE id = $1
+RETURNING id;
+"#;
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -550,6 +607,18 @@ mod tests {
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
+
+        // Migration 0007: custom sensitivity rule packs and `classifications:rules_manage`.
+        assert!(MIGRATION_0007_UP.contains("CREATE TABLE custom_rule_packs "));
+        assert!(MIGRATION_0007_UP.contains("ux_custom_rule_packs_name_lower"));
+        assert!(MIGRATION_0007_UP.contains("idx_custom_rule_packs_enabled"));
+        assert!(MIGRATION_0007_UP.contains("'classifications:rules_manage'"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP TABLE IF EXISTS custom_rule_packs;"));
+        assert!(LIST_CUSTOM_RULE_PACKS_SQL.contains("FROM custom_rule_packs"));
+        assert!(LIST_ENABLED_CUSTOM_RULE_PACKS_SQL.contains("WHERE enabled = TRUE"));
+        assert!(INSERT_CUSTOM_RULE_PACK_SQL.contains("INSERT INTO custom_rule_packs"));
+        assert!(UPDATE_CUSTOM_RULE_PACK_SQL.contains("UPDATE custom_rule_packs"));
+        assert!(DELETE_CUSTOM_RULE_PACK_SQL.contains("DELETE FROM custom_rule_packs"));
     }
 
     #[test]

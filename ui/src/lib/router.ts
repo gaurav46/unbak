@@ -2,6 +2,7 @@ import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 
 export type AccessTab = 'users' | 'roles';
+export type ClassificationTab = 'queue' | 'rules';
 
 interface RouteParams {
   connectionId?: string;
@@ -13,7 +14,7 @@ interface RouteParams {
   pipelineId?: string;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab;
+  tab?: AccessTab | ClassificationTab;
 }
 
 export interface AppRoute {
@@ -49,7 +50,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
   connections: ['connectionId'],
   catalog: ['connectionId', 'snapshotId', 'table'],
-  classifications: ['connectionId', 'snapshotId'],
+  classifications: ['tab', 'connectionId', 'snapshotId'],
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId'],
@@ -70,7 +71,8 @@ const VALID_SCREENS = new Set<ScreenId>([
   'security',
 ]);
 
-const VALID_TABS = new Set<AccessTab>(['users', 'roles']);
+const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
+const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -110,8 +112,13 @@ export function parseRoute(
     const raw = cleanParam(searchParams.get(key));
     if (!raw) continue;
     if (key === 'tab') {
-      if (VALID_TABS.has(raw as AccessTab)) {
+      if (screen === 'users' && VALID_ACCESS_TABS.has(raw as AccessTab)) {
         params.tab = raw as AccessTab;
+      } else if (
+        screen === 'classifications' &&
+        VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
+      ) {
+        params.tab = raw as ClassificationTab;
       }
     } else {
       params[key] = raw;
@@ -191,6 +198,17 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'classifications':
+      if (
+        event.kind === 'classification_rule_pack_created' ||
+        event.kind === 'classification_rule_pack_updated' ||
+        event.kind === 'classification_rule_pack_deleted' ||
+        event.resource_kind === 'classification_rule_pack'
+      ) {
+        return {
+          screen: 'classifications',
+          params: { tab: 'rules' },
+        };
+      }
       return {
         screen: 'classifications',
         params: {
