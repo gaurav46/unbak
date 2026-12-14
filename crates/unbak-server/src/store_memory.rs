@@ -257,18 +257,19 @@ impl KekProvider for RequestedKekProvider {
     }
 }
 
-fn default_kek_provider() -> Arc<dyn KekProvider> {
-    match FileKekProvider::from_env() {
-        Ok(provider) => Arc::new(provider),
-        Err(KeyError::MissingEnvVar { .. }) => Arc::new(EphemeralKekProvider::new()),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "failed to load UNBAK_KEK_FILE; falling back to ephemeral in-memory KEK provider"
-            );
-            Arc::new(EphemeralKekProvider::new())
-        }
+fn resolve_kek_provider_with<F>(loader: F) -> unbak_keys::Result<Arc<dyn KekProvider>>
+where
+    F: FnOnce() -> unbak_keys::Result<FileKekProvider>,
+{
+    match loader() {
+        Ok(provider) => Ok(Arc::new(provider)),
+        Err(KeyError::MissingEnvVar { .. }) => Ok(Arc::new(EphemeralKekProvider::new())),
+        Err(err) => Err(err),
     }
+}
+
+fn try_default_kek_provider() -> unbak_keys::Result<Arc<dyn KekProvider>> {
+    resolve_kek_provider_with(FileKekProvider::from_env)
 }
 
 fn map_key_error(err: KeyError) -> ServerError {
@@ -837,6 +838,11 @@ struct StoreInner {
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
     discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
+    pending_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
+    discovery_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
+    active_discovery_by_connection: HashMap<Uuid, Uuid>,
+    terminal_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
+    discovery_jobs_by_connection: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
@@ -906,6 +912,11 @@ impl StoreInner {
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             discovery_jobs: BTreeMap::new(),
+            pending_discovery_jobs: BTreeSet::new(),
+            discovery_lease_expiries: BTreeSet::new(),
+            active_discovery_by_connection: HashMap::new(),
+            terminal_discovery_jobs: BTreeSet::new(),
+            discovery_jobs_by_connection: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
@@ -1178,6 +1189,108 @@ impl StoreInner {
         }
     }
 
+    fn has_leaseable_discovery_job(&self, now: Timestamp) -> bool {
+        !self.pending_discovery_jobs.is_empty()
+            || self
+                .discovery_lease_expiries
+                .first()
+                .is_some_and(|&(exp, _)| exp <= now)
+    }
+
+    fn insert_pending_discovery_job(&mut self, job: DiscoveryJob) {
+        let key = (job.created_at, job.id);
+        let connection_id = job.connection_id;
+        let job_id = job.id;
+        self.discovery_jobs.insert(job_id, job);
+        self.pending_discovery_jobs.insert(key);
+        self.active_discovery_by_connection
+            .insert(connection_id, job_id);
+        self.discovery_jobs_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(key);
+    }
+
+    fn mark_discovery_job_leased(
+        &mut self,
+        job_id: Uuid,
+        old_status: DiscoveryJobStatus,
+        old_exp: Option<Timestamp>,
+        created_at: Timestamp,
+        new_exp: Timestamp,
+    ) {
+        if old_status == DiscoveryJobStatus::Pending {
+            self.pending_discovery_jobs.remove(&(created_at, job_id));
+        }
+        if let Some(exp) = old_exp {
+            self.discovery_lease_expiries.remove(&(exp, job_id));
+        }
+        self.discovery_lease_expiries.insert((new_exp, job_id));
+    }
+
+    fn update_discovery_job_lease_expiry(
+        &mut self,
+        job_id: Uuid,
+        old_exp: Option<Timestamp>,
+        new_exp: Timestamp,
+    ) {
+        if let Some(exp) = old_exp {
+            self.discovery_lease_expiries.remove(&(exp, job_id));
+        }
+        self.discovery_lease_expiries.insert((new_exp, job_id));
+    }
+
+    fn mark_discovery_job_terminal(
+        &mut self,
+        job_id: Uuid,
+        connection_id: Uuid,
+        created_at: Timestamp,
+        old_exp: Option<Timestamp>,
+    ) {
+        if let Some(exp) = old_exp {
+            self.discovery_lease_expiries.remove(&(exp, job_id));
+        }
+        self.pending_discovery_jobs.remove(&(created_at, job_id));
+        if self.active_discovery_by_connection.get(&connection_id) == Some(&job_id) {
+            self.active_discovery_by_connection.remove(&connection_id);
+        }
+        self.terminal_discovery_jobs.insert((created_at, job_id));
+    }
+
+    fn evict_oldest_terminal_discovery_job(&mut self) -> bool {
+        while let Some((_, evict_id)) = self.terminal_discovery_jobs.pop_first() {
+            if let Some(evicted) = self.discovery_jobs.remove(&evict_id) {
+                if let Some(conn_jobs) = self
+                    .discovery_jobs_by_connection
+                    .get_mut(&evicted.connection_id)
+                {
+                    conn_jobs.remove(&(evicted.created_at, evicted.id));
+                    if conn_jobs.is_empty() {
+                        self.discovery_jobs_by_connection
+                            .remove(&evicted.connection_id);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove_discovery_jobs_for_connection(&mut self, connection_id: Uuid) {
+        if let Some(entries) = self.discovery_jobs_by_connection.remove(&connection_id) {
+            for (created_at, job_id) in entries {
+                self.pending_discovery_jobs.remove(&(created_at, job_id));
+                self.terminal_discovery_jobs.remove(&(created_at, job_id));
+                if let Some(job) = self.discovery_jobs.remove(&job_id)
+                    && let Some(exp) = job.lease_expires_at
+                {
+                    self.discovery_lease_expiries.remove(&(exp, job_id));
+                }
+            }
+        }
+        self.active_discovery_by_connection.remove(&connection_id);
+    }
+
     fn run_partitions_for(&self, run_id: Uuid) -> Vec<RunPartition> {
         let Some(entries) = self.partitions_by_run.get(&run_id) else {
             return Vec::new();
@@ -1386,24 +1499,52 @@ impl Default for InMemoryStore {
 
 impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
-    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
+    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs using an ephemeral in-memory
+    /// KEK provider.
+    ///
+    /// For deployments configured with `UNBAK_KEK_FILE`, use [`InMemoryStore::try_from_env`] (or
+    /// attach an explicit provider via [`InMemoryStore::with_kek_provider`]) so invalid KEK files
+    /// fail closed on startup.
     pub fn new() -> Self {
         Self::with_argon2_limiter(Argon2Limiter::default())
     }
 
-    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
+    ///
+    /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
+    /// empty/whitespace-only. Any other error (such as insecure Unix file permissions, missing
+    /// file, or malformed key material) fails closed.
+    ///
+    /// # Errors
+    /// Returns any non-[`KeyError::MissingEnvVar`] error from [`FileKekProvider::from_env`],
+    /// including [`KeyError::InsecurePermissions`], [`KeyError::InvalidKeyFile`],
+    /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
+    pub fn try_from_env() -> unbak_keys::Result<Self> {
+        let kek_provider = try_default_kek_provider()?;
+        Ok(Self::with_limits_and_kek(
+            Argon2Limiter::default(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS,
+            AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            kek_provider,
+        ))
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`] and an
+    /// ephemeral in-memory KEK provider.
     pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
-        Self::with_limits(
+        Self::with_limits_and_kek(
             argon2_limiter,
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
             AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            Arc::new(EphemeralKekProvider::new()),
         )
     }
 
-    fn with_limits(
+    fn with_limits_and_kek(
         argon2_limiter: Argon2Limiter,
         max_concurrent: usize,
         timeout: Duration,
+        kek_provider: Arc<dyn KekProvider>,
     ) -> Self {
         let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let store = Self {
@@ -1411,7 +1552,7 @@ impl InMemoryStore {
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
-            kek_provider: default_kek_provider(),
+            kek_provider,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
@@ -1473,7 +1614,12 @@ impl InMemoryStore {
         max_concurrent: usize,
         timeout: Duration,
     ) -> Self {
-        Self::with_limits(Argon2Limiter::default(), max_concurrent, timeout)
+        Self::with_limits_and_kek(
+            Argon2Limiter::default(),
+            max_concurrent,
+            timeout,
+            Arc::new(EphemeralKekProvider::new()),
+        )
     }
 
     /// Test helper: install `(entered, release)` barriers executed inside the
@@ -2032,27 +2178,17 @@ impl MetadataStore for InMemoryStore {
                         existing.name, policy_refs
                     )));
                 }
-                let active_discovery_refs = guard
-                    .discovery_jobs
-                    .values()
-                    .filter(|j| {
-                        j.connection_id == connection_id
-                            && matches!(
-                                j.status,
-                                DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                            )
-                    })
-                    .count();
-                if active_discovery_refs > 0 {
+                if guard
+                    .active_discovery_by_connection
+                    .contains_key(&connection_id)
+                {
                     return Err(ServerError::Conflict(format!(
-                        "connection `{}` has {} active discovery job(s) and cannot be deleted",
-                        existing.name, active_discovery_refs
+                        "connection `{}` has 1 active discovery job(s) and cannot be deleted",
+                        existing.name
                     )));
                 }
                 guard.connections.remove(&connection_id);
-                guard
-                    .discovery_jobs
-                    .retain(|_, j| j.connection_id != connection_id);
+                guard.remove_discovery_jobs_for_connection(connection_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -2599,14 +2735,10 @@ impl MetadataStore for InMemoryStore {
                 })?;
 
             // Deduplicate active scans per connection (matches `ux_discovery_jobs_active_connection`).
-            let has_active_for_conn = guard.discovery_jobs.values().any(|j| {
-                j.connection_id == connection_id
-                    && matches!(
-                        j.status,
-                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                    )
-            });
-            if has_active_for_conn {
+            if guard
+                .active_discovery_by_connection
+                .contains_key(&connection_id)
+            {
                 return Err(ServerError::Conflict(
                     "a discovery scan is already pending or in progress for this connection"
                         .to_owned(),
@@ -2614,17 +2746,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             // Enforce documented active-queue cap (`docs/CODING_GUIDELINES.md` §2).
-            let active_count = guard
-                .discovery_jobs
-                .values()
-                .filter(|j| {
-                    matches!(
-                        j.status,
-                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                    )
-                })
-                .count();
-            if active_count >= MAX_ACTIVE_DISCOVERY_JOBS {
+            if guard.active_discovery_by_connection.len() >= MAX_ACTIVE_DISCOVERY_JOBS {
                 return Err(ServerError::TooManyRequests(
                     "discovery job queue capacity reached; try again later".to_owned(),
                 ));
@@ -2632,27 +2754,11 @@ impl MetadataStore for InMemoryStore {
 
             // Enforce documented retained-job cap by evicting the oldest terminal jobs first.
             while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
-                let oldest_terminal_id = guard
-                    .discovery_jobs
-                    .values()
-                    .filter(|j| {
-                        matches!(
-                            j.status,
-                            DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed
-                        )
-                    })
-                    .min_by(|a, b| {
-                        a.created_at
-                            .cmp(&b.created_at)
-                            .then_with(|| a.id.cmp(&b.id))
-                    })
-                    .map(|j| j.id);
-                let Some(evict_id) = oldest_terminal_id else {
+                if !guard.evict_oldest_terminal_discovery_job() {
                     return Err(ServerError::TooManyRequests(
                         "discovery job queue capacity reached; try again later".to_owned(),
                     ));
-                };
-                guard.discovery_jobs.remove(&evict_id);
+                }
             }
 
             let job = DiscoveryJob {
@@ -2670,7 +2776,7 @@ impl MetadataStore for InMemoryStore {
                 started_at: None,
                 finished_at: None,
             };
-            guard.discovery_jobs.insert(job.id, job.clone());
+            guard.insert_pending_discovery_job(job.clone());
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -2696,17 +2802,17 @@ impl MetadataStore for InMemoryStore {
                 id: connection_id.to_string(),
             });
         }
-        let mut jobs: Vec<DiscoveryJob> = guard
-            .discovery_jobs
-            .values()
-            .filter(|j| j.connection_id == connection_id)
-            .cloned()
-            .collect();
-        jobs.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
+        let jobs = guard
+            .discovery_jobs_by_connection
+            .get(&connection_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .rev()
+                    .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(jobs)
     }
 
@@ -2721,41 +2827,46 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+
+        // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
+        // when no pending jobs exist and no active lease has expired.
+        {
+            let guard = self.read()?;
+            if !guard.has_leaseable_discovery_job(now) {
+                return Ok(None);
+            }
+        }
+
         let mut guard = self.write()?;
 
-        let mut candidates: Vec<(Timestamp, Uuid)> = guard
-            .discovery_jobs
-            .values()
-            .filter(|j| {
-                j.status == DiscoveryJobStatus::Pending
-                    || (j.status == DiscoveryJobStatus::Leased
-                        && j.lease_expires_at.is_some_and(|exp| exp <= now))
-            })
-            .map(|j| (j.created_at, j.id))
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut best: Option<(Timestamp, Uuid)> = guard.pending_discovery_jobs.first().copied();
+        for &(_, candidate_id) in guard.discovery_lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(job) = guard.discovery_jobs.get(&candidate_id) else {
+                continue;
+            };
+            if job.status != DiscoveryJobStatus::Leased
+                || !job.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let candidate_key = (job.created_at, job.id);
+            if best.is_none_or(|best_key| candidate_key < best_key) {
+                best = Some(candidate_key);
+            }
+        }
 
-        let Some((_, job_id)) = candidates.first().copied() else {
+        let Some((_, job_id)) = best else {
             return Ok(None);
         };
 
-        let (connection_id, job) = {
-            let job = guard
-                .discovery_jobs
-                .get_mut(&job_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "discovery_job",
-                    id: job_id.to_string(),
-                })?;
-            job.status = DiscoveryJobStatus::Leased;
-            job.lease_owner = Some(req.worker_id);
-            job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
-            if job.started_at.is_none() {
-                job.started_at = Some(now);
-            }
-            (job.connection_id, job.clone())
-        };
-
+        let connection_id = guard
+            .discovery_jobs
+            .get(&job_id)
+            .map(|j| j.connection_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
         let connection =
             guard
                 .connections
@@ -2765,6 +2876,27 @@ impl MetadataStore for InMemoryStore {
                     resource: "connection",
                     id: connection_id.to_string(),
                 })?;
+
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
+        let (old_status, old_exp, created_at, job) = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            let old_status = job.status;
+            let old_exp = job.lease_expires_at;
+            job.status = DiscoveryJobStatus::Leased;
+            job.lease_owner = Some(req.worker_id);
+            job.lease_expires_at = Some(new_exp);
+            if job.started_at.is_none() {
+                job.started_at = Some(now);
+            }
+            (old_status, old_exp, job.created_at, job.clone())
+        };
+        guard.mark_discovery_job_leased(job_id, old_status, old_exp, created_at, new_exp);
 
         let mut enabled_packs: Vec<&ClassificationRulePackRecord> = guard
             .custom_rule_packs
@@ -2800,23 +2932,29 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
         let mut guard = self.write()?;
-        let job = guard
-            .discovery_jobs
-            .get_mut(&job_id)
-            .ok_or(ServerError::NotFound {
-                resource: "discovery_job",
-                id: job_id.to_string(),
-            })?;
-        if job.status != DiscoveryJobStatus::Leased
-            || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-        {
-            return Err(ServerError::Conflict(
-                "discovery job lease is no longer owned by this worker".to_owned(),
-            ));
-        }
-        job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
-        Ok(job.clone())
+        let (old_exp, updated) = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            if job.status != DiscoveryJobStatus::Leased
+                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "discovery job lease is no longer owned by this worker".to_owned(),
+                ));
+            }
+            let old_exp = job.lease_expires_at;
+            job.lease_expires_at = Some(new_exp);
+            (old_exp, job.clone())
+        };
+        guard.update_discovery_job_lease_expiry(job_id, old_exp, new_exp);
+        Ok(updated)
     }
 
     async fn complete_discovery_job(
@@ -2952,7 +3090,7 @@ impl MetadataStore for InMemoryStore {
                 suggestions_registered = suggestions_registered.saturating_add(1);
             }
 
-            let job = {
+            let (old_exp, created_at, job) = {
                 let job = guard
                     .discovery_jobs
                     .get_mut(&job_id)
@@ -2960,6 +3098,8 @@ impl MetadataStore for InMemoryStore {
                         resource: "discovery_job",
                         id: job_id.to_string(),
                     })?;
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
                 job.status = DiscoveryJobStatus::Completed;
                 job.lease_expires_at = None;
                 job.snapshot_id = Some(snapshot.id);
@@ -2967,8 +3107,9 @@ impl MetadataStore for InMemoryStore {
                 job.suggestions_registered = suggestions_registered;
                 job.error_detail = None;
                 job.finished_at = Some(now);
-                job.clone()
+                (old_exp, created_at, job.clone())
             };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
 
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
@@ -3007,7 +3148,7 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (job, audit_rx) = {
             let mut guard = self.write()?;
-            let (connection_id, job) = {
+            let (connection_id, old_exp, created_at, job) = {
                 let job = guard
                     .discovery_jobs
                     .get_mut(&job_id)
@@ -3022,12 +3163,15 @@ impl MetadataStore for InMemoryStore {
                         "discovery job lease is not owned by this worker".to_owned(),
                     ));
                 }
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
                 job.status = DiscoveryJobStatus::Failed;
                 job.lease_expires_at = None;
                 job.error_detail = Some(sanitized.clone());
                 job.finished_at = Some(Timestamp::now());
-                (job.connection_id, job.clone())
+                (job.connection_id, old_exp, created_at, job.clone())
             };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
 
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
@@ -10113,5 +10257,652 @@ mod tests {
             assert!(guard.pending_by_run.is_empty());
             assert!(guard.lease_expiries.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_kek_provider_fails_closed_on_invalid_file_and_falls_back_only_when_unset() {
+        let tmp = std::env::temp_dir().join(format!("unbak-store-kek-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. MissingEnvVar falls back to EphemeralKekProvider.
+        let ephemeral = resolve_kek_provider_with(|| {
+            Err(KeyError::MissingEnvVar {
+                var: unbak_keys::UNBAK_KEK_FILE_ENV,
+            })
+        })
+        .expect("MissingEnvVar must fall back to ephemeral KEK provider");
+        assert_eq!(
+            ephemeral.active_kek_id().await.expect("active id"),
+            "default"
+        );
+        assert!(
+            ephemeral.get_kek("any-ephemeral-id").await.is_ok(),
+            "ephemeral provider should synthesize KEKs on demand"
+        );
+
+        // 2. Missing file fails closed with KeyError::Io.
+        let missing_path = tmp.join("missing.kek");
+        let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&missing_path, true))
+            .err()
+            .expect("missing KEK file must fail closed");
+        assert!(
+            matches!(err, KeyError::Io { .. }),
+            "expected KeyError::Io for missing KEK file, got: {err:?}"
+        );
+
+        // 3. Malformed file (even with 0600 permissions) fails closed with KeyError::InvalidKeyFile.
+        let malformed_path = tmp.join("malformed.kek");
+        std::fs::write(&malformed_path, "{not-valid-json").expect("write malformed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&malformed_path, true))
+            .err()
+            .expect("malformed KEK file must fail closed");
+        assert!(
+            matches!(err, KeyError::InvalidKeyFile { .. }),
+            "expected KeyError::InvalidKeyFile, got: {err:?}"
+        );
+
+        // 4. Mode 0644 KEK file fails closed with KeyError::InsecurePermissions on Unix, while
+        //    0600 succeeds and enforces the configured keyring.
+        let valid_path = tmp.join("valid.kek");
+        let synthetic_key_hex = "42".repeat(KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"kek-v1\",\"keys\":{{\"kek-v1\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+                .err()
+                .expect("0644 KEK file must fail closed");
+            assert!(
+                matches!(err, KeyError::InsecurePermissions { mode: 0o644, .. }),
+                "expected KeyError::InsecurePermissions(0644), got: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(&synthetic_key_hex),
+                "error message must never leak key material"
+            );
+
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+
+        let loaded = resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+            .expect("0600 KEK file must load");
+        assert_eq!(loaded.active_kek_id().await.expect("active id"), "kek-v1");
+        assert!(
+            matches!(
+                loaded.get_kek("unconfigured-kek-marker").await,
+                Err(KeyError::KekNotFound { .. })
+            ),
+            "loaded FileKekProvider must reject unconfigured kek_id"
+        );
+
+        // 5. InMemoryStore::try_from_env succeeds with ephemeral provider when UNBAK_KEK_FILE is unset.
+        if std::env::var_os(unbak_keys::UNBAK_KEK_FILE_ENV).is_none() {
+            let store = InMemoryStore::try_from_env()
+                .expect("try_from_env should succeed when UNBAK_KEK_FILE is unset");
+            assert_eq!(
+                store
+                    .kek_provider
+                    .active_kek_id()
+                    .await
+                    .expect("ephemeral active_kek_id"),
+                "default"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn mk_discovery_connection(
+        store: &InMemoryStore,
+        actor: &AuthUser,
+        name: &str,
+    ) -> Connection {
+        store
+            .create_connection(
+                actor,
+                CreateConnectionRequest {
+                    name: name.to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create discovery test connection")
+    }
+
+    fn assert_discovery_indexes_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read store for invariant check");
+        let mut expected_pending = BTreeSet::new();
+        let mut expected_expiries = BTreeSet::new();
+        let mut expected_active = HashMap::new();
+        let mut expected_terminal = BTreeSet::new();
+        let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> = BTreeMap::new();
+
+        for job in guard.discovery_jobs.values() {
+            let key = (job.created_at, job.id);
+            expected_by_conn
+                .entry(job.connection_id)
+                .or_default()
+                .insert(key);
+            match job.status {
+                DiscoveryJobStatus::Pending => {
+                    expected_pending.insert(key);
+                    assert_eq!(expected_active.insert(job.connection_id, job.id), None);
+                }
+                DiscoveryJobStatus::Leased => {
+                    let exp = job
+                        .lease_expires_at
+                        .expect("leased discovery job must have lease_expires_at");
+                    expected_expiries.insert((exp, job.id));
+                    assert_eq!(expected_active.insert(job.connection_id, job.id), None);
+                }
+                DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed => {
+                    expected_terminal.insert(key);
+                }
+            }
+        }
+
+        assert_eq!(guard.pending_discovery_jobs, expected_pending);
+        assert_eq!(guard.discovery_lease_expiries, expected_expiries);
+        assert_eq!(guard.active_discovery_by_connection, expected_active);
+        assert_eq!(guard.terminal_discovery_jobs, expected_terminal);
+        assert_eq!(guard.discovery_jobs_by_connection, expected_by_conn);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_indexes_preserve_deterministic_tie_breaking_and_listing_order() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn_a = mk_discovery_connection(&store, &op, "disc-conn-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "disc-conn-b").await;
+        let conn_c = mk_discovery_connection(&store, &op, "disc-conn-c").await;
+
+        let t0 = Timestamp::now();
+        let id_low = Uuid::from_u128(1);
+        let id_high = Uuid::from_u128(2);
+        let id_later = Uuid::from_u128(3);
+        let id_conn_a_term = Uuid::from_u128(4);
+        {
+            let mut guard = store.write().expect("write");
+            // Insert higher UUID first at the same timestamp to verify deterministic (created_at, id) ordering.
+            for (id, connection_id, created_at) in [
+                (id_high, conn_b.id, t0),
+                (id_low, conn_a.id, t0),
+                (id_later, conn_c.id, t0 + SignedDuration::from_secs(1)),
+            ] {
+                guard.insert_pending_discovery_job(DiscoveryJob {
+                    id,
+                    connection_id,
+                    status: DiscoveryJobStatus::Pending,
+                    requested_by: Some(op.id()),
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at,
+                    started_at: None,
+                    finished_at: None,
+                });
+            }
+            // Add an older terminal job on conn_a to verify list_discovery_jobs descending order.
+            let old_ts = t0 - SignedDuration::from_secs(5);
+            guard.discovery_jobs.insert(
+                id_conn_a_term,
+                DiscoveryJob {
+                    id: id_conn_a_term,
+                    connection_id: conn_a.id,
+                    status: DiscoveryJobStatus::Failed,
+                    requested_by: Some(op.id()),
+                    lease_owner: Some("w0".to_owned()),
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: Some("prior failure".to_owned()),
+                    created_at: old_ts,
+                    started_at: Some(old_ts),
+                    finished_at: Some(old_ts),
+                },
+            );
+            guard
+                .terminal_discovery_jobs
+                .insert((old_ts, id_conn_a_term));
+            guard
+                .discovery_jobs_by_connection
+                .entry(conn_a.id)
+                .or_default()
+                .insert((old_ts, id_conn_a_term));
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        let mut leased_ids = Vec::new();
+        for idx in 0..3 {
+            let leased = store
+                .lease_next_discovery_job(
+                    LeaseDiscoveryJobRequest {
+                        worker_id: format!("worker-{idx}"),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0 + SignedDuration::from_secs(2),
+                )
+                .await
+                .expect("lease")
+                .expect("job");
+            leased_ids.push(leased.job.id);
+        }
+        assert_eq!(leased_ids, vec![id_low, id_high, id_later]);
+        assert_discovery_indexes_consistent(&store);
+
+        let listed_a = store
+            .list_discovery_jobs(conn_a.id)
+            .await
+            .expect("list conn_a");
+        let listed_a_ids: Vec<Uuid> = listed_a.into_iter().map(|j| j.id).collect();
+        assert_eq!(listed_a_ids, vec![id_low, id_conn_a_term]);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_indexes_handle_expired_reclamation_heartbeat_and_idempotent_complete() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn1 = mk_discovery_connection(&store, &op, "disc-reclaim-1").await;
+        let conn2 = mk_discovery_connection(&store, &op, "disc-reclaim-2").await;
+
+        let j1 = store
+            .enqueue_discovery_job(&op, conn1.id)
+            .await
+            .expect("enqueue j1");
+        // Duplicate active enqueue on same connection must fail with Conflict without mutating indexes.
+        let dup_err = store
+            .enqueue_discovery_job(&op, conn1.id)
+            .await
+            .expect_err("duplicate active discovery job");
+        assert!(matches!(dup_err, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        let t0 = j1.created_at + SignedDuration::from_secs(1);
+        let leased_j1 = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-1".to_owned(),
+                    lease_ttl_secs: Some(10),
+                },
+                t0,
+            )
+            .await
+            .expect("lease j1")
+            .expect("j1 leased");
+        assert_eq!(leased_j1.job.id, j1.id);
+
+        // Enqueue a newer pending job j2 on conn2 after j1.
+        let j2 = store
+            .enqueue_discovery_job(&op, conn2.id)
+            .await
+            .expect("enqueue j2");
+        assert!(j1.created_at <= j2.created_at);
+
+        // Advance past j1's lease expiry: expired j1 has earlier (created_at, id) than pending j2,
+        // so j1 must win the lease over j2.
+        let t1 = t0 + SignedDuration::from_secs(15);
+        let reclaimed_j1 = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(10),
+                },
+                t1,
+            )
+            .await
+            .expect("reclaim j1")
+            .expect("j1 reclaimed");
+        assert_eq!(reclaimed_j1.job.id, j1.id);
+        assert_eq!(reclaimed_j1.job.lease_owner.as_deref(), Some("worker-2"));
+        assert_discovery_indexes_consistent(&store);
+
+        // Heartbeat from stale worker-1 must fail with Conflict and leave indexes intact.
+        let stale_hb = store
+            .heartbeat_discovery_job(
+                j1.id,
+                HeartbeatDiscoveryJobRequest {
+                    worker_id: "worker-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t1 + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect_err("stale worker heartbeat");
+        assert!(matches!(stale_hb, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        // Heartbeat from worker-2 extends j1's expiry and removes the old expiry entry.
+        let hb_j1 = store
+            .heartbeat_discovery_job(
+                j1.id,
+                HeartbeatDiscoveryJobRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t1 + SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("heartbeat j1");
+        assert_eq!(
+            hb_j1.lease_expires_at,
+            Some(t1 + SignedDuration::from_secs(65))
+        );
+        assert_discovery_indexes_consistent(&store);
+
+        // At t1 + 15s (past j1's pre-heartbeat expiry), j1 must NOT be reclaimed; pending j2 is leased instead.
+        let leased_j2 = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-3".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                t1 + SignedDuration::from_secs(15),
+            )
+            .await
+            .expect("lease j2")
+            .expect("j2 leased");
+        assert_eq!(leased_j2.job.id, j2.id);
+        assert_discovery_indexes_consistent(&store);
+
+        // Complete j1 and verify idempotent retry leaves indexes untouched.
+        let complete_req = CompleteDiscoveryJobRequest {
+            worker_id: "worker-2".to_owned(),
+            snapshot_key: "snap-disc-1".to_owned(),
+            database_name: Some("appdb".to_owned()),
+            backup_lsn: None,
+            tables: vec![],
+            suggestions: vec![],
+        };
+        let completed_first = store
+            .complete_discovery_job(&op, j1.id, complete_req.clone())
+            .await
+            .expect("complete j1");
+        assert_eq!(completed_first.job.status, DiscoveryJobStatus::Completed);
+        assert_discovery_indexes_consistent(&store);
+
+        let completed_retry = store
+            .complete_discovery_job(&op, j1.id, complete_req)
+            .await
+            .expect("idempotent complete retry");
+        assert_eq!(completed_retry.snapshot.id, completed_first.snapshot.id);
+        assert_discovery_indexes_consistent(&store);
+
+        // Fail j2 and verify terminal transition clears active and lease expiry indexes.
+        let failed_j2 = store
+            .fail_discovery_job(
+                &op,
+                j2.id,
+                FailDiscoveryJobRequest {
+                    worker_id: "worker-3".to_owned(),
+                    error_detail: "source unreachable".to_owned(),
+                },
+            )
+            .await
+            .expect("fail j2");
+        assert_eq!(failed_j2.status, DiscoveryJobStatus::Failed);
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_indexes_enforce_capacity_caps_eviction_and_connection_deletion() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let extra_conn = mk_discovery_connection(&store, &op, "disc-cap-extra").await;
+        let t0 = Timestamp::now();
+
+        // 1. Active queue cap (`MAX_ACTIVE_DISCOVERY_JOBS`).
+        {
+            let mut guard = store.write().expect("write");
+            for idx in 0..MAX_ACTIVE_DISCOVERY_JOBS {
+                let job_id = Uuid::from_u128(10_000 + idx as u128);
+                let conn_id = Uuid::from_u128(20_000 + idx as u128);
+                guard.insert_pending_discovery_job(DiscoveryJob {
+                    id: job_id,
+                    connection_id: conn_id,
+                    status: DiscoveryJobStatus::Pending,
+                    requested_by: Some(op.id()),
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: t0 + SignedDuration::from_secs(idx as i64),
+                    started_at: None,
+                    finished_at: None,
+                });
+            }
+        }
+        assert_discovery_indexes_consistent(&store);
+        let cap_err = store
+            .enqueue_discovery_job(&op, extra_conn.id)
+            .await
+            .expect_err("active cap must reject with 429");
+        assert!(matches!(cap_err, ServerError::TooManyRequests(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        // 2. Retained cap (`MAX_DISCOVERY_JOBS`) evicts oldest terminal job and prunes empty per-connection sets.
+        let oldest_conn_id = Uuid::from_u128(30_000);
+        let oldest_job_id = Uuid::from_u128(40_000);
+        let shared_term_conn_id = Uuid::from_u128(30_001);
+        {
+            let mut guard = store.write().expect("write");
+            guard.discovery_jobs.clear();
+            guard.pending_discovery_jobs.clear();
+            guard.discovery_lease_expiries.clear();
+            guard.active_discovery_by_connection.clear();
+            guard.terminal_discovery_jobs.clear();
+            guard.discovery_jobs_by_connection.clear();
+
+            for idx in 0..MAX_DISCOVERY_JOBS {
+                let job_id = if idx == 0 {
+                    oldest_job_id
+                } else {
+                    Uuid::from_u128(40_000 + idx as u128)
+                };
+                let conn_id = if idx == 0 {
+                    oldest_conn_id
+                } else {
+                    shared_term_conn_id
+                };
+                let created_at = t0 + SignedDuration::from_secs(idx as i64);
+                guard.discovery_jobs.insert(
+                    job_id,
+                    DiscoveryJob {
+                        id: job_id,
+                        connection_id: conn_id,
+                        status: DiscoveryJobStatus::Completed,
+                        requested_by: Some(op.id()),
+                        lease_owner: Some("w-seed".to_owned()),
+                        lease_expires_at: None,
+                        snapshot_id: None,
+                        tables_discovered: 0,
+                        suggestions_registered: 0,
+                        error_detail: None,
+                        created_at,
+                        started_at: Some(created_at),
+                        finished_at: Some(created_at),
+                    },
+                );
+                guard.terminal_discovery_jobs.insert((created_at, job_id));
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(conn_id)
+                    .or_default()
+                    .insert((created_at, job_id));
+            }
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        let newly_enqueued = store
+            .enqueue_discovery_job(&op, extra_conn.id)
+            .await
+            .expect("enqueue evicting oldest terminal job");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(guard.discovery_jobs.len(), MAX_DISCOVERY_JOBS);
+            assert!(!guard.discovery_jobs.contains_key(&oldest_job_id));
+            assert!(
+                !guard
+                    .discovery_jobs_by_connection
+                    .contains_key(&oldest_conn_id),
+                "empty per-connection set must be pruned after eviction"
+            );
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        // 3. Connection deletion rejects while active discovery job exists, then cleans up indexes once terminal.
+        let del_active_err = store
+            .delete_connection(&op, extra_conn.id)
+            .await
+            .expect_err("delete connection with active discovery job");
+        assert!(matches!(del_active_err, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-clean".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                newly_enqueued.created_at + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("lease")
+            .expect("job");
+        assert_eq!(leased.job.id, newly_enqueued.id);
+        store
+            .fail_discovery_job(
+                &op,
+                newly_enqueued.id,
+                FailDiscoveryJobRequest {
+                    worker_id: "w-clean".to_owned(),
+                    error_detail: "cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("fail job");
+
+        let deleted = store
+            .delete_connection(&op, extra_conn.id)
+            .await
+            .expect("delete connection after terminal discovery job");
+        assert!(deleted.deleted);
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.discovery_jobs.contains_key(&newly_enqueued.id));
+            assert!(
+                !guard
+                    .discovery_jobs_by_connection
+                    .contains_key(&extra_conn.id)
+            );
+        }
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_idle_lease_poll_uses_shared_read_lock_fast_path() {
+        let store = std::sync::Arc::new(InMemoryStore::new());
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "disc-read-lock").await;
+        let t0 = Timestamp::now();
+
+        // Helper that holds a shared `store.read()` lock on a separate OS thread while
+        // `lease_next_discovery_job` runs. If the idle poll attempted `self.write()`, it would
+        // block on the reader thread waiting for `release_tx`.
+        async fn assert_idle_poll_succeeds_under_shared_read_lock(
+            store: &std::sync::Arc<InMemoryStore>,
+            now: Timestamp,
+        ) {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let reader_store = std::sync::Arc::clone(store);
+            let handle = std::thread::spawn(move || {
+                let _guard = reader_store.read().expect("acquire shared read lock");
+                ready_tx.send(()).expect("signal reader ready");
+                release_rx.recv().expect("wait for release signal");
+            });
+            ready_rx.recv().expect("reader lock acquired");
+
+            let polled = store
+                .lease_next_discovery_job(
+                    LeaseDiscoveryJobRequest {
+                        worker_id: "idle-worker".to_owned(),
+                        lease_ttl_secs: Some(60),
+                    },
+                    now,
+                )
+                .await
+                .expect("idle poll must succeed under shared read lock");
+            assert!(polled.is_none());
+
+            release_tx.send(()).expect("release reader lock");
+            handle.join().expect("join reader thread");
+        }
+
+        // Case 1: Completely empty discovery queue.
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, t0).await;
+
+        // Case 2: Active leased job whose lease has not yet expired.
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease")
+            .expect("job");
+        assert_eq!(leased.job.id, job.id);
+
+        assert_idle_poll_succeeds_under_shared_read_lock(
+            &store,
+            t0 + SignedDuration::from_secs(30),
+        )
+        .await;
+
+        // Once the lease expires, polling without the reader lock reclaims the job.
+        let reclaimed = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t0 + SignedDuration::from_secs(60),
+            )
+            .await
+            .expect("reclaim")
+            .expect("reclaimed job");
+        assert_eq!(reclaimed.job.id, job.id);
+        assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
+        assert_discovery_indexes_consistent(&store);
     }
 }

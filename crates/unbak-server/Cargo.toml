@@ -44,9 +44,7 @@ unbak-keys.workspace = true
 unbak-policy.workspace = true
 unbak-types.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio-tungstenite.workspace = true
-unbak-testkit.workspace = true
