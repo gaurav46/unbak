@@ -262,6 +262,22 @@ async fn hybrid_pqc_envelope_wrap_unwrap_and_key_rotation() {
         .await
         .expect("unwrap after rotation");
     assert_eq!(unwrapped_after.expose_secret(), plaintext);
+
+    // Passing `None` for `new_kek_id` re-wraps under the currently active classical KEK (`kek-v1`).
+    let rotated_to_active = cipher
+        .rewrap_dek_pqc(&kem2, &kem1, &rotated, None)
+        .await
+        .expect("rewrap v2 to active kek");
+    assert_eq!(rotated_to_active.ciphertext, wrapped.ciphertext);
+    assert_eq!(rotated_to_active.data_nonce, wrapped.data_nonce);
+    assert_eq!(rotated_to_active.kek_id, "kek-v1");
+    assert_eq!(rotated_to_active.pqc_key_id.as_deref(), Some("pqc-kek-1"));
+
+    let unwrapped_active = cipher
+        .unwrap_secret_pqc(&kem1, &rotated_to_active)
+        .await
+        .expect("unwrap after active-kek rotation");
+    assert_eq!(unwrapped_active.expose_secret(), plaintext);
 }
 
 #[test]

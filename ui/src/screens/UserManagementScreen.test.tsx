@@ -769,6 +769,107 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     ).toBeInTheDocument();
   });
 
+  it('adds, overwrites, and removes permission overrides in create and edit user forms', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByText('Alex Chen')).toBeInTheDocument();
+
+    // CreateUserForm: defaults to grant, supports add, overwrite (replacing previous entry & clearing reason), and remove.
+    await user.click(screen.getByRole('button', { name: /new user/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createPermSelect = within(createForm).getByLabelText(/override permission/i);
+    const createEffectSelect = within(createForm).getByLabelText(/override effect/i);
+    const createReasonInput = within(createForm).getByLabelText(/override reason/i);
+    const addOverrideBtn = within(createForm).getByRole('button', { name: /add override/i });
+
+    expect(createEffectSelect).toHaveValue('grant');
+    await user.selectOptions(createPermSelect, 'audit:read');
+    await user.type(createReasonInput, 'Initial audit grant');
+    await user.click(addOverrideBtn);
+
+    expect(createReasonInput).toHaveValue('');
+    const createRemoveBtn = within(createForm).getByRole('button', {
+      name: /remove override audit:read/i,
+    });
+    expect(createRemoveBtn).toHaveClass('hover:opacity-75');
+    expect(createRemoveBtn.parentElement).toHaveTextContent('+audit:read');
+
+    // Overwrite same permission with deny effect -> single chip updated, reason cleared.
+    await user.selectOptions(createEffectSelect, 'deny');
+    await user.type(createReasonInput, 'Revoke audit grant');
+    await user.click(addOverrideBtn);
+
+    expect(createReasonInput).toHaveValue('');
+    const overwrittenCreateRemoveBtns = within(createForm).getAllByRole('button', {
+      name: /remove override audit:read/i,
+    });
+    expect(overwrittenCreateRemoveBtns).toHaveLength(1);
+    expect(overwrittenCreateRemoveBtns[0]?.parentElement).toHaveTextContent('−audit:read');
+
+    // Remove the override chip.
+    await user.click(overwrittenCreateRemoveBtns[0]!);
+    expect(
+      within(createForm).queryByRole('button', { name: /remove override audit:read/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(createForm).getByRole('button', { name: /^cancel$/i }));
+
+    // EditUserAccessPanel: defaults to deny, supports add, overwrite, remove, and cancel discards unsaved edits.
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const editForm = within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i });
+    const editPermSelect = within(editForm).getByLabelText(/edit override permission/i);
+    const editEffectSelect = within(editForm).getByLabelText(/edit override effect/i);
+    const editReasonInput = within(editForm).getByLabelText(/edit override reason/i);
+    const applyOverrideBtn = within(editForm).getByRole('button', { name: /apply override/i });
+
+    expect(editEffectSelect).toHaveValue('deny');
+    await user.selectOptions(editPermSelect, 'samples:unmask');
+    await user.type(editReasonInput, 'Deny raw PHI');
+    await user.click(applyOverrideBtn);
+
+    expect(editReasonInput).toHaveValue('');
+    const editRemoveBtn = within(editForm).getByRole('button', {
+      name: /remove samples:unmask override/i,
+    });
+    expect(editRemoveBtn).toHaveClass('hover:opacity-75');
+    expect(editRemoveBtn.parentElement).toHaveTextContent('−samples:unmask');
+
+    // Overwrite same permission with grant effect -> single chip updated, reason cleared.
+    await user.selectOptions(editEffectSelect, 'grant');
+    await user.type(editReasonInput, 'Temporary unmask approval');
+    await user.click(applyOverrideBtn);
+
+    expect(editReasonInput).toHaveValue('');
+    const overwrittenEditRemoveBtns = within(editForm).getAllByRole('button', {
+      name: /remove samples:unmask override/i,
+    });
+    expect(overwrittenEditRemoveBtns).toHaveLength(1);
+    expect(overwrittenEditRemoveBtns[0]?.parentElement).toHaveTextContent('+samples:unmask');
+
+    // Remove the override chip, then add another and cancel to ensure unsaved edits are discarded.
+    await user.click(overwrittenEditRemoveBtns[0]!);
+    expect(
+      within(editForm).queryByRole('button', { name: /remove samples:unmask override/i }),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(editPermSelect, 'audit:read');
+    await user.click(applyOverrideBtn);
+    expect(
+      within(editForm).getByRole('button', { name: /remove audit:read override/i }),
+    ).toBeInTheDocument();
+
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const reopenedEditForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    expect(
+      within(reopenedEditForm).queryByRole('button', { name: /remove audit:read override/i }),
+    ).not.toBeInTheDocument();
+  });
+
   it('renders Post-quantum transport status on LoginScreen as a semantic region', async () => {
     render(<App />);
     expect(

@@ -16,7 +16,8 @@ use unbak_core::{
 };
 use unbak_server::models::{PartitionWriteManifest, ReportedLineageEdge};
 
-use crate::client::PartitionLeaseClient;
+use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient};
+use crate::discovery::poll_discovery_once;
 use crate::error::{Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
 
@@ -443,6 +444,169 @@ impl WorkerRunner {
                         .complete(row_id, &self.config.worker_id, manifest, lineage)
                         .await?;
                     completed = completed.saturating_add(1);
+                }
+                Err(err) => {
+                    let _ = client
+                        .fail(
+                            row_id,
+                            &self.config.worker_id,
+                            err.kind_label(),
+                            &err.to_string(),
+                            err.is_retryable(),
+                        )
+                        .await;
+                }
+            }
+        }
+
+        Ok(completed)
+    }
+
+    /// Poll a control-plane client for both asynchronous snapshot discovery jobs and run
+    /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
+    /// reached when set).
+    ///
+    /// Unlike [`Self::run_lease_loop`], transient control-plane HTTP errors are logged and retried
+    /// with bounded backoff instead of terminating the worker process, and partition execution
+    /// failures are still reported via [`PartitionLeaseClient::fail`] (except graceful
+    /// cancellation, which leaves leases to expire for reclaim).
+    pub async fn run_lease_loop_with_discovery<C, F, Fut>(
+        &self,
+        client: &C,
+        run_id: Option<uuid::Uuid>,
+        cancel: &tokio_util::sync::CancellationToken,
+        max_idle_polls: Option<usize>,
+        mut executor: F,
+    ) -> Result<usize>
+    where
+        C: PartitionLeaseClient + DiscoveryLeaseClient,
+        F: FnMut(unbak_server::models::RunPartition) -> Fut,
+        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
+    {
+        const MAX_BACKOFF: Duration = Duration::from_secs(5);
+
+        let budget =
+            Arc::new(ByteBudget::new(self.config.byte_budget_bytes).map_err(WorkerError::Core)?);
+        let mut completed = 0usize;
+        let mut idle_polls = 0usize;
+        let mut backoff = self.config.poll_interval;
+
+        while !cancel.is_cancelled() {
+            match poll_discovery_once(
+                client,
+                &self.config.worker_id,
+                self.config.lease_ttl_secs,
+                Arc::clone(&budget),
+                cancel.child_token(),
+            )
+            .await
+            {
+                Ok(true) => {
+                    idle_polls = 0;
+                    backoff = self.config.poll_interval;
+                    completed = completed.saturating_add(1);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        error_kind = err.kind_label(),
+                        "transient discovery poll error; backing off"
+                    );
+                    idle_polls = idle_polls.saturating_add(1);
+                    if let Some(limit) = max_idle_polls
+                        && idle_polls >= limit
+                    {
+                        break;
+                    }
+                    let delay = backoff;
+                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+            }
+
+            let part = match client
+                .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+                .await
+            {
+                Ok(Some(part)) => {
+                    idle_polls = 0;
+                    backoff = self.config.poll_interval;
+                    part
+                }
+                Ok(None) => {
+                    idle_polls = idle_polls.saturating_add(1);
+                    if let Some(limit) = max_idle_polls
+                        && idle_polls >= limit
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = tokio::time::sleep(self.config.poll_interval) => {}
+                    }
+                    continue;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        error_kind = err.kind_label(),
+                        "transient partition lease error; backing off"
+                    );
+                    idle_polls = idle_polls.saturating_add(1);
+                    if let Some(limit) = max_idle_polls
+                        && idle_polls >= limit
+                    {
+                        break;
+                    }
+                    let delay = backoff;
+                    backoff = backoff.saturating_mul(2).min(MAX_BACKOFF);
+                    tokio::select! {
+                        () = cancel.cancelled() => break,
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+            };
+
+            let row_id = part.id;
+            let _ = client
+                .heartbeat(
+                    row_id,
+                    &self.config.worker_id,
+                    self.config.lease_ttl_secs,
+                    None,
+                )
+                .await;
+
+            match executor(part).await {
+                Ok((manifest, lineage)) => {
+                    match client
+                        .complete(row_id, &self.config.worker_id, manifest, lineage)
+                        .await
+                    {
+                        Ok(_) => completed = completed.saturating_add(1),
+                        Err(err) => {
+                            tracing::warn!(
+                                worker_id = %self.config.worker_id,
+                                partition_row_id = %row_id,
+                                error_kind = err.kind_label(),
+                                "failed to report partition completion; continuing loop"
+                            );
+                        }
+                    }
+                }
+                Err(WorkerError::Core(Error::Cancelled)) => {
+                    tracing::info!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        "partition execution cancelled; leaving lease to expire"
+                    );
                 }
                 Err(err) => {
                     let _ = client

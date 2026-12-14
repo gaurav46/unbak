@@ -126,17 +126,69 @@ Container image helper for worker.
 {{- end }}
 
 {{/*
+Enforce server runtime guards while InMemoryStore is the active backend:
+- server.bootstrap.admin.existingSecretName must be set (unless server.bootstrap.allowEmptyAdmin is true)
+  so operators and workers can authenticate via POST /api/auth/login.
+- server.replicaCount must not exceed 1 while InMemoryStore is active (unless
+  server.allowMultiReplicaInMemory is explicitly set to true for testing).
+*/}}
+{{- define "unbak.validateServerConfig" -}}
+{{- $replicas := int64 .Values.server.replicaCount -}}
+{{- if and (gt $replicas (int64 1)) (not .Values.server.allowMultiReplicaInMemory) -}}
+{{- fail (printf "Invalid server.replicaCount (%d): unbak-server currently uses InMemoryStore (state and ML-DSA-65 sessions are not shared across replicas). Set server.replicaCount=1, or set server.allowMultiReplicaInMemory=true explicitly for testing." $replicas) -}}
+{{- end -}}
+{{- if and (not .Values.server.bootstrap.admin.existingSecretName) (not .Values.server.bootstrap.allowEmptyAdmin) -}}
+{{- fail "server.bootstrap.admin.existingSecretName is required while InMemoryStore is active so operators and workers can authenticate via POST /api/auth/login (supply a dedicated bootstrap admin password Secret, or set server.bootstrap.allowEmptyAdmin=true for testing)." -}}
+{{- end -}}
+{{- if and .Values.server.bootstrap.admin.existingSecretName (not .Values.server.bootstrap.admin.user) -}}
+{{- fail "server.bootstrap.admin.user must not be empty when server.bootstrap.admin.existingSecretName is set" -}}
+{{- end -}}
+{{- if and .Values.server.bootstrap.approver.existingSecretName (not .Values.server.bootstrap.approver.user) -}}
+{{- fail "server.bootstrap.approver.user must not be empty when server.bootstrap.approver.existingSecretName is set" -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Enforce Risk R7 blast-radius Secret-name separation across KEK, Postgres,
+worker auth, and server bootstrap Secrets at render time (ADR 0008 & Risk R7).
+*/}}
+{{- define "unbak.validateSecretNames" -}}
+{{- $secrets := list -}}
+{{- if .Values.kek.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "kek.existingSecretName" "name" .Values.kek.existingSecretName) -}}
+{{- end -}}
+{{- if .Values.postgres.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "postgres.existingSecretName" "name" .Values.postgres.existingSecretName) -}}
+{{- end -}}
+{{- if .Values.worker.auth.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "worker.auth.existingSecretName" "name" .Values.worker.auth.existingSecretName) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.admin.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "server.bootstrap.admin.existingSecretName" "name" .Values.server.bootstrap.admin.existingSecretName) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.approver.existingSecretName -}}
+  {{- $secrets = append $secrets (dict "path" "server.bootstrap.approver.existingSecretName" "name" .Values.server.bootstrap.approver.existingSecretName) -}}
+{{- end -}}
+{{- range $i, $a := $secrets -}}
+  {{- range $j, $b := $secrets -}}
+    {{- if and (lt $i $j) (eq $a.name $b.name) -}}
+      {{- if or (eq $a.path "kek.existingSecretName") (eq $b.path "kek.existingSecretName") -}}
+        {{- fail (printf "Risk R7 violation: %s must not equal %s (keep KEK in a dedicated Secret separate from Postgres, bootstrap, and worker auth Secrets)" $a.path $b.path) -}}
+      {{- else -}}
+        {{- fail (printf "Blast-radius violation (Risk R7): %s must not equal %s (keep Postgres, bootstrap, and worker auth credentials in separate Secrets)" $a.path $b.path) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Enforce separate external KEK Secret reference and Risk R7 blast-radius separation
 at render time (ADR 0008 & Risk R7).
 */}}
 {{- define "unbak.kek.secretName" -}}
 {{- $kek := required "kek.existingSecretName is required (ADR 0008 & Risk R7: supply a dedicated external KEK Secret)" .Values.kek.existingSecretName -}}
-{{- if and .Values.postgres.existingSecretName (eq $kek .Values.postgres.existingSecretName) -}}
-{{- fail "Risk R7 violation: kek.existingSecretName must not equal postgres.existingSecretName (keep KEK and metadata DB credentials in separate Secrets)" -}}
-{{- end -}}
-{{- if and .Values.worker.auth.existingSecretName (eq $kek .Values.worker.auth.existingSecretName) -}}
-{{- fail "Risk R7 violation: kek.existingSecretName must not equal worker.auth.existingSecretName (keep KEK and worker auth token in separate Secrets)" -}}
-{{- end -}}
+{{- include "unbak.validateSecretNames" . -}}
 {{- $kek }}
 {{- end }}
 
@@ -144,56 +196,110 @@ at render time (ADR 0008 & Risk R7).
 Enforce external Postgres credentials Secret reference (ADR 0003).
 */}}
 {{- define "unbak.postgres.secretName" -}}
-{{- required "postgres.existingSecretName is required (supply a Secret containing the Postgres connection URL)" .Values.postgres.existingSecretName }}
+{{- $pg := required "postgres.existingSecretName is required (supply a Secret containing the Postgres connection URL)" .Values.postgres.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
+{{- $pg }}
 {{- end }}
 
 {{/*
-Enforce dedicated external worker bearer-token Secret reference (independent of
-KEK and Postgres Secrets).
+Enforce dedicated external worker auth Secret reference (independent of KEK,
+Postgres, and bootstrap Secrets).
 */}}
 {{- define "unbak.worker.authSecretName" -}}
-{{- $auth := required "worker.auth.existingSecretName is required (supply a dedicated Secret containing the worker bearer token)" .Values.worker.auth.existingSecretName -}}
-{{- if and .Values.kek.existingSecretName (eq $auth .Values.kek.existingSecretName) -}}
-{{- fail "Risk R7 violation: worker.auth.existingSecretName must not equal kek.existingSecretName" -}}
-{{- end -}}
-{{- if and .Values.postgres.existingSecretName (eq $auth .Values.postgres.existingSecretName) -}}
-{{- fail "Blast-radius violation: worker.auth.existingSecretName must not equal postgres.existingSecretName" -}}
-{{- end -}}
+{{- $auth := required "worker.auth.existingSecretName is required (supply a dedicated Secret containing worker credentials or bearer token)" .Values.worker.auth.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
 {{- $auth }}
 {{- end }}
 
 {{/*
-Validate that kek.mountPath and worker.auth.mountPath are absolute file paths
-(no trailing slash) and live in non-overlapping sibling directories. Both
-Secrets are mounted read-only from their parent directory without subPath
-(preserving atomic kubelet secret rotation), so identical or nested parent
-directories cause kubelet mount failures at startup.
+Resolve the Secret key name for worker.auth based on worker.auth.mode when
+worker.auth.keyName is left empty.
 */}}
-{{- define "unbak.validateSecretMountPaths" -}}
-{{- $kekPath := required "kek.mountPath must not be empty" .Values.kek.mountPath -}}
-{{- $authPath := required "worker.auth.mountPath must not be empty" .Values.worker.auth.mountPath -}}
-{{- if or (not (hasPrefix "/" $kekPath)) (hasSuffix "/" $kekPath) (eq (clean $kekPath) "/") -}}
-{{- fail (printf "Invalid kek.mountPath (%s): must be an absolute file path without a trailing slash" $kekPath) -}}
-{{- end -}}
-{{- if or (not (hasPrefix "/" $authPath)) (hasSuffix "/" $authPath) (eq (clean $authPath) "/") -}}
-{{- fail (printf "Invalid worker.auth.mountPath (%s): must be an absolute file path without a trailing slash" $authPath) -}}
-{{- end -}}
-{{- $kekDir := dir (clean $kekPath) -}}
-{{- $authDir := dir (clean $authPath) -}}
-{{- $kekPrefix := printf "%s/" (trimSuffix "/" $kekDir) -}}
-{{- $authPrefix := printf "%s/" (trimSuffix "/" $authDir) -}}
-{{- if or (eq $kekDir $authDir) (hasPrefix $kekPrefix $authDir) (hasPrefix $authPrefix $kekDir) -}}
-{{- fail (printf "Secret mount path collision: kek.mountPath parent directory (%s) and worker.auth.mountPath parent directory (%s) must not be identical or nested inside each other because both Secrets are mounted read-only without subPath. Configure sibling directories such as kek.mountPath=/run/secrets/unbak/kek/kek.json and worker.auth.mountPath=/run/secrets/unbak/worker/token." $kekDir $authDir) -}}
+{{- define "unbak.worker.authSecretKey" -}}
+{{- if .Values.worker.auth.keyName -}}
+{{- .Values.worker.auth.keyName }}
+{{- else if eq .Values.worker.auth.mode "tokenFile" -}}
+token
+{{- else -}}
+password
 {{- end -}}
 {{- end }}
 
 {{/*
-Validate worker numeric CLI arguments at render time:
+Enforce dedicated bootstrap admin password Secret reference (independent of KEK,
+Postgres, worker auth, and approver Secrets).
+*/}}
+{{- define "unbak.server.bootstrapAdminSecretName" -}}
+{{- $secret := required "server.bootstrap.admin.existingSecretName is required" .Values.server.bootstrap.admin.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
+{{- $secret }}
+{{- end }}
+
+{{/*
+Enforce dedicated bootstrap approver password Secret reference (independent of
+KEK, Postgres, worker auth, and admin Secrets).
+*/}}
+{{- define "unbak.server.bootstrapApproverSecretName" -}}
+{{- $secret := required "server.bootstrap.approver.existingSecretName is required" .Values.server.bootstrap.approver.existingSecretName -}}
+{{- include "unbak.validateSecretNames" . -}}
+{{- $secret }}
+{{- end }}
+
+{{/*
+Validate that all active Secret mount paths (kek, worker.auth, and any enabled
+server.bootstrap accounts) are absolute file paths (no trailing slash) and live
+in non-overlapping sibling directories. All Secrets are mounted read-only from
+their parent directory without subPath (preserving atomic kubelet secret
+rotation), so identical or nested parent directories cause kubelet mount
+failures at startup.
+*/}}
+{{- define "unbak.validateSecretMountPaths" -}}
+{{- $mounts := list
+  (dict "key" "kek.mountPath" "path" (required "kek.mountPath must not be empty" .Values.kek.mountPath))
+  (dict "key" "worker.auth.mountPath" "path" (required "worker.auth.mountPath must not be empty" .Values.worker.auth.mountPath))
+-}}
+{{- if .Values.server.bootstrap.admin.existingSecretName -}}
+  {{- $mounts = append $mounts (dict "key" "server.bootstrap.admin.mountPath" "path" (required "server.bootstrap.admin.mountPath must not be empty when server.bootstrap.admin.existingSecretName is set" .Values.server.bootstrap.admin.mountPath)) -}}
+{{- end -}}
+{{- if .Values.server.bootstrap.approver.existingSecretName -}}
+  {{- $mounts = append $mounts (dict "key" "server.bootstrap.approver.mountPath" "path" (required "server.bootstrap.approver.mountPath must not be empty when server.bootstrap.approver.existingSecretName is set" .Values.server.bootstrap.approver.mountPath)) -}}
+{{- end -}}
+{{- $dirs := list -}}
+{{- range $m := $mounts -}}
+  {{- $p := $m.path -}}
+  {{- if or (not (hasPrefix "/" $p)) (hasSuffix "/" $p) (eq (clean $p) "/") -}}
+    {{- fail (printf "Invalid %s (%s): must be an absolute file path without a trailing slash" $m.key $p) -}}
+  {{- end -}}
+  {{- $dirs = append $dirs (dict "key" $m.key "dir" (dir (clean $p))) -}}
+{{- end -}}
+{{- range $i, $a := $dirs -}}
+  {{- range $j, $b := $dirs -}}
+    {{- if lt $i $j -}}
+      {{- $aPrefix := printf "%s/" (trimSuffix "/" $a.dir) -}}
+      {{- $bPrefix := printf "%s/" (trimSuffix "/" $b.dir) -}}
+      {{- if or (eq $a.dir $b.dir) (hasPrefix $aPrefix $b.dir) (hasPrefix $bPrefix $a.dir) -}}
+        {{- fail (printf "Secret mount path collision: %s parent directory (%s) and %s parent directory (%s) must not be identical or nested inside each other because all Secrets are mounted read-only without subPath. Configure distinct sibling directories under /run/secrets/unbak/." $a.key $a.dir $b.key $b.dir) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate worker authentication mode and numeric CLI arguments at render time:
+- worker.auth.mode must be "credentials" or "tokenFile" (and username required for credentials).
 - worker.byteBudgetBytes must be within [1, 4294967295] (unbak_core::MAX_BUDGET_CAPACITY = u32::MAX)
   so ByteBudget::new does not fail on startup.
 - worker.concurrency.leasePollIntervalSeconds must be >= 0.001 so --poll-interval-ms >= 1.
 */}}
 {{- define "unbak.validateWorkerConfig" -}}
+{{- $mode := .Values.worker.auth.mode -}}
+{{- if and (ne $mode "credentials") (ne $mode "tokenFile") -}}
+{{- fail (printf "Invalid worker.auth.mode (%v): must be \"credentials\" or \"tokenFile\"" $mode) -}}
+{{- end -}}
+{{- if and (eq $mode "credentials") (not .Values.worker.auth.username) -}}
+{{- fail "worker.auth.username must not be empty when worker.auth.mode is \"credentials\"" -}}
+{{- end -}}
 {{- $budget := int64 .Values.worker.byteBudgetBytes -}}
 {{- if or (lt $budget (int64 1)) (gt $budget (int64 4294967295)) -}}
 {{- fail (printf "Invalid worker.byteBudgetBytes (%d): must be between 1 and 4294967295 (unbak_core::MAX_BUDGET_CAPACITY)" $budget) -}}

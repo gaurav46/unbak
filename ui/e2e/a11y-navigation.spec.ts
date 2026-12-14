@@ -9,6 +9,7 @@ const EXPECTED_SCREENS = [
   { button: /policy editor/i, title: 'Policy Editor - unbak' },
   { button: /approvals \(four-eyes\)/i, title: 'Approvals (Four-Eyes) - unbak' },
   { button: /pipelines & runs/i, title: 'Pipelines & Runs - unbak' },
+  { button: /keys & secrets/i, title: 'Keys & Secrets - unbak' },
   { button: /users & access/i, title: 'Users & Access - unbak' },
 ] as const;
 
