@@ -28,6 +28,9 @@ unbak-core.workspace = true
 unbak-types.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 arrow-ipc.workspace = true
 proptest.workspace = true

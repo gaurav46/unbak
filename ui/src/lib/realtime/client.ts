@@ -23,11 +23,16 @@ import type {
 
 export type RealtimeListener = (message: WorkerToTabMessage) => void;
 
+export interface SharedWorkerLike {
+  port: TabPortLike;
+  onerror?: ((ev: ErrorEvent) => unknown) | null;
+}
+
 export interface RealtimeClientOptions {
   /** Override mock-mode detection (used in tests). */
   useMockBus?: boolean;
   /** Override `SharedWorker` factory (used in tests). */
-  createSharedWorker?: () => { port: TabPortLike };
+  createSharedWorker?: () => SharedWorkerLike;
   /** Override direct `WebSocket` factory (used in tests). */
   createWebSocket?: (url: string) => WebSocketLike;
   /** Override WebSocket URL builder (used in tests). */
@@ -154,11 +159,19 @@ function createDirectWsTransport(
 
 function createSharedWorkerTransport(
   wsUrl: string,
-  createWorker: () => { port: TabPortLike },
+  createWorker: () => SharedWorkerLike,
   onMessage: RealtimeListener,
+  onError?: () => void,
 ): ActiveTransport {
   const worker = createWorker();
   const port = worker.port;
+  let disposed = false;
+  let errorHandled = false;
+  worker.onerror = () => {
+    if (disposed || errorHandled) return;
+    errorHandled = true;
+    onError?.();
+  };
   port.onmessage = (ev: MessageEvent<WorkerToTabMessage>) => {
     if (ev.data.type === 'port_ping') {
       try {
@@ -227,7 +240,10 @@ function createSharedWorkerTransport(
       port.postMessage({ type: 'disconnect' });
     },
     dispose: () => {
+      disposed = true;
       lastSession = null;
+      worker.onerror = null;
+      port.onmessage = null;
       if (typeof window !== 'undefined') {
         window.removeEventListener('beforeunload', onPageExit);
         window.removeEventListener('pagehide', onPageExit);
@@ -298,8 +314,11 @@ function createMockTransport(onMessage: RealtimeListener): ActiveTransport {
 
 /** High-level real-time transport facade used by `RealtimeProvider`. */
 export class RealtimeClient {
-  private readonly transport: ActiveTransport;
+  private transport: ActiveTransport;
   private readonly listeners = new Set<RealtimeListener>();
+  private activeSession: { token: string; user: UserProfile } | null = null;
+  private disposed = false;
+  private fallbackTriggered = false;
 
   constructor(options: RealtimeClientOptions = {}) {
     const emit: RealtimeListener = (msg) => {
@@ -318,26 +337,51 @@ export class RealtimeClient {
     const wsUrl = options.wsUrl ?? buildWsUrl('/events/ws');
     const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url));
 
-    if (options.createSharedWorker) {
-      try {
-        this.transport = createSharedWorkerTransport(wsUrl, options.createSharedWorker, emit);
-        return;
-      } catch {
-        // Fall through to direct WebSocket.
+    let workerTransport: ActiveTransport | null = null;
+    let directFallback: ActiveTransport | null = null;
+
+    const fallbackToDirectWs = () => {
+      if (this.disposed || this.fallbackTriggered) return;
+      this.fallbackTriggered = true;
+      const session = this.activeSession;
+      workerTransport?.dispose();
+      workerTransport = null;
+      directFallback = createDirectWsTransport(wsUrl, createWs, emit);
+      this.transport = directFallback;
+      if (session) {
+        emit({ type: 'status', state: 'connecting', transport: 'direct-ws' });
+        this.transport.connect(session.token, session.user);
+      } else {
+        emit({ type: 'status', state: 'disconnected', transport: 'direct-ws' });
       }
-    } else if (typeof SharedWorker !== 'undefined') {
-      try {
-        this.transport = createSharedWorkerTransport(
-          wsUrl,
-          () =>
+    };
+
+    const workerFactory =
+      options.createSharedWorker ??
+      (typeof SharedWorker !== 'undefined'
+        ? () =>
             new SharedWorker(new URL('./sharedWorker.ts', import.meta.url), {
               type: 'module',
               name: 'unbak-realtime-ws',
-            }),
-          emit,
-        );
+            })
+        : null);
+
+    if (workerFactory) {
+      try {
+        const created = createSharedWorkerTransport(wsUrl, workerFactory, emit, fallbackToDirectWs);
+        if (directFallback) {
+          created.dispose();
+          this.transport = directFallback;
+          return;
+        }
+        workerTransport = created;
+        this.transport = created;
         return;
       } catch {
+        if (directFallback) {
+          this.transport = directFallback;
+          return;
+        }
         // Some strict browser / private-window contexts block SharedWorker construction:
         // transparently fall back to direct WebSocket.
       }
@@ -358,18 +402,26 @@ export class RealtimeClient {
   }
 
   connect(token: string, user: UserProfile): void {
+    if (this.disposed) return;
+    this.activeSession = { token, user };
     this.transport.connect(token, user);
   }
 
   updateUser(user: UserProfile): void {
+    if (this.activeSession) {
+      this.activeSession = { token: this.activeSession.token, user };
+    }
     this.transport.updateUser(user);
   }
 
   disconnect(): void {
+    this.activeSession = null;
     this.transport.disconnect();
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.activeSession = null;
     this.transport.dispose();
     this.listeners.clear();
   }

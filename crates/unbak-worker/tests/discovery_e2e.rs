@@ -23,7 +23,8 @@ use unbak_server::{
 };
 use unbak_types::{LogicalType, NativeType};
 use unbak_worker::{
-    DiscoveryLeaseClient, HttpLeaseClient, discover_and_classify_source, poll_discovery_once,
+    DiscoveryLeaseClient, HttpLeaseClient, UNIFORM_LOCAL_SOURCE_ERROR,
+    discover_and_classify_source, poll_discovery_once,
 };
 
 #[tokio::test]
@@ -242,15 +243,20 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
     assert!(!suggestions_json.contains("900-12-3456"));
     assert!(!suggestions_json.contains("alex.synthetic@example.invalid"));
 
-    // 5. Register a `first-run-bak` connection with a missing local path and verify `poll_discovery_once`
-    // marks the job failed with a sanitized error message.
+    // 5. Register a `first-run-bak` connection with a missing relative path inside a configured
+    // backup root and verify `poll_discovery_once` marks the job failed with the uniform sanitized
+    // error message.
+    let backup_root =
+        std::env::temp_dir().join(format!("unbak-discovery-e2e-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&backup_root).expect("mkdir backup_root");
+
     let bak_conn: Connection = http
         .post(format!("{base_url}/api/connections"))
         .bearer_auth(&token)
         .json(&json!({
             "name": "first-run-bak",
             "kind": "mssql-bak",
-            "config": { "uri": "file:///nonexistent/synthetic-missing.bak" },
+            "config": { "uri": "synthetic-missing.bak" },
             "secret_id": null
         }))
         .send()
@@ -277,6 +283,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         60,
         Arc::clone(&budget),
         CancellationToken::new(),
+        Some(&backup_root),
     )
     .await
     .expect("poll_discovery_once");
@@ -297,7 +304,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
     assert_eq!(bak_jobs.len(), 1);
     assert_eq!(bak_jobs[0].status, DiscoveryJobStatus::Failed);
     let err_detail = bak_jobs[0].error_detail.as_deref().unwrap_or("");
-    assert!(!err_detail.is_empty());
+    assert_eq!(err_detail, UNIFORM_LOCAL_SOURCE_ERROR);
     // Must not expose path-existence oracle or filesystem path.
     assert!(!err_detail.contains("does not exist"));
     assert!(!err_detail.contains("synthetic-missing.bak"));
@@ -309,7 +316,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         .json(&json!({
             "name": "cancel-test-bak",
             "kind": "mssql-bak",
-            "config": { "uri": "file:///synthetic/cancel.bak" },
+            "config": { "uri": "synthetic/cancel.bak" },
             "secret_id": null
         }))
         .send()
@@ -397,4 +404,243 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
     );
 
     server_handle.abort();
+    let _ = std::fs::remove_dir_all(&backup_root);
+}
+
+#[tokio::test]
+async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_to_end() {
+    let run_dir =
+        std::env::temp_dir().join(format!("unbak-confinement-e2e-{}", uuid::Uuid::new_v4()));
+    let backups_dir = run_dir.join("backups");
+    let outside_dir = run_dir.join("outside");
+    std::fs::create_dir_all(&backups_dir).expect("mkdir backups");
+    std::fs::create_dir_all(&outside_dir).expect("mkdir outside");
+
+    // Canary files outside and inside backups/.
+    let outside_canary = outside_dir.join("canary.txt");
+    std::fs::write(&outside_canary, b"not-a-backup-outside").expect("write outside canary");
+    let inside_non_bak = backups_dir.join("existing_not_a_bak.txt");
+    std::fs::write(&inside_non_bak, b"not-a-backup-inside").expect("write inside non-bak");
+    let sub_dir = backups_dir.join("nested_dir");
+    std::fs::create_dir_all(&sub_dir).expect("mkdir nested_dir");
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside_canary, backups_dir.join("escape_symlink.bak"))
+            .expect("create escaping symlink");
+        let fifo_path = backups_dir.join("blocking.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    let store = Arc::new(InMemoryStore::new().with_allowed_backup_dir(backups_dir.clone()));
+    let password = "SyntheticConfinePass!1234";
+    let hash = hash_password_async(secret_string(password))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "op.confine.e2e".to_owned(),
+            display_name: "Synthetic Operator".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create user");
+
+    let app = build_router(AppState::new(store));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let base_url = format!("http://{addr}");
+    let http = reqwest::Client::new();
+    let login: LoginResponse = http
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({ "username": "op.confine.e2e", "password": password }))
+        .send()
+        .await
+        .expect("login")
+        .json()
+        .await
+        .expect("login json");
+    let token = login.access_token;
+
+    // 1. Exact verification check from task: traversal and outside-root paths are rejected at POST /api/connections (HTTP 422).
+    let canary_exists = format!("{}/../outside/canary.txt", backups_dir.display());
+    let canary_missing = format!("{}/does_not_exist_canary.bak", outside_dir.display());
+    for (name, uri) in [
+        ("canary-exists", canary_exists),
+        ("canary-missing", canary_missing),
+    ] {
+        let resp = http
+            .post(format!("{base_url}/api/connections"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": name,
+                "kind": "mssql-bak",
+                "config": { "uri": uri },
+                "secret_id": null
+            }))
+            .send()
+            .await
+            .expect("post connection");
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            "expected HTTP 422 for `{name}`"
+        );
+    }
+
+    // 2. Register connections inside backups/ that hit different failure modes on the worker:
+    //    - existing non-.bak regular file (decode failure)
+    //    - missing file (canonicalize / NotFound failure)
+    //    - directory (non-regular file failure)
+    //    - symlink escaping backups/ (confinement failure)
+    //    - FIFO (O_NONBLOCK non-regular file failure)
+    //    All MUST produce the exact same uniform `error_detail` (no existence oracle).
+    let lease_client =
+        HttpLeaseClient::new(&base_url, Sensitive::new(Zeroizing::new(token.clone())))
+            .expect("lease client");
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+
+    let mut cases = vec![
+        ("inside-existing-non-bak", "existing_not_a_bak.txt"),
+        ("inside-missing", "does_not_exist_inside.bak"),
+        ("inside-dir", "nested_dir"),
+    ];
+    #[cfg(unix)]
+    {
+        cases.push(("inside-escape-symlink", "escape_symlink.bak"));
+        cases.push(("inside-fifo", "blocking.fifo"));
+    }
+
+    let mut observed_errors = Vec::new();
+    for (name, rel_uri) in cases {
+        let conn: Connection = http
+            .post(format!("{base_url}/api/connections"))
+            .bearer_auth(&token)
+            .json(&json!({
+                "name": name,
+                "kind": "mssql-bak",
+                "config": { "uri": rel_uri },
+                "secret_id": null
+            }))
+            .send()
+            .await
+            .expect("create conn")
+            .json()
+            .await
+            .expect("conn json");
+
+        let enq = http
+            .post(format!("{base_url}/api/connections/{}/discover", conn.id))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("enqueue");
+        assert_eq!(enq.status(), reqwest::StatusCode::ACCEPTED);
+
+        let handled = poll_discovery_once(
+            &lease_client,
+            "worker-confine-1",
+            60,
+            Arc::clone(&budget),
+            CancellationToken::new(),
+            Some(&backups_dir),
+        )
+        .await
+        .expect("poll_discovery_once");
+        assert!(handled);
+
+        let jobs: Vec<DiscoveryJob> = http
+            .get(format!(
+                "{base_url}/api/connections/{}/discovery-jobs",
+                conn.id
+            ))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .expect("list jobs")
+            .json()
+            .await
+            .expect("jobs json");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, DiscoveryJobStatus::Failed);
+        let detail = jobs[0].error_detail.clone().unwrap_or_default();
+        assert_eq!(
+            detail, UNIFORM_LOCAL_SOURCE_ERROR,
+            "case `{name}` must return uniform error detail"
+        );
+        observed_errors.push(detail);
+    }
+
+    // Verify all error details are identical across all failure modes.
+    assert!(
+        observed_errors.windows(2).all(|pair| pair[0] == pair[1]),
+        "all local failure modes must emit identical error_detail: {observed_errors:?}"
+    );
+
+    // 3. Also verify fail-closed when worker has no allowed_backup_dir (None).
+    let no_root_conn: Connection = http
+        .post(format!("{base_url}/api/connections"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "worker-no-root",
+            "kind": "mssql-bak",
+            "config": { "uri": "existing_not_a_bak.txt" },
+            "secret_id": null
+        }))
+        .send()
+        .await
+        .expect("create conn")
+        .json()
+        .await
+        .expect("conn json");
+    let enq = http
+        .post(format!(
+            "{base_url}/api/connections/{}/discover",
+            no_root_conn.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("enqueue");
+    assert_eq!(enq.status(), reqwest::StatusCode::ACCEPTED);
+    let handled = poll_discovery_once(
+        &lease_client,
+        "worker-no-root-1",
+        60,
+        Arc::clone(&budget),
+        CancellationToken::new(),
+        None,
+    )
+    .await
+    .expect("poll_discovery_once without root");
+    assert!(handled);
+    let no_root_jobs: Vec<DiscoveryJob> = http
+        .get(format!(
+            "{base_url}/api/connections/{}/discovery-jobs",
+            no_root_conn.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("list jobs")
+        .json()
+        .await
+        .expect("jobs json");
+    assert_eq!(no_root_jobs[0].status, DiscoveryJobStatus::Failed);
+    assert_eq!(
+        no_root_jobs[0].error_detail.as_deref(),
+        Some(UNIFORM_LOCAL_SOURCE_ERROR)
+    );
+
+    server_handle.abort();
+    let _ = std::fs::remove_dir_all(&run_dir);
 }
