@@ -23,8 +23,8 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | `lychee` | optional | Checking Markdown links like CI does |
 
 On Linux and in cloud agent sessions, [`.agents/install.sh`](../.agents/install.sh) installs
-`cargo-deny` and `lychee` (checksum-verified), fetches Cargo dependencies and runs `npm ci` in `ui/`.
-It is idempotent, so it is safe to re-run:
+`cargo-deny` and `lychee` (checksum-verified), fetches Cargo dependencies, runs `npm ci` in `ui/`,
+and configures `git config core.hooksPath .githooks`. It is idempotent, so it is safe to re-run:
 
 ```bash
 bash .agents/install.sh
@@ -310,11 +310,10 @@ cargo test -p unbak-policy
 cargo test -p source-mssql-bak --test v1_features -- some_test_name
 ```
 
-For quick UI iteration before running the full CI UI suite (which also checks `format:check`,
-`build`, and `test:e2e`):
+For quick UI iteration before running the full CI UI suite (which also runs `build` and `test:e2e`):
 
 ```bash
-cd ui && npm run lint && npm run typecheck && npm test
+cd ui && npm run format:check && npm run lint && npm run typecheck && npm test
 ```
 
 ### 6.2 Synthetic backups (the factory)
@@ -384,6 +383,18 @@ lychee --offline --no-progress './**/*.md'
 ```
 
 ## 7. Before you open a PR
+
+Enable the repository's versioned native Git hooks once per clone (done automatically by
+`bash .agents/install.sh`):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hooks run automatically during normal Git workflows:
+- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, and offline Markdown links (`lychee --offline --no-progress`) when `.md` files are staged.
+- `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
+- `pre-push`: runs `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `(cd ui && npm run typecheck)` when relevant paths changed.
 
 Run the canonical CI-enforced checks in
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands), sign off every commit

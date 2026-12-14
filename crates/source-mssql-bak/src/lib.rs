@@ -52,15 +52,18 @@ pub mod values;
 pub mod xpress;
 pub mod zstd_codec;
 
-pub use catalog::{DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog};
+pub use catalog::{
+    CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog,
+};
 pub use columnstore::{
     ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreEncoding, ColumnstoreRowgroup,
     ColumnstoreSegment, ColumnstoreSegmentHeader, MAX_DICTIONARY_BYTES, MAX_DICTIONARY_ENTRIES,
     MAX_RLE_RUNS, MAX_ROWGROUP_ROWS, RowgroupMeta, RowgroupPartitionSpec, plan_rowgroup_partitions,
 };
 pub use container::{
-    BakContainer, CompressedChunkDesc, CompressionAlgorithm, ContainerFormat,
-    MAX_TOTAL_UNCOMPRESSED_BYTES, SeekIndexEntry, decompress_mssqlbak_v2, detect_format,
+    BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, CompressedChunkDesc, CompressionAlgorithm,
+    ContainerFormat, MAX_TOTAL_UNCOMPRESSED_BYTES, SeekIndexEntry, decompress_mssqlbak_v2,
+    detect_format,
 };
 pub use crypto::{
     AES_256_KEY_LEN, AES_BLOCK_LEN, BackupCipherMode, BackupStreamDecryptor,
@@ -73,13 +76,18 @@ pub use differential::{
     DifferentialOverlay, DifferentialOverlayStats, parse_boot_lsn_info,
 };
 pub use error::{BakError, BakResult};
-pub use fuzzy::{FuzzyBackupReport, FuzzyLsnTracker, measure_fuzzy_backup};
+pub use fuzzy::{
+    FuzzyBackupReport, FuzzyLsnTracker, StreamingFuzzyLsnAccumulator, measure_fuzzy_backup,
+};
 pub use lob::{
     BlobFragmentType, DEFAULT_MAX_LOB_BYTES, InRowLobRoot, LobAddress, LobChildLink, LobPageStore,
     MAX_LOB_CHAIN_NODES, MAX_LOB_TREE_DEPTH, ParsedComplexPointer, ROW_OVERFLOW_POINTER_SIZE,
     ReassembledLob, RowOverflowPointer, parse_complex_pointer, parse_row_overflow_pointer,
 };
-pub use mtf::{MtfBlockHeader, MtfStreamHeader, extract_mqda_pages, iter_mqda_pages};
+pub use mtf::{
+    MTF_CARRY_BUFFER_BYTES, MtfBlockHeader, MtfStreamHeader, MtfStreamParser, extract_mqda_pages,
+    iter_mqda_pages,
+};
 pub use page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageHeader, PageLsn, PageType, parse_page_header,
 };
@@ -98,9 +106,10 @@ pub use record_cd::{
     parse_cd_record_page,
 };
 pub use selective::{
-    AllocationIndex, DecompressedChunkRun, ExtentRange, IamPage, PageId, PageSet, PfsMap, PfsPage,
-    SelectiveReadStats, chunks_overlapping_page, decompress_selected_chunks,
-    decompress_selected_chunks_from_reader, locate_chunk_via_seek_index, slice_page_from_runs,
+    AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, IamPage, PageId,
+    PageSet, PfsMap, PfsPage, SelectiveReadStats, chunks_overlapping_page,
+    decompress_selected_chunks, decompress_selected_chunks_from_reader,
+    locate_chunk_via_seek_index, slice_page_from_runs,
 };
 pub use source::{DEFAULT_STREAM_CHANNEL_CAPACITY, MssqlBakConfig, MssqlBakSource};
 pub use xpress::{

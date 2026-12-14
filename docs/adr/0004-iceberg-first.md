@@ -23,3 +23,10 @@ are atomic and readers can find tables.
 - Engines that only speak the REST catalog can't discover tables by name until the REST endpoint
   exists. Generated views and metadata paths cover DuckDB in the meantime.
 - The maturity of iceberg-rust's write path is a risk (R8). An early P2 spike has a defined fallback.
+
+## Implementation status
+`crates/sink-iceberg/src/lib.rs` does **not** depend on `iceberg-rust`. Instead, it implements a
+custom pure-Rust Apache Iceberg v2 writer (`TableMetadataV2`, `SnapshotManifest`, and rolling
+ZSTD-compressed Parquet files via the `parquet` crate under `ByteBudget`), the `LakeCatalog`
+async trait with canonical Postgres `iceberg.iceberg_tables` compare-and-swap SQL queries, and
+DuckDB `iceberg_scan` view generation.
