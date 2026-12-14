@@ -1,0 +1,138 @@
+//! In-process Tokio background cron scheduler for `unbak-server`.
+//!
+//! Periodically evaluates due UTC pipeline schedules through [`MetadataStore`], enforces
+//! single-active-run overlap protection and approved-policy governance, records signed audit
+//! entries, broadcasts [`RealtimeEventKind::RunStarted`] and [`RealtimeEventKind::PipelineUpdated`]
+//! events through [`EventHub`], and exits cleanly when `shutdown_token` cancels.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::Timestamp;
+use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
+
+use crate::error::Result;
+use crate::events::{EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind};
+use crate::models::ScheduledTickOutcome;
+use crate::store::MetadataStore;
+
+/// Default tick interval for the in-process pipeline cron scheduler (`15 s`).
+pub const DEFAULT_SCHEDULER_TICK_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Evaluate all due pipelines at `now` and publish corresponding real-time events.
+pub async fn run_scheduler_tick(
+    store: &dyn MetadataStore,
+    events: &EventHub,
+    now: Timestamp,
+) -> Result<Vec<ScheduledTickOutcome>> {
+    let outcomes = store.evaluate_scheduled_pipelines(now).await?;
+    for outcome in &outcomes {
+        match outcome {
+            ScheduledTickOutcome::Started { pipeline, run } => {
+                let run_short = run.id.to_string();
+                let short_prefix = run_short.get(..8).unwrap_or(run_short.as_str());
+                events.publish(RealtimeEventDraft {
+                    kind: RealtimeEventKind::RunStarted,
+                    actor_id: None,
+                    actor_username: "scheduler".to_owned(),
+                    actor_role: "scheduler".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run.id.to_string(),
+                    parent_id: Some(pipeline.id.to_string()),
+                    summary: format!(
+                        "Scheduler started run {} for \"{}\" ({} partitions)",
+                        short_prefix,
+                        pipeline.name,
+                        run.partitions.len()
+                    ),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Info,
+                });
+                events.publish(RealtimeEventDraft {
+                    kind: RealtimeEventKind::PipelineUpdated,
+                    actor_id: None,
+                    actor_username: "scheduler".to_owned(),
+                    actor_role: "scheduler".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    parent_id: None,
+                    summary: format!("Scheduler updated next run for \"{}\"", pipeline.name),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Info,
+                });
+            }
+            ScheduledTickOutcome::Skipped {
+                pipeline, reason, ..
+            } => {
+                let summary = match *reason {
+                    "active_run_overlap" => {
+                        format!(
+                            "Scheduler skipped overlapping run for \"{}\"",
+                            pipeline.name
+                        )
+                    }
+                    "policy_not_approved" => {
+                        format!(
+                            "Scheduler skipped \"{}\" because bound policy is not approved",
+                            pipeline.name
+                        )
+                    }
+                    other => format!("Scheduler skipped \"{}\" ({other})", pipeline.name),
+                };
+                events.publish(RealtimeEventDraft {
+                    kind: RealtimeEventKind::PipelineUpdated,
+                    actor_id: None,
+                    actor_username: "scheduler".to_owned(),
+                    actor_role: "scheduler".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    parent_id: None,
+                    summary,
+                    affected_user_ids: None,
+                    severity: EventSeverity::Warning,
+                });
+            }
+        }
+    }
+    Ok(outcomes)
+}
+
+/// Spawn the background Tokio cron scheduler loop.
+///
+/// The task ticks every `tick_interval` (default [`DEFAULT_SCHEDULER_TICK_INTERVAL`]) and exits
+/// cleanly as soon as `shutdown` is cancelled.
+pub fn spawn_scheduler(
+    store: Arc<dyn MetadataStore>,
+    events: EventHub,
+    shutdown: CancellationToken,
+    tick_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    let effective_interval = if tick_interval.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        tick_interval
+    };
+
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(effective_interval);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => {
+                    tracing::info!("pipeline cron scheduler stopping on shutdown");
+                    break;
+                }
+                _ = interval.tick() => {
+                    if let Err(err) = run_scheduler_tick(store.as_ref(), &events, Timestamp::now()).await {
+                        tracing::warn!(error = %err, "pipeline cron scheduler tick failed");
+                    }
+                }
+            }
+        }
+    })
+}

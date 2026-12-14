@@ -17,8 +17,8 @@ use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_server::models::Role;
 use unbak_server::{
-    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router,
-    dummy_password_hash_async, secret_string,
+    AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, EventHub, InMemoryStore, MetadataStore, NewUser,
+    ProbePolicy, build_router, dummy_password_hash_async, secret_string, spawn_scheduler,
 };
 
 /// Default timeout for reading HTTP/1 request headers before closing stalled connections.
@@ -105,7 +105,16 @@ async fn bootstrap_account(
     Ok(())
 }
 
-async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Result<axum::Router> {
+struct BuiltApp {
+    router: axum::Router,
+    store: Arc<dyn MetadataStore>,
+    events: EventHub,
+}
+
+async fn build_app_components(
+    args: &ServerArgs,
+    shutdown: CancellationToken,
+) -> anyhow::Result<BuiltApp> {
     let mut store = InMemoryStore::new();
     if let Some(ref dir) = args.allowed_backup_dir {
         store = store.with_allowed_backup_dir(dir.clone());
@@ -172,16 +181,29 @@ async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Re
         );
     }
 
-    Ok(build_router(
-        AppState::new(store)
+    let events = EventHub::new().with_shutdown_token(shutdown);
+    let store_dyn: Arc<dyn MetadataStore> = store;
+    let router = build_router(
+        AppState::new(Arc::clone(&store_dyn))
             .with_argon2_limiter(argon2_limiter)
-            .with_events(EventHub::new().with_shutdown_token(shutdown))
+            .with_events(events.clone())
             .with_allowed_origins(args.cors_origins.clone())
             .with_probe_policy(ProbePolicy {
                 allow_private_networks: args.probe_allow_private_networks,
                 allow_loopback: false,
             }),
-    ))
+    );
+
+    Ok(BuiltApp {
+        router,
+        store: store_dyn,
+        events,
+    })
+}
+
+#[cfg(test)]
+async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Result<axum::Router> {
+    Ok(build_app_components(args, shutdown).await?.router)
 }
 
 async fn serve_app<F>(
@@ -289,8 +311,25 @@ async fn main() -> anyhow::Result<()> {
 
     let args = ServerArgs::parse();
     let shutdown_token = CancellationToken::new();
-    let app = build_app(&args, shutdown_token.clone()).await?;
-    serve_app(args.bind, app, shutdown_token, shutdown_signal()).await
+    let built = build_app_components(&args, shutdown_token.clone()).await?;
+    let scheduler_handle = spawn_scheduler(
+        built.store,
+        built.events,
+        shutdown_token.clone(),
+        DEFAULT_SCHEDULER_TICK_INTERVAL,
+    );
+    let serve_result = serve_app(
+        args.bind,
+        built.router,
+        shutdown_token.clone(),
+        shutdown_signal(),
+    )
+    .await;
+    shutdown_token.cancel();
+    if let Err(err) = scheduler_handle.await {
+        tracing::warn!(error = %err, "pipeline cron scheduler task join failed");
+    }
+    serve_result
 }
 
 async fn shutdown_signal() {

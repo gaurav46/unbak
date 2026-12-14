@@ -59,11 +59,13 @@ import type {
   TestSinkRequest,
   UnmaskSampleRequest,
   UpdateConnectionRequest,
+  UpdatePipelineScheduleRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
+import { validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
 import {
   base64ToBytes,
@@ -225,6 +227,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   policy_version_approved: 'approvals',
   policy_version_rejected: 'approvals',
   pipeline_created: 'pipelines',
+  pipeline_updated: 'pipelines',
   run_started: 'pipelines',
   run_updated: 'pipelines',
   run_committed: 'pipelines',
@@ -3177,6 +3180,19 @@ export const handlers: HttpHandler[] = [
           `pipeline must reference an approved policy version (v${pv.version} is ${pv.state})`,
         );
       }
+      const trimmedCron = body.schedule_cron?.trim() ?? '';
+      let normalizedCron: string | null = null;
+      let scheduleEnabled = false;
+      let nextRunAt: string | null = null;
+      if (trimmedCron) {
+        const validated = validateCronExpression(trimmedCron);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        normalizedCron = validated.normalized;
+        scheduleEnabled = true;
+        nextRunAt = validated.nextRunIso;
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: body.name,
@@ -3185,7 +3201,10 @@ export const handlers: HttpHandler[] = [
         policy_version: body.policy_version,
         sink_id: body.sink_id,
         target_mode: body.target_mode,
-        schedule_cron: body.schedule_cron ?? null,
+        schedule_cron: normalizedCron,
+        schedule_enabled: scheduleEnabled,
+        next_run_at: nextRunAt,
+        last_scheduled_at: null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -3201,6 +3220,65 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('patch', '/pipelines/{id}/schedule', async ({ request, params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const id = params.id ?? '';
+    const pipe = state.pipelines.find((p) => p.id === id);
+    if (!pipe) throw notFound('pipeline', id);
+    const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
+
+    let nextCron = pipe.schedule_cron;
+    let cronProvided = false;
+    if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
+      cronProvided = true;
+      const raw = body.schedule_cron;
+      if (raw === null || raw === undefined || raw.trim() === '') {
+        nextCron = null;
+      } else {
+        const validated = validateCronExpression(raw);
+        if (!validated.valid) {
+          throw badRequest(validated.error);
+        }
+        nextCron = validated.normalized;
+      }
+    }
+
+    let nextEnabled: boolean;
+    if (nextCron === null) {
+      if (body.schedule_enabled === true) {
+        throw badRequest('cannot enable schedule without a valid cron expression');
+      }
+      nextEnabled = false;
+    } else if (typeof body.schedule_enabled === 'boolean') {
+      nextEnabled = body.schedule_enabled;
+    } else if (cronProvided) {
+      nextEnabled = pipe.schedule_cron === null ? true : pipe.schedule_enabled;
+    } else {
+      nextEnabled = pipe.schedule_enabled;
+    }
+
+    let nextRunAt: string | null = null;
+    if (nextCron && nextEnabled) {
+      const validated = validateCronExpression(nextCron);
+      if (!validated.valid) {
+        throw badRequest(validated.error);
+      }
+      nextRunAt = validated.nextRunIso;
+    }
+
+    pipe.schedule_cron = nextCron;
+    pipe.schedule_enabled = nextEnabled;
+    pipe.next_run_at = nextRunAt;
+
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline',
+      resourceId: pipe.id,
+      summary: `${caller.username} updated schedule for pipeline "${pipe.name}"`,
+      severity: 'info',
+    });
+    return { ...pipe };
+  }),
   route('post', '/pipelines/{id}/dry-run', ({ params, caller }) => {
     requirePermission(caller, 'pipelines:dry_run');
     const { pipeline, pv, specs } = partitionsFor(params.id ?? '', 4);

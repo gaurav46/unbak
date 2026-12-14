@@ -57,6 +57,7 @@ export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 
 export type Pipeline = Schemas['Pipeline'];
 export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
+export type UpdatePipelineScheduleRequest = Schemas['UpdatePipelineScheduleRequest'];
 export type DryRunResponse = Schemas['DryRunResponse'];
 export type StartRunRequest = Schemas['StartRunRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];

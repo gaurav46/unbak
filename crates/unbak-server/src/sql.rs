@@ -51,6 +51,14 @@ pub const MIGRATION_0006_UP: &str =
 pub const MIGRATION_0006_DOWN: &str =
     include_str!("../../../migrations/0006_audit_log_filter_indexes.down.sql");
 
+/// Embedded SQL for `migrations/0007_pipeline_schedule_state.up.sql`.
+pub const MIGRATION_0007_UP: &str =
+    include_str!("../../../migrations/0007_pipeline_schedule_state.up.sql");
+
+/// Embedded SQL for `migrations/0007_pipeline_schedule_state.down.sql`.
+pub const MIGRATION_0007_DOWN: &str =
+    include_str!("../../../migrations/0007_pipeline_schedule_state.down.sql");
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -550,6 +558,14 @@ mod tests {
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
+
+        // Migration 0007: pipeline schedule execution state columns and due-schedule partial index.
+        assert!(MIGRATION_0007_UP.contains("ADD COLUMN schedule_enabled"));
+        assert!(MIGRATION_0007_UP.contains("ADD COLUMN next_run_at"));
+        assert!(MIGRATION_0007_UP.contains("ADD COLUMN last_scheduled_at"));
+        assert!(MIGRATION_0007_UP.contains("CREATE INDEX idx_pipelines_schedule_due"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP INDEX IF EXISTS idx_pipelines_schedule_due;"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP COLUMN IF EXISTS schedule_enabled;"));
     }
 
     #[test]

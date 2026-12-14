@@ -1712,8 +1712,17 @@ pub struct Pipeline {
     pub policy_version: u32,
     /// Target write mode.
     pub target_mode: TargetMode,
-    /// Optional cron schedule.
+    /// Optional 5-field UTC cron schedule.
     pub schedule_cron: Option<String>,
+    /// Whether automated recurring runs are currently active for this pipeline.
+    #[serde(default)]
+    pub schedule_enabled: bool,
+    /// Next scheduled UTC run timestamp when `schedule_enabled` is `true`.
+    #[serde(default)]
+    pub next_run_at: Option<Timestamp>,
+    /// UTC timestamp of the most recent run triggered by the scheduler.
+    #[serde(default)]
+    pub last_scheduled_at: Option<Timestamp>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -1735,8 +1744,59 @@ pub struct CreatePipelineRequest {
     pub policy_version: u32,
     /// Target write mode.
     pub target_mode: TargetMode,
-    /// Optional cron schedule.
+    /// Optional 5-field UTC cron schedule.
     pub schedule_cron: Option<String>,
+}
+
+/// Deserialize a tri-state optional field so omitted JSON keys produce `None`,
+/// explicit `null` produces `Some(None)`, and a string produces `Some(Some(value))`.
+fn deserialize_optional_nullable_string<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+/// Request body for `PATCH /api/pipelines/{id}/schedule`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdatePipelineScheduleRequest {
+    /// Optional 5-field UTC cron expression.
+    ///
+    /// - Omitted: preserve the pipeline's existing `schedule_cron`.
+    /// - `null` or empty string: clear the schedule to manual-only (`schedule_enabled = false`, `next_run_at = null`).
+    /// - Non-empty string: validate 5-field UTC cron syntax and update `schedule_cron`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable_string"
+    )]
+    pub schedule_cron: Option<Option<String>>,
+    /// Whether automated recurring runs are active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_enabled: Option<bool>,
+}
+
+/// Outcome recorded by the in-process cron scheduler for a single due pipeline.
+#[derive(Debug, Clone)]
+pub enum ScheduledTickOutcome {
+    /// The scheduler started a new run in `Planned` status and advanced `next_run_at`.
+    Started {
+        /// Updated pipeline with refreshed `last_scheduled_at` and `next_run_at`.
+        pipeline: Pipeline,
+        /// Newly started run with emitted partitions.
+        run: Box<Run>,
+    },
+    /// The scheduler skipped the due slot and advanced `next_run_at`.
+    Skipped {
+        /// Updated pipeline with refreshed `next_run_at`.
+        pipeline: Pipeline,
+        /// Stable machine-readable skip reason (e.g. `"active_run_overlap"` or `"policy_not_approved"`).
+        reason: &'static str,
+        /// Active run ID that caused an overlap skip, if applicable.
+        active_run_id: Option<Uuid>,
+    },
 }
 
 /// Planned read mode (mirrors `unbak_core::ReadMode`).

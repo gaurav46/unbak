@@ -450,6 +450,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipelines/{id}/schedule": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage) */
+        patch: operations["updatePipelineSchedule"];
+        trace?: never;
+    };
     "/api/policies": {
         parameters: {
             query?: never;
@@ -1517,11 +1534,16 @@ export interface components {
             created_by: string;
             /** Format: uuid */
             id: string;
+            /** Format: date-time */
+            last_scheduled_at?: string | null;
             name: string;
+            /** Format: date-time */
+            next_run_at?: string | null;
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
             schedule_cron?: string | null;
+            schedule_enabled: boolean;
             /** Format: uuid */
             sink_id: string;
             target_mode: components["schemas"]["TargetMode"];
@@ -1692,7 +1714,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "catalog_doc_updated" | "classification_reviewed" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "catalog_doc_updated" | "classification_reviewed" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
         ReportedClassificationSuggestion: {
             column_name: string;
             detector: string;
@@ -1883,6 +1905,10 @@ export interface components {
             name?: string | null;
             /** Format: uuid */
             secret_id?: string | null;
+        };
+        UpdatePipelineScheduleRequest: {
+            schedule_cron?: string | null;
+            schedule_enabled?: boolean;
         };
         UpdateRoleRequest: {
             description?: string | null;
@@ -4029,6 +4055,15 @@ export interface operations {
                     "application/json": components["schemas"]["Pipeline"];
                 };
             };
+            /** @description Invalid 5-field UTC cron schedule expression */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
             /** @description Unauthorized */
             401: {
                 headers: {
@@ -4181,6 +4216,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updatePipelineSchedule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePipelineScheduleRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Pipeline"];
+                };
+            };
+            /** @description Invalid 5-field UTC cron schedule expression or enabling schedule without cron */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

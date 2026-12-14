@@ -35,6 +35,7 @@ import type {
   TestSinkRequest,
   UnmaskSampleRequest,
   UpdateConnectionRequest,
+  UpdatePipelineScheduleRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -483,6 +484,20 @@ export function useCreatePipeline() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
+export function useUpdatePipelineSchedule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      pipelineId,
+      body,
+    }: {
+      pipelineId: string;
+      body: UpdatePipelineScheduleRequest;
+    }) => apiCall('patch', '/pipelines/{id}/schedule', { path: { id: pipelineId }, body }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
   });
 }

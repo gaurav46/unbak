@@ -45,8 +45,8 @@ use crate::models::{
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
     TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdateConnectionRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -422,6 +422,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/policies/{id}/export", get(export_policy))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/api/pipelines/{id}/schedule",
+            patch(update_pipeline_schedule),
+        )
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
@@ -1524,6 +1528,45 @@ async fn create_pipeline(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_pipeline_schedule(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineScheduleRequest>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state
+        .store
+        .update_pipeline_schedule(&user, pipeline_id, req)
+        .await?;
+    let summary = match (&updated.schedule_cron, updated.schedule_enabled) {
+        (Some(cron), true) => format!(
+            "{} enabled schedule ({cron} UTC) on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        (Some(cron), false) => format!(
+            "{} paused schedule ({cron} UTC) on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        (None, _) => format!(
+            "{} cleared schedule on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+    };
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline",
+        updated.id.to_string(),
+        None,
+        summary,
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
 }
 
 async fn dry_run_pipeline(

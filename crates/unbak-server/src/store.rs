@@ -27,10 +27,10 @@ use crate::models::{
     Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, ScheduledTickOutcome,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdatePipelineScheduleRequest,
+    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -456,6 +456,21 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         req: CreatePipelineRequest,
     ) -> Result<Pipeline>;
+
+    /// Update a pipeline's UTC cron schedule and active/paused state and append an audit entry.
+    async fn update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineScheduleRequest,
+    ) -> Result<Pipeline>;
+
+    /// Evaluate all due scheduled pipelines at `now`, enforcing approved-policy governance and
+    /// single-active-run overlap protection, and return the recorded outcomes.
+    async fn evaluate_scheduled_pipelines(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>>;
 
     /// Compute a deterministic dry-run plan for a pipeline without mutating state.
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse>;

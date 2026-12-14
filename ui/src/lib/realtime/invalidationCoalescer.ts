@@ -112,6 +112,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return targets;
     }
     case 'pipeline_created':
+    case 'pipeline_updated':
       return [opTarget(['pipelines']), auditTarget()];
     case 'run_started':
     case 'run_updated':

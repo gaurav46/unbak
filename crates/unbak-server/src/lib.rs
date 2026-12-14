@@ -13,12 +13,14 @@
 pub mod api;
 pub mod audit;
 pub mod auth;
+pub mod cron;
 pub mod error;
 pub mod events;
 pub mod models;
 pub mod openapi;
 pub mod preview;
 pub mod probes;
+pub mod scheduler;
 pub mod sql;
 pub mod store;
 pub mod store_memory;
@@ -42,6 +44,7 @@ pub use auth::{
     mint_pqc_bearer_token, resolve_effective_permissions, secret_string, verify_password,
     verify_password_async, verify_pqc_bearer_token_decoded,
 };
+pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES};
 pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
     BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
@@ -52,6 +55,7 @@ pub use events::{
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
+pub use scheduler::{DEFAULT_SCHEDULER_TICK_INTERVAL, run_scheduler_tick, spawn_scheduler};
 pub use store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,

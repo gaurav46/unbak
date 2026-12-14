@@ -1820,8 +1820,22 @@
             "format": "uuid",
             "type": "string"
           },
+          "last_scheduled_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "next_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -1836,6 +1850,9 @@
               "string",
               "null"
             ]
+          },
+          "schedule_enabled": {
+            "type": "boolean"
           },
           "sink_id": {
             "format": "uuid",
@@ -1853,6 +1870,7 @@
           "policy_id",
           "policy_version",
           "target_mode",
+          "schedule_enabled",
           "created_by",
           "created_at"
         ],
@@ -2530,6 +2548,7 @@
           "policy_version_approved",
           "policy_version_rejected",
           "pipeline_created",
+          "pipeline_updated",
           "run_started",
           "run_updated",
           "run_committed",
@@ -3267,6 +3286,20 @@
               "string",
               "null"
             ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdatePipelineScheduleRequest": {
+        "properties": {
+          "schedule_cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_enabled": {
+            "type": "boolean"
           }
         },
         "type": "object"
@@ -6033,6 +6066,16 @@
             },
             "description": "Success"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid 5-field UTC cron schedule expression"
+          },
           "401": {
             "content": {
               "application/json": {
@@ -6285,6 +6328,116 @@
         "summary": "Start a pipeline run and emit deterministic partitions (runs:execute)",
         "tags": [
           "runs"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/schedule": {
+      "patch": {
+        "operationId": "updatePipelineSchedule",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePipelineScheduleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Pipeline"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid 5-field UTC cron schedule expression or enabling schedule without cron"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage)",
+        "tags": [
+          "pipelines"
         ]
       }
     },

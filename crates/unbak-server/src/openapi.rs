@@ -542,12 +542,60 @@ fn build_paths() -> Value {
         );
     }
     add("/api/policies/{id}/preview", json!({ "post": preview_op }));
+    let mut create_pipeline_op = op(
+        "createPipeline",
+        "pipelines",
+        "Create a pipeline referencing an approved policy version (pipelines:manage)",
+        true,
+        json!([]),
+        Some(req_body("CreatePipelineRequest")),
+        "201",
+        ref_schema("Pipeline"),
+    );
+    if let Some(responses) = create_pipeline_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid 5-field UTC cron schedule expression",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
     add(
         "/api/pipelines",
         json!({
             "get": op("listPipelines", "pipelines", "List configured pipelines", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Pipeline") })),
-            "post": op("createPipeline", "pipelines", "Create a pipeline referencing an approved policy version (pipelines:manage)", true, json!([]), Some(req_body("CreatePipelineRequest")), "201", ref_schema("Pipeline"))
+            "post": create_pipeline_op
         }),
+    );
+    let mut update_schedule_op = op(
+        "updatePipelineSchedule",
+        "pipelines",
+        "Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("UpdatePipelineScheduleRequest")),
+        "200",
+        ref_schema("Pipeline"),
+    );
+    if let Some(responses) = update_schedule_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid 5-field UTC cron schedule expression or enabling schedule without cron",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/pipelines/{id}/schedule",
+        json!({ "patch": update_schedule_op }),
     );
     add(
         "/api/pipelines/{id}/dry-run",
@@ -1855,7 +1903,7 @@ fn build_schemas() -> Value {
         "Pipeline",
         json!({
             "type": "object",
-            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "created_by", "created_at"],
+            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "schedule_enabled", "created_by", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -1865,6 +1913,9 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_enabled": { "type": "boolean" },
+                "next_run_at": { "type": ["string", "null"], "format": "date-time" },
+                "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -1883,6 +1934,16 @@ fn build_schemas() -> Value {
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
                 "schedule_cron": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "UpdatePipelineScheduleRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_enabled": { "type": "boolean" }
             }
         }),
     );
@@ -2192,6 +2253,7 @@ fn build_schemas() -> Value {
                 "policy_version_approved",
                 "policy_version_rejected",
                 "pipeline_created",
+                "pipeline_updated",
                 "run_started",
                 "run_updated",
                 "run_committed",

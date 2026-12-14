@@ -48,7 +48,7 @@ describe('PipelinesRunsScreen', () => {
     expect(
       await screen.findByRole('heading', { name: 'nightly-clinical-lake' }),
     ).toBeInTheDocument();
-    expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
+    expect(screen.getByText('0 3 * * * (UTC)')).toBeInTheDocument();
   });
 
   it('surfaces server-side errors from POST /pipelines in CreatePipelineForm', async () => {
@@ -899,5 +899,99 @@ describe('PipelinesRunsScreen', () => {
       anchorClickSpy.mockRestore();
       printSpy.mockRestore();
     }
+  });
+
+  it('validates 5-field UTC cron expressions live in CreatePipelineForm and shows next run preview', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'scheduled-check');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    const cronInput = within(form).getByLabelText(/schedule/i);
+    await user.type(cronInput, 'not a cron');
+    expect(within(form).getByText(/expected 5 fields/i)).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+
+    await user.clear(cronInput);
+    await user.type(cronInput, '0 2 * * *');
+    expect(within(form).getByText(/valid cron · daily at 02:00 utc/i)).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+  });
+
+  it('supports pause/resume, adding, editing, and clearing schedules inline', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    expect(screen.getByText('0 2 * * * (UTC)')).toBeInTheDocument();
+    expect(screen.getByText(/next run:/i)).toBeInTheDocument();
+
+    // Pause active schedule on claims-to-iceberg-lake.
+    await user.click(
+      screen.getByRole('button', { name: /pause schedule for claims-to-iceberg-lake/i }),
+    );
+    await waitFor(() => expect(screen.getByText('Paused')).toBeInTheDocument());
+    expect(screen.getByText(/schedule paused/i)).toBeInTheDocument();
+
+    // Resume schedule.
+    await user.click(
+      screen.getByRole('button', { name: /resume schedule for claims-to-iceberg-lake/i }),
+    );
+    await waitFor(() => expect(screen.getByText('Active')).toBeInTheDocument());
+
+    // Add a schedule to the manual-only clinical-lowerenv-to-clickhouse pipeline.
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const addForm = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const addCron = within(addForm).getByLabelText(/cron expression/i);
+    await user.type(addCron, '*/15 * * * *');
+    expect(within(addForm).getByText(/every 15 minutes \(utc\)/i)).toBeInTheDocument();
+    await user.click(within(addForm).getByRole('button', { name: /^save schedule$/i }));
+
+    await waitFor(() => expect(screen.getByText('*/15 * * * * (UTC)')).toBeInTheDocument());
+
+    // Edit and clear back to manual-only.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const editForm = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const editCron = within(editForm).getByLabelText(/cron expression/i);
+    await user.clear(editCron);
+    await user.click(within(editForm).getByRole('button', { name: /^save schedule$/i }));
+
+    await waitFor(() => expect(screen.queryByText('*/15 * * * * (UTC)')).not.toBeInTheDocument());
+    expect(screen.getByText('Manual only')).toBeInTheDocument();
+  });
+
+  it('hides schedule mutation controls for users without pipelines:manage while showing schedule status', async () => {
+    renderAppAs('pat.viewer', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+    expect(screen.getByText('Active')).toBeInTheDocument();
+    expect(screen.getByText('0 2 * * * (UTC)')).toBeInTheDocument();
+    expect(screen.getByText(/next run:/i)).toBeInTheDocument();
+    expect(screen.getByText('Manual only')).toBeInTheDocument();
+
+    expect(
+      screen.queryByRole('button', { name: /pause schedule for claims-to-iceberg-lake/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    ).not.toBeInTheDocument();
   });
 });
