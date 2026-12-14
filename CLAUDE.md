@@ -38,9 +38,13 @@ Shared agent guidelines and full pre-PR command list: `AGENTS.md`.
 
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
-(`cargo fmt --all --check`, `cd ui && npm run format:check && npm run lint`, `docs/deck/build.py`
-freshness, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, and run
-`cargo clippy`, `cargo deny check`, and `cd ui && npm run typecheck` on `pre-push`.
+(`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
+`docs/deck/build.py` freshness, and required offline `lychee` for Markdown commits), enforce DCO
+`Signed-off-by` on `commit-msg`, and run path-scoped static checks on `pre-push` (`cargo clippy`,
+`cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`;
+`fuzz/` `clippy` and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes;
+`cd ui && npm run typecheck`; `.github/scripts/` workflow policy checks and unit tests; and
+`python3 deploy/helm/verify_render.py`).
 
 PR titles use Conventional Commits (CI checks this). Before pushing, run the canonical CI-enforced
 checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and

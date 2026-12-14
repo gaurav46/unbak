@@ -20,9 +20,20 @@ require_cmd() {
     fi
 }
 
+require_pyyaml() {
+    require_cmd python3 "Install Python 3.10+ and PyYAML (e.g. sudo apt-get install -y python3-yaml or python3 -m pip install PyYAML; see docs/DEVELOPMENT.md)."
+    if ! python3 -c "import yaml" >/dev/null 2>&1; then
+        echo "pre-push: required Python package 'PyYAML' (yaml) is not installed for $(command -v python3)." >&2
+        echo "Install PyYAML (e.g. sudo apt-get install -y python3-yaml or python3 -m pip install PyYAML; see docs/DEVELOPMENT.md)." >&2
+        exit 1
+    fi
+}
+
 check_rust=0
 check_fuzz=0
 check_ui=0
+check_workflows=0
+check_helm=0
 
 record_path() {
     local path="$1"
@@ -31,17 +42,27 @@ record_path() {
         fuzz/Cargo.toml|fuzz/Cargo.lock|fuzz/*)
             check_fuzz=1
             ;;
-        deny.toml)
+        deny.toml|Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|crates/*/Cargo.toml|crates/source-mssql-bak/*|crates/source-postgres/*|crates/unbak-core/*|crates/unbak-types/*)
             check_rust=1
             check_fuzz=1
             ;;
-        crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|*.rs)
+        crates/*|*.rs)
             check_rust=1
             ;;
     esac
     case "$path" in
         ui/*)
             check_ui=1
+            ;;
+    esac
+    case "$path" in
+        .github/workflows/*|.github/scripts/*)
+            check_workflows=1
+            ;;
+    esac
+    case "$path" in
+        deploy/helm/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs)
+            check_helm=1
             ;;
     esac
 }
@@ -74,6 +95,14 @@ if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
     require_cmd cargo-deny "Install cargo-deny by running: bash .agents/install.sh"
 fi
 
+if [ "$check_workflows" -eq 1 ] || [ "$check_helm" -eq 1 ]; then
+    require_pyyaml
+fi
+
+if [ "$check_helm" -eq 1 ]; then
+    require_cmd "${HELM_BIN:-helm}" "Install Helm 3 (v3.17.2 or compatible) or set HELM_BIN to its path (see docs/DEVELOPMENT.md)."
+fi
+
 if [ "$check_rust" -eq 1 ]; then
     echo "pre-push: running cargo clippy..."
     if ! cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; then
@@ -88,12 +117,20 @@ if [ "$check_rust" -eq 1 ]; then
         echo "Re-run: cargo deny --all-features --locked check" >&2
         exit 1
     fi
+
+    echo "pre-push: running cargo doc..."
+    if ! RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked; then
+        echo "pre-push: cargo doc failed." >&2
+        echo 'Fix rustdoc warnings and re-run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked' >&2
+        exit 1
+    fi
 fi
 
 if [ "$check_fuzz" -eq 1 ] && [ -f fuzz/Cargo.toml ]; then
     echo "pre-push: running fuzz cargo clippy..."
     if ! cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings; then
         echo "pre-push: fuzz cargo clippy failed." >&2
+        echo "If fuzz/Cargo.lock is stale, update it with: cargo check --manifest-path fuzz/Cargo.toml" >&2
         echo "Fix warnings and re-run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings" >&2
         exit 1
     fi
@@ -101,6 +138,7 @@ if [ "$check_fuzz" -eq 1 ] && [ -f fuzz/Cargo.toml ]; then
     echo "pre-push: running fuzz cargo deny check..."
     if ! cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check; then
         echo "pre-push: fuzz cargo deny check failed." >&2
+        echo "If fuzz/Cargo.lock is stale, update it with: cargo check --manifest-path fuzz/Cargo.toml" >&2
         echo "Re-run: cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check" >&2
         exit 1
     fi
@@ -117,6 +155,34 @@ if [ "$check_ui" -eq 1 ]; then
     if ! (cd ui && npm run typecheck); then
         echo "pre-push: UI typecheck failed." >&2
         echo "Fix TypeScript errors and re-run: (cd ui && npm run typecheck)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_workflows" -eq 1 ]; then
+    echo "pre-push: checking GitHub workflow policies..."
+    if ! python3 .github/scripts/check_workflow_timeouts.py; then
+        echo "pre-push: workflow timeout policy check failed." >&2
+        echo "Fix workflow timeout issues and re-run: python3 .github/scripts/check_workflow_timeouts.py" >&2
+        exit 1
+    fi
+    if ! python3 .github/scripts/check_workflow_pins.py; then
+        echo "pre-push: workflow action pin policy check failed." >&2
+        echo "Fix action pin issues and re-run: python3 .github/scripts/check_workflow_pins.py" >&2
+        exit 1
+    fi
+    if ! python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v; then
+        echo "pre-push: workflow script unit tests failed." >&2
+        echo "Re-run: python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_helm" -eq 1 ]; then
+    echo "pre-push: verifying Helm chart render and CLI contract..."
+    if ! python3 deploy/helm/verify_render.py; then
+        echo "pre-push: Helm render verification failed." >&2
+        echo "Re-run: python3 deploy/helm/verify_render.py" >&2
         exit 1
     fi
 fi

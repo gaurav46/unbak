@@ -37,7 +37,7 @@ running the CLI, server, worker and UI, and running every kind of test. In short
 - Docker, for the local stack (Postgres, ClickHouse, an S3-compatible object store), the backup factory and `smoke_*` tests
 - Python 3.10 or newer, for the backup factory and the deck in `docs/deck/`, plus PyYAML (`python3-yaml`) for `deploy/helm/verify_render.py` and `.github/scripts/` workflow checks
 - Helm 3 (`v3.17.2` or compatible), for `deploy/helm/verify_render.py` chart lint and render contract checks
-- `lychee`, for offline Markdown link checks (`lychee --offline --no-progress './**/*.md'`, installed by `bash .agents/install.sh`)
+- `lychee`, required for offline Markdown link checks (`lychee --offline --no-progress './**/*.md'`, enforced by `.githooks/pre-commit` on staged `.md` files and by CI; installed by `bash .agents/install.sh`)
 
 Enable the repository's native Git hooks once per clone (done automatically by `bash .agents/install.sh`):
 
@@ -45,7 +45,7 @@ Enable the repository's native Git hooks once per clone (done automatically by `
 git config core.hooksPath .githooks
 ```
 
-The hooks run fast staged checks on `pre-commit` (`cargo fmt`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, and offline `lychee` link checks), enforce `Signed-off-by` on `commit-msg`, and run `cargo clippy`, `cargo deny check`, and `ui/` `npm run typecheck` on `pre-push`.
+The hooks run fast staged checks on `pre-commit` (`cargo fmt` for workspace and `fuzz/`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, and required offline `lychee` link checks for Markdown commits), enforce `Signed-off-by` on `commit-msg`, and run path-scoped checks on `pre-push` (`cargo clippy`, `cargo deny check`, and `RUSTDOCFLAGS="-D warnings" cargo doc`; `fuzz/` `clippy` and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `ui/` `npm run typecheck`; `.github/scripts/` workflow policy checks and unit tests; and `python3 deploy/helm/verify_render.py`).
 
 ## Making a change
 
