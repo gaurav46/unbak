@@ -153,10 +153,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)
     when saturated.
 - **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only (`EnvelopeCipher`
-  under `UNBAK_KEK_FILE` when configured); browser-uploaded secrets arrive sealed to the server's
-  `ML-KEM-768` public key (`pqc_encrypted_secret`), are unwrapped into zeroizing buffers, and are
-  re-encrypted under a fresh 256-bit DEK wrapped by the KEK. Plaintext is never returned, logged,
-  or persisted in the metadata store.
+  under `UNBAK_KEK_FILE` when configured); `unbak-server` initializes the store via
+  `InMemoryStore::try_from_env()` and fails closed on startup if `UNBAK_KEK_FILE` cannot be read,
+  fails strict Unix permission validation, or contains invalid key material (falling back to an
+  ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or empty). Browser-uploaded
+  secrets arrive sealed to the server's `ML-KEM-768` public key (`pqc_encrypted_secret`), are
+  unwrapped into zeroizing buffers, and are re-encrypted under a fresh 256-bit DEK wrapped by the
+  KEK. Plaintext is never returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with

@@ -247,18 +247,19 @@ impl KekProvider for RequestedKekProvider {
     }
 }
 
-fn default_kek_provider() -> Arc<dyn KekProvider> {
-    match FileKekProvider::from_env() {
-        Ok(provider) => Arc::new(provider),
-        Err(KeyError::MissingEnvVar { .. }) => Arc::new(EphemeralKekProvider::new()),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "failed to load UNBAK_KEK_FILE; falling back to ephemeral in-memory KEK provider"
-            );
-            Arc::new(EphemeralKekProvider::new())
-        }
+fn resolve_kek_provider_with<F>(loader: F) -> unbak_keys::Result<Arc<dyn KekProvider>>
+where
+    F: FnOnce() -> unbak_keys::Result<FileKekProvider>,
+{
+    match loader() {
+        Ok(provider) => Ok(Arc::new(provider)),
+        Err(KeyError::MissingEnvVar { .. }) => Ok(Arc::new(EphemeralKekProvider::new())),
+        Err(err) => Err(err),
     }
+}
+
+fn try_default_kek_provider() -> unbak_keys::Result<Arc<dyn KekProvider>> {
+    resolve_kek_provider_with(FileKekProvider::from_env)
 }
 
 fn map_key_error(err: KeyError) -> ServerError {
@@ -1190,24 +1191,52 @@ impl Default for InMemoryStore {
 
 impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
-    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
+    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs using an ephemeral in-memory
+    /// KEK provider.
+    ///
+    /// For deployments configured with `UNBAK_KEK_FILE`, use [`InMemoryStore::try_from_env`] (or
+    /// attach an explicit provider via [`InMemoryStore::with_kek_provider`]) so invalid KEK files
+    /// fail closed on startup.
     pub fn new() -> Self {
         Self::with_argon2_limiter(Argon2Limiter::default())
     }
 
-    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
+    ///
+    /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
+    /// empty/whitespace-only. Any other error (such as insecure Unix file permissions, missing
+    /// file, or malformed key material) fails closed.
+    ///
+    /// # Errors
+    /// Returns any non-[`KeyError::MissingEnvVar`] error from [`FileKekProvider::from_env`],
+    /// including [`KeyError::InsecurePermissions`], [`KeyError::InvalidKeyFile`],
+    /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
+    pub fn try_from_env() -> unbak_keys::Result<Self> {
+        let kek_provider = try_default_kek_provider()?;
+        Ok(Self::with_limits_and_kek(
+            Argon2Limiter::default(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS,
+            AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            kek_provider,
+        ))
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`] and an
+    /// ephemeral in-memory KEK provider.
     pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
-        Self::with_limits(
+        Self::with_limits_and_kek(
             argon2_limiter,
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
             AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            Arc::new(EphemeralKekProvider::new()),
         )
     }
 
-    fn with_limits(
+    fn with_limits_and_kek(
         argon2_limiter: Argon2Limiter,
         max_concurrent: usize,
         timeout: Duration,
+        kek_provider: Arc<dyn KekProvider>,
     ) -> Self {
         let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let store = Self {
@@ -1215,7 +1244,7 @@ impl InMemoryStore {
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
-            kek_provider: default_kek_provider(),
+            kek_provider,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
@@ -1269,7 +1298,12 @@ impl InMemoryStore {
         max_concurrent: usize,
         timeout: Duration,
     ) -> Self {
-        Self::with_limits(Argon2Limiter::default(), max_concurrent, timeout)
+        Self::with_limits_and_kek(
+            Argon2Limiter::default(),
+            max_concurrent,
+            timeout,
+            Arc::new(EphemeralKekProvider::new()),
+        )
     }
 
     /// Test helper: install `(entered, release)` barriers executed inside the
@@ -9228,5 +9262,114 @@ mod tests {
             assert!(guard.pending_by_run.is_empty());
             assert!(guard.lease_expiries.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_kek_provider_fails_closed_on_invalid_file_and_falls_back_only_when_unset() {
+        let tmp = std::env::temp_dir().join(format!("unbak-store-kek-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. MissingEnvVar falls back to EphemeralKekProvider.
+        let ephemeral = resolve_kek_provider_with(|| {
+            Err(KeyError::MissingEnvVar {
+                var: unbak_keys::UNBAK_KEK_FILE_ENV,
+            })
+        })
+        .expect("MissingEnvVar must fall back to ephemeral KEK provider");
+        assert_eq!(
+            ephemeral.active_kek_id().await.expect("active id"),
+            "default"
+        );
+        assert!(
+            ephemeral.get_kek("any-ephemeral-id").await.is_ok(),
+            "ephemeral provider should synthesize KEKs on demand"
+        );
+
+        // 2. Missing file fails closed with KeyError::Io.
+        let missing_path = tmp.join("missing.kek");
+        let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&missing_path, true))
+            .err()
+            .expect("missing KEK file must fail closed");
+        assert!(
+            matches!(err, KeyError::Io { .. }),
+            "expected KeyError::Io for missing KEK file, got: {err:?}"
+        );
+
+        // 3. Malformed file (even with 0600 permissions) fails closed with KeyError::InvalidKeyFile.
+        let malformed_path = tmp.join("malformed.kek");
+        std::fs::write(&malformed_path, "{not-valid-json").expect("write malformed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&malformed_path, true))
+            .err()
+            .expect("malformed KEK file must fail closed");
+        assert!(
+            matches!(err, KeyError::InvalidKeyFile { .. }),
+            "expected KeyError::InvalidKeyFile, got: {err:?}"
+        );
+
+        // 4. Mode 0644 KEK file fails closed with KeyError::InsecurePermissions on Unix, while
+        //    0600 succeeds and enforces the configured keyring.
+        let valid_path = tmp.join("valid.kek");
+        let synthetic_key_hex = "42".repeat(KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"kek-v1\",\"keys\":{{\"kek-v1\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+                .err()
+                .expect("0644 KEK file must fail closed");
+            assert!(
+                matches!(err, KeyError::InsecurePermissions { mode: 0o644, .. }),
+                "expected KeyError::InsecurePermissions(0644), got: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(&synthetic_key_hex),
+                "error message must never leak key material"
+            );
+
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+
+        let loaded = resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+            .expect("0600 KEK file must load");
+        assert_eq!(loaded.active_kek_id().await.expect("active id"), "kek-v1");
+        assert!(
+            matches!(
+                loaded.get_kek("unconfigured-kek-marker").await,
+                Err(KeyError::KekNotFound { .. })
+            ),
+            "loaded FileKekProvider must reject unconfigured kek_id"
+        );
+
+        // 5. InMemoryStore::try_from_env succeeds with ephemeral provider when UNBAK_KEK_FILE is unset.
+        if std::env::var_os(unbak_keys::UNBAK_KEK_FILE_ENV).is_none() {
+            let store = InMemoryStore::try_from_env()
+                .expect("try_from_env should succeed when UNBAK_KEK_FILE is unset");
+            assert_eq!(
+                store
+                    .kek_provider
+                    .active_kek_id()
+                    .await
+                    .expect("ephemeral active_kek_id"),
+                "default"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
