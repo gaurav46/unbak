@@ -43,17 +43,18 @@ use crate::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
     ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
-    DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
+    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
+    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
+    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
@@ -1574,6 +1575,18 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.connections.values().cloned().collect())
     }
 
+    async fn get_connection(&self, connection_id: Uuid) -> Result<Connection> {
+        let guard = self.read()?;
+        guard
+            .connections
+            .get(&connection_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            })
+    }
+
     async fn create_connection(
         &self,
         actor: &AuthUser,
@@ -1593,6 +1606,13 @@ impl MetadataStore for InMemoryStore {
                     return Err(ServerError::Conflict(format!(
                         "connection `{}` already exists",
                         req.name
+                    )));
+                }
+                if let Some(secret_id) = req.secret_id
+                    && !guard.secrets.contains_key(&secret_id)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "secret_id `{secret_id}` does not reference an existing key in Keys"
                     )));
                 }
                 let conn = Connection {
@@ -1622,9 +1642,210 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn update_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+        req: UpdateConnectionRequest,
+    ) -> Result<Connection> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "connection name must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref kind) = req.kind
+            && kind.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "connection kind must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref config) = req.config {
+            reject_credential_keys_in_config(config)?;
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard
+                    .connections
+                    .get(&connection_id)
+                    .cloned()
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    })?;
+                let next_name = req
+                    .name
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| existing.name.clone());
+                let next_kind = req
+                    .kind
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| existing.kind.clone());
+                let next_config = req.config.unwrap_or_else(|| existing.config.clone());
+                let next_secret_id = match req.secret_id {
+                    Some(opt) => opt,
+                    None => existing.secret_id,
+                };
+                if guard
+                    .connections
+                    .values()
+                    .any(|c| c.id != connection_id && c.name == next_name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{next_name}` already exists"
+                    )));
+                }
+                if let Some(secret_id) = next_secret_id
+                    && !guard.secrets.contains_key(&secret_id)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "secret_id `{secret_id}` does not reference an existing key in Keys"
+                    )));
+                }
+                let updated = Connection {
+                    id: existing.id,
+                    name: next_name,
+                    kind: next_kind,
+                    config: next_config,
+                    secret_id: next_secret_id,
+                    created_by: existing.created_by,
+                    created_at: existing.created_at,
+                };
+                guard.connections.insert(connection_id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "connection.update".to_owned(),
+                    resource_kind: "connection".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({"name": updated.name, "kind": updated.kind}),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn delete_connection(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DeleteConnectionResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard
+                    .connections
+                    .get(&connection_id)
+                    .cloned()
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "connection",
+                        id: connection_id.to_string(),
+                    })?;
+                let snapshot_refs = guard
+                    .snapshots
+                    .values()
+                    .filter(|s| s.connection_id == connection_id)
+                    .count();
+                if snapshot_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` is referenced by {} snapshot(s) and cannot be deleted",
+                        existing.name, snapshot_refs
+                    )));
+                }
+                let pipeline_refs = guard
+                    .pipelines
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .count();
+                if pipeline_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` is referenced by {} pipeline(s) and cannot be deleted",
+                        existing.name, pipeline_refs
+                    )));
+                }
+                let policy_refs = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .count();
+                if policy_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` is referenced by {} policy(ies) and cannot be deleted",
+                        existing.name, policy_refs
+                    )));
+                }
+                let active_discovery_refs = guard
+                    .discovery_jobs
+                    .values()
+                    .filter(|j| {
+                        j.connection_id == connection_id
+                            && matches!(
+                                j.status,
+                                DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                            )
+                    })
+                    .count();
+                if active_discovery_refs > 0 {
+                    return Err(ServerError::Conflict(format!(
+                        "connection `{}` has {} active discovery job(s) and cannot be deleted",
+                        existing.name, active_discovery_refs
+                    )));
+                }
+                guard.connections.remove(&connection_id);
+                guard
+                    .discovery_jobs
+                    .retain(|_, j| j.connection_id != connection_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "connection.delete".to_owned(),
+                    resource_kind: "connection".to_owned(),
+                    resource_id: connection_id.to_string(),
+                    metadata: json!({"name": existing.name, "kind": existing.kind}),
+                };
+                (
+                    DeleteConnectionResponse {
+                        connection_id,
+                        deleted: true,
+                    },
+                    audit_event,
+                )
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
     async fn list_sinks(&self) -> Result<Vec<SinkRecord>> {
         let guard = self.read()?;
         Ok(guard.sinks.values().cloned().collect())
+    }
+
+    async fn get_sink(&self, sink_id: Uuid) -> Result<SinkRecord> {
+        let guard = self.read()?;
+        guard
+            .sinks
+            .get(&sink_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            })
     }
 
     async fn create_sink(&self, actor: &AuthUser, req: CreateSinkRequest) -> Result<SinkRecord> {
@@ -1645,6 +1866,13 @@ impl MetadataStore for InMemoryStore {
                     return Err(ServerError::Conflict(format!(
                         "sink `{}` already exists",
                         req.name
+                    )));
+                }
+                if let Some(secret_id) = req.secret_id
+                    && !guard.secrets.contains_key(&secret_id)
+                {
+                    return Err(ServerError::Validation(format!(
+                        "secret_id `{secret_id}` does not reference an existing key in Keys"
                     )));
                 }
                 let sink = SinkRecord {
@@ -1668,6 +1896,166 @@ impl MetadataStore for InMemoryStore {
                 };
                 (sink, audit_event)
             };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn update_sink(
+        &self,
+        actor: &AuthUser,
+        sink_id: Uuid,
+        req: UpdateSinkRequest,
+    ) -> Result<SinkRecord> {
+        if let Some(ref name) = req.name
+            && name.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "sink name must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref kind) = req.kind
+            && kind.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "sink kind must be non-empty".to_owned(),
+            ));
+        }
+        if let Some(ref config) = req.config {
+            reject_credential_keys_in_config(config)?;
+        }
+        if let Some(Some(ref url)) = req.object_store_url {
+            validate_object_store_url(url)?;
+        }
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) =
+                {
+                    let existing = guard.sinks.get(&sink_id).cloned().ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "sink",
+                            id: sink_id.to_string(),
+                        }
+                    })?;
+                    let next_name = req
+                        .name
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| existing.name.clone());
+                    let next_kind = req
+                        .kind
+                        .as_deref()
+                        .map(str::trim)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| existing.kind.clone());
+                    let next_object_store_url = match req.object_store_url {
+                        Some(opt) => opt,
+                        None => existing.object_store_url.clone(),
+                    };
+                    let next_config = req.config.unwrap_or_else(|| existing.config.clone());
+                    let next_secret_id = match req.secret_id {
+                        Some(opt) => opt,
+                        None => existing.secret_id,
+                    };
+                    if guard
+                        .sinks
+                        .values()
+                        .any(|s| s.id != sink_id && s.name == next_name)
+                    {
+                        return Err(ServerError::Conflict(format!(
+                            "sink `{next_name}` already exists"
+                        )));
+                    }
+                    if let Some(secret_id) = next_secret_id
+                        && !guard.secrets.contains_key(&secret_id)
+                    {
+                        return Err(ServerError::Validation(format!(
+                            "secret_id `{secret_id}` does not reference an existing key in Keys"
+                        )));
+                    }
+                    let updated = SinkRecord {
+                        id: existing.id,
+                        name: next_name,
+                        kind: next_kind,
+                        object_store_url: next_object_store_url,
+                        config: next_config,
+                        secret_id: next_secret_id,
+                        created_by: existing.created_by,
+                        created_at: existing.created_at,
+                    };
+                    guard.sinks.insert(sink_id, updated.clone());
+                    let audit_event = AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "sink.update".to_owned(),
+                        resource_kind: "sink".to_owned(),
+                        resource_id: updated.id.to_string(),
+                        metadata: json!({"name": updated.name, "kind": updated.kind}),
+                    };
+                    (updated, audit_event)
+                };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) =
+                {
+                    let existing = guard.sinks.get(&sink_id).cloned().ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "sink",
+                            id: sink_id.to_string(),
+                        }
+                    })?;
+                    let pipeline_refs = guard
+                        .pipelines
+                        .values()
+                        .filter(|p| p.sink_id == sink_id)
+                        .count();
+                    if pipeline_refs > 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "sink `{}` is referenced by {} pipeline(s) and cannot be deleted",
+                            existing.name, pipeline_refs
+                        )));
+                    }
+                    let policy_refs = guard
+                        .policies
+                        .values()
+                        .filter(|p| p.sink_id == sink_id)
+                        .count();
+                    if policy_refs > 0 {
+                        return Err(ServerError::Conflict(format!(
+                            "sink `{}` is referenced by {} policy(ies) and cannot be deleted",
+                            existing.name, policy_refs
+                        )));
+                    }
+                    guard.sinks.remove(&sink_id);
+                    let audit_event = AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "sink.delete".to_owned(),
+                        resource_kind: "sink".to_owned(),
+                        resource_id: sink_id.to_string(),
+                        metadata: json!({"name": existing.name, "kind": existing.kind}),
+                    };
+                    (
+                        DeleteSinkResponse {
+                            sink_id,
+                            deleted: true,
+                        },
+                        audit_event,
+                    )
+                };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
         };
@@ -4599,8 +4987,9 @@ impl MetadataStore for InMemoryStore {
                 let validated_roles = guard.validate_roles_exist(&roles)?;
                 let granted_perms =
                     guard.effective_permissions_for(&validated_roles, &permission_overrides, None);
+                let delegable_perms = delegable_permissions_for(&actor_perms);
                 require_permission_subset(
-                    &actor_perms,
+                    &delegable_perms,
                     &granted_perms,
                     "privilege escalation blocked: cannot grant permissions you do not hold",
                 )?;
@@ -4698,18 +5087,24 @@ impl MetadataStore for InMemoryStore {
                             escalated.join(", ")
                         )));
                     }
-                } else {
                     require_permission_subset(
                         &actor_perms,
+                        &next_perms,
+                        "privilege escalation blocked: cannot grant permissions you do not hold",
+                    )?;
+                } else {
+                    let delegable_perms = delegable_permissions_for(&actor_perms);
+                    require_permission_subset(
+                        &delegable_perms,
                         &prev_perms,
                         "target-dominance violation: cannot modify a user with permissions you do not hold",
                     )?;
+                    require_permission_subset(
+                        &delegable_perms,
+                        &next_perms,
+                        "privilege escalation blocked: cannot grant permissions you do not hold",
+                    )?;
                 }
-                require_permission_subset(
-                    &actor_perms,
-                    &next_perms,
-                    "privilege escalation blocked: cannot grant permissions you do not hold",
-                )?;
 
                 // Guardrail 1: Self-lockout protection.
                 if user_id == actor.id() {
@@ -4754,6 +5149,9 @@ impl MetadataStore for InMemoryStore {
                 let newly_granted_high_risk = next_perms
                     .iter()
                     .any(|p| p.is_high_risk() && !prev_perms.contains(p));
+                let high_risk = newly_granted_high_risk
+                    || touches_approver_permissions(&prev_perms)
+                    || touches_approver_permissions(&next_perms);
 
                 if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
@@ -4790,7 +5188,7 @@ impl MetadataStore for InMemoryStore {
                         "roles": updated.roles,
                         "override_count": updated.permission_overrides.len(),
                         "revoked_sessions": revoked_sessions,
-                        "high_risk": newly_granted_high_risk
+                        "high_risk": high_risk
                     }),
                 };
                 (updated, audit_event)
@@ -4822,8 +5220,13 @@ impl MetadataStore for InMemoryStore {
                     })?;
                     guard.effective_permissions_for(&user.roles, &user.permission_overrides, None)
                 };
+                let allowed_perms = if user_id == actor.id() {
+                    actor_perms.clone()
+                } else {
+                    delegable_permissions_for(&actor_perms)
+                };
                 require_permission_subset(
-                    &actor_perms,
+                    &allowed_perms,
                     &target_prev_perms,
                     "target-dominance violation: cannot reset password for a user with permissions you do not hold",
                 )?;
@@ -4888,11 +5291,17 @@ impl MetadataStore for InMemoryStore {
                     );
                     (user.username.clone(), perms)
                 };
+                let allowed_perms = if user_id == actor.id() {
+                    actor_perms.clone()
+                } else {
+                    delegable_permissions_for(&actor_perms)
+                };
                 require_permission_subset(
-                    &actor_perms,
+                    &allowed_perms,
                     &target_prev_perms,
                     "target-dominance violation: cannot revoke sessions for a user with permissions you do not hold",
                 )?;
+                let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
                 let revoked_count = guard.revoke_user_tokens_locked(user_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -4902,7 +5311,8 @@ impl MetadataStore for InMemoryStore {
                     resource_id: user_id.to_string(),
                     metadata: json!({
                         "username": username,
-                        "revoked_count": revoked_count
+                        "revoked_count": revoked_count,
+                        "high_risk": high_risk
                     }),
                 };
                 (
@@ -4944,8 +5354,9 @@ impl MetadataStore for InMemoryStore {
                     );
                     (user.username.clone(), perms)
                 };
+                let delegable_perms = delegable_permissions_for(&actor_perms);
                 require_permission_subset(
-                    &actor_perms,
+                    &delegable_perms,
                     &target_prev_perms,
                     "target-dominance violation: cannot delete a user with permissions you do not hold",
                 )?;
@@ -5276,6 +5687,30 @@ impl MetadataStore for InMemoryStore {
         await_audit_entry(audit_rx).await?;
         Ok(result)
     }
+}
+
+/// Scoped approver permissions that an active full administrator holding both `users:manage`
+/// and `roles:manage` may delegate to (or manage on) *another* user account without holding
+/// those permissions themselves.
+///
+/// Strict non-self-escalation and unconditional four-eyes enforcement still prevent an admin
+/// from ever granting these permissions to themselves or approving their own policy versions,
+/// and narrow `users:manage`-only roles (without `roles:manage`) receive no delegation.
+const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] =
+    &[Permission::SamplesUnmask, Permission::PoliciesApprove];
+
+fn delegable_permissions_for(actor_perms: &[Permission]) -> Vec<Permission> {
+    let mut set: BTreeSet<Permission> = actor_perms.iter().copied().collect();
+    if has_full_admin_permissions(actor_perms) {
+        set.extend(DELEGABLE_APPROVER_PERMISSIONS.iter().copied());
+    }
+    set.into_iter().collect()
+}
+
+fn touches_approver_permissions(perms: &[Permission]) -> bool {
+    perms
+        .iter()
+        .any(|p| DELEGABLE_APPROVER_PERMISSIONS.contains(p))
 }
 
 fn require_permission_subset(

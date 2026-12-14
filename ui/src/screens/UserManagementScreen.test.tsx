@@ -936,4 +936,191 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(auditLoading).toHaveAttribute('aria-live', 'polite');
     expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
   });
+
+  it('shows Delegated tag & separation-of-duties notice for Approver, disables self-escalation controls, and mirrors server RBAC checks in MSW', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+
+    // 1. CreateUserForm tags Approver as Delegated and shows the separation-of-duties notice.
+    await user.click(screen.getByRole('button', { name: /new user/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    expect(within(createForm).getByText('Delegated')).toBeInTheDocument();
+    await user.click(within(createForm).getByLabelText(/^approver$/i));
+    expect(
+      within(createForm).getByText(
+        /separation of duties enforced: you cannot assign approver to yourself/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Stripping both delegated approver permissions with deny overrides hides the notice.
+    await user.selectOptions(within(createForm).getByLabelText(/override effect/i), 'deny');
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'policies:approve',
+    );
+    await user.click(within(createForm).getByRole('button', { name: /add override/i }));
+    await user.selectOptions(
+      within(createForm).getByLabelText(/override permission/i),
+      'samples:unmask',
+    );
+    await user.click(within(createForm).getByRole('button', { name: /add override/i }));
+    expect(
+      within(createForm).queryByText(
+        /separation of duties enforced: you cannot assign approver to yourself/i,
+      ),
+    ).not.toBeInTheDocument();
+    await user.click(within(createForm).getByRole('button', { name: /cancel/i }));
+
+    // 2. EditUserAccessPanel on caller's own row disables Approver and unheld grant overrides.
+    const selfCard = screen.getByRole('article', { name: /user casey\.admin/i });
+    await user.click(within(selfCard).getByRole('button', { name: /edit access/i }));
+    const selfEditForm = within(selfCard).getByRole('form', {
+      name: /edit access for casey\.admin/i,
+    });
+    expect(within(selfEditForm).getByLabelText(/^approver$/i)).toBeDisabled();
+    expect(
+      within(selfEditForm).getByText(
+        /you cannot assign approver or grant unheld permissions to your own account/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(within(selfEditForm).getByLabelText(/edit override effect/i), 'grant');
+    const permSelect =
+      within(selfEditForm).getByLabelText<HTMLSelectElement>(/edit override permission/i);
+    const approveOption = [...permSelect.options].find((o) => o.value === 'policies:approve');
+    const unmaskOption = [...permSelect.options].find((o) => o.value === 'samples:unmask');
+    expect(approveOption?.disabled).toBe(true);
+    expect(unmaskOption?.disabled).toBe(true);
+
+    // 3. Direct MSW API call attempting self-escalation returns HTTP 403.
+    const loginRes = await fetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'casey.admin', password: 'demo-password' }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginBody = (await loginRes.json()) as { access_token: string; user: { id: string } };
+    const authHeaders = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${loginBody.access_token}`,
+    };
+
+    const selfEscalateRoleRes = await fetch(`${API_BASE}/users/${loginBody.user.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ roles: ['admin', 'approver'] }),
+    });
+    expect(selfEscalateRoleRes.status).toBe(403);
+
+    const selfEscalateOverrideRes = await fetch(`${API_BASE}/users/${loginBody.user.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({
+        permission_overrides: [{ permission: 'policies:approve', effect: 'grant', reason: '' }],
+      }),
+    });
+    expect(selfEscalateOverrideRes.status).toBe(403);
+
+    // 4. Direct MSW API allows creating & managing another Approver, and records high_risk: true.
+    const createRes = await fetch(`${API_BASE}/users`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        username: 'msw.approver',
+        display_name: 'MSW Approver',
+        password: 'demo-password-2',
+        roles: ['approver'],
+        permission_overrides: [],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const createdApprover = (await createRes.json()) as { id: string };
+
+    const deactivateRes = await fetch(`${API_BASE}/users/${createdApprover.id}`, {
+      method: 'PATCH',
+      headers: authHeaders,
+      body: JSON.stringify({ active: false }),
+    });
+    expect(deactivateRes.status).toBe(200);
+
+    const revokeRes = await fetch(`${API_BASE}/users/${createdApprover.id}/revoke-sessions`, {
+      method: 'POST',
+      headers: authHeaders,
+    });
+    expect(revokeRes.status).toBe(200);
+
+    const deleteRes = await fetch(`${API_BASE}/users/${createdApprover.id}`, {
+      method: 'DELETE',
+      headers: authHeaders,
+    });
+    expect(deleteRes.status).toBe(200);
+
+    const auditRes = await fetch(`${API_BASE}/audit?limit=50`, { headers: authHeaders });
+    expect(auditRes.status).toBe(200);
+    const auditBody = (await auditRes.json()) as {
+      entries: Array<{ action: string; resource_id: string; metadata: { high_risk?: boolean } }>;
+    };
+    for (const action of ['user.create', 'user.update', 'user.sessions_revoke', 'user.delete']) {
+      const entry = auditBody.entries.find(
+        (e) => e.action === action && e.resource_id === createdApprover.id,
+      );
+      expect(entry?.metadata.high_risk).toBe(true);
+    }
+
+    // 5. A narrow `users:manage`-only actor (without `roles:manage`) receives HTTP 403 when
+    //    attempting to delegate `policies:approve` or `samples:unmask` via overrides.
+    const narrowRoleRes = await fetch(`${API_BASE}/roles`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        name: 'helpdesk_only',
+        display_name: 'Helpdesk Only',
+        description: 'Only users:manage',
+        permissions: ['users:manage'],
+      }),
+    });
+    expect(narrowRoleRes.status).toBe(201);
+
+    const narrowUserRes = await fetch(`${API_BASE}/users`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        username: 'msw.helpdesk',
+        display_name: 'MSW Helpdesk',
+        password: 'demo-password-3',
+        roles: ['helpdesk_only'],
+        permission_overrides: [],
+      }),
+    });
+    expect(narrowUserRes.status).toBe(201);
+
+    const narrowLoginRes = await fetch(`${API_BASE}/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ username: 'msw.helpdesk', password: 'demo-password-3' }),
+    });
+    expect(narrowLoginRes.status).toBe(200);
+    const narrowLoginBody = (await narrowLoginRes.json()) as { access_token: string };
+    const narrowHeaders = {
+      'content-type': 'application/json',
+      authorization: `Bearer ${narrowLoginBody.access_token}`,
+    };
+
+    for (const perm of ['policies:approve', 'samples:unmask'] as const) {
+      const attemptRes = await fetch(`${API_BASE}/users`, {
+        method: 'POST',
+        headers: narrowHeaders,
+        body: JSON.stringify({
+          username: `rogue.${perm.replace(':', '_')}`,
+          display_name: 'Rogue Approver',
+          password: 'demo-password-4',
+          roles: ['helpdesk_only'],
+          permission_overrides: [{ permission: perm, effect: 'grant', reason: 'attempt' }],
+        }),
+      });
+      expect(attemptRes.status).toBe(403);
+    }
+  });
 });
