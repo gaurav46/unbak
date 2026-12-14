@@ -426,6 +426,550 @@ fn decode_tuple_fields(
     Ok(())
 }
 
+/// Maximum carry-buffer capacity retained after draining all pending bytes (`64 KiB`).
+const MAX_RETAINED_PENDING_CAPACITY: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecoderState {
+    HeaderPrefix,
+    HeaderExtension {
+        remaining: usize,
+    },
+    TupleHeader,
+    FieldLength {
+        col_idx: usize,
+    },
+    FieldPayload {
+        col_idx: usize,
+        field_offset: usize,
+        payload_len: usize,
+    },
+    EofTrailer {
+        trailer_end_offset: usize,
+    },
+    StoppedAtMaxRows,
+}
+
+/// Incremental, chunk-boundary-agnostic PostgreSQL `COPY ... FORMAT binary` (`PGCOPY\n\xff\r\n\0`)
+/// wire decoder.
+///
+/// Parses the 19-byte header, optional header extension, tuple field counts, 4-byte field lengths,
+/// field payloads, and `-1` EOF trailer across arbitrary wire chunk boundaries without requiring
+/// the full `PGCOPY` payload in memory. Emitted Arrow [`RecordBatch`]es are byte-identical to
+/// [`decode_copy_binary`].
+pub struct PgCopyStreamDecoder {
+    expected_cols: usize,
+    config: CopyBinaryConfig,
+    target_batch_bytes: usize,
+    builders: ColumnBuilders,
+    pending: Vec<u8>,
+    pending_pos: usize,
+    stream_offset: usize,
+    total_rows: usize,
+    cumulative_finished_bytes: usize,
+    state: DecoderState,
+}
+
+impl PgCopyStreamDecoder {
+    /// Construct a new incremental decoder for projected Arrow `schema` and `config`.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError`] if `schema` has zero columns or contains an unsupported Arrow
+    /// data type.
+    pub fn new(schema: &SchemaRef, config: CopyBinaryConfig) -> PgResult<Self> {
+        let expected_cols = schema.fields().len();
+        if expected_cols == 0 {
+            return Err(PgSourceError::Core(CoreError::data(
+                "decode_copy_binary",
+                "projected schema must contain at least one column",
+            )));
+        }
+        let builders = ColumnBuilders::new(schema)?;
+        Ok(Self {
+            expected_cols,
+            config,
+            target_batch_bytes: config.target_batch_bytes.max(1),
+            builders,
+            pending: Vec::new(),
+            pending_pos: 0,
+            stream_offset: 0,
+            total_rows: 0,
+            cumulative_finished_bytes: 0,
+            state: DecoderState::HeaderPrefix,
+        })
+    }
+
+    /// Number of unparsed wire bytes currently buffered in the decoder's carry buffer.
+    #[must_use]
+    pub fn pending_bytes(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Estimated bytes accumulated inside the active Arrow [`RecordBatch`] column builders.
+    #[must_use]
+    pub fn builder_estimated_bytes(&self) -> usize {
+        self.builders.estimated_bytes()
+    }
+
+    /// Total live decoder working-set bytes (`pending_bytes + builder_estimated_bytes`).
+    #[must_use]
+    pub fn live_working_bytes(&self) -> usize {
+        self.pending_bytes()
+            .saturating_add(self.builder_estimated_bytes())
+    }
+
+    /// Total complete rows decoded so far across emitted and in-progress batches.
+    #[must_use]
+    pub fn total_rows(&self) -> usize {
+        self.total_rows
+    }
+
+    /// Returns `true` once `config.max_rows` has been reached and further wire chunks can be
+    /// ignored.
+    #[must_use]
+    pub fn is_stopped_at_max_rows(&self) -> bool {
+        matches!(self.state, DecoderState::StoppedAtMaxRows)
+    }
+
+    /// Feed the next wire byte chunk into the decoder, appending any completed [`RecordBatch`]es
+    /// (flushed at `config.target_batch_bytes`) into `out`.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError`] on any header, framing, payload, limit, or budget violation.
+    pub fn push_chunk(&mut self, chunk: &[u8], out: &mut Vec<RecordBatch>) -> PgResult<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        if matches!(self.state, DecoderState::StoppedAtMaxRows) {
+            return Ok(());
+        }
+        if let DecoderState::EofTrailer { trailer_end_offset } = self.state {
+            return Err(PgSourceError::MalformedTuple {
+                row_index: self.total_rows,
+                offset: trailer_end_offset,
+                reason: "unexpected trailing bytes after PGCOPY EOF trailer".to_owned(),
+            });
+        }
+
+        self.pending.extend_from_slice(chunk);
+
+        let res = self.drain_available(out);
+        self.compact_pending();
+        res
+    }
+
+    /// Signal end-of-stream on the wire input, validating that the stream terminated cleanly at
+    /// the `-1` EOF trailer (or `max_rows` cutoff) and flushing any remaining buffered rows.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::UnexpectedEof`] if the wire stream ended mid-header, mid-tuple,
+    /// or mid-field, or [`PgSourceError`] if flushing the final batch fails.
+    pub fn finish(&mut self) -> PgResult<Option<RecordBatch>> {
+        match self.state {
+            DecoderState::HeaderPrefix => {
+                return Err(PgSourceError::UnexpectedEof {
+                    offset: 0,
+                    reason: "buffer shorter than 19-byte PGCOPY header",
+                });
+            }
+            DecoderState::HeaderExtension { .. } => {
+                return Err(PgSourceError::UnexpectedEof {
+                    offset: PGCOPY_HEADER_LEN,
+                    reason: "truncated PGCOPY header extension area",
+                });
+            }
+            DecoderState::TupleHeader => {
+                if self.config.max_rows.is_none_or(|lim| self.total_rows < lim) {
+                    return Err(PgSourceError::UnexpectedEof {
+                        offset: self.stream_offset,
+                        reason: "tuple field count",
+                    });
+                }
+                self.state = DecoderState::StoppedAtMaxRows;
+            }
+            DecoderState::FieldLength { .. } => {
+                return Err(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "field byte length",
+                });
+            }
+            DecoderState::FieldPayload { .. } => {
+                return Err(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "truncated field payload",
+                });
+            }
+            DecoderState::EofTrailer { .. } | DecoderState::StoppedAtMaxRows => {}
+        }
+
+        self.pending.clear();
+        self.pending_pos = 0;
+
+        if self.builders.row_count() > 0 {
+            let batch = self.builders.finish_batch()?;
+            self.cumulative_finished_bytes = add_finished_batch_bytes(
+                self.cumulative_finished_bytes,
+                &batch,
+                self.config.max_decoded_bytes,
+            )?;
+            return Ok(Some(batch));
+        }
+
+        Ok(None)
+    }
+
+    fn available(&self) -> usize {
+        self.pending.len().saturating_sub(self.pending_pos)
+    }
+
+    fn advance_cursor(&mut self, len: usize) -> PgResult<()> {
+        self.pending_pos =
+            self.pending_pos
+                .checked_add(len)
+                .ok_or(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "pending buffer offset overflow",
+                })?;
+        self.stream_offset =
+            self.stream_offset
+                .checked_add(len)
+                .ok_or(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "stream offset overflow",
+                })?;
+        Ok(())
+    }
+
+    fn compact_pending(&mut self) {
+        if self.pending_pos == 0 {
+            return;
+        }
+        if self.pending_pos >= self.pending.len() {
+            self.pending.clear();
+            self.pending_pos = 0;
+            if self.pending.capacity() > MAX_RETAINED_PENDING_CAPACITY * 4 {
+                self.pending.shrink_to(MAX_RETAINED_PENDING_CAPACITY);
+            }
+        } else if self.pending_pos >= 4096 && self.pending_pos >= self.pending.len() / 2 {
+            self.pending.drain(..self.pending_pos);
+            self.pending_pos = 0;
+        }
+    }
+
+    fn drain_available(&mut self, out: &mut Vec<RecordBatch>) -> PgResult<()> {
+        loop {
+            match self.state {
+                DecoderState::HeaderPrefix => {
+                    if !self.step_header_prefix()? {
+                        break;
+                    }
+                }
+                DecoderState::HeaderExtension { remaining } => {
+                    if !self.step_header_extension(remaining)? {
+                        break;
+                    }
+                }
+                DecoderState::TupleHeader => {
+                    if !self.step_tuple_header()? {
+                        break;
+                    }
+                }
+                DecoderState::FieldLength { col_idx } => {
+                    if !self.step_field_length(col_idx, out)? {
+                        break;
+                    }
+                }
+                DecoderState::FieldPayload {
+                    col_idx,
+                    field_offset,
+                    payload_len,
+                } => {
+                    if !self.step_field_payload(col_idx, field_offset, payload_len, out)? {
+                        break;
+                    }
+                }
+                DecoderState::EofTrailer { trailer_end_offset } => {
+                    if self.available() > 0 {
+                        return Err(PgSourceError::MalformedTuple {
+                            row_index: self.total_rows,
+                            offset: trailer_end_offset,
+                            reason: "unexpected trailing bytes after PGCOPY EOF trailer".to_owned(),
+                        });
+                    }
+                    break;
+                }
+                DecoderState::StoppedAtMaxRows => {
+                    self.pending.clear();
+                    self.pending_pos = 0;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn step_header_prefix(&mut self) -> PgResult<bool> {
+        if self.available() < PGCOPY_HEADER_LEN {
+            return Ok(false);
+        }
+        let start = self.pending_pos;
+        let end = start + PGCOPY_HEADER_LEN;
+        let header = self
+            .pending
+            .get(start..end)
+            .ok_or(PgSourceError::UnexpectedEof {
+                offset: 0,
+                reason: "buffer shorter than 19-byte PGCOPY header",
+            })?;
+        let ext_len = validate_pgcopy_header_prefix(header)?;
+        self.advance_cursor(PGCOPY_HEADER_LEN)?;
+        self.state = if ext_len > 0 {
+            DecoderState::HeaderExtension { remaining: ext_len }
+        } else {
+            DecoderState::TupleHeader
+        };
+        Ok(true)
+    }
+
+    fn step_header_extension(&mut self, remaining: usize) -> PgResult<bool> {
+        let avail = self.available();
+        if avail == 0 {
+            return Ok(false);
+        }
+        let skip = remaining.min(avail);
+        self.advance_cursor(skip)?;
+        let next_rem = remaining - skip;
+        if next_rem == 0 {
+            self.state = DecoderState::TupleHeader;
+            Ok(true)
+        } else {
+            self.state = DecoderState::HeaderExtension {
+                remaining: next_rem,
+            };
+            Ok(false)
+        }
+    }
+
+    fn step_tuple_header(&mut self) -> PgResult<bool> {
+        if let Some(limit) = self.config.max_rows
+            && self.total_rows >= limit
+        {
+            self.state = DecoderState::StoppedAtMaxRows;
+            return Ok(true);
+        }
+        if self.available() < 2 {
+            return Ok(false);
+        }
+        let tuple_offset = self.stream_offset;
+        let raw = self
+            .pending
+            .get(self.pending_pos..self.pending_pos + 2)
+            .ok_or(PgSourceError::UnexpectedEof {
+                offset: tuple_offset,
+                reason: "tuple field count",
+            })?;
+        let field_count = i16::from_be_bytes([raw[0], raw[1]]);
+        self.advance_cursor(2)?;
+
+        if field_count == -1 {
+            self.state = DecoderState::EofTrailer {
+                trailer_end_offset: self.stream_offset,
+            };
+            return Ok(true);
+        }
+        if field_count < -1 {
+            return Err(PgSourceError::MalformedTuple {
+                row_index: self.total_rows,
+                offset: tuple_offset,
+                reason: format!("invalid negative tuple field count ({field_count})"),
+            });
+        }
+        let field_count_usize =
+            usize::try_from(field_count).map_err(|_| PgSourceError::MalformedTuple {
+                row_index: self.total_rows,
+                offset: tuple_offset,
+                reason: "tuple field count conversion failed".to_owned(),
+            })?;
+        if field_count_usize != self.expected_cols {
+            return Err(PgSourceError::MalformedTuple {
+                row_index: self.total_rows,
+                offset: tuple_offset,
+                reason: format!(
+                    "tuple field count ({field_count_usize}) does not match projected schema column count ({})",
+                    self.expected_cols
+                ),
+            });
+        }
+        if self.total_rows >= MAX_ROWS_PER_STREAM {
+            return Err(PgSourceError::LimitExceeded {
+                offset: tuple_offset,
+                reason: format!("stream row count exceeded cap ({MAX_ROWS_PER_STREAM})"),
+            });
+        }
+        self.state = DecoderState::FieldLength { col_idx: 0 };
+        Ok(true)
+    }
+
+    fn step_field_length(&mut self, col_idx: usize, out: &mut Vec<RecordBatch>) -> PgResult<bool> {
+        if self.available() < 4 {
+            return Ok(false);
+        }
+        let field_offset = self.stream_offset;
+        let raw = self
+            .pending
+            .get(self.pending_pos..self.pending_pos + 4)
+            .ok_or(PgSourceError::UnexpectedEof {
+                offset: field_offset,
+                reason: "field byte length",
+            })?;
+        let field_len = i32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        self.advance_cursor(4)?;
+
+        if field_len == -1 {
+            self.builders
+                .append_null(col_idx, self.total_rows, field_offset)?;
+            self.advance_column(col_idx, out)?;
+            return Ok(true);
+        }
+        if field_len < -1 {
+            return Err(PgSourceError::MalformedField {
+                row_index: self.total_rows,
+                col_index: col_idx,
+                column: self.builders.column_name(col_idx).to_owned(),
+                offset: field_offset,
+                reason: format!("invalid negative field length ({field_len})"),
+            });
+        }
+        let len_usize = usize::try_from(field_len).map_err(|_| PgSourceError::MalformedField {
+            row_index: self.total_rows,
+            col_index: col_idx,
+            column: self.builders.column_name(col_idx).to_owned(),
+            offset: field_offset,
+            reason: "field length exceeds usize".to_owned(),
+        })?;
+        if len_usize > self.config.max_field_bytes {
+            return Err(PgSourceError::LimitExceeded {
+                offset: field_offset,
+                reason: format!(
+                    "field byte length ({len_usize}) exceeds max_field_bytes ({})",
+                    self.config.max_field_bytes
+                ),
+            });
+        }
+        if self.stream_offset.checked_add(len_usize).is_none() {
+            return Err(PgSourceError::UnexpectedEof {
+                offset: self.stream_offset,
+                reason: "field length addition overflowed buffer bounds",
+            });
+        }
+        self.state = DecoderState::FieldPayload {
+            col_idx,
+            field_offset,
+            payload_len: len_usize,
+        };
+        Ok(true)
+    }
+
+    fn step_field_payload(
+        &mut self,
+        col_idx: usize,
+        field_offset: usize,
+        payload_len: usize,
+        out: &mut Vec<RecordBatch>,
+    ) -> PgResult<bool> {
+        if self.available() < payload_len {
+            return Ok(false);
+        }
+        let end =
+            self.pending_pos
+                .checked_add(payload_len)
+                .ok_or(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "field length addition overflowed buffer bounds",
+                })?;
+        let payload =
+            self.pending
+                .get(self.pending_pos..end)
+                .ok_or(PgSourceError::UnexpectedEof {
+                    offset: self.stream_offset,
+                    reason: "truncated field payload",
+                })?;
+        self.builders
+            .append_value(col_idx, payload, self.total_rows, field_offset)?;
+        self.advance_cursor(payload_len)?;
+        self.advance_column(col_idx, out)?;
+        Ok(true)
+    }
+
+    fn advance_column(&mut self, col_idx: usize, out: &mut Vec<RecordBatch>) -> PgResult<()> {
+        if col_idx + 1 < self.expected_cols {
+            self.state = DecoderState::FieldLength {
+                col_idx: col_idx + 1,
+            };
+            return Ok(());
+        }
+
+        check_decoded_cap(
+            self.cumulative_finished_bytes
+                .saturating_add(self.builders.estimated_bytes()),
+            self.config.max_decoded_bytes,
+        )?;
+
+        self.total_rows =
+            self.total_rows
+                .checked_add(1)
+                .ok_or_else(|| PgSourceError::LimitExceeded {
+                    offset: self.stream_offset,
+                    reason: "row count overflow".to_owned(),
+                })?;
+
+        if self.builders.estimated_bytes() >= self.target_batch_bytes {
+            let batch = self.builders.finish_batch()?;
+            self.cumulative_finished_bytes = add_finished_batch_bytes(
+                self.cumulative_finished_bytes,
+                &batch,
+                self.config.max_decoded_bytes,
+            )?;
+            out.push(batch);
+        }
+
+        self.state = DecoderState::TupleHeader;
+        Ok(())
+    }
+}
+
+pub(crate) fn encode_copy_binary_header(out: &mut Vec<u8>) {
+    write_pgcopy_header(out);
+}
+
+pub(crate) fn encode_copy_binary_tuples(batch: &RecordBatch, out: &mut Vec<u8>) -> PgResult<()> {
+    let schema = batch.schema();
+    let col_count =
+        i16::try_from(schema.fields().len()).map_err(|_| PgSourceError::LimitExceeded {
+            offset: out.len(),
+            reason: "column count exceeds PGCOPY i16 maximum".to_owned(),
+        })?;
+    let logical_types: Vec<LogicalType> = schema
+        .fields()
+        .iter()
+        .map(|f| LogicalType::from_arrow_field(f).map_err(PgSourceError::Type))
+        .collect::<PgResult<Vec<_>>>()?;
+
+    for row_idx in 0..batch.num_rows() {
+        out.extend_from_slice(&col_count.to_be_bytes());
+        for (col_idx, logical) in logical_types.iter().enumerate() {
+            let col = batch.column(col_idx);
+            let col_name = schema.field(col_idx).name();
+            encode_cell(out, col.as_ref(), logical, row_idx, col_idx, col_name)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_copy_binary_trailer(out: &mut Vec<u8>) {
+    out.extend_from_slice(&(-1_i16).to_be_bytes());
+}
+
 /// Encode a single Arrow [`RecordBatch`] into genuine PostgreSQL `COPY ... FORMAT binary` bytes.
 ///
 /// # Errors
@@ -806,7 +1350,7 @@ fn write_pgcopy_header(out: &mut Vec<u8>) {
     out.extend_from_slice(&0_u32.to_be_bytes()); // header extension length = 0
 }
 
-fn parse_pgcopy_header(bytes: &[u8]) -> PgResult<usize> {
+fn validate_pgcopy_header_prefix(bytes: &[u8]) -> PgResult<usize> {
     if bytes.len() < PGCOPY_HEADER_LEN {
         return Err(PgSourceError::UnexpectedEof {
             offset: 0,
@@ -862,6 +1406,18 @@ fn parse_pgcopy_header(bytes: &[u8]) -> PgResult<usize> {
         });
     }
 
+    if PGCOPY_HEADER_LEN.checked_add(ext_len_usize).is_none() {
+        return Err(PgSourceError::InvalidCopyHeader {
+            offset: 15,
+            reason: "header extension offset overflow",
+        });
+    }
+
+    Ok(ext_len_usize)
+}
+
+fn parse_pgcopy_header(bytes: &[u8]) -> PgResult<usize> {
+    let ext_len_usize = validate_pgcopy_header_prefix(bytes)?;
     let after_header =
         PGCOPY_HEADER_LEN
             .checked_add(ext_len_usize)
@@ -2286,6 +2842,213 @@ mod tests {
         assert!(matches!(
             encode_cell(&mut out, &str_arr, &LogicalType::Int64, 0, 0, "id"),
             Err(PgSourceError::UnsupportedArrowType { .. })
+        ));
+    }
+
+    fn decode_stream_with_chunks(
+        wire: &[u8],
+        schema: &SchemaRef,
+        config: CopyBinaryConfig,
+        chunk_sizes: &[usize],
+    ) -> PgResult<Vec<RecordBatch>> {
+        let mut decoder = PgCopyStreamDecoder::new(schema, config)?;
+        let mut batches = Vec::new();
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < wire.len() {
+            let step = chunk_sizes.get(idx).copied().unwrap_or(1).max(1);
+            let end = pos.saturating_add(step).min(wire.len());
+            decoder.push_chunk(&wire[pos..end], &mut batches)?;
+            pos = end;
+            idx = (idx + 1) % chunk_sizes.len().max(1);
+        }
+        if let Some(last) = decoder.finish()? {
+            batches.push(last);
+        }
+        Ok(batches)
+    }
+
+    fn rich_multi_type_batch() -> (SchemaRef, RecordBatch) {
+        let schema = schema_from_specs(&[
+            ("id", LogicalType::Int32, false),
+            ("flag", LogicalType::Boolean, true),
+            (
+                "amount",
+                LogicalType::Decimal {
+                    precision: 12,
+                    scale: 2,
+                },
+                true,
+            ),
+            ("label", LogicalType::Utf8, true),
+            ("blob", LogicalType::Binary, true),
+            ("created_date", LogicalType::Date32, true),
+        ]);
+        let dec = Decimal128Array::from(vec![Some(123_456), None, Some(-99_005), Some(0)])
+            .with_precision_and_scale(12, 2)
+            .expect("dec");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(true),
+                    None,
+                    Some(false),
+                    Some(true),
+                ])),
+                Arc::new(dec),
+                Arc::new(StringArray::from(vec![
+                    Some("alpha"),
+                    None,
+                    Some("gamma-payload-with-utf8-✓"),
+                    Some(""),
+                ])),
+                Arc::new(BinaryArray::from_opt_vec(vec![
+                    Some(b"\x00\x01\x02".as_slice()),
+                    None,
+                    Some(b"binary-data".as_slice()),
+                    Some(b"".as_slice()),
+                ])),
+                Arc::new(Date32Array::from(vec![
+                    Some(19_000),
+                    None,
+                    Some(0),
+                    Some(10_957),
+                ])),
+            ],
+        )
+        .expect("batch");
+        (schema, batch)
+    }
+
+    #[test]
+    fn incremental_decoder_matches_decode_copy_binary_at_every_1_byte_and_random_boundary() {
+        let (schema, batch) = rich_multi_type_batch();
+        let mut wire = encode_copy_binary_batch(&batch).expect("encode");
+        // Inject a 7-byte header extension to exercise HeaderExtension across chunk splits too.
+        wire[15..19].copy_from_slice(&7_u32.to_be_bytes());
+        wire.splice(19..19, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x42]);
+
+        let cfg = CopyBinaryConfig {
+            target_batch_bytes: 48,
+            ..CopyBinaryConfig::default()
+        };
+        let cancel = CancellationToken::new();
+        let expected = decode_copy_binary(&wire, &schema, cfg, &cancel).expect("baseline");
+        assert!(expected.len() >= 2, "must exercise multi-batch flushing");
+
+        // 1. Feed 1 byte at a time across the entire wire payload.
+        let one_by_one = decode_stream_with_chunks(&wire, &schema, cfg, &[1]).expect("1-byte");
+        assert_eq!(one_by_one, expected);
+
+        // 2. Split at every single possible 2-chunk boundary `0..=wire.len()`.
+        for split in 0..=wire.len() {
+            let mut decoder = PgCopyStreamDecoder::new(&schema, cfg).expect("dec");
+            let mut out = Vec::new();
+            decoder.push_chunk(&wire[..split], &mut out).expect("left");
+            decoder.push_chunk(&wire[split..], &mut out).expect("right");
+            if let Some(last) = decoder.finish().expect("finish") {
+                out.push(last);
+            }
+            assert_eq!(out, expected, "mismatch at split offset {split}");
+        }
+
+        // 3. Deterministic pseudo-random chunk sizes (LCG) across 32 seeds.
+        for seed in 1_u64..=32 {
+            let mut state = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let mut sizes = Vec::new();
+            for _ in 0..64 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                sizes.push(usize::try_from((state >> 32) % 23 + 1).expect("u64 to usize"));
+            }
+            let got = decode_stream_with_chunks(&wire, &schema, cfg, &sizes).expect("random");
+            assert_eq!(got, expected, "mismatch for random seed {seed}");
+        }
+
+        // 4. Verify max_rows cutoff parity.
+        let limited_cfg = CopyBinaryConfig {
+            max_rows: Some(2),
+            ..cfg
+        };
+        let expected_limited =
+            decode_copy_binary(&wire, &schema, limited_cfg, &cancel).expect("limited baseline");
+        let got_limited =
+            decode_stream_with_chunks(&wire, &schema, limited_cfg, &[1]).expect("limited 1-byte");
+        assert_eq!(got_limited, expected_limited);
+    }
+
+    #[test]
+    fn incremental_decoder_returns_exact_error_variants_for_malformed_truncated_and_trailing_inputs()
+     {
+        let (schema, batch) = rich_multi_type_batch();
+        let valid_wire = encode_copy_binary_batch(&batch).expect("encode");
+
+        // 1. Malformed signature -> InvalidCopyHeader { offset: 0 }.
+        let mut bad_sig = valid_wire.clone();
+        bad_sig[0] = b'X';
+        assert!(matches!(
+            decode_stream_with_chunks(&bad_sig, &schema, CopyBinaryConfig::default(), &[3]),
+            Err(PgSourceError::InvalidCopyHeader { offset: 0, .. })
+        ));
+
+        // 2. Critical flags set -> InvalidCopyHeader { offset: 11 }.
+        let mut crit_flags = valid_wire.clone();
+        crit_flags[11..15].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        assert!(matches!(
+            decode_stream_with_chunks(&crit_flags, &schema, CopyBinaryConfig::default(), &[5]),
+            Err(PgSourceError::InvalidCopyHeader { offset: 11, .. })
+        ));
+
+        // 3. Oversized header extension -> LimitExceeded { offset: 15 }.
+        let mut big_ext = valid_wire.clone();
+        let over_ext = u32::try_from(MAX_HEADER_EXTENSION_BYTES + 1).expect("u32");
+        big_ext[15..19].copy_from_slice(&over_ext.to_be_bytes());
+        assert!(matches!(
+            decode_stream_with_chunks(&big_ext, &schema, CopyBinaryConfig::default(), &[7]),
+            Err(PgSourceError::LimitExceeded { offset: 15, .. })
+        ));
+
+        // 4. Truncated at EVERY prefix length `0..valid_wire.len()` -> UnexpectedEof.
+        for cut in 0..valid_wire.len() {
+            let err = decode_stream_with_chunks(
+                &valid_wire[..cut],
+                &schema,
+                CopyBinaryConfig::default(),
+                &[1],
+            )
+            .expect_err("truncated stream must fail");
+            assert!(
+                matches!(err, PgSourceError::UnexpectedEof { .. }),
+                "expected UnexpectedEof at cut {cut}, got {err:?}"
+            );
+        }
+
+        // 5. Oversized field -> LimitExceeded.
+        let tight_field_cfg = CopyBinaryConfig {
+            max_field_bytes: 4,
+            ..CopyBinaryConfig::default()
+        };
+        assert!(matches!(
+            decode_stream_with_chunks(&valid_wire, &schema, tight_field_cfg, &[2]),
+            Err(PgSourceError::LimitExceeded { .. })
+        ));
+
+        // 6. Trailing bytes after `-1` EOF trailer (both same-chunk and separate-chunk) -> MalformedTuple.
+        let mut trailing = valid_wire.clone();
+        trailing.extend_from_slice(&[0xDE, 0xAD]);
+        assert!(matches!(
+            decode_stream_with_chunks(&trailing, &schema, CopyBinaryConfig::default(), &[1]),
+            Err(PgSourceError::MalformedTuple { .. })
+        ));
+        let mut dec = PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let mut out = Vec::new();
+        dec.push_chunk(&valid_wire, &mut out).expect("valid");
+        assert!(matches!(
+            dec.push_chunk(&[0x00], &mut out),
+            Err(PgSourceError::MalformedTuple { .. })
         ));
     }
 }

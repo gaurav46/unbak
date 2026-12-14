@@ -65,10 +65,10 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
-import { encapsulateChallengedPassword } from '../lib/pqcKem';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 
 type AccessTab = 'users' | 'roles' | 'pqc';
+type FeedbackMessage = { kind: 'ok' | 'err'; text: string };
 
 const HIGH_RISK_PERMISSIONS = new Set<Permission>([
   'samples:unmask',
@@ -77,6 +77,46 @@ const HIGH_RISK_PERMISSIONS = new Set<Permission>([
   'users:manage',
   'roles:manage',
 ]);
+
+const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>(['samples:unmask', 'policies:approve']);
+
+function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
+  return perms.includes('users:manage') && perms.includes('roles:manage');
+}
+
+function canGrantPermission(
+  callerPermissions: readonly Permission[],
+  perm: Permission,
+  isSelf: boolean,
+): boolean {
+  if (callerPermissions.includes(perm)) return true;
+  return (
+    !isSelf &&
+    hasFullAdminPermissions(callerPermissions) &&
+    DELEGABLE_APPROVER_PERMISSIONS.has(perm)
+  );
+}
+
+function missingGrantablePermissions(
+  callerPermissions: readonly Permission[],
+  targetPermissions: readonly Permission[],
+  isSelf: boolean,
+): Permission[] {
+  return targetPermissions.filter((p) => !canGrantPermission(callerPermissions, p, isSelf));
+}
+
+function isDelegatedApproverRole(
+  role: RoleRecord,
+  callerPermissions: readonly Permission[],
+  isSelf: boolean,
+): boolean {
+  if (isSelf || !hasFullAdminPermissions(callerPermissions)) return false;
+  const usesDelegation = role.permissions.some(
+    (p) => !callerPermissions.includes(p) && DELEGABLE_APPROVER_PERMISSIONS.has(p),
+  );
+  if (!usesDelegation) return false;
+  return missingGrantablePermissions(callerPermissions, role.permissions, false).length === 0;
+}
 
 function groupPermissions(infos: readonly PermissionInfo[]): [string, PermissionInfo[]][] {
   const groups = new Map<string, PermissionInfo[]>();
@@ -243,6 +283,7 @@ export function UserManagementScreen({
                 return (
                   <UsersTab
                     currentUserId={currentUser.id}
+                    callerPermissions={currentUser.permissions}
                     permissions={permissions}
                     pqcKeys={pqcKeys}
                   />
@@ -276,11 +317,12 @@ export function UserManagementScreen({
 
 interface UsersTabProps {
   currentUserId: string;
+  callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   pqcKeys: PqcPublicKeysResponse | undefined;
 }
 
-function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
+function UsersTab({ currentUserId, callerPermissions, permissions, pqcKeys }: UsersTabProps) {
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -297,7 +339,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const shouldFocusFeedbackRef = useRef(false);
 
@@ -456,26 +498,14 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
               </button>
             </div>
 
-            {feedback && (
-              <div
-                ref={feedbackRef}
-                tabIndex={-1}
-                role={feedback.kind === 'err' ? 'alert' : 'status'}
-                className={`rounded-xl border px-4 py-3 text-sm ${
-                  feedback.kind === 'err'
-                    ? 'border-rose-200 bg-rose-50 text-rose-900'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                }`}
-              >
-                {feedback.text}
-              </div>
-            )}
+            <TabFeedbackBanner feedback={feedback} bannerRef={feedbackRef} />
 
             {open && (
               <div {...panelProps}>
                 <CreateUserForm
                   roles={roles}
                   permissions={permissions}
+                  callerPermissions={callerPermissions}
                   pqcKeys={pqcKeys}
                   pending={createUser.isPending}
                   onSubmit={async (payload) => {
@@ -665,8 +695,10 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                           <div {...editDisclosure.panelProps}>
                             <EditUserAccessPanel
                               user={u}
+                              isSelf={isSelf}
                               roles={roles}
                               permissions={permissions}
+                              callerPermissions={callerPermissions}
                               pending={updateUser.isPending}
                               onSave={async (body) => {
                                 const updated = await updateUser.mutateAsync({
@@ -692,7 +724,12 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               pending={resetPassword.isPending}
                               onSubmit={async (newPassword) => {
                                 if (!pqcKeys) throw new Error('PQC keys are still loading.');
-                                let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                                const [initialChallengeRes, { encapsulateChallengedPassword }] =
+                                  await Promise.all([
+                                    apiCall('post', '/crypto/pqc-challenge'),
+                                    import('../lib/pqcKem'),
+                                  ]);
+                                let challengeRes = initialChallengeRes;
                                 const activeKeys =
                                   pqcKeys.credential_kem.key_id === challengeRes.key_id
                                     ? pqcKeys
@@ -736,6 +773,7 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
 interface CreateUserFormProps {
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
   pending: boolean;
   onSubmit: (body: {
@@ -751,6 +789,7 @@ interface CreateUserFormProps {
 function CreateUserForm({
   roles,
   permissions,
+  callerPermissions,
   pqcKeys,
   pending,
   onSubmit,
@@ -761,9 +800,6 @@ function CreateUserForm({
   const [password, setPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
-  const [overridePerm, setOverridePerm] = useState<Permission>('audit:read');
-  const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>('grant');
-  const [overrideReason, setOverrideReason] = useState('');
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -778,19 +814,21 @@ function CreateUserForm({
         .map(([perm]) => perm),
     [effectiveMap],
   );
-
+  const includesDelegatedApprover = useMemo(
+    () =>
+      hasFullAdminPermissions(callerPermissions) &&
+      [...effectiveMap.entries()].some(
+        ([perm, src]) =>
+          src !== 'deny' &&
+          DELEGABLE_APPROVER_PERMISSIONS.has(perm) &&
+          !callerPermissions.includes(perm),
+      ),
+    [callerPermissions, effectiveMap],
+  );
   const toggleRole = (roleName: string) => {
     setSelectedRoles((prev) =>
       prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
     );
-  };
-
-  const addOverride = () => {
-    setOverrides((prev) => [
-      ...prev.filter((ov) => ov.permission !== overridePerm),
-      { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
-    ]);
-    setOverrideReason('');
   };
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
@@ -810,7 +848,11 @@ function CreateUserForm({
     }
     try {
       const trimmedUser = username.trim();
-      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      const [initialChallengeRes, { encapsulateChallengedPassword }] = await Promise.all([
+        apiCall('post', '/crypto/pqc-challenge'),
+        import('../lib/pqcKem'),
+      ]);
+      let challengeRes = initialChallengeRes;
       const activeKeys =
         pqcKeys.credential_kem.key_id === challengeRes.key_id
           ? pqcKeys
@@ -904,127 +946,78 @@ function CreateUserForm({
         <div className="flex flex-wrap gap-2 pt-1">
           {roles.map((r) => {
             const checked = selectedRoles.includes(r.name);
+            const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
+            const disabled = !checked && missing.length > 0;
+            const delegated = isDelegatedApproverRole(r, callerPermissions, false);
             return (
-              <label
-                key={r.id}
-                className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                  checked
-                    ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-                }`}
-              >
-                <Checkbox checked={checked} onChange={() => toggleRole(r.name)} />
-                <span>{r.display_name}</span>
-                {!r.built_in && (
-                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                    Custom
+              <div key={r.id} className="inline-flex items-center gap-1.5">
+                <label
+                  title={
+                    disabled
+                      ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                    disabled
+                      ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                      : checked
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                  }`}
+                >
+                  <Checkbox
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => toggleRole(r.name)}
+                  />
+                  <span>{r.display_name}</span>
+                  {!r.built_in && (
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                      Custom
+                    </span>
+                  )}
+                </label>
+                {delegated && (
+                  <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                    Delegated
                   </span>
                 )}
-              </label>
+              </div>
             );
           })}
         </div>
       </fieldset>
 
-      {/* Optional Permission Overrides */}
-      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
-        <div className="text-xs font-semibold text-slate-700">
-          Optional per-user permission overrides (deny always overrides grant)
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-          <Select
-            aria-label="Override permission"
-            value={overridePerm}
-            onChange={(e) => setOverridePerm(e.target.value as Permission)}
-            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
-          >
-            {permissions.map((p) => (
-              <option key={p.permission} value={p.permission}>
-                {p.permission} — {p.label}
-              </option>
-            ))}
-          </Select>
-          <Select
-            aria-label="Override effect"
-            value={overrideEffect}
-            onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
-            className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
-          >
-            <option value="grant">Grant (+)</option>
-            <option value="deny">Deny (−)</option>
-          </Select>
-          <TextInput
-            type="text"
-            aria-label="Override reason"
-            placeholder="Audit justification…"
-            value={overrideReason}
-            onChange={(e) => setOverrideReason(e.target.value)}
-            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
-          />
-          <OutlinedButton
-            tone="primary"
-            onClick={addOverride}
-            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
-          >
-            Add override
-          </OutlinedButton>
-        </div>
-        {overrides.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {overrides.map((ov) => (
-              <span
-                key={ov.permission}
-                className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-mono ${
-                  ov.effect === 'grant'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : 'border-rose-200 bg-rose-50 text-rose-900'
-                }`}
-              >
-                {ov.effect === 'grant' ? '+' : '−'}
-                {ov.permission}
-                <button
-                  type="button"
-                  aria-label={`Remove override ${ov.permission}`}
-                  onClick={() =>
-                    setOverrides((prev) => prev.filter((item) => item.permission !== ov.permission))
-                  }
-                  className="ml-1 font-sans font-bold hover:opacity-75"
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
+      <PermissionOverridesEditor
+        overrides={overrides}
+        permissions={permissions}
+        callerPermissions={callerPermissions}
+        isSelf={false}
+        defaultEffect="grant"
+        onChange={setOverrides}
+        heading="Optional per-user permission overrides (deny always overrides grant)"
+        permissionAriaLabel="Override permission"
+        effectAriaLabel="Override effect"
+        reasonAriaLabel="Override reason"
+        reasonPlaceholder="Audit justification…"
+        actionLabel="Add override"
+        removeAriaLabel={(permission) => `Remove override ${permission}`}
+      />
 
-      {grantedHighRisk.length > 0 && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
-          <div className="flex items-center gap-2 font-semibold">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
-            High-risk permissions selected: {grantedHighRisk.join(', ')}
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <Checkbox
-              checked={highRiskConfirmed}
-              onChange={(e) => setHighRiskConfirmed(e.target.checked)}
-            />
-            <span>
-              I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit
-              log).
-            </span>
-          </label>
-        </div>
-      )}
+      <HighRiskConfirmationBanner
+        permissions={grantedHighRisk}
+        headingPrefix="High-risk permissions selected"
+        confirmationLabel="I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit log)."
+        note={
+          includesDelegatedApprover
+            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
+            : undefined
+        }
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <InlineErrorAlert error={error} />
 
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -1048,8 +1041,10 @@ function CreateUserForm({
 
 interface EditUserAccessPanelProps {
   user: UserProfile;
+  isSelf: boolean;
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pending: boolean;
   onSave: (body: {
     display_name: string;
@@ -1061,8 +1056,10 @@ interface EditUserAccessPanelProps {
 
 function EditUserAccessPanel({
   user,
+  isSelf,
   roles,
   permissions,
+  callerPermissions,
   pending,
   onSave,
   onCancel,
@@ -1072,9 +1069,6 @@ function EditUserAccessPanel({
   const [overrides, setOverrides] = useState<PermissionOverride[]>(
     user.permission_overrides.map((ov) => ({ ...ov })),
   );
-  const [overridePerm, setOverridePerm] = useState<Permission>('audit:read');
-  const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>('deny');
-  const [overrideReason, setOverrideReason] = useState('');
   const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -1093,7 +1087,15 @@ function EditUserAccessPanel({
         .map(([perm]) => perm),
     [effectiveMap, user.permissions],
   );
-
+  const newlyGrantsApprover = useMemo(
+    () =>
+      !isSelf &&
+      hasFullAdminPermissions(callerPermissions) &&
+      newlyGrantedHighRisk.some(
+        (perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm) && !callerPermissions.includes(perm),
+      ),
+    [isSelf, callerPermissions, newlyGrantedHighRisk],
+  );
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
@@ -1146,111 +1148,73 @@ function EditUserAccessPanel({
           <div className="flex flex-wrap gap-1.5 pt-1">
             {roles.map((r) => {
               const checked = selectedRoles.includes(r.name);
+              const missing = missingGrantablePermissions(callerPermissions, r.permissions, isSelf);
+              const disabled = !checked && missing.length > 0;
+              const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
               return (
-                <label
-                  key={r.id}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
-                    checked
-                      ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium'
-                      : 'border-slate-200 bg-slate-50 text-slate-700'
-                  }`}
-                >
-                  <Checkbox
-                    checked={checked}
-                    onChange={() =>
-                      setSelectedRoles((prev) =>
-                        prev.includes(r.name)
-                          ? prev.filter((item) => item !== r.name)
-                          : [...prev, r.name],
-                      )
+                <div key={r.id} className="inline-flex items-center gap-1">
+                  <label
+                    title={
+                      disabled
+                        ? isSelf
+                          ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                          : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                        : undefined
                     }
-                  />
-                  {r.display_name}
-                </label>
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                      disabled
+                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                        : checked
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() =>
+                        setSelectedRoles((prev) =>
+                          prev.includes(r.name)
+                            ? prev.filter((item) => item !== r.name)
+                            : [...prev, r.name],
+                        )
+                      }
+                    />
+                    <span>{r.display_name}</span>
+                  </label>
+                  {delegated && (
+                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                      Delegated
+                    </span>
+                  )}
+                </div>
               );
             })}
           </div>
+          {isSelf && (
+            <p className="mt-2 text-[11px] text-slate-600">
+              Separation of duties: you cannot assign Approver or grant unheld permissions to your
+              own account.
+            </p>
+          )}
         </fieldset>
       </div>
 
-      {/* Overrides Builder */}
-      <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2">
-        <div className="text-xs font-semibold text-slate-700">
-          Per-user permission overrides (deny overrides role &amp; grant)
-        </div>
-        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-          <Select
-            aria-label="Edit override permission"
-            value={overridePerm}
-            onChange={(e) => setOverridePerm(e.target.value as Permission)}
-            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
-          >
-            {permissions.map((p) => (
-              <option key={p.permission} value={p.permission}>
-                {p.permission} — {p.label}
-              </option>
-            ))}
-          </Select>
-          <Select
-            aria-label="Edit override effect"
-            value={overrideEffect}
-            onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
-            className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
-          >
-            <option value="grant">Grant (+)</option>
-            <option value="deny">Deny (−)</option>
-          </Select>
-          <TextInput
-            type="text"
-            aria-label="Edit override reason"
-            placeholder="Reason…"
-            value={overrideReason}
-            onChange={(e) => setOverrideReason(e.target.value)}
-            className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
-          />
-          <OutlinedButton
-            tone="primary"
-            onClick={() => {
-              setOverrides((prev) => [
-                ...prev.filter((ov) => ov.permission !== overridePerm),
-                { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
-              ]);
-              setOverrideReason('');
-            }}
-            className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
-          >
-            Apply override
-          </OutlinedButton>
-        </div>
-
-        {overrides.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
-            {overrides.map((ov) => (
-              <span
-                key={ov.permission}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-xs font-mono ${
-                  ov.effect === 'grant'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                    : 'border-rose-200 bg-rose-50 text-rose-900'
-                }`}
-              >
-                {ov.effect === 'grant' ? '+' : '−'}
-                {ov.permission}
-                <button
-                  type="button"
-                  aria-label={`Remove ${ov.permission} override`}
-                  onClick={() =>
-                    setOverrides((prev) => prev.filter((item) => item.permission !== ov.permission))
-                  }
-                  className="ml-1 font-sans font-bold"
-                >
-                  ×
-                </button>
-              </span>
-            ))}
-          </div>
-        )}
-      </div>
+      <PermissionOverridesEditor
+        overrides={overrides}
+        permissions={permissions}
+        callerPermissions={callerPermissions}
+        isSelf={isSelf}
+        defaultEffect="deny"
+        onChange={setOverrides}
+        heading="Per-user permission overrides (deny overrides role & grant)"
+        permissionAriaLabel="Edit override permission"
+        effectAriaLabel="Edit override effect"
+        reasonAriaLabel="Edit override reason"
+        reasonPlaceholder="Reason…"
+        actionLabel="Apply override"
+        removeAriaLabel={(permission) => `Remove ${permission} override`}
+      />
 
       {/* Live Effective Permissions Inspector */}
       <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
@@ -1305,30 +1269,20 @@ function EditUserAccessPanel({
         </div>
       </div>
 
-      {newlyGrantedHighRisk.length > 0 && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
-          <div className="flex items-center gap-2 font-semibold">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
-            New high-risk permissions: {newlyGrantedHighRisk.join(', ')}
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <Checkbox
-              checked={highRiskConfirmed}
-              onChange={(e) => setHighRiskConfirmed(e.target.checked)}
-            />
-            <span>I confirm granting elevated high-risk permissions to {user.username}.</span>
-          </label>
-        </div>
-      )}
+      <HighRiskConfirmationBanner
+        permissions={newlyGrantedHighRisk}
+        headingPrefix="New high-risk permissions"
+        confirmationLabel={`I confirm granting elevated high-risk permissions to ${user.username}.`}
+        note={
+          !isSelf && newlyGrantsApprover
+            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
+            : undefined
+        }
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <InlineErrorAlert error={error} />
 
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -1443,7 +1397,7 @@ function RolesTab({ permissions }: RolesTabProps) {
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [showCreate, setShowCreate] = useState(false);
-  const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const shouldFocusFeedbackRef = useRef(false);
 
@@ -1500,20 +1454,7 @@ function RolesTab({ permissions }: RolesTabProps) {
               </button>
             </div>
 
-            {feedback && (
-              <div
-                ref={feedbackRef}
-                tabIndex={-1}
-                role={feedback.kind === 'err' ? 'alert' : 'status'}
-                className={`rounded-xl border px-4 py-3 text-sm ${
-                  feedback.kind === 'err'
-                    ? 'border-rose-200 bg-rose-50 text-rose-900'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                }`}
-              >
-                {feedback.text}
-              </div>
-            )}
+            <TabFeedbackBanner feedback={feedback} bannerRef={feedbackRef} />
 
             {open && (
               <div {...panelProps}>
@@ -1729,30 +1670,15 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
         onToggle={togglePerm}
       />
 
-      {selectedHighRisk.length > 0 && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
-          <div className="flex items-center gap-2 font-semibold">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
-            High-risk permissions selected: {selectedHighRisk.join(', ')}
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <Checkbox
-              checked={highRiskConfirmed}
-              onChange={(e) => setHighRiskConfirmed(e.target.checked)}
-            />
-            <span>I confirm creating a custom role with elevated high-risk permissions.</span>
-          </label>
-        </div>
-      )}
+      <HighRiskConfirmationBanner
+        permissions={selectedHighRisk}
+        headingPrefix="High-risk permissions selected"
+        confirmationLabel="I confirm creating a custom role with elevated high-risk permissions."
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <InlineErrorAlert error={error} />
 
       <div className="flex flex-wrap items-center gap-2">
         <button
@@ -1927,30 +1853,15 @@ function RolePermissionEditor({
         </div>
       )}
 
-      {newlyGrantedHighRisk.length > 0 && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
-          <div className="flex items-center gap-2 font-semibold">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
-            Adding high-risk permissions: {newlyGrantedHighRisk.join(', ')}
-          </div>
-          <label className="flex items-center gap-2 cursor-pointer">
-            <Checkbox
-              checked={highRiskConfirmed}
-              onChange={(e) => setHighRiskConfirmed(e.target.checked)}
-            />
-            <span>I confirm adding elevated high-risk permissions to {role.display_name}.</span>
-          </label>
-        </div>
-      )}
+      <HighRiskConfirmationBanner
+        permissions={newlyGrantedHighRisk}
+        headingPrefix="Adding high-risk permissions"
+        confirmationLabel={`I confirm adding elevated high-risk permissions to ${role.display_name}.`}
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
 
-      {error && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-        >
-          {error}
-        </div>
-      )}
+      <InlineErrorAlert error={error} />
 
       <button
         type="submit"
@@ -1960,6 +1871,202 @@ function RolePermissionEditor({
         {saving ? 'Saving permissions…' : 'Save role permissions'}
       </button>
     </form>
+  );
+}
+
+interface PermissionOverridesEditorProps {
+  overrides: readonly PermissionOverride[];
+  permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
+  isSelf?: boolean;
+  defaultEffect: PermissionEffect;
+  onChange: (next: PermissionOverride[]) => void;
+  heading: string;
+  permissionAriaLabel: string;
+  effectAriaLabel: string;
+  reasonAriaLabel: string;
+  reasonPlaceholder: string;
+  actionLabel: string;
+  removeAriaLabel: (permission: Permission) => string;
+}
+
+function PermissionOverridesEditor({
+  overrides,
+  permissions,
+  callerPermissions,
+  isSelf = false,
+  defaultEffect,
+  onChange,
+  heading,
+  permissionAriaLabel,
+  effectAriaLabel,
+  reasonAriaLabel,
+  reasonPlaceholder,
+  actionLabel,
+  removeAriaLabel,
+}: PermissionOverridesEditorProps) {
+  const [overridePerm, setOverridePerm] = useState<Permission>('audit:read');
+  const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>(defaultEffect);
+  const [overrideReason, setOverrideReason] = useState('');
+
+  const canApplyOverride =
+    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);
+
+  const upsertOverride = () => {
+    if (!canApplyOverride) return;
+    onChange([
+      ...overrides.filter((ov) => ov.permission !== overridePerm),
+      { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
+    ]);
+    setOverrideReason('');
+  };
+
+  const removeOverride = (permission: Permission) => {
+    onChange(overrides.filter((item) => item.permission !== permission));
+  };
+
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
+      <div className="text-xs font-semibold text-slate-700">{heading}</div>
+      <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+        <Select
+          aria-label={permissionAriaLabel}
+          value={overridePerm}
+          onChange={(e) => setOverridePerm(e.target.value as Permission)}
+          className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
+        >
+          {permissions.map((p) => {
+            const permDisabled =
+              overrideEffect === 'grant' &&
+              !canGrantPermission(callerPermissions, p.permission, isSelf);
+            return (
+              <option key={p.permission} value={p.permission} disabled={permDisabled}>
+                {p.permission} — {p.label}
+                {permDisabled ? (isSelf ? ' (self-escalation blocked)' : ' (unheld)') : ''}
+              </option>
+            );
+          })}
+        </Select>
+        <Select
+          aria-label={effectAriaLabel}
+          value={overrideEffect}
+          onChange={(e) => setOverrideEffect(e.target.value as PermissionEffect)}
+          className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
+        >
+          <option value="grant">Grant (+)</option>
+          <option value="deny">Deny (−)</option>
+        </Select>
+        <TextInput
+          type="text"
+          aria-label={reasonAriaLabel}
+          placeholder={reasonPlaceholder}
+          value={overrideReason}
+          onChange={(e) => setOverrideReason(e.target.value)}
+          className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
+        />
+        <OutlinedButton
+          tone="primary"
+          disabled={!canApplyOverride}
+          onClick={upsertOverride}
+          className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
+        >
+          {actionLabel}
+        </OutlinedButton>
+      </div>
+      {overrides.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {overrides.map((ov) => (
+            <span
+              key={ov.permission}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-xs font-mono ${
+                ov.effect === 'grant'
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : 'border-rose-200 bg-rose-50 text-rose-900'
+              }`}
+            >
+              {ov.effect === 'grant' ? '+' : '−'}
+              {ov.permission}
+              <button
+                type="button"
+                aria-label={removeAriaLabel(ov.permission)}
+                onClick={() => removeOverride(ov.permission)}
+                className="ml-1 font-sans font-bold hover:opacity-75"
+              >
+                ×
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface HighRiskConfirmationBannerProps {
+  permissions: readonly Permission[];
+  headingPrefix: string;
+  confirmationLabel: string;
+  note?: string;
+  confirmed: boolean;
+  onConfirmedChange: (confirmed: boolean) => void;
+}
+
+function HighRiskConfirmationBanner({
+  permissions,
+  headingPrefix,
+  confirmationLabel,
+  note,
+  confirmed,
+  onConfirmedChange,
+}: HighRiskConfirmationBannerProps) {
+  if (permissions.length === 0) return null;
+  return (
+    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2 text-xs text-amber-950">
+      <div className="flex items-center gap-2 font-semibold">
+        <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
+        {headingPrefix}: {permissions.join(', ')}
+      </div>
+      <label className="flex items-center gap-2 cursor-pointer">
+        <Checkbox checked={confirmed} onChange={(e) => onConfirmedChange(e.target.checked)} />
+        <span>{confirmationLabel}</span>
+      </label>
+      {note && <p className="pl-6 text-[11px] text-amber-900">{note}</p>}
+    </div>
+  );
+}
+
+interface TabFeedbackBannerProps {
+  feedback: FeedbackMessage | null;
+  bannerRef?: RefObject<HTMLDivElement | null>;
+}
+
+function TabFeedbackBanner({ feedback, bannerRef }: TabFeedbackBannerProps) {
+  if (!feedback) return null;
+  return (
+    <div
+      ref={bannerRef}
+      tabIndex={-1}
+      role={feedback.kind === 'err' ? 'alert' : 'status'}
+      className={`rounded-xl border px-4 py-3 text-sm ${
+        feedback.kind === 'err'
+          ? 'border-rose-200 bg-rose-50 text-rose-900'
+          : 'border-emerald-200 bg-emerald-50 text-emerald-900'
+      }`}
+    >
+      {feedback.text}
+    </div>
+  );
+}
+
+function InlineErrorAlert({ error }: { error: string | null }) {
+  if (!error) return null;
+  return (
+    <div
+      role="alert"
+      className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+    >
+      {error}
+    </div>
   );
 }
 

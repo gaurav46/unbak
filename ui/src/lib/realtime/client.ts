@@ -12,7 +12,6 @@
  */
 import { buildWsUrl } from '../../api/client';
 import type { UserProfile } from '../../api/types';
-import { subscribeMockRealtime } from './mockRealtimeBus';
 import type {
   PortLike,
   RealtimeTransportKind,
@@ -21,7 +20,6 @@ import type {
   WebSocketLike,
   WorkerToTabMessage,
 } from './types';
-import { SharedWorkerHub } from './workerCore';
 
 export type RealtimeListener = (message: WorkerToTabMessage) => void;
 
@@ -61,41 +59,96 @@ function createDirectWsTransport(
   createWebSocket: (url: string) => WebSocketLike,
   onMessage: RealtimeListener,
 ): ActiveTransport {
-  const hub = new SharedWorkerHub({
-    transport: 'direct-ws',
-    createWebSocket,
-  });
+  let workerSidePort: PortLike | null = null;
+  let pendingConnect: { token: string; user: UserProfile } | null = null;
+  let loadingHub: Promise<void> | null = null;
+  let disposed = false;
 
   const sendToHub = (msg: TabToWorkerMessage) => {
-    workerSidePort.onmessage?.({ data: msg } as MessageEvent<TabToWorkerMessage>);
+    workerSidePort?.onmessage?.({ data: msg } as MessageEvent<TabToWorkerMessage>);
   };
 
-  // In-memory bidirectional port pair reusing SharedWorkerHub identically.
-  const workerSidePort: PortLike = {
-    onmessage: null,
-    postMessage: (msg) => {
-      if (msg.type === 'port_ping') {
-        sendToHub({ type: 'port_pong' });
-        return;
-      }
-      onMessage(msg);
-    },
+  const ensureHubLoaded = () => {
+    if (workerSidePort || loadingHub || disposed) return;
+    loadingHub = import('./workerCore')
+      .then(({ SharedWorkerHub }) => {
+        loadingHub = null;
+        if (disposed || !pendingConnect) {
+          return;
+        }
+        const hub = new SharedWorkerHub({
+          transport: 'direct-ws',
+          createWebSocket,
+        });
+        // In-memory bidirectional port pair reusing SharedWorkerHub identically.
+        const port: PortLike = {
+          onmessage: null,
+          postMessage: (msg) => {
+            if (msg.type === 'port_ping') {
+              sendToHub({ type: 'port_pong' });
+              return;
+            }
+            onMessage(msg);
+          },
+        };
+        workerSidePort = port;
+        hub.attachPort(port);
+
+        const session = pendingConnect;
+        pendingConnect = null;
+        sendToHub({
+          type: 'connect',
+          wsUrl,
+          token: session.token,
+          sessionKey: deriveSessionKey(session.user.id, session.token),
+        });
+      })
+      .catch(() => {
+        loadingHub = null;
+        pendingConnect = null;
+        if (!disposed) {
+          onMessage({ type: 'status', state: 'disconnected', transport: 'direct-ws' });
+        }
+      });
   };
-  hub.attachPort(workerSidePort);
 
   return {
     kind: 'direct-ws',
     connect: (token, user) => {
-      sendToHub({
-        type: 'connect',
-        wsUrl,
-        token,
-        sessionKey: deriveSessionKey(user.id, token),
-      });
+      if (disposed) return;
+      if (workerSidePort) {
+        sendToHub({
+          type: 'connect',
+          wsUrl,
+          token,
+          sessionKey: deriveSessionKey(user.id, token),
+        });
+        return;
+      }
+      pendingConnect = { token, user };
+      ensureHubLoaded();
     },
-    updateUser: () => {},
-    disconnect: () => sendToHub({ type: 'disconnect' }),
-    dispose: () => sendToHub({ type: 'port_closing' }),
+    updateUser: (user) => {
+      if (pendingConnect) {
+        pendingConnect = { token: pendingConnect.token, user };
+      }
+    },
+    disconnect: () => {
+      pendingConnect = null;
+      if (workerSidePort) {
+        sendToHub({ type: 'disconnect' });
+      } else {
+        onMessage({ type: 'status', state: 'disconnected', transport: 'direct-ws' });
+      }
+    },
+    dispose: () => {
+      disposed = true;
+      pendingConnect = null;
+      if (workerSidePort) {
+        sendToHub({ type: 'port_closing' });
+        workerSidePort = null;
+      }
+    },
   };
 }
 
@@ -196,27 +249,46 @@ function createSharedWorkerTransport(
 function createMockTransport(onMessage: RealtimeListener): ActiveTransport {
   let activeUser: UserProfile | null = null;
   let unsubscribe: (() => void) | null = null;
+  let connectSeq = 0;
+  let disposed = false;
 
   return {
     kind: 'mock-bus',
     connect: (_token, user) => {
+      if (disposed) return;
       activeUser = user;
       unsubscribe?.();
-      unsubscribe = subscribeMockRealtime({
-        getUser: () => activeUser,
-        onMessage,
-      });
+      unsubscribe = null;
+      const seq = ++connectSeq;
+      void import('./mockRealtimeBus')
+        .then(({ subscribeMockRealtime }) => {
+          if (disposed || seq !== connectSeq || activeUser === null) {
+            return;
+          }
+          unsubscribe = subscribeMockRealtime({
+            getUser: () => activeUser,
+            onMessage,
+          });
+        })
+        .catch(() => {
+          if (!disposed && seq === connectSeq) {
+            onMessage({ type: 'status', state: 'disconnected', transport: 'mock-bus' });
+          }
+        });
     },
     updateUser: (user) => {
       activeUser = user;
     },
     disconnect: () => {
+      connectSeq += 1;
       activeUser = null;
       unsubscribe?.();
       unsubscribe = null;
       onMessage({ type: 'status', state: 'disconnected', transport: 'mock-bus' });
     },
     dispose: () => {
+      disposed = true;
+      connectSeq += 1;
       activeUser = null;
       unsubscribe?.();
       unsubscribe = null;
@@ -237,7 +309,7 @@ export class RealtimeClient {
     };
 
     const useMockBus =
-      options.useMockBus ?? (import.meta.env.DEV && import.meta.env.VITE_USE_MOCKS !== 'false');
+      import.meta.env.DEV && (options.useMockBus ?? import.meta.env.VITE_USE_MOCKS !== 'false');
     if (useMockBus) {
       this.transport = createMockTransport(emit);
       return;

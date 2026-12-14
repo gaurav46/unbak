@@ -39,7 +39,7 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
     LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PqcChallengeResponse,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
@@ -301,7 +301,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}/versions", post(create_policy_version))
+        .route(
+            "/api/policies/{id}/versions",
+            get(list_policy_versions).post(create_policy_version),
+        )
         .route(
             "/api/policies/{id}/versions/{v}/submit",
             post(submit_policy_version),
@@ -718,7 +721,29 @@ async fn update_role(
     ApiJson(req): ApiJson<UpdateRoleRequest>,
 ) -> Result<Json<RoleRecord>> {
     user.require_permission(Permission::RolesManage)?;
+    let permissions_requested = req.permissions.is_some();
     let updated = state.store.update_role(&user, role_id, req).await?;
+    let affected_user_ids = if permissions_requested {
+        match state.store.list_users().await {
+            Ok(users) => Some(
+                users
+                    .into_iter()
+                    .filter(|u| u.roles.iter().any(|r| r == &updated.name))
+                    .map(|u| u.id)
+                    .collect(),
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    role_id = %updated.id,
+                    error = %err,
+                    "failed to list users after role update; falling back to broadcast revalidation"
+                );
+                None
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
     emit_event(
         &state,
         &user,
@@ -730,7 +755,7 @@ async fn update_role(
             "{} updated permissions for role \"{}\"",
             user.profile.username, updated.display_name
         ),
-        None,
+        affected_user_ids,
         EventSeverity::Warning,
     );
     Ok(Json(updated))
@@ -751,7 +776,7 @@ async fn delete_role(
         role_id.to_string(),
         None,
         format!("{} deleted a custom role", user.profile.username),
-        None,
+        Some(Vec::new()),
         EventSeverity::Warning,
     );
     Ok(Json(deleted))
@@ -986,6 +1011,26 @@ async fn create_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListPolicyVersionsQuery {
+    state: Option<PolicyVersionState>,
+}
+
+async fn list_policy_versions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListPolicyVersionsQuery>,
+) -> Result<Json<Vec<PolicyVersion>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_policy_versions(policy_id, query.state)
+            .await?,
+    ))
 }
 
 async fn create_policy_version(
