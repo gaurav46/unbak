@@ -24,11 +24,14 @@ import type {
   PolicyPreviewResponse,
   PolicyVersionState,
   ResetPasswordRequest,
+  ResolveSchemaChangeRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
   RotateSecretRequest,
   Run,
   RunStatus,
+  SchemaChangeSeverity,
+  SchemaChangeStatus,
   SourceSnapshot,
   StartRunRequest,
   TestConnectionRequest,
@@ -190,6 +193,59 @@ export function useCatalog(snapshotId: string | null) {
     enabled: Boolean(snapshotId),
     queryFn: ({ signal }) =>
       apiCall('get', '/snapshots/{id}/catalog', { path: { id: snapshotId ?? '' }, signal }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Schema drift ledger
+// ---------------------------------------------------------------------------------------------
+
+export interface SchemaChangesFilterParams {
+  connection_id?: string | null;
+  snapshot_id?: string | null;
+  status?: SchemaChangeStatus;
+  severity?: SchemaChangeSeverity;
+  enabled?: boolean;
+}
+
+export function useSchemaChanges(params: SchemaChangesFilterParams = {}) {
+  const { connection_id, snapshot_id, status, severity, enabled = true } = params;
+  return useQuery({
+    queryKey: [
+      'schema-changes',
+      {
+        connection_id: connection_id ?? null,
+        snapshot_id: snapshot_id ?? null,
+        status: status ?? null,
+        severity: severity ?? null,
+      },
+    ],
+    enabled,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/schema-changes', {
+        query: {
+          ...(connection_id ? { connection_id } : {}),
+          ...(snapshot_id ? { snapshot_id } : {}),
+          ...(status ? { status } : {}),
+          ...(severity ? { severity } : {}),
+        },
+        signal,
+      }),
+  });
+}
+
+export function useResolveSchemaChange() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: ResolveSchemaChangeRequest }) =>
+      apiCall('post', '/schema-changes/{id}/resolve', {
+        path: { id },
+        body,
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['schema-changes'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }
 

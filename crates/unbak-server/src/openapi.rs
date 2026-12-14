@@ -437,6 +437,41 @@ fn build_paths() -> Value {
         json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),
     );
     add(
+        "/api/schema-changes",
+        json!({
+            "get": op(
+                "listSchemaChanges",
+                "catalog",
+                "List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read)",
+                true,
+                json!([
+                    { "name": "connection_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "snapshot_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "status", "in": "query", "required": false, "schema": ref_schema("SchemaChangeStatus") },
+                    { "name": "severity", "in": "query", "required": false, "schema": ref_schema("SchemaChangeSeverity") }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("SchemaChange") })
+            )
+        }),
+    );
+    add(
+        "/api/schema-changes/{id}/resolve",
+        json!({
+            "post": op(
+                "resolveSchemaChange",
+                "catalog",
+                "Acknowledge or resolve a schema drift record with hash-chained audit logging (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("ResolveSchemaChangeRequest")),
+                "200",
+                ref_schema("SchemaChange")
+            )
+        }),
+    );
+    add(
         "/api/catalog/docs",
         json!({ "put": op("upsertCatalogDoc", "catalog", "Create or update data dictionary documentation (docs:write)", true, json!([]), Some(req_body("UpsertDocRequest")), "200", ref_schema("DocEntry")) }),
     );
@@ -1852,10 +1887,108 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SchemaChangeKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "table_added",
+                "table_removed",
+                "column_added",
+                "column_removed",
+                "type_changed",
+                "nullability_changed",
+                "primary_key_changed"
+            ]
+        }),
+    );
+    add(
+        "SchemaChangeSeverity",
+        json!({ "type": "string", "enum": ["breaking", "non_breaking"] }),
+    );
+    add(
+        "SchemaChangeStatus",
+        json!({ "type": "string", "enum": ["unresolved", "acknowledged", "resolved"] }),
+    );
+    add(
+        "AffectedPolicyRef",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "policy_version"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "policy_version": { "type": "integer", "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "SchemaChange",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "connection_id",
+                "previous_snapshot_id",
+                "snapshot_id",
+                "schema_name",
+                "table_name",
+                "change_kind",
+                "severity",
+                "status",
+                "details",
+                "affected_policy_ids",
+                "affected_policies",
+                "detected_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "previous_snapshot_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column_name": { "type": ["string", "null"] },
+                "change_kind": ref_schema("SchemaChangeKind"),
+                "severity": ref_schema("SchemaChangeSeverity"),
+                "status": ref_schema("SchemaChangeStatus"),
+                "previous_native_type": { "type": ["string", "null"] },
+                "new_native_type": { "type": ["string", "null"] },
+                "previous_logical_type": { "type": ["string", "null"] },
+                "new_logical_type": { "type": ["string", "null"] },
+                "previous_nullable": { "type": ["boolean", "null"] },
+                "new_nullable": { "type": ["boolean", "null"] },
+                "previous_is_primary_key": { "type": ["boolean", "null"] },
+                "new_is_primary_key": { "type": ["boolean", "null"] },
+                "details": { "type": "string" },
+                "affected_policy_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "affected_policies": { "type": "array", "items": ref_schema("AffectedPolicyRef") },
+                "detected_at": { "type": "string", "format": "date-time" },
+                "resolved_by": { "type": ["string", "null"], "format": "uuid" },
+                "resolved_at": { "type": ["string", "null"], "format": "date-time" },
+                "resolution_note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ResolveSchemaChangeRequest",
+        json!({
+            "type": "object",
+            "required": ["status"],
+            "properties": {
+                "status": ref_schema("SchemaChangeStatus"),
+                "note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "DriftPolicy",
+        json!({ "type": "string", "enum": ["warn", "block_breaking", "block_all"] }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
-            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "created_by", "created_at"],
+            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "drift_policy", "created_by", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -1864,6 +1997,7 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
@@ -1882,6 +2016,7 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] }
             }
         }),
@@ -2183,6 +2318,7 @@ fn build_schemas() -> Value {
                 "sink_updated",
                 "sink_deleted",
                 "snapshot_discovered",
+                "schema_drift_detected",
                 "catalog_doc_updated",
                 "classification_reviewed",
                 "sample_unmasked",
@@ -2376,10 +2512,12 @@ fn build_schemas() -> Value {
         "CompleteDiscoveryJobResponse",
         json!({
             "type": "object",
-            "required": ["job", "snapshot"],
+            "required": ["job", "snapshot", "schema_changes_detected", "breaking_changes_detected"],
             "properties": {
                 "job": ref_schema("DiscoveryJob"),
-                "snapshot": ref_schema("SourceSnapshot")
+                "snapshot": ref_schema("SourceSnapshot"),
+                "schema_changes_detected": { "type": "integer", "minimum": 0 },
+                "breaking_changes_detected": { "type": "integer", "minimum": 0 }
             }
         }),
     );

@@ -726,6 +726,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/schema-changes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read) */
+        get: operations["listSchemaChanges"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/schema-changes/{id}/resolve": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Acknowledge or resolve a schema drift record with hash-chained audit logging (policies:author) */
+        post: operations["resolveSchemaChange"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sinks": {
         parameters: {
             query?: never;
@@ -1060,6 +1094,12 @@ export interface components {
         AbortRunRequest: {
             reason: string;
         };
+        AffectedPolicyRef: {
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
+            policy_version: number;
+        };
         /** @enum {string} */
         ApprovalDecision: "approved" | "rejected";
         ApprovalDecisionRequest: {
@@ -1211,7 +1251,9 @@ export interface components {
             worker_id: string;
         };
         CompleteDiscoveryJobResponse: {
+            breaking_changes_detected: number;
             job: components["schemas"]["DiscoveryJob"];
+            schema_changes_detected: number;
             snapshot: components["schemas"]["SourceSnapshot"];
         };
         CompletePartitionRequest: {
@@ -1278,6 +1320,7 @@ export interface components {
         CreatePipelineRequest: {
             /** Format: uuid */
             connection_id: string;
+            drift_policy?: components["schemas"]["DriftPolicy"];
             name: string;
             /** Format: uuid */
             policy_id: string;
@@ -1391,6 +1434,8 @@ export interface components {
         };
         /** @enum {string} */
         DocObjectKind: "table" | "column" | "glossary";
+        /** @enum {string} */
+        DriftPolicy: "warn" | "block_breaking" | "block_all";
         DryRunResponse: {
             estimated_bytes: number;
             estimated_rows: number;
@@ -1515,6 +1560,7 @@ export interface components {
             created_at: string;
             /** Format: uuid */
             created_by: string;
+            drift_policy: components["schemas"]["DriftPolicy"];
             /** Format: uuid */
             id: string;
             name: string;
@@ -1692,7 +1738,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "catalog_doc_updated" | "classification_reviewed" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
         ReportedClassificationSuggestion: {
             column_name: string;
             detector: string;
@@ -1713,6 +1759,10 @@ export interface components {
             /** Format: password */
             password?: string | null;
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
+        };
+        ResolveSchemaChangeRequest: {
+            note?: string | null;
+            status: components["schemas"]["SchemaChangeStatus"];
         };
         ReviewClassificationRequest: {
             decision: components["schemas"]["ReviewDecision"];
@@ -1800,6 +1850,46 @@ export interface components {
         };
         /** @enum {string} */
         RunStatus: "planned" | "running" | "committing" | "committed" | "failed" | "aborted";
+        SchemaChange: {
+            affected_policies: components["schemas"]["AffectedPolicyRef"][];
+            affected_policy_ids: string[];
+            change_kind: components["schemas"]["SchemaChangeKind"];
+            column_name?: string | null;
+            /** Format: uuid */
+            connection_id: string;
+            details: string;
+            /** Format: date-time */
+            detected_at: string;
+            /** Format: uuid */
+            id: string;
+            new_is_primary_key?: boolean | null;
+            new_logical_type?: string | null;
+            new_native_type?: string | null;
+            new_nullable?: boolean | null;
+            previous_is_primary_key?: boolean | null;
+            previous_logical_type?: string | null;
+            previous_native_type?: string | null;
+            previous_nullable?: boolean | null;
+            /** Format: uuid */
+            previous_snapshot_id: string;
+            resolution_note?: string | null;
+            /** Format: date-time */
+            resolved_at?: string | null;
+            /** Format: uuid */
+            resolved_by?: string | null;
+            schema_name: string;
+            severity: components["schemas"]["SchemaChangeSeverity"];
+            /** Format: uuid */
+            snapshot_id: string;
+            status: components["schemas"]["SchemaChangeStatus"];
+            table_name: string;
+        };
+        /** @enum {string} */
+        SchemaChangeKind: "table_added" | "table_removed" | "column_added" | "column_removed" | "type_changed" | "nullability_changed" | "primary_key_changed";
+        /** @enum {string} */
+        SchemaChangeSeverity: "breaking" | "non_breaking";
+        /** @enum {string} */
+        SchemaChangeStatus: "unresolved" | "acknowledged" | "resolved";
         SecretRef: {
             algorithm: string;
             /** Format: date-time */
@@ -5734,6 +5824,162 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UnmaskSampleResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listSchemaChanges: {
+        parameters: {
+            query?: {
+                connection_id?: string;
+                snapshot_id?: string;
+                status?: components["schemas"]["SchemaChangeStatus"];
+                severity?: components["schemas"]["SchemaChangeSeverity"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SchemaChange"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    resolveSchemaChange: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResolveSchemaChangeRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SchemaChange"];
                 };
             };
             /** @description Unauthorized */

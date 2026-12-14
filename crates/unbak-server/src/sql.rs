@@ -51,6 +51,13 @@ pub const MIGRATION_0006_UP: &str =
 pub const MIGRATION_0006_DOWN: &str =
     include_str!("../../../migrations/0006_audit_log_filter_indexes.down.sql");
 
+/// Embedded SQL for `migrations/0007_schema_changes.up.sql`.
+pub const MIGRATION_0007_UP: &str = include_str!("../../../migrations/0007_schema_changes.up.sql");
+
+/// Embedded SQL for `migrations/0007_schema_changes.down.sql`.
+pub const MIGRATION_0007_DOWN: &str =
+    include_str!("../../../migrations/0007_schema_changes.down.sql");
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -393,6 +400,68 @@ WHERE id = $1
 RETURNING *;
 "#;
 
+/// Idempotently insert a detected schema-change ledger row during snapshot discovery completion.
+pub const INSERT_SCHEMA_CHANGE_SQL: &str = r#"
+INSERT INTO schema_changes (
+    id, connection_id, previous_snapshot_id, snapshot_id,
+    schema_name, table_name, column_name, change_kind, severity, status,
+    previous_native_type, new_native_type, previous_logical_type, new_logical_type,
+    previous_nullable, new_nullable, previous_is_primary_key, new_is_primary_key,
+    details, affected_policy_ids, detected_at
+) VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7, $8, $9, 'unresolved',
+    $10, $11, $12, $13,
+    $14, $15, $16, $17,
+    $18, $19, $20
+)
+ON CONFLICT (snapshot_id, schema_name, table_name, COALESCE(column_name, ''), change_kind)
+DO NOTHING
+RETURNING *;
+"#;
+
+/// List persisted schema changes with optional connection, snapshot, status, and severity filters.
+///
+/// Parameters:
+/// - `$1`: optional `connection_id` (`UUID`, nullable)
+/// - `$2`: optional `snapshot_id` (`UUID`, nullable)
+/// - `$3`: optional `status` (`TEXT`, nullable)
+/// - `$4`: optional `severity` (`TEXT`, nullable)
+pub const LIST_SCHEMA_CHANGES_SQL: &str = r#"
+SELECT id, connection_id, previous_snapshot_id, snapshot_id,
+       schema_name, table_name, column_name, change_kind, severity, status,
+       previous_native_type, new_native_type, previous_logical_type, new_logical_type,
+       previous_nullable, new_nullable, previous_is_primary_key, new_is_primary_key,
+       details, affected_policy_ids, detected_at, resolved_by, resolved_at, resolution_note
+FROM schema_changes
+WHERE ($1::uuid IS NULL OR connection_id = $1)
+  AND ($2::uuid IS NULL OR snapshot_id = $2)
+  AND ($3::text IS NULL OR status = $3)
+  AND ($4::text IS NULL OR severity = $4)
+ORDER BY detected_at DESC,
+         CASE severity WHEN 'breaking' THEN 0 ELSE 1 END ASC,
+         schema_name ASC,
+         table_name ASC,
+         COALESCE(column_name, '') ASC;
+"#;
+
+/// Update resolution status (`acknowledged` or `resolved`) for a schema change record.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `status` (`TEXT`, `'acknowledged'` or `'resolved'`)
+/// - `$3`: `resolved_by` (`UUID`)
+/// - `$4`: optional `resolution_note` (`TEXT`, nullable)
+pub const RESOLVE_SCHEMA_CHANGE_SQL: &str = r#"
+UPDATE schema_changes
+SET status = $2,
+    resolved_by = $3,
+    resolved_at = now(),
+    resolution_note = $4
+WHERE id = $1
+RETURNING *;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -550,6 +619,17 @@ mod tests {
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
+
+        // Migration 0007: persisted schema drift ledger and pipeline drift gates.
+        assert!(MIGRATION_0007_UP.contains("CREATE TABLE schema_changes "));
+        assert!(MIGRATION_0007_UP.contains("ADD COLUMN drift_policy"));
+        assert!(MIGRATION_0007_UP.contains("ux_schema_changes_snapshot_target_kind"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP TABLE IF EXISTS schema_changes;"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP COLUMN IF EXISTS drift_policy;"));
+        assert!(INSERT_SCHEMA_CHANGE_SQL.contains("INSERT INTO schema_changes"));
+        assert!(INSERT_SCHEMA_CHANGE_SQL.contains("DO NOTHING"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("FROM schema_changes"));
+        assert!(RESOLVE_SCHEMA_CHANGE_SQL.contains("UPDATE schema_changes"));
     }
 
     #[test]

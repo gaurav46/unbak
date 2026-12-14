@@ -47,25 +47,29 @@ use crate::models::{
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
     DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
     PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
+    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
     ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord,
     SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
     UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_RUNS_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, RunListParams, has_full_admin_permissions,
-    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, validate_connection_config, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
+    DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_RUNS_PAGE_LIMIT,
+    MetadataStore, NewClassificationSuggestion, NewUser, RunListParams, SchemaChangeListParams,
+    compute_schema_drift, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, policy_definition_references_change, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, validate_connection_config,
+    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -836,6 +840,7 @@ struct StoreInner {
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
     discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
+    schema_changes: BTreeMap<Uuid, SchemaChange>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
@@ -904,6 +909,7 @@ impl StoreInner {
             snapshots: BTreeMap::new(),
             discovery_jobs: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
+            schema_changes: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
@@ -2830,9 +2836,22 @@ impl MetadataStore for InMemoryStore {
                     && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
                     && existing_snap.snapshot_key == req.snapshot_key
                 {
+                    let mut existing_total = 0u32;
+                    let mut existing_breaking = 0u32;
+                    for change in guard.schema_changes.values() {
+                        if change.snapshot_id == existing_snap_id {
+                            existing_total = existing_total.saturating_add(1);
+                            if change.severity == SchemaChangeSeverity::Breaking {
+                                existing_breaking = existing_breaking.saturating_add(1);
+                            }
+                        }
+                    }
                     return Ok(CompleteDiscoveryJobResponse {
                         job: job.clone(),
                         snapshot: existing_snap.clone(),
+                        schema_changes_detected: existing_total,
+                        breaking_changes_detected: existing_breaking,
+                        idempotent_retry: true,
                     });
                 }
 
@@ -2875,6 +2894,19 @@ impl MetadataStore for InMemoryStore {
             let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
 
             let now = Timestamp::now();
+            // Identify the connection's immediately preceding snapshot before inserting the new one.
+            // First snapshot for a connection cleanly produces zero drift records.
+            let previous_snapshot_id = guard
+                .snapshots
+                .values()
+                .filter(|s| s.connection_id == connection_id)
+                .max_by(|a, b| {
+                    a.discovered_at
+                        .cmp(&b.discovered_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|s| s.id);
+
             let mut snap_hasher = Sha256::new();
             snap_hasher.update(connection_id.as_bytes());
             snap_hasher.update(req.snapshot_key.as_bytes());
@@ -2891,6 +2923,54 @@ impl MetadataStore for InMemoryStore {
             };
             guard.snapshots.insert(snapshot.id, snapshot.clone());
             guard.catalog_tables.insert(snapshot.id, req.tables);
+
+            // Compute and persist schema drift against the immediately preceding snapshot.
+            let mut schema_changes_detected = 0u32;
+            let mut breaking_changes_detected = 0u32;
+            if let Some(prev_snap_id) = previous_snapshot_id {
+                let prev_tables = guard
+                    .catalog_tables
+                    .get(&prev_snap_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let new_tables = guard
+                    .catalog_tables
+                    .get(&snapshot.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let active_policies: Vec<ActivePolicyContext<'_>> = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .filter_map(|p| {
+                        guard
+                            .policy_versions
+                            .range((p.id, 0)..=(p.id, u32::MAX))
+                            .rev()
+                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                            .map(|(_, pv)| ActivePolicyContext {
+                                policy: p,
+                                version: pv,
+                            })
+                    })
+                    .collect();
+                let detected = compute_schema_drift(
+                    connection_id,
+                    prev_snap_id,
+                    snapshot.id,
+                    &prev_tables,
+                    &new_tables,
+                    &active_policies,
+                    now,
+                );
+                for change in detected {
+                    schema_changes_detected = schema_changes_detected.saturating_add(1);
+                    if change.severity == SchemaChangeSeverity::Breaking {
+                        breaking_changes_detected = breaking_changes_detected.saturating_add(1);
+                    }
+                    guard.schema_changes.insert(change.id, change);
+                }
+            }
 
             let mut suggestions_registered = 0u32;
             for reported in req.suggestions {
@@ -2960,10 +3040,21 @@ impl MetadataStore for InMemoryStore {
                     "worker_id": req.worker_id,
                     "tables_discovered": tables_discovered,
                     "suggestions_registered": suggestions_registered,
+                    "schema_changes_detected": schema_changes_detected,
+                    "breaking_changes_detected": breaking_changes_detected,
                 }),
             });
 
-            (CompleteDiscoveryJobResponse { job, snapshot }, audit_rx)
+            (
+                CompleteDiscoveryJobResponse {
+                    job,
+                    snapshot,
+                    schema_changes_detected,
+                    breaking_changes_detected,
+                    idempotent_retry: false,
+                },
+                audit_rx,
+            )
         };
         await_audit_entry(audit_rx).await?;
         Ok(response)
@@ -3058,6 +3149,114 @@ impl MetadataStore for InMemoryStore {
         }
 
         Ok(CatalogResponse { snapshot, tables })
+    }
+
+    async fn list_schema_changes(
+        &self,
+        params: SchemaChangeListParams,
+    ) -> Result<Vec<SchemaChange>> {
+        let guard = self.read()?;
+        let mut results: Vec<SchemaChange> = guard
+            .schema_changes
+            .values()
+            .filter(|c| {
+                params
+                    .connection_id
+                    .is_none_or(|cid| c.connection_id == cid)
+                    && params.snapshot_id.is_none_or(|sid| c.snapshot_id == sid)
+                    && params.status.is_none_or(|st| c.status == st)
+                    && params.severity.is_none_or(|sev| c.severity == sev)
+            })
+            .cloned()
+            .collect();
+        results.sort_by(|a, b| {
+            b.detected_at
+                .cmp(&a.detected_at)
+                .then_with(|| {
+                    let rank = |s: SchemaChangeSeverity| match s {
+                        SchemaChangeSeverity::Breaking => 0u8,
+                        SchemaChangeSeverity::NonBreaking => 1u8,
+                    };
+                    rank(a.severity).cmp(&rank(b.severity))
+                })
+                .then_with(|| a.schema_name.cmp(&b.schema_name))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(results)
+    }
+
+    async fn resolve_schema_change(
+        &self,
+        actor: &AuthUser,
+        change_id: Uuid,
+        req: ResolveSchemaChangeRequest,
+    ) -> Result<SchemaChange> {
+        if req.status == SchemaChangeStatus::Unresolved {
+            return Err(ServerError::Validation(
+                "schema change resolution status must be `acknowledged` or `resolved`".to_owned(),
+            ));
+        }
+        let clean_note = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref note) = clean_note
+            && note.len() > 1024
+        {
+            return Err(ServerError::Validation(
+                "resolution note must not exceed 1024 bytes".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (updated, audit_rx) = {
+            let mut guard = self.write()?;
+            let change = guard
+                .schema_changes
+                .get_mut(&change_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "schema_change",
+                    id: change_id.to_string(),
+                })?;
+
+            let now = Timestamp::now();
+            change.status = req.status;
+            change.resolved_by = Some(actor.id());
+            change.resolved_at = Some(now);
+            change.resolution_note = clean_note.clone();
+            let updated = change.clone();
+
+            let action = match req.status {
+                SchemaChangeStatus::Acknowledged => "schema_change.acknowledge",
+                SchemaChangeStatus::Resolved => "schema_change.resolve",
+                SchemaChangeStatus::Unresolved => unreachable!("validated above"),
+            };
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: action.to_owned(),
+                resource_kind: "schema_change".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "connection_id": updated.connection_id,
+                    "snapshot_id": updated.snapshot_id,
+                    "schema_name": updated.schema_name,
+                    "table_name": updated.table_name,
+                    "column_name": updated.column_name,
+                    "change_kind": updated.change_kind.as_str(),
+                    "severity": updated.severity.as_str(),
+                    "status": updated.status.as_str(),
+                    "note": clean_note,
+                }),
+            });
+            (updated, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(updated)
     }
 
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry> {
@@ -3629,6 +3828,48 @@ impl MetadataStore for InMemoryStore {
                     .entry(updated.id)
                     .or_default()
                     .push(approval.clone());
+
+                // Automatically resolve unresolved schema drift records addressed by this newly
+                // approved policy version.
+                let auto_resolve_now = Timestamp::now();
+                let mut auto_resolved_drift_ids: Vec<Uuid> = Vec::new();
+                for change in guard.schema_changes.values_mut() {
+                    if change.connection_id != connection_id
+                        || change.status != SchemaChangeStatus::Unresolved
+                    {
+                        continue;
+                    }
+                    let only_this_or_no_other_policy = change
+                        .affected_policy_ids
+                        .iter()
+                        .all(|pid| *pid == policy_id);
+                    if !only_this_or_no_other_policy {
+                        continue;
+                    }
+                    let addressed = match change.change_kind {
+                        SchemaChangeKind::TableRemoved | SchemaChangeKind::ColumnRemoved => {
+                            change.affected_policy_ids.contains(&policy_id)
+                                && !policy_definition_references_change(&pv_def, change)
+                        }
+                        SchemaChangeKind::TypeChanged
+                        | SchemaChangeKind::NullabilityChanged
+                        | SchemaChangeKind::PrimaryKeyChanged => {
+                            change.affected_policy_ids.contains(&policy_id)
+                        }
+                        SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
+                            policy_definition_references_change(&pv_def, change)
+                        }
+                    };
+                    if addressed {
+                        change.status = SchemaChangeStatus::Resolved;
+                        change.resolved_by = Some(actor.id());
+                        change.resolved_at = Some(auto_resolve_now);
+                        change.resolution_note =
+                            Some(format!("Auto-resolved by approving policy v{version}"));
+                        auto_resolved_drift_ids.push(change.id);
+                    }
+                }
+
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3639,7 +3880,8 @@ impl MetadataStore for InMemoryStore {
                         "policy_id": policy_id,
                         "version": version,
                         "author_id": author_id,
-                        "approval_id": approval.id
+                        "approval_id": approval.id,
+                        "auto_resolved_schema_changes": auto_resolved_drift_ids,
                     }),
                 };
                 (
@@ -4087,6 +4329,14 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
+                let drift_policy = req.drift_policy.unwrap_or_else(|| {
+                    if policy.environment == PolicyEnvironment::LowerEnv {
+                        DriftPolicy::BlockBreaking
+                    } else {
+                        DriftPolicy::Warn
+                    }
+                });
+
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
@@ -4095,6 +4345,7 @@ impl MetadataStore for InMemoryStore {
                     policy_id: req.policy_id,
                     policy_version: req.policy_version,
                     target_mode: req.target_mode,
+                    drift_policy,
                     schedule_cron: req.schedule_cron,
                     created_by: actor.id(),
                     created_at: Timestamp::now(),
@@ -4106,7 +4357,12 @@ impl MetadataStore for InMemoryStore {
                     action: "pipeline.create".to_owned(),
                     resource_kind: "pipeline".to_owned(),
                     resource_id: pipeline.id.to_string(),
-                    metadata: json!({"name": pipeline.name, "policy_id": pipeline.policy_id, "policy_version": pipeline.policy_version}),
+                    metadata: json!({
+                        "name": pipeline.name,
+                        "policy_id": pipeline.policy_id,
+                        "policy_version": pipeline.policy_version,
+                        "drift_policy": pipeline.drift_policy.as_str(),
+                    }),
                 };
                 (pipeline, audit_event)
             };
@@ -4161,6 +4417,34 @@ impl MetadataStore for InMemoryStore {
             .saturating_mul(1000);
         let estimated_bytes = estimated_rows.saturating_mul(256);
 
+        let mut drift_changes: Vec<&SchemaChange> = guard
+            .schema_changes
+            .values()
+            .filter(|c| {
+                c.connection_id == pipeline.connection_id
+                    && c.status == SchemaChangeStatus::Unresolved
+                    && (pipeline.drift_policy == DriftPolicy::BlockAll
+                        || policy_definition_references_change(&pv.definition, c)
+                        || c.affected_policy_ids.contains(&pipeline.policy_id))
+            })
+            .collect();
+        drift_changes.sort_by(|a, b| {
+            let rank = |s: SchemaChangeSeverity| match s {
+                SchemaChangeSeverity::Breaking => 0u8,
+                SchemaChangeSeverity::NonBreaking => 1u8,
+            };
+            rank(a.severity)
+                .cmp(&rank(b.severity))
+                .then_with(|| a.schema_name.cmp(&b.schema_name))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let warnings: Vec<String> = drift_changes
+            .into_iter()
+            .map(format_schema_drift_warning)
+            .collect();
+
         Ok(DryRunResponse {
             pipeline_id,
             read_mode: mode,
@@ -4168,7 +4452,7 @@ impl MetadataStore for InMemoryStore {
             estimated_bytes,
             estimated_rows,
             partition_ids,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
@@ -4226,6 +4510,41 @@ impl MetadataStore for InMemoryStore {
                     return Err(ServerError::Validation(
                         "cannot start a run with an unapproved policy version".to_owned(),
                     ));
+                }
+
+                // Enforce configurable pipeline schema-drift gate before planning or leasing partitions.
+                if pipeline.drift_policy != DriftPolicy::Warn {
+                    let mut blocking: Vec<&SchemaChange> = guard
+                        .schema_changes
+                        .values()
+                        .filter(|c| {
+                            c.connection_id == pipeline.connection_id
+                                && c.status == SchemaChangeStatus::Unresolved
+                                && match pipeline.drift_policy {
+                                    DriftPolicy::Warn => false,
+                                    DriftPolicy::BlockBreaking => {
+                                        c.severity == SchemaChangeSeverity::Breaking
+                                            && (policy_definition_references_change(
+                                                &pv.definition,
+                                                c,
+                                            ) || c
+                                                .affected_policy_ids
+                                                .contains(&pipeline.policy_id))
+                                    }
+                                    DriftPolicy::BlockAll => true,
+                                }
+                        })
+                        .collect();
+                    if !blocking.is_empty() {
+                        blocking.sort_by_key(|a| a.id);
+                        let ids: Vec<String> = blocking.iter().map(|c| c.id.to_string()).collect();
+                        return Err(ServerError::Conflict(format!(
+                            "pipeline run blocked by drift_policy={} due to {} unresolved schema change(s): {}",
+                            pipeline.drift_policy.as_str(),
+                            ids.len(),
+                            ids.join(", ")
+                        )));
+                    }
                 }
 
                 let (read_mode, planned) = plan_deterministic_partitions(
@@ -6447,6 +6766,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -7548,6 +7868,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -7612,6 +7933,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -8728,6 +9050,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )

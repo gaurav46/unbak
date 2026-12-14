@@ -64,7 +64,19 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'sink_deleted':
       return [opTarget(['sinks']), auditTarget()];
     case 'snapshot_discovered':
-      return [opTarget(['connections']), opTarget(['snapshots']), auditTarget()];
+      return [
+        opTarget(['connections']),
+        opTarget(['snapshots']),
+        opTarget(['schema-changes']),
+        auditTarget(),
+      ];
+    case 'schema_drift_detected':
+      return [
+        opTarget(['schema-changes']),
+        opTarget(['snapshots']),
+        opTarget(['connections']),
+        auditTarget(),
+      ];
     case 'catalog_doc_updated':
       return [
         {
@@ -107,6 +119,9 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
           },
         });
         targets.push(opTarget(['policies', event.parent_id, 'versions-list']));
+      }
+      if (event.kind === 'policy_version_approved') {
+        targets.push(opTarget(['schema-changes']));
       }
       targets.push(auditTarget());
       return targets;

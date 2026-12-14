@@ -18,6 +18,7 @@ import {
   serializeRoute,
   type AccessTab,
   type AppRoute,
+  type CatalogView,
 } from './lib/router';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
@@ -155,6 +156,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
   );
 
   const commitRoute = useCallback((nextRoute: AppRoute, options?: { replace?: boolean }) => {
+    routeRef.current = nextRoute;
     setRoute(nextRoute);
     if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
       setSavedSnapshot((prev) => ({
@@ -299,26 +301,34 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     [navigate, routeForScreen],
   );
 
-  const handleChangeSnapshot = useCallback(
-    (next: SnapshotSelection) => {
-      const current = routeRef.current;
-      const hadFullSelection = Boolean(current.params.connectionId && current.params.snapshotId);
-      setSavedSnapshot(next);
-      if (current.screen === 'catalog' || current.screen === 'classifications') {
-        commitRoute(
-          {
-            screen: current.screen,
-            params: {
-              ...(next.connectionId ? { connectionId: next.connectionId } : {}),
-              ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
-            },
-          },
-          { replace: !hadFullSelection },
-        );
+  const handleChangeSnapshot = useCallback((next: SnapshotSelection) => {
+    setSavedSnapshot(next);
+    setRoute((prev) => {
+      if (prev.screen !== 'catalog' && prev.screen !== 'classifications') {
+        return prev;
       }
-    },
-    [commitRoute],
-  );
+      const hadFullSelection = Boolean(prev.params.connectionId && prev.params.snapshotId);
+      const nextRoute: AppRoute = {
+        screen: prev.screen,
+        params: {
+          ...(next.connectionId ? { connectionId: next.connectionId } : {}),
+          ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+          ...(prev.screen === 'catalog' && prev.params.view ? { view: prev.params.view } : {}),
+        },
+      };
+      routeRef.current = nextRoute;
+      const nextUrl = serializeRoute(nextRoute);
+      const currentUrl = `${window.location.pathname}${window.location.search}`;
+      if (nextUrl !== currentUrl) {
+        if (!hadFullSelection) {
+          window.history.replaceState(null, '', nextUrl);
+        } else {
+          window.history.pushState(null, '', nextUrl);
+        }
+      }
+      return nextRoute;
+    });
+  }, []);
 
   const handleInspectSnapshot = useCallback(
     (selection: SnapshotSelection) => {
@@ -327,6 +337,39 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
         params: {
           ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
           ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+        },
+      });
+    },
+    [navigate],
+  );
+
+  const handleSelectCatalogView = useCallback(
+    (view: CatalogView) => {
+      const current = routeRef.current;
+      commitRoute(
+        {
+          screen: 'catalog',
+          params: {
+            ...(snapshotSelection.connectionId
+              ? { connectionId: snapshotSelection.connectionId }
+              : {}),
+            ...(snapshotSelection.snapshotId ? { snapshotId: snapshotSelection.snapshotId } : {}),
+            ...(view === 'changes' ? { view: 'changes' } : {}),
+          },
+        },
+        { replace: current.screen === 'catalog' },
+      );
+    },
+    [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
+  );
+
+  const handleOpenPolicyFromDrift = useCallback(
+    (policyId: string, tableKey?: string) => {
+      navigate({
+        screen: 'policies',
+        params: {
+          policyId,
+          ...(tableKey ? { table: tableKey } : {}),
         },
       });
     },
@@ -399,6 +442,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             <CatalogExplorerScreen
               selection={snapshotSelection}
               onChangeSelection={handleChangeSnapshot}
+              view={route.params.view ?? 'tree'}
+              onChangeView={handleSelectCatalogView}
+              onOpenPolicy={handleOpenPolicyFromDrift}
             />
           )}
           {activeScreen === 'classifications' && (

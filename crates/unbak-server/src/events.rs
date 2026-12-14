@@ -101,6 +101,8 @@ pub enum RealtimeEventKind {
     SinkDeleted,
     /// A new source snapshot was discovered.
     SnapshotDiscovered,
+    /// Schema drift was detected when comparing a newly discovered snapshot against its predecessor.
+    SchemaDriftDetected,
     /// Catalog documentation was created or updated.
     CatalogDocUpdated,
     /// A classification suggestion was accepted, rejected, or overridden.
@@ -162,7 +164,7 @@ impl RealtimeEventKind {
             | Self::SinkUpdated
             | Self::SinkDeleted
             | Self::SnapshotDiscovered => "connections",
-            Self::CatalogDocUpdated => "catalog",
+            Self::CatalogDocUpdated | Self::SchemaDriftDetected => "catalog",
             Self::ClassificationReviewed | Self::SampleUnmasked => "classifications",
             Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
             Self::PolicyVersionSubmitted
@@ -719,6 +721,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::SinkUpdated
         | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
+        | RealtimeEventKind::SchemaDriftDetected
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
         | RealtimeEventKind::PolicyCreated

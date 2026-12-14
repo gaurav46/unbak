@@ -12,6 +12,27 @@
         ],
         "type": "object"
       },
+      "AffectedPolicyRef": {
+        "properties": {
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_name",
+          "policy_version"
+        ],
+        "type": "object"
+      },
       "ApprovalDecision": {
         "enum": [
           "approved",
@@ -644,8 +665,16 @@
       },
       "CompleteDiscoveryJobResponse": {
         "properties": {
+          "breaking_changes_detected": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "job": {
             "$ref": "#/components/schemas/DiscoveryJob"
+          },
+          "schema_changes_detected": {
+            "minimum": 0,
+            "type": "integer"
           },
           "snapshot": {
             "$ref": "#/components/schemas/SourceSnapshot"
@@ -653,7 +682,9 @@
         },
         "required": [
           "job",
-          "snapshot"
+          "snapshot",
+          "schema_changes_detected",
+          "breaking_changes_detected"
         ],
         "type": "object"
       },
@@ -880,6 +911,9 @@
           "connection_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
           },
           "name": {
             "type": "string"
@@ -1309,6 +1343,14 @@
           "table",
           "column",
           "glossary"
+        ],
+        "type": "string"
+      },
+      "DriftPolicy": {
+        "enum": [
+          "warn",
+          "block_breaking",
+          "block_all"
         ],
         "type": "string"
       },
@@ -1816,6 +1858,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "drift_policy": {
+            "$ref": "#/components/schemas/DriftPolicy"
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -1853,6 +1898,7 @@
           "policy_id",
           "policy_version",
           "target_mode",
+          "drift_policy",
           "created_by",
           "created_at"
         ],
@@ -2521,6 +2567,7 @@
           "sink_updated",
           "sink_deleted",
           "snapshot_discovered",
+          "schema_drift_detected",
           "catalog_doc_updated",
           "classification_reviewed",
           "sample_unmasked",
@@ -2638,6 +2685,23 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "ResolveSchemaChangeRequest": {
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/SchemaChangeStatus"
+          }
+        },
+        "required": [
+          "status"
+        ],
         "type": "object"
       },
       "ReviewClassificationRequest": {
@@ -2968,6 +3032,178 @@
           "committed",
           "failed",
           "aborted"
+        ],
+        "type": "string"
+      },
+      "SchemaChange": {
+        "properties": {
+          "affected_policies": {
+            "items": {
+              "$ref": "#/components/schemas/AffectedPolicyRef"
+            },
+            "type": "array"
+          },
+          "affected_policy_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "change_kind": {
+            "$ref": "#/components/schemas/SchemaChangeKind"
+          },
+          "column_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "connection_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "details": {
+            "type": "string"
+          },
+          "detected_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "new_is_primary_key": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "new_logical_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_native_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "new_nullable": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "previous_is_primary_key": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "previous_logical_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_native_type": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_nullable": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "previous_snapshot_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "resolution_note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_by": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "severity": {
+            "$ref": "#/components/schemas/SchemaChangeSeverity"
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/SchemaChangeStatus"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "connection_id",
+          "previous_snapshot_id",
+          "snapshot_id",
+          "schema_name",
+          "table_name",
+          "change_kind",
+          "severity",
+          "status",
+          "details",
+          "affected_policy_ids",
+          "affected_policies",
+          "detected_at"
+        ],
+        "type": "object"
+      },
+      "SchemaChangeKind": {
+        "enum": [
+          "table_added",
+          "table_removed",
+          "column_added",
+          "column_removed",
+          "type_changed",
+          "nullability_changed",
+          "primary_key_changed"
+        ],
+        "type": "string"
+      },
+      "SchemaChangeSeverity": {
+        "enum": [
+          "breaking",
+          "non_breaking"
+        ],
+        "type": "string"
+      },
+      "SchemaChangeStatus": {
+        "enum": [
+          "unresolved",
+          "acknowledged",
+          "resolved"
         ],
         "type": "string"
       },
@@ -8228,6 +8464,224 @@
         "summary": "Unmask sample values (samples:unmask; mandatory reason, audited)",
         "tags": [
           "classification"
+        ]
+      }
+    },
+    "/api/schema-changes": {
+      "get": {
+        "operationId": "listSchemaChanges",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "snapshot_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SchemaChangeStatus"
+            }
+          },
+          {
+            "in": "query",
+            "name": "severity",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/SchemaChangeSeverity"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SchemaChange"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/schema-changes/{id}/resolve": {
+      "post": {
+        "operationId": "resolveSchemaChange",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveSchemaChangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SchemaChange"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Acknowledge or resolve a schema drift record with hash-chained audit logging (policies:author)",
+        "tags": [
+          "catalog"
         ]
       }
     },

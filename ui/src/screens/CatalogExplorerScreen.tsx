@@ -7,19 +7,21 @@ import {
   type ColumnDef,
 } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
-import { useCatalog } from '../api/hooks';
+import { AlertTriangle, FolderTree, GitCompareArrows, Search, Table2 } from 'lucide-react';
+import { useCatalog, useSchemaChanges, useSnapshots } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
+import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
+import type { CatalogView } from '../lib/router';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -31,14 +33,53 @@ type CatalogTableFeatures = typeof CATALOG_TABLE_FEATURES;
 interface CatalogExplorerScreenProps {
   selection: SnapshotSelection;
   onChangeSelection: (next: SnapshotSelection) => void;
+  view?: CatalogView;
+  onChangeView?: (view: CatalogView) => void;
+  onOpenPolicy?: (policyId: string, tableKey?: string) => void;
 }
 
 export function CatalogExplorerScreen({
   selection,
   onChangeSelection,
+  view = 'tree',
+  onChangeView,
+  onOpenPolicy,
 }: CatalogExplorerScreenProps) {
   const catalogQuery = useCatalog(selection.snapshotId);
+  const snapshotsQuery = useSnapshots(selection.connectionId);
+  const snapshotChangesQuery = useSchemaChanges({
+    connection_id: selection.connectionId,
+    snapshot_id: selection.snapshotId,
+    enabled: Boolean(selection.connectionId || selection.snapshotId),
+  });
   const announce = useLiveAnnounce();
+
+  const [localView, setLocalView] = useState<CatalogView>(view);
+  const activeView = onChangeView ? view : localView;
+  const setActiveView = (next: CatalogView) => {
+    if (onChangeView) {
+      onChangeView(next);
+    } else {
+      setLocalView(next);
+    }
+  };
+
+  const unresolvedChangeCount = useMemo(
+    () => (snapshotChangesQuery.data ?? []).filter((c) => c.status === 'unresolved').length,
+    [snapshotChangesQuery.data],
+  );
+
+  const baselineSnapshot = useMemo(() => {
+    const prevId = snapshotChangesQuery.data?.[0]?.previous_snapshot_id;
+    const list = snapshotsQuery.data ?? [];
+    if (prevId) {
+      return list.find((s) => s.id === prevId) ?? null;
+    }
+    if (!selection.snapshotId || list.length < 2) return null;
+    const sorted = [...list].sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+    const idx = sorted.findIndex((s) => s.id === selection.snapshotId);
+    return idx >= 0 && idx + 1 < sorted.length ? sorted[idx + 1]! : null;
+  }, [snapshotChangesQuery.data, snapshotsQuery.data, selection.snapshotId]);
 
   const [selectedTableId, setSelectedTableId] = useState<string | null>(null);
   const [columnFilter, setColumnFilter] = useState('');
@@ -231,11 +272,78 @@ export function CatalogExplorerScreen({
   return (
     <div className="space-y-4">
       <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
-        <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
+        <div className="flex flex-wrap items-center gap-3">
+          <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
+          {activeView === 'changes' && baselineSnapshot && (
+            <span
+              data-testid="baseline-snapshot-label"
+              className="inline-flex items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1 text-xs text-slate-600"
+            >
+              Compared to{' '}
+              <span className="font-mono font-semibold text-slate-800">
+                {baselineSnapshot.snapshot_key}
+              </span>
+            </span>
+          )}
+        </div>
 
-        <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="tablist"
+            aria-label="Catalog view"
+            className="inline-flex rounded-full border border-outline bg-surface-container-low p-0.5"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'tree'}
+              onClick={() => setActiveView('tree')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                activeView === 'tree'
+                  ? 'bg-secondary-container text-on-secondary-container shadow-xs'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <FolderTree className="h-3.5 w-3.5" aria-hidden="true" />
+              Catalog Tree
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeView === 'changes'}
+              onClick={() => setActiveView('changes')}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                activeView === 'changes'
+                  ? 'bg-secondary-container text-on-secondary-container shadow-xs'
+                  : 'text-on-surface-variant hover:text-on-surface'
+              }`}
+            >
+              <GitCompareArrows className="h-3.5 w-3.5" aria-hidden="true" />
+              Schema Changes
+              {unresolvedChangeCount > 0 && (
+                <span
+                  data-testid="schema-changes-tab-count"
+                  className="inline-flex min-w-[18px] h-[18px] items-center justify-center rounded-full bg-rose-700 px-1.5 text-[10px] font-bold leading-none text-white"
+                >
+                  {unresolvedChangeCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {activeView === 'tree' && (
+            <div className="text-xs text-slate-500">{tables.length} tables discovered</div>
+          )}
+        </div>
       </div>
 
+      {activeView === 'changes' ? (
+        <SchemaChangesPanel
+          connectionId={selection.connectionId}
+          snapshotId={selection.snapshotId}
+          onOpenPolicy={onOpenPolicy}
+        />
+      ) : (
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         {/* Schema / Table Tree */}
         <aside
@@ -564,6 +672,7 @@ export function CatalogExplorerScreen({
           </ScrollableRegion>
         </section>
       </div>
+      )}
     </div>
   );
 }

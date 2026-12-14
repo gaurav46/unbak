@@ -1131,6 +1131,163 @@ pub struct CatalogResponse {
     pub tables: Vec<CatalogTableDto>,
 }
 
+/// Kind of structural schema change detected between consecutive snapshots of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaChangeKind {
+    /// A new table appeared in the newer snapshot.
+    TableAdded,
+    /// A previously discovered table is absent in the newer snapshot.
+    TableRemoved,
+    /// A new column appeared in an existing table.
+    ColumnAdded,
+    /// A previously discovered column was dropped from an existing table.
+    ColumnRemoved,
+    /// A column's logical or native SQL type changed.
+    TypeChanged,
+    /// A column's nullability changed (`NULL` <-> `NOT NULL`).
+    NullabilityChanged,
+    /// A table or column primary-key membership changed.
+    PrimaryKeyChanged,
+}
+
+impl SchemaChangeKind {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TableAdded => "table_added",
+            Self::TableRemoved => "table_removed",
+            Self::ColumnAdded => "column_added",
+            Self::ColumnRemoved => "column_removed",
+            Self::TypeChanged => "type_changed",
+            Self::NullabilityChanged => "nullability_changed",
+            Self::PrimaryKeyChanged => "primary_key_changed",
+        }
+    }
+}
+
+/// Governance impact classification of a detected schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaChangeSeverity {
+    /// Potentially breaks existing policies or pipelines (removed table/column, type change,
+    /// primary-key change, or nullability tightening on an allow-listed column).
+    Breaking,
+    /// Additive or non-breaking structural change (added table/column, or non-breaking nullability change).
+    NonBreaking,
+}
+
+impl SchemaChangeSeverity {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Breaking => "breaking",
+            Self::NonBreaking => "non_breaking",
+        }
+    }
+}
+
+/// Triage lifecycle status of a persisted schema change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaChangeStatus {
+    /// Newly detected and not yet triaged by a steward.
+    Unresolved,
+    /// Reviewed and explicitly acknowledged by a steward (clears pipeline drift gates).
+    Acknowledged,
+    /// Resolved by a steward or automatically when an approved policy version addresses the drift.
+    Resolved,
+}
+
+impl SchemaChangeStatus {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unresolved => "unresolved",
+            Self::Acknowledged => "acknowledged",
+            Self::Resolved => "resolved",
+        }
+    }
+}
+
+/// Metadata-only reference to an active policy affected by a schema change.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AffectedPolicyRef {
+    /// Policy UUID.
+    pub policy_id: Uuid,
+    /// Policy display name.
+    pub policy_name: String,
+    /// Approved policy version number affected by the change.
+    pub policy_version: u32,
+}
+
+/// Persisted schema drift ledger record comparing two consecutive snapshots of a connection.
+///
+/// Contains schema metadata only — never raw data samples or PHI.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SchemaChange {
+    /// Unique schema change UUID.
+    pub id: Uuid,
+    /// Source connection UUID.
+    pub connection_id: Uuid,
+    /// Immediately preceding baseline snapshot UUID.
+    pub previous_snapshot_id: Uuid,
+    /// Newer snapshot UUID where drift was detected.
+    pub snapshot_id: Uuid,
+    /// Schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Table name.
+    pub table_name: String,
+    /// Column name (`None` for table-level changes such as `table_added` / `table_removed`).
+    pub column_name: Option<String>,
+    /// Structural change kind.
+    pub change_kind: SchemaChangeKind,
+    /// Breaking vs non-breaking severity classification.
+    pub severity: SchemaChangeSeverity,
+    /// Current triage status (`unresolved`, `acknowledged`, or `resolved`).
+    pub status: SchemaChangeStatus,
+    /// Native type in the previous snapshot, if applicable.
+    pub previous_native_type: Option<String>,
+    /// Native type in the new snapshot, if applicable.
+    pub new_native_type: Option<String>,
+    /// Canonical logical type in the previous snapshot, if applicable.
+    pub previous_logical_type: Option<String>,
+    /// Canonical logical type in the new snapshot, if applicable.
+    pub new_logical_type: Option<String>,
+    /// Nullability in the previous snapshot, if applicable.
+    pub previous_nullable: Option<bool>,
+    /// Nullability in the new snapshot, if applicable.
+    pub new_nullable: Option<bool>,
+    /// Primary-key flag in the previous snapshot, if applicable.
+    pub previous_is_primary_key: Option<bool>,
+    /// Primary-key flag in the new snapshot, if applicable.
+    pub new_is_primary_key: Option<bool>,
+    /// Human-readable, metadata-only summary of the structural change.
+    pub details: String,
+    /// IDs of active policies impacted by this change.
+    pub affected_policy_ids: Vec<Uuid>,
+    /// Display references for active policies impacted by this change.
+    pub affected_policies: Vec<AffectedPolicyRef>,
+    /// UTC timestamp when the change was detected.
+    pub detected_at: Timestamp,
+    /// User UUID who acknowledged or resolved this change, if any.
+    pub resolved_by: Option<Uuid>,
+    /// UTC timestamp when this change was acknowledged or resolved, if any.
+    pub resolved_at: Option<Timestamp>,
+    /// Optional steward resolution note (metadata only; never PHI).
+    pub resolution_note: Option<String>,
+}
+
+/// Request body for `POST /api/schema-changes/{id}/resolve`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveSchemaChangeRequest {
+    /// Target triage status (`acknowledged` or `resolved`).
+    pub status: SchemaChangeStatus,
+    /// Optional steward note recorded in the hash-chained audit log.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// Kind of object documented in `doc_entries`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1695,6 +1852,29 @@ pub struct PolicyPreviewResponse {
     pub audit_entry_id: Option<Uuid>,
 }
 
+/// Pipeline schema-drift execution gate policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftPolicy {
+    /// Emit drift warnings in dry-run output without blocking `start_run`.
+    Warn,
+    /// Block `start_run` with HTTP 409 when unresolved breaking drift impacts the bound policy.
+    BlockBreaking,
+    /// Block `start_run` with HTTP 409 when any unresolved drift (breaking or non-breaking) exists.
+    BlockAll,
+}
+
+impl DriftPolicy {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Warn => "warn",
+            Self::BlockBreaking => "block_breaking",
+            Self::BlockAll => "block_all",
+        }
+    }
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pipeline {
@@ -1712,6 +1892,8 @@ pub struct Pipeline {
     pub policy_version: u32,
     /// Target write mode.
     pub target_mode: TargetMode,
+    /// Schema-drift gate enforced before starting runs (`warn`, `block_breaking`, or `block_all`).
+    pub drift_policy: DriftPolicy,
     /// Optional cron schedule.
     pub schedule_cron: Option<String>,
     /// Creator user ID.
@@ -1735,6 +1917,10 @@ pub struct CreatePipelineRequest {
     pub policy_version: u32,
     /// Target write mode.
     pub target_mode: TargetMode,
+    /// Optional schema-drift gate (`warn`, `block_breaking`, or `block_all`).
+    /// Defaults to `block_breaking` for `lower-env` policies and `warn` otherwise.
+    #[serde(default)]
+    pub drift_policy: Option<DriftPolicy>,
     /// Optional cron schedule.
     pub schedule_cron: Option<String>,
 }
@@ -2116,6 +2302,15 @@ pub struct CompleteDiscoveryJobResponse {
     pub job: DiscoveryJob,
     /// Newly registered source snapshot.
     pub snapshot: SourceSnapshot,
+    /// Number of schema drift records persisted against the prior snapshot (0 for first snapshot).
+    #[serde(default)]
+    pub schema_changes_detected: u32,
+    /// Number of breaking schema drift records detected in this snapshot.
+    #[serde(default)]
+    pub breaking_changes_detected: u32,
+    /// Internal flag set when returning an idempotent retry response (not serialized on the wire).
+    #[serde(skip)]
+    pub idempotent_retry: bool,
 }
 
 /// Request body for `POST /api/worker/discovery/{job_id}/fail`.

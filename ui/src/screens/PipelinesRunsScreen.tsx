@@ -31,7 +31,14 @@ import {
   useSinks,
   useStartRun,
 } from '../api/hooks';
-import type { DryRunResponse, Pipeline, Run, RunStatus, TargetMode } from '../api/types';
+import type {
+  DriftPolicy,
+  DryRunResponse,
+  Pipeline,
+  Run,
+  RunStatus,
+  TargetMode,
+} from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
@@ -332,11 +339,23 @@ export function PipelinesRunsScreen({
                       </strong>{' '}
                       → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
                     </p>
-                    {pipe.schedule_cron && (
-                      <p className="text-xs text-slate-500 font-mono">
-                        schedule {pipe.schedule_cron}
-                      </p>
-                    )}
+                    <div className="mt-1 flex flex-wrap items-center gap-2">
+                      <span
+                        data-testid={`pipeline-drift-policy-${pipe.id}`}
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                          pipe.drift_policy === 'warn'
+                            ? 'border-slate-300 bg-slate-50 text-slate-700'
+                            : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                        }`}
+                      >
+                        Drift gate: {formatDriftPolicy(pipe.drift_policy)}
+                      </span>
+                      {pipe.schedule_cron && (
+                        <span className="text-xs text-slate-500 font-mono">
+                          schedule {pipe.schedule_cron}
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <ActionButton
@@ -625,6 +644,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
+  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
   const [error, setError] = useState<string | null>(null);
 
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
@@ -652,6 +672,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
         target_mode: targetMode || policy.target_mode,
+        ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
         schedule_cron: cron.trim() || null,
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
@@ -727,7 +748,23 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           <option value="lake">lake</option>
         </Select>
       </label>
-      <label className="block sm:col-span-2">
+      <label className="block">
+        <span className="font-medium text-slate-700">Schema drift policy</span>
+        <Select
+          value={driftPolicy}
+          onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy | '')}
+          className="mt-1 w-full rounded-md px-2 py-1"
+        >
+          <option value="">
+            environment default (
+            {policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
+          </option>
+          <option value="warn">warn (allow run with warnings)</option>
+          <option value="block_breaking">block_breaking (block unresolved breaking drift)</option>
+          <option value="block_all">block_all (block any unresolved drift)</option>
+        </Select>
+      </label>
+      <label className="block">
         <span className="font-medium text-slate-700">Schedule (cron, optional)</span>
         <TextInput
           value={cron}
@@ -1232,4 +1269,15 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
       )}
     </div>
   );
+}
+
+function formatDriftPolicy(policy: DriftPolicy): string {
+  switch (policy) {
+    case 'warn':
+      return 'Warn';
+    case 'block_breaking':
+      return 'Block breaking';
+    case 'block_all':
+      return 'Block all';
+  }
 }

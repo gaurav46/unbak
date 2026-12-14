@@ -2,6 +2,7 @@ import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 
 export type AccessTab = 'users' | 'roles';
+export type CatalogView = 'tree' | 'changes';
 
 interface RouteParams {
   connectionId?: string;
@@ -14,6 +15,7 @@ interface RouteParams {
   userId?: string;
   roleId?: string;
   tab?: AccessTab;
+  view?: CatalogView;
 }
 
 export interface AppRoute {
@@ -48,7 +50,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
 
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
   connections: ['connectionId'],
-  catalog: ['connectionId', 'snapshotId', 'table'],
+  catalog: ['connectionId', 'snapshotId', 'table', 'view'],
   classifications: ['connectionId', 'snapshotId'],
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
@@ -71,6 +73,7 @@ const VALID_SCREENS = new Set<ScreenId>([
 ]);
 
 const VALID_TABS = new Set<AccessTab>(['users', 'roles']);
+const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -112,6 +115,10 @@ export function parseRoute(
     if (key === 'tab') {
       if (VALID_TABS.has(raw as AccessTab)) {
         params.tab = raw as AccessTab;
+      }
+    } else if (key === 'view') {
+      if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
+        params.view = raw as CatalogView;
       }
     } else {
       params[key] = raw;
@@ -187,6 +194,7 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         params: {
           ...(parentId ? { connectionId: parentId } : {}),
           ...(resourceId ? { snapshotId: resourceId } : {}),
+          ...(event.kind === 'schema_drift_detected' ? { view: 'changes' as const } : {}),
         },
       };
 

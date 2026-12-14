@@ -41,9 +41,10 @@ use crate::models::{
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
     LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
     TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
@@ -52,7 +53,7 @@ use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
-    validate_password_strength,
+    SchemaChangeListParams, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -393,6 +394,11 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_discovery_jobs),
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
+        .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/{id}/resolve",
+            post(resolve_schema_change),
+        )
         .route("/api/catalog/docs", put(upsert_doc))
         .route(
             "/api/snapshots/{id}/classifications",
@@ -1189,6 +1195,47 @@ async fn get_catalog(
     Ok(Json(state.store.get_catalog(snapshot_id).await?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SchemaChangesQuery {
+    connection_id: Option<Uuid>,
+    snapshot_id: Option<Uuid>,
+    status: Option<SchemaChangeStatus>,
+    severity: Option<SchemaChangeSeverity>,
+}
+
+async fn list_schema_changes(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<SchemaChangesQuery>,
+) -> Result<Json<Vec<SchemaChange>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: query.connection_id,
+                snapshot_id: query.snapshot_id,
+                status: query.status,
+                severity: query.severity,
+            })
+            .await?,
+    ))
+}
+
+async fn resolve_schema_change(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(change_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ResolveSchemaChangeRequest>,
+) -> Result<Json<SchemaChange>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state
+        .store
+        .resolve_schema_change(&user, change_id, req)
+        .await?;
+    Ok(Json(updated))
+}
+
 async fn upsert_doc(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1808,22 +1855,47 @@ async fn complete_discovery_job(
         .store
         .complete_discovery_job(&user, job_id, req)
         .await?;
-    emit_event(
-        &state,
-        &user,
-        RealtimeEventKind::SnapshotDiscovered,
-        "snapshot",
-        completed.snapshot.id.to_string(),
-        Some(completed.snapshot.connection_id.to_string()),
-        format!(
-            "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
-            completed.snapshot.snapshot_key,
-            completed.job.tables_discovered,
-            completed.job.suggestions_registered,
-        ),
-        None,
-        EventSeverity::Success,
-    );
+    if !completed.idempotent_retry {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SnapshotDiscovered,
+            "snapshot",
+            completed.snapshot.id.to_string(),
+            Some(completed.snapshot.connection_id.to_string()),
+            format!(
+                "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
+                completed.snapshot.snapshot_key,
+                completed.job.tables_discovered,
+                completed.job.suggestions_registered,
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        if completed.schema_changes_detected > 0 {
+            let severity = if completed.breaking_changes_detected > 0 {
+                EventSeverity::Warning
+            } else {
+                EventSeverity::Info
+            };
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::SchemaDriftDetected,
+                "snapshot",
+                completed.snapshot.id.to_string(),
+                Some(completed.snapshot.connection_id.to_string()),
+                format!(
+                    "Detected {} schema change(s) ({} breaking) in snapshot \"{}\"",
+                    completed.schema_changes_detected,
+                    completed.breaking_changes_detected,
+                    completed.snapshot.snapshot_key,
+                ),
+                None,
+                severity,
+            );
+        }
+    }
     Ok(Json(completed))
 }
 

@@ -47,6 +47,7 @@ import type {
   RealtimeEvent,
   RealtimeEventKind,
   ResetPasswordRequest,
+  ResolveSchemaChangeRequest,
   ReviewClassificationRequest,
   RoleRecord,
   RotatePqcKeysRequest,
@@ -114,6 +115,7 @@ interface MockStateSyncSnapshot {
   snapshots: MockState['snapshots'];
   discoveryJobs: MockState['discoveryJobs'];
   catalogs: [string, NonNullable<ReturnType<MockState['catalogs']['get']>>][];
+  schemaChanges: MockState['schemaChanges'];
   suggestions: MockState['suggestions'];
   policies: MockState['policies'];
   policyVersions: MockState['policyVersions'];
@@ -162,6 +164,10 @@ function serializeStateSync(): MockStateSyncSnapshot {
       },
     ]),
     suggestions: state.suggestions.map((s) => ({ ...s })),
+    schemaChanges: state.schemaChanges.map((sc) => ({
+      ...sc,
+      affected_policies: sc.affected_policies.map((p) => ({ ...p })),
+    })),
     policies: state.policies.map((p) => ({ ...p })),
     policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
     approvals: state.approvals.map((a) => ({ ...a })),
@@ -194,6 +200,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
     state.catalogs = new Map(snap.catalogs);
   }
   state.suggestions = snap.suggestions;
+  if (Array.isArray(snap.schemaChanges)) {
+    state.schemaChanges = snap.schemaChanges;
+  }
   state.policies = snap.policies;
   state.policyVersions = snap.policyVersions;
   state.approvals = snap.approvals;
@@ -216,6 +225,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   sink_updated: 'connections',
   sink_deleted: 'connections',
   snapshot_discovered: 'connections',
+  schema_drift_detected: 'catalog',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
   sample_unmasked: 'classifications',
@@ -1109,6 +1119,26 @@ async function decide(
     created_at: now,
   };
   state.approvals.push(approval);
+  if (decision === 'approved') {
+    for (const sc of state.schemaChanges) {
+      if (sc.connection_id !== policy.connection_id || sc.status !== 'unresolved') continue;
+      const impacted =
+        sc.affected_policies.some((p) => p.policy_id === policy.id) ||
+        pv.definition.tables.some(
+          (t) =>
+            t.schema_name.toLowerCase() === sc.schema_name.toLowerCase() &&
+            t.table_name.toLowerCase() === sc.table_name.toLowerCase() &&
+            (sc.column_name === null ||
+              t.columns.some((c) => c.column.toLowerCase() === sc.column_name?.toLowerCase())),
+        );
+      if (impacted) {
+        sc.status = 'resolved';
+        sc.resolved_by = ctx.caller.id;
+        sc.resolved_at = now;
+        sc.resolution_note = `Auto-resolved by approval of policy "${policy.name}" v${pv.version}`;
+      }
+    }
+  }
   await appendMockAuditEntry(state, {
     actor_id: ctx.caller.id,
     actor_role: primaryRoleOf(ctx.caller),
@@ -3158,6 +3188,58 @@ export const handlers: HttpHandler[] = [
     return response;
   }),
 
+  // --- schema drift ledger --------------------------------------------------------------------
+  route('get', '/schema-changes', ({ url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const connectionId = url.searchParams.get('connection_id');
+    const snapshotId = url.searchParams.get('snapshot_id');
+    const status = url.searchParams.get('status');
+    const severity = url.searchParams.get('severity');
+    return state.schemaChanges
+      .filter((c) => !connectionId || c.connection_id === connectionId)
+      .filter((c) => !snapshotId || c.snapshot_id === snapshotId)
+      .filter((c) => !status || c.status === status)
+      .filter((c) => !severity || c.severity === severity)
+      .slice()
+      .sort(
+        (a, b) =>
+          b.detected_at.localeCompare(a.detected_at) ||
+          a.schema_name.localeCompare(b.schema_name) ||
+          a.table_name.localeCompare(b.table_name) ||
+          (a.column_name ?? '').localeCompare(b.column_name ?? ''),
+      );
+  }),
+  route('post', '/schema-changes/{id}/resolve', async ({ request, params, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const body = await jsonBody<ResolveSchemaChangeRequest>(request);
+    if (body.status !== 'acknowledged' && body.status !== 'resolved') {
+      throw validation('resolution status must be acknowledged or resolved');
+    }
+    const change = state.schemaChanges.find((c) => c.id === params.id);
+    if (!change) throw notFound('schema_change', params.id ?? '');
+    const now = new Date().toISOString();
+    change.status = body.status;
+    change.resolved_by = caller.id;
+    change.resolved_at = now;
+    change.resolution_note = body.note?.trim() ? body.note.trim() : null;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'schema_change.resolve',
+      resource_kind: 'schema_change',
+      resource_id: change.id,
+      metadata: {
+        connection_id: change.connection_id,
+        snapshot_id: change.snapshot_id,
+        schema_name: change.schema_name,
+        table_name: change.table_name,
+        column_name: change.column_name,
+        status: change.status,
+      },
+    });
+    return { ...change };
+  }),
+
   // --- pipelines and runs ---------------------------------------------------------------------
   route('get', '/pipelines', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
@@ -3170,13 +3252,15 @@ export const handlers: HttpHandler[] = [
       requirePermission(caller, 'pipelines:manage');
       const body = await jsonBody<CreatePipelineRequest>(request);
       if (!body.name?.trim()) throw validation('pipeline name must be non-empty');
-      findPolicy(body.policy_id);
+      const policy = findPolicy(body.policy_id);
       const pv = findVersion(body.policy_id, body.policy_version);
       if (pv.state !== 'approved') {
         throw validation(
           `pipeline must reference an approved policy version (v${pv.version} is ${pv.state})`,
         );
       }
+      const driftPolicy =
+        body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
       const created = {
         id: nextMockId(MOCK_ID_KIND.pipeline),
         name: body.name,
@@ -3185,6 +3269,7 @@ export const handlers: HttpHandler[] = [
         policy_version: body.policy_version,
         sink_id: body.sink_id,
         target_mode: body.target_mode,
+        drift_policy: driftPolicy,
         schedule_cron: body.schedule_cron ?? null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
@@ -3206,6 +3291,15 @@ export const handlers: HttpHandler[] = [
     const { pipeline, pv, specs } = partitionsFor(params.id ?? '', 4);
     const warnings =
       pv.state === 'approved' ? [] : [`policy version v${pv.version} is ${pv.state}, not approved`];
+    const unresolvedDrift = state.schemaChanges.filter(
+      (c) => c.connection_id === pipeline.connection_id && c.status === 'unresolved',
+    );
+    for (const c of unresolvedDrift) {
+      const target = c.column_name
+        ? `${c.schema_name}.${c.table_name}.${c.column_name}`
+        : `${c.schema_name}.${c.table_name}`;
+      warnings.push(`${c.severity} schema drift (${c.change_kind}): ${target} [${c.id}]`);
+    }
     return {
       pipeline_id: pipeline.id,
       read_mode: 'selective' as const,
@@ -3225,6 +3319,18 @@ export const handlers: HttpHandler[] = [
       const { pipeline, pv, specs } = partitionsFor(params.id ?? '', body.partition_count ?? 4);
       if (pv.state !== 'approved') {
         throw validation(`run requires an approved policy version (v${pv.version} is ${pv.state})`);
+      }
+      if (pipeline.drift_policy !== 'warn') {
+        const blocking = state.schemaChanges.filter((c) => {
+          if (c.connection_id !== pipeline.connection_id || c.status !== 'unresolved') return false;
+          if (pipeline.drift_policy === 'block_all') return true;
+          return c.severity === 'breaking';
+        });
+        if (blocking.length > 0) {
+          throw conflict(
+            `pipeline run blocked by drift_policy=${pipeline.drift_policy} due to ${blocking.length} unresolved schema change(s): ${blocking.map((c) => c.id).join(', ')}`,
+          );
+        }
       }
       const runId = nextMockId(MOCK_ID_KIND.run);
       const partitions: RunPartition[] = specs.map((s) => ({
