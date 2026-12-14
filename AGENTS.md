@@ -40,7 +40,7 @@ Start here for repository-wide rules and CI-enforced checks.
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
 (`cargo fmt --all --check`, `cd ui && npm run format:check && npm run lint`, `docs/deck/build.py`
-freshness, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, and run
+freshness, `deploy/dev` Python unit tests, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, and run
 `cargo clippy`, `cargo deny --all-features --locked check`, and `cd ui && npm run typecheck` on `pre-push`.
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
@@ -93,6 +93,12 @@ python3 deploy/helm/verify_render.py
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+### Deploy scripts (`deploy-scripts` job)
+
+```bash
+python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ```
 
 ### Integration smoke, commits & PR titles

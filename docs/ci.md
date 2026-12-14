@@ -13,6 +13,7 @@
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` and every external `uses:` action is pinned to a 40-character commit SHA | Yes |
+| `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -93,6 +94,12 @@ python3 deploy/helm/verify_render.py
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+```
+
+### Deploy scripts (`deploy-scripts` job)
+
+```bash
+python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ```
 
 ### Docs and deck (`docs` job)
