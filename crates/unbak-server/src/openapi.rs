@@ -520,21 +520,28 @@ fn build_paths() -> Value {
             )
         }),
     );
-    add(
-        "/api/policies/{id}/preview",
-        json!({
-            "post": op(
-                "previewPolicyColumns",
-                "policies",
-                "Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked (or audited unmasked) samples",
-                true,
-                json!([id_param.clone()]),
-                Some(req_body("PolicyPreviewRequest")),
-                "200",
-                ref_schema("PolicyPreviewResponse")
-            )
-        }),
+    let mut preview_op = op(
+        "previewPolicyColumns",
+        "policies",
+        "Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked or audited unmasked samples (samples:view_masked + policies:author|policies:approve; samples:unmask when use_unmasked)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("PolicyPreviewRequest")),
+        "200",
+        ref_schema("PolicyPreviewResponse"),
     );
+    if let Some(responses) = preview_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (preview request body exceeds 128 KiB limit; empty body)"
+            }),
+        );
+    }
+    add("/api/policies/{id}/preview", json!({ "post": preview_op }));
     add(
         "/api/pipelines",
         json!({
@@ -2598,6 +2605,20 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains("samples:view_masked")),
             "listClassifications summary must reference samples:view_masked"
+        );
+        let preview_op = &paths["/api/policies/{id}/preview"]["post"];
+        assert!(
+            preview_op["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("samples:view_masked")
+                    && s.contains("policies:author")
+                    && s.contains("samples:unmask")),
+            "previewPolicyColumns summary must reference canonical permissions"
+        );
+        let preview_413 = &preview_op["responses"]["413"];
+        assert!(
+            preview_413.is_object() && preview_413.get("content").is_none(),
+            "POST /api/policies/{{id}}/preview must document empty-body 413 Payload Too Large"
         );
 
         // Recursively verify every $ref resolves to a defined component schema.

@@ -132,11 +132,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `secret` columns — both on base column rules and in row-rule `column_overrides`.
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
   `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array`, `redact_array`,
-  `generalize_array`, `null_array`, `cast_array`) with deterministic ephemeral keys derived via
-  `unbak-keys` (never touching production key material) over cached `masked_samples` (capped at 10
-  values per column, with deterministic type-matched synthetic fallback when a column has no
-  suggestion). Requires `samples:view_masked` plus `policies:author` or `policies:approve`; opt-in
-  unmasked previews additionally require `samples:unmask` and a mandatory business reason, record a
+  `generalize_array`, `null_array`, `cast_array`) on `tokio::task::spawn_blocking` with
+  deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
+  cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
+  body, and deterministic type-matched synthetic fallback when a column has no suggestion). Enforces
+  cross-connection snapshot ownership (`snapshot.connection_id == policy.connection_id`), requires
+  `samples:view_masked` plus `policies:author` or `policies:approve`; opt-in unmasked previews
+  additionally require `samples:unmask` and a bounded non-empty business reason, wrap cached samples
+  in `Sensitive<Zeroizing<Vec<String>>>`, validate requests before recording a
   `sample.preview_unmasked` audit event (metadata only), and never broadcast sample values over
   real-time events.
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,

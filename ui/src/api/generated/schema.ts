@@ -494,7 +494,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked (or audited unmasked) samples */
+        /** Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked or audited unmasked samples (samples:view_masked + policies:author|policies:approve; samples:unmask when use_unmasked) */
         post: operations["previewPolicyColumns"];
         delete?: never;
         options?: never;
@@ -4530,6 +4530,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Payload Too Large (preview request body exceeds 128 KiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation error */
             422: {
