@@ -38,9 +38,7 @@ tracing-subscriber.workspace = true
 unbak-core = { workspace = true, features = ["serde"] }
 unbak-keys.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio-tungstenite.workspace = true
-unbak-testkit.workspace = true
