@@ -2,12 +2,23 @@
 name = "unbak-fuzz"
 version = "0.0.0"
 edition = "2024"
+license = "Apache-2.0"
 publish = false
 
 [package.metadata]
 cargo-fuzz = true
 
 [workspace]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
 
 [dependencies]
 arrow-schema = { version = "60.2.0", default-features = false }

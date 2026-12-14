@@ -28,6 +28,7 @@ export const SCREEN_PATHS: Record<ScreenId, string> = {
   policies: '/policies',
   approvals: '/approvals',
   pipelines: '/pipelines',
+  keys: '/keys',
   users: '/users',
 };
 
@@ -39,6 +40,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/policies': 'policies',
   '/approvals': 'approvals',
   '/pipelines': 'pipelines',
+  '/keys': 'keys',
   '/users': 'users',
 };
 
@@ -49,6 +51,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId'],
+  keys: [],
   users: ['tab', 'userId', 'roleId'],
 };
 
@@ -59,6 +62,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'policies',
   'approvals',
   'pipelines',
+  'keys',
   'users',
 ]);
 
@@ -226,6 +230,9 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         },
       };
 
+    case 'keys':
+      return { screen: 'keys', params: {} };
+
     case 'users':
       if (
         event.kind === 'role_created' ||
@@ -238,12 +245,7 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
           params: { tab: 'roles', ...(resourceId ? { roleId: resourceId } : {}) },
         };
       }
-      if (
-        event.kind === 'pqc_keys_rotated' ||
-        event.kind === 'key_created' ||
-        event.kind === 'key_rotated' ||
-        event.resource_kind === 'pqc_key'
-      ) {
+      if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
         return { screen: 'users', params: { tab: 'pqc' } };
       }
       return {

@@ -14,7 +14,6 @@ import {
   applyRealtimeEventToCache,
   RealtimeContext,
   RealtimeProvider,
-  SESSION_RUNS_KEY,
   useRealtimeConnectionState,
   type RealtimeContextValue,
 } from './RealtimeContext';
@@ -139,6 +138,34 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       invalidateSpy.mockClear();
       applyRealtimeEventToCache(queryClient, remoteEvent({ kind }));
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    }
+
+    const runKinds: RealtimeEventKind[] = [
+      'run_started',
+      'run_updated',
+      'run_committed',
+      'run_aborted',
+    ];
+    for (const kind of runKinds) {
+      invalidateSpy.mockClear();
+      queryClient.setQueryData(['runs', 'run-cache-test-1'], { id: 'run-cache-test-1' });
+      queryClient.setQueryData(['runs', 'list', {}], [{ id: 'run-cache-test-1' }]);
+      applyRealtimeEventToCache(
+        queryClient,
+        remoteEvent({ kind, resource_kind: 'run', resource_id: 'run-cache-test-1' }),
+      );
+      if (kind === 'run_started' || kind === 'run_updated') {
+        expect(invalidateSpy).toHaveBeenCalledWith({
+          queryKey: ['runs', 'run-cache-test-1'],
+          exact: true,
+        });
+      } else {
+        expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'run-cache-test-1'] });
+      }
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+      expect(queryClient.getQueryState(['runs', 'run-cache-test-1'])?.isInvalidated).toBe(true);
+      expect(queryClient.getQueryState(['runs', 'list', {}])?.isInvalidated).toBe(true);
     }
 
     // Verify a live WebSocket event authored by the SAME signed-in user (e.g. another tab or CLI)
@@ -919,9 +946,6 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       });
     }
 
-    // SESSION_RUNS_KEY updated immediately on first event.
-    expect(queryClient.getQueryData<string[]>(SESSION_RUNS_KEY)).toContain(runId);
-
     // Every run_updated flush so far must use exact: true so compliance-report and lineage stay untouched.
     const exactRunCalls = invalidateSpy.mock.calls.filter(
       ([arg]) =>
@@ -952,6 +976,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     });
 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', runId] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
 
     // Advancing past both coalesce windows must not trigger stale follow-up invalidations.

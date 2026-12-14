@@ -27,6 +27,10 @@ allow = [
   # Weak, file-level copyleft: allowed for unmodified dependencies only.
   "MPL-2.0",
 ]
+# libfuzzer-sys (fuzz workspace only) bundles LLVM's libFuzzer under the permissive NCSA licence.
+exceptions = [
+  { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [bans]
 multiple-versions = "warn"

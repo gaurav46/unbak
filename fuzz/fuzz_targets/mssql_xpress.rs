@@ -1,3 +1,5 @@
+//! Fuzz target for the MSSQL XPRESS Huffman decompressor.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
