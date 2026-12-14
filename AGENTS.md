@@ -64,6 +64,7 @@ cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml che
 ```bash
 cd ui
 npm ci
+npm run gen:api:check
 npm run format:check   # auto-format locally with: npm run format
 npm run lint
 npm run typecheck

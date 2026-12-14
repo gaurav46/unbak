@@ -60,16 +60,17 @@ With the mock API, sign in as `pat.viewer`, `alex.steward`, `morgan.approver`, `
 ## Scripts
 
 ```bash
-npm ci               # Install locked dependencies
-npm run gen:api      # Regenerate src/api/generated/schema.ts from src/api/openapi.json
-npm run dev          # Vite dev server with MSW mocks + cross-tab BroadcastChannel sync
-npm run format       # Prettier auto-format (src/ and e2e/)
-npm run format:check # Prettier formatting check
-npm run lint         # ESLint (typescript-eslint, react-hooks, jsx-a11y)
-npm run typecheck    # TypeScript strict + noUncheckedIndexedAccess check
-npm test             # Vitest + Testing Library + MSW single run
-npm run build        # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
-npm run test:e2e     # Playwright E2E suites (smoke, governance-flows, user-management-pqc, realtime-sync multi-tab, 7-device responsive matrix, a11y-navigation, catalog-a11y, contrast, focus-scroll-padding, review-focus-status)
+npm ci                # Install locked dependencies
+npm run gen:api       # Regenerate src/api/generated/schema.ts from src/api/openapi.json
+npm run gen:api:check # Verify src/api/generated/schema.ts matches src/api/openapi.json
+npm run dev           # Vite dev server with MSW mocks + cross-tab BroadcastChannel sync
+npm run format        # Prettier auto-format (src/ and e2e/)
+npm run format:check  # Prettier formatting check
+npm run lint          # ESLint (typescript-eslint, react-hooks, jsx-a11y)
+npm run typecheck     # TypeScript strict + noUncheckedIndexedAccess check
+npm test              # Vitest + Testing Library + MSW single run
+npm run build         # Production bundle in ui/dist/ (including bundled SharedWorker chunk)
+npm run test:e2e      # Playwright E2E suites (smoke, governance-flows, user-management-pqc, realtime-sync multi-tab, 7-device responsive matrix, a11y-navigation, catalog-a11y, contrast, focus-scroll-padding, review-focus-status)
 ```
 
 Against a running server instead of the mocks (Vite proxies `/api` including WebSocket upgrades via `ws: true`):
