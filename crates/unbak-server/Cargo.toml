@@ -13,6 +13,8 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 argon2.workspace = true
+arrow-array.workspace = true
+arrow-schema.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
@@ -36,7 +38,10 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unbak-core = { workspace = true, features = ["serde"] }
+unbak-deid.workspace = true
 unbak-keys.workspace = true
+unbak-policy.workspace = true
+unbak-types.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 

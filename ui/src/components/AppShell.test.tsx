@@ -1,9 +1,14 @@
-import { act, screen } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderAppAs } from '../test/renderApp';
 
 describe('AppShell', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
   it('moves programmatic focus to main#main-content when activating the skip link via keyboard', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'connections');
@@ -37,6 +42,109 @@ describe('AppShell', () => {
     expect(navs).toHaveLength(1);
     expect(navs[0]).toHaveAccessibleName('Primary navigation');
     expect(screen.queryAllByRole('complementary')).toHaveLength(0);
+  });
+
+  it('includes Security & Audit in the navigation rail and removes post-quantum copy from Users & Access header', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
+    expect(screen.getByText('Users, custom roles, and granular permissions')).toBeInTheDocument();
+    expect(screen.queryByText(/post-quantum security/i)).not.toBeInTheDocument();
+
+    const securityLink = screen.getByRole('link', { name: /security & audit/i });
+    expect(securityLink).toHaveAttribute('href', '/security');
+
+    await user.click(securityLink);
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(
+      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+    ).toBeInTheDocument();
+  });
+
+  it('toggles the compact mobile account/theme menu, supports Escape dismissal with focus restoration, and preserves Signed-in user region', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    expect(signedInRegion).toHaveTextContent('casey.admin');
+
+    const menuButton = within(signedInRegion).getByRole('button', {
+      name: /account and theme menu for casey\.admin/i,
+    });
+    expect(menuButton).toHaveAttribute('aria-expanded', 'false');
+    expect(
+      screen.queryByRole('dialog', { name: /account and theme menu/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(menuButton);
+    expect(menuButton).toHaveAttribute('aria-expanded', 'true');
+
+    const dialog = screen.getByRole('dialog', { name: /account and theme menu/i });
+    expect(dialog).toHaveFocus();
+    expect(within(dialog).getByText('casey.admin')).toBeInTheDocument();
+    expect(within(dialog).getByRole('group', { name: 'Theme' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /sign out/i })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /account and theme menu/i }),
+    ).not.toBeInTheDocument();
+    expect(menuButton).toHaveAttribute('aria-expanded', 'false');
+    expect(menuButton).toHaveFocus();
+
+    // Outside click also closes the menu.
+    await user.click(menuButton);
+    expect(screen.getByRole('dialog', { name: /account and theme menu/i })).toBeInTheDocument();
+    fireEvent.mouseDown(document.body);
+    expect(
+      screen.queryByRole('dialog', { name: /account and theme menu/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows horizontal nav scroll cues when Primary navigation overflows and scrolls on chevron click', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const nav = screen.getByRole('navigation', { name: 'Primary navigation' });
+    const wrapper = screen.getByTestId('primary-nav-scroll-wrapper');
+    let scrollLeftValue = 0;
+
+    Object.defineProperty(nav, 'clientWidth', { configurable: true, value: 300 });
+    Object.defineProperty(nav, 'scrollWidth', { configurable: true, value: 640 });
+    Object.defineProperty(nav, 'scrollLeft', {
+      configurable: true,
+      get: () => scrollLeftValue,
+      set: (value: number) => {
+        scrollLeftValue = value;
+      },
+    });
+    const scrollByMock = vi.fn(({ left = 0 }: ScrollToOptions) => {
+      scrollLeftValue = Math.max(0, Math.min(340, scrollLeftValue + left));
+    });
+    Object.defineProperty(nav, 'scrollBy', { configurable: true, value: scrollByMock });
+
+    fireEvent.scroll(nav);
+    expect(wrapper).toHaveAttribute('data-can-scroll-right', 'true');
+    expect(wrapper).toHaveAttribute('data-can-scroll-left', 'false');
+
+    const scrollRightBtn = screen.getByRole('button', { name: /scroll navigation right/i });
+    await user.click(scrollRightBtn);
+    expect(scrollByMock).toHaveBeenCalledWith({ left: 160, behavior: 'smooth' });
+    expect(wrapper).toHaveAttribute('data-can-scroll-left', 'true');
+    expect(screen.getByRole('button', { name: /scroll navigation left/i })).toBeInTheDocument();
+
+    // Scrolling to the far right hides the right scroll cue.
+    scrollLeftValue = 340;
+    fireEvent.scroll(nav);
+    expect(wrapper).toHaveAttribute('data-can-scroll-right', 'false');
+    expect(
+      screen.queryByRole('button', { name: /scroll navigation right/i }),
+    ).not.toBeInTheDocument();
   });
 });
 

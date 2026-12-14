@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
   Cloud,
   Database,
   GitBranch,
@@ -13,8 +14,9 @@ import {
   RefreshCw,
   Server,
   Trash2,
+  X,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import {
   useConnections,
   useCreateConnection,
@@ -23,6 +25,7 @@ import {
   useDeleteSink,
   useDiscoveryJobs,
   useKeys,
+  usePolicies,
   useSinks,
   useSnapshots,
   useTestConnection,
@@ -40,6 +43,7 @@ import type {
   SecretRef,
   SinkRecord,
 } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
 import {
   ConnectionStructuredFields,
   SinkStructuredFields,
@@ -54,16 +58,18 @@ import {
   type SinkFormState,
 } from '../components/ConnectorFormFields';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
+import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import { OutlinedButton } from '../components/FormControls';
+import { EmptyState } from '../components/EmptyState';
+import { ActionButton, OutlinedButton } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useSession } from '../context/SessionContext';
 import { formatShortHash } from '../lib/format';
 
 interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 function configSummary(config: unknown): string {
@@ -80,15 +86,20 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
   return key ? `${key.name} (v${key.version})` : secretId;
 }
 
-export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
+export function ConnectionsSnapshotsScreen({
+  onInspectSnapshot,
+  onSelectScreen,
+}: ConnectionsSnapshotsScreenProps) {
   const { hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
+  const canReadCatalog = hasPermission('catalog:read');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
+  const policiesQuery = usePolicies(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
 
   const createConnection = useCreateConnection();
@@ -102,6 +113,39 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
   const deleteSink = useDeleteSink();
   const testSink = useTestSink();
   const testSinkById = useTestSinkById();
+
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const sinks = sinksQuery.data ?? [];
+  const policies = policiesQuery.data ?? [];
+
+  // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
+  // live discovery progress without duplicate network requests.
+  const snapshotQueries = useQueries({
+    queries: connections.map((conn) => ({
+      queryKey: ['connections', conn.id, 'snapshots'] as const,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        apiCall('get', '/connections/{id}/snapshots', {
+          path: { id: conn.id },
+          signal,
+        }),
+    })),
+  });
+
+  const [dismissedOnboarding, setDismissedOnboarding] = useState(false);
+
+  const hasConnections = connections.length > 0;
+  const hasSinks = sinks.length > 0;
+  const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
+  const hasPolicies = policies.length > 0;
+  const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
+  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies;
+  const showOnboarding =
+    !dismissedOnboarding &&
+    connectionsQuery.isSuccess &&
+    sinksQuery.isSuccess &&
+    policiesQuery.isSuccess &&
+    snapshotsSettled &&
+    !isSetupComplete;
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
@@ -479,12 +523,133 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
 
+  const onboardingSteps = [
+    {
+      id: 'source',
+      title: '1. Register a source',
+      description: 'Connect a backup or PostgreSQL source',
+      done: hasConnections,
+      action: canRegister
+        ? { label: 'Add Source', onClick: () => setShowConnForm(true) }
+        : undefined,
+    },
+    {
+      id: 'sink',
+      title: '2. Register a target sink',
+      description: 'Configure ClickHouse or Apache Iceberg',
+      done: hasSinks,
+      action: canRegister ? { label: 'Add Sink', onClick: () => setShowSinkForm(true) } : undefined,
+    },
+    {
+      id: 'snapshots',
+      title: '3. Discover snapshots',
+      description: 'Inspect tables in Catalog Explorer',
+      done: hasSnapshots,
+      action:
+        hasSnapshots && onSelectScreen
+          ? { label: 'Open Catalog', onClick: () => onSelectScreen('catalog') }
+          : undefined,
+    },
+    {
+      id: 'policy',
+      title: '4. Create policy & pipeline',
+      description: 'Define rules and run a dry-run plan',
+      done: hasPolicies,
+      action: onSelectScreen
+        ? { label: 'Open Policy Editor', onClick: () => onSelectScreen('policies') }
+        : undefined,
+    },
+  ];
+  const activeOnboardingIndex = onboardingSteps.findIndex((step) => !step.done);
+
   return (
     <div className="space-y-6">
       {!canRegister && (
         <p role="note" className="text-xs text-slate-500">
           Managing sources and sinks requires the Operator or Admin role.
         </p>
+      )}
+      {showOnboarding && (
+        <section
+          aria-labelledby="getting-started-heading"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
+              Getting Started
+            </h2>
+            <button
+              type="button"
+              aria-label="Dismiss Getting Started"
+              onClick={() => setDismissedOnboarding(true)}
+              className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+          <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+            {onboardingSteps.map((step, index) => {
+              const isActive = index === activeOnboardingIndex;
+              return (
+                <li
+                  key={step.id}
+                  className={
+                    step.done
+                      ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
+                      : isActive
+                        ? 'flex flex-col justify-between rounded-lg border border-indigo-300 bg-indigo-50/50 p-3.5'
+                        : 'flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/50 p-3.5'
+                  }
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={
+                          step.done
+                            ? 'text-xs font-semibold text-emerald-900'
+                            : isActive
+                              ? 'text-xs font-semibold text-indigo-800'
+                              : 'text-xs font-semibold text-slate-700'
+                        }
+                      >
+                        {step.title}
+                      </span>
+                      {step.done ? (
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-emerald-600"
+                          aria-hidden="true"
+                        />
+                      ) : isActive ? (
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full bg-indigo-600"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                    </div>
+                    <p
+                      className={
+                        isActive ? 'mt-1 text-xs text-slate-600' : 'mt-1 text-xs text-slate-500'
+                      }
+                    >
+                      {step.description}
+                    </p>
+                  </div>
+                  {isActive && step.action && (
+                    <div className="mt-2.5">
+                      <button
+                        type="button"
+                        onClick={step.action.onClick}
+                        className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+                      >
+                        {step.action.label}
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
       )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         {/* Source Connections Card */}
@@ -574,13 +739,15 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           )}
                           Test Connection
                         </OutlinedButton>
-                        <button
+                        <ActionButton
                           type="submit"
-                          disabled={createConnection.isPending}
-                          className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                          disabled={testConnection.isPending}
+                          pending={createConnection.isPending}
+                          pendingLabel="Saving…"
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                         >
                           Save Source Connection
-                        </button>
+                        </ActionButton>
                       </div>
                     </form>
                   </div>
@@ -590,170 +757,187 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </InlineDisclosure>
 
           <div className="divide-y divide-slate-100">
-            {connectionsQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading connections…</div>
-            )}
-            {connectionsQuery.error && (
-              <div className="p-5">
-                <QueryErrorBanner
-                  error={connectionsQuery.error}
-                  title="Unable to load source connections."
-                  onRetry={() => void connectionsQuery.refetch()}
-                  isRetrying={connectionsQuery.isFetching}
+            <AsyncSection
+              isLoading={connectionsQuery.isLoading}
+              error={connectionsQuery.error}
+              isEmpty={connections.length === 0}
+              onRetry={() => void connectionsQuery.refetch()}
+              isRetrying={connectionsQuery.isFetching}
+              loadingLabel="Loading connections…"
+              loadingClassName="px-5 py-6"
+              errorTitle="Unable to load source connections."
+              errorClassName="p-5"
+              empty={
+                <EmptyState
+                  surface="plain"
+                  icon={Cloud}
+                  title="No source connections yet"
+                  description="Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs."
+                  action={
+                    canRegister
+                      ? {
+                          label: 'Register First Source',
+                          onClick: () => setShowConnForm(true),
+                          variant: 'primary',
+                        }
+                      : undefined
+                  }
                 />
-              </div>
-            )}
-            {(connectionsQuery.data ?? []).map((conn) => {
-              const isEditing = editingConnId === conn.id;
-              const isProbingRow = probingConnId === conn.id;
-              const rowProbe = connRowProbes[conn.id];
-              const rowProbeError = connRowProbeErrors[conn.id];
+              }
+            >
+              {connections.map((conn) => {
+                const isEditing = editingConnId === conn.id;
+                const isProbingRow = probingConnId === conn.id;
+                const rowProbe = connRowProbes[conn.id];
+                const rowProbeError = connRowProbeErrors[conn.id];
 
-              return (
-                <div key={conn.id} className="px-5 py-3.5">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <HardDrive className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                        <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
-                          {conn.kind}
-                        </span>
-                      </div>
-                      <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                        {configSummary(conn.config)}
-                      </div>
-                      {conn.secret_id && (
-                        <div className="mt-1 text-xs text-slate-500">
-                          Secret:{' '}
-                          <span className="font-mono">
-                            {formatSecretLabel(conn.secret_id, keysById)}
+                return (
+                  <div key={conn.id} className="px-5 py-3.5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <HardDrive
+                            className="h-4 w-4 text-slate-400 shrink-0"
+                            aria-hidden="true"
+                          />
+                          <span className="text-sm font-semibold text-slate-900">{conn.name}</span>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                            {conn.kind}
                           </span>
                         </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <OutlinedButton
-                        disabled={!canRegister || isProbingRow}
-                        onClick={() => handleTestConnectionRow(conn.id)}
-                        aria-label={`Test ${conn.name}`}
-                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
-                      >
-                        {isProbingRow && (
-                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                        )}
-                        Test
-                      </OutlinedButton>
-                      <OutlinedButton
-                        disabled={!canRegister}
-                        onClick={() => handleOpenEditConnection(conn)}
-                        aria-label={`Edit ${conn.name}`}
-                        aria-expanded={isEditing}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                          isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                        }`}
-                      >
-                        Edit
-                      </OutlinedButton>
-                      <OutlinedButton
-                        tone="danger"
-                        disabled={!canRegister}
-                        onClick={() => {
-                          setDeleteError(null);
-                          setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
-                        }}
-                        aria-label={`Delete ${conn.name}`}
-                        className="inline-flex items-center justify-center rounded-md p-1.5"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </OutlinedButton>
-                    </div>
-                  </div>
-
-                  {rowProbeError && (
-                    <div role="alert" className="mt-2.5 text-xs text-rose-700">
-                      {rowProbeError}
-                    </div>
-                  )}
-
-                  {rowProbe && !isEditing && (
-                    <div className="mt-3">
-                      <TestResultBox
-                        result={rowProbe}
-                        onDismiss={() =>
-                          setConnRowProbes((prev) => {
-                            const next = { ...prev };
-                            delete next[conn.id];
-                            return next;
-                          })
-                        }
-                      />
-                    </div>
-                  )}
-
-                  {isEditing && (
-                    <form
-                      onSubmit={(e) => void handleTestAndSaveConnection(e, conn.id)}
-                      noValidate
-                      aria-label={`Edit source connection ${conn.name}`}
-                      className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
-                    >
-                      <ConnectionStructuredFields
-                        idPrefix={`edit-conn-${conn.id}`}
-                        value={editConnForm}
-                        onChange={(next) => {
-                          setEditConnForm(next);
-                          setEditConnError(null);
-                        }}
-                        canReadKeys={canReadKeys}
-                        canManageKeys={canManageKeys}
-                        keys={keysQuery.data ?? []}
-                        onCreateSecret={() => setSecretDialogTarget('edit-connection')}
-                      />
-                      {editConnError && (
-                        <div role="alert" className="text-xs text-rose-700">
-                          {editConnError}
+                        <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                          {configSummary(conn.config)}
                         </div>
-                      )}
-                      {editConnProbe && <TestResultBox result={editConnProbe} />}
-                      <div className="flex flex-wrap justify-end gap-2 pt-1">
-                        <OutlinedButton
-                          onClick={() => {
-                            setEditingConnId(null);
-                            setEditConnError(null);
-                            setEditConnProbe(null);
-                          }}
-                          disabled={testConnection.isPending || updateConnection.isPending}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          Cancel
-                        </OutlinedButton>
-                        <OutlinedButton
-                          onClick={handleTestEditConnection}
-                          disabled={testConnection.isPending || updateConnection.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          {testConnection.isPending && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          Test Connection
-                        </OutlinedButton>
-                        <button
-                          type="submit"
-                          disabled={testConnection.isPending || updateConnection.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                        >
-                          {updateConnection.isPending && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          Test and Save
-                        </button>
+                        {conn.secret_id && (
+                          <div className="mt-1 text-xs text-slate-500">
+                            Secret:{' '}
+                            <span className="font-mono">
+                              {formatSecretLabel(conn.secret_id, keysById)}
+                            </span>
+                          </div>
+                        )}
                       </div>
-                    </form>
-                  )}
-                </div>
-              );
-            })}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <OutlinedButton
+                          disabled={!canRegister || isProbingRow}
+                          onClick={() => handleTestConnectionRow(conn.id)}
+                          aria-label={`Test ${conn.name}`}
+                          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
+                        >
+                          {isProbingRow && (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          )}
+                          Test
+                        </OutlinedButton>
+                        <OutlinedButton
+                          disabled={!canRegister}
+                          onClick={() => handleOpenEditConnection(conn)}
+                          aria-label={`Edit ${conn.name}`}
+                          aria-expanded={isEditing}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                            isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                          }`}
+                        >
+                          Edit
+                        </OutlinedButton>
+                        <OutlinedButton
+                          tone="danger"
+                          disabled={!canRegister}
+                          onClick={() => {
+                            setDeleteError(null);
+                            setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
+                          }}
+                          aria-label={`Delete ${conn.name}`}
+                          className="inline-flex items-center justify-center rounded-md p-1.5"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </OutlinedButton>
+                      </div>
+                    </div>
+
+                    {rowProbeError && (
+                      <div role="alert" className="mt-2.5 text-xs text-rose-700">
+                        {rowProbeError}
+                      </div>
+                    )}
+
+                    {rowProbe && !isEditing && (
+                      <div className="mt-3">
+                        <TestResultBox
+                          result={rowProbe}
+                          onDismiss={() =>
+                            setConnRowProbes((prev) => {
+                              const next = { ...prev };
+                              delete next[conn.id];
+                              return next;
+                            })
+                          }
+                        />
+                      </div>
+                    )}
+
+                    {isEditing && (
+                      <form
+                        onSubmit={(e) => void handleTestAndSaveConnection(e, conn.id)}
+                        noValidate
+                        aria-label={`Edit source connection ${conn.name}`}
+                        className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
+                      >
+                        <ConnectionStructuredFields
+                          idPrefix={`edit-conn-${conn.id}`}
+                          value={editConnForm}
+                          onChange={(next) => {
+                            setEditConnForm(next);
+                            setEditConnError(null);
+                          }}
+                          canReadKeys={canReadKeys}
+                          canManageKeys={canManageKeys}
+                          keys={keysQuery.data ?? []}
+                          onCreateSecret={() => setSecretDialogTarget('edit-connection')}
+                        />
+                        {editConnError && (
+                          <div role="alert" className="text-xs text-rose-700">
+                            {editConnError}
+                          </div>
+                        )}
+                        {editConnProbe && <TestResultBox result={editConnProbe} />}
+                        <div className="flex flex-wrap justify-end gap-2 pt-1">
+                          <OutlinedButton
+                            onClick={() => {
+                              setEditingConnId(null);
+                              setEditConnError(null);
+                              setEditConnProbe(null);
+                            }}
+                            disabled={testConnection.isPending || updateConnection.isPending}
+                            className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          >
+                            Cancel
+                          </OutlinedButton>
+                          <OutlinedButton
+                            onClick={handleTestEditConnection}
+                            disabled={testConnection.isPending || updateConnection.isPending}
+                            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          >
+                            {testConnection.isPending && (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            )}
+                            Test Connection
+                          </OutlinedButton>
+                          <ActionButton
+                            type="submit"
+                            disabled={testConnection.isPending}
+                            pending={updateConnection.isPending}
+                            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                          >
+                            Test and Save
+                          </ActionButton>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+            </AsyncSection>
           </div>
         </section>
 
@@ -841,13 +1025,15 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           )}
                           Test Sink
                         </OutlinedButton>
-                        <button
+                        <ActionButton
                           type="submit"
-                          disabled={createSink.isPending}
-                          className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                          disabled={testSink.isPending}
+                          pending={createSink.isPending}
+                          pendingLabel="Saving…"
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                         >
                           Save Sink
-                        </button>
+                        </ActionButton>
                       </div>
                     </form>
                   </div>
@@ -857,175 +1043,189 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </InlineDisclosure>
 
           <div className="divide-y divide-slate-100">
-            {sinksQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading sinks…</div>
-            )}
-            {sinksQuery.error && (
-              <div className="p-5">
-                <QueryErrorBanner
-                  error={sinksQuery.error}
-                  title="Unable to load target sinks."
-                  onRetry={() => void sinksQuery.refetch()}
-                  isRetrying={sinksQuery.isFetching}
+            <AsyncSection
+              isLoading={sinksQuery.isLoading}
+              error={sinksQuery.error}
+              isEmpty={sinks.length === 0}
+              onRetry={() => void sinksQuery.refetch()}
+              isRetrying={sinksQuery.isFetching}
+              loadingLabel="Loading sinks…"
+              loadingClassName="px-5 py-6"
+              errorTitle="Unable to load target sinks."
+              errorClassName="p-5"
+              empty={
+                <EmptyState
+                  surface="plain"
+                  icon={Server}
+                  title="No target sinks yet"
+                  description="Add a ClickHouse or Apache Iceberg destination for transformed outputs."
+                  action={
+                    canRegister
+                      ? {
+                          label: 'Register Target Sink',
+                          onClick: () => setShowSinkForm(true),
+                          variant: 'outlined',
+                        }
+                      : undefined
+                  }
                 />
-              </div>
-            )}
-            {(sinksQuery.data ?? []).map((sink) => {
-              const isEditing = editingSinkId === sink.id;
-              const isProbingRow = probingSinkId === sink.id;
-              const rowProbe = sinkRowProbes[sink.id];
-              const rowProbeError = sinkRowProbeErrors[sink.id];
+              }
+            >
+              {sinks.map((sink) => {
+                const isEditing = editingSinkId === sink.id;
+                const isProbingRow = probingSinkId === sink.id;
+                const rowProbe = sinkRowProbes[sink.id];
+                const rowProbeError = sinkRowProbeErrors[sink.id];
 
-              return (
-                <div key={sink.id} className="px-5 py-3.5">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
-                        <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
-                        <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
-                          {sink.kind}
-                        </span>
-                      </div>
-                      {sink.object_store_url && (
-                        <div className="mt-1 text-xs font-mono text-slate-600 truncate">
-                          {sink.object_store_url}
-                        </div>
-                      )}
-                      <div className="mt-1 text-xs font-mono text-slate-500 truncate">
-                        {configSummary(sink.config)}
-                      </div>
-                      {sink.secret_id && (
-                        <div className="mt-1 text-xs text-slate-500">
-                          Secret:{' '}
-                          <span className="font-mono">
-                            {formatSecretLabel(sink.secret_id, keysById)}
+                return (
+                  <div key={sink.id} className="px-5 py-3.5">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-2">
+                          <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
+                          <span className="text-sm font-semibold text-slate-900">{sink.name}</span>
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-mono text-indigo-700">
+                            {sink.kind}
                           </span>
                         </div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <OutlinedButton
-                        disabled={!canRegister || isProbingRow}
-                        onClick={() => handleTestSinkRow(sink.id)}
-                        aria-label={`Test ${sink.name}`}
-                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
-                      >
-                        {isProbingRow && (
-                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        {sink.object_store_url && (
+                          <div className="mt-1 text-xs font-mono text-slate-600 truncate">
+                            {sink.object_store_url}
+                          </div>
                         )}
-                        Test
-                      </OutlinedButton>
-                      <OutlinedButton
-                        disabled={!canRegister}
-                        onClick={() => handleOpenEditSink(sink)}
-                        aria-label={`Edit ${sink.name}`}
-                        aria-expanded={isEditing}
-                        className={`rounded-md px-2.5 py-1 text-xs font-medium ${
-                          isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                        }`}
-                      >
-                        Edit
-                      </OutlinedButton>
-                      <OutlinedButton
-                        tone="danger"
-                        disabled={!canRegister}
-                        onClick={() => {
-                          setDeleteError(null);
-                          setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
-                        }}
-                        aria-label={`Delete ${sink.name}`}
-                        className="inline-flex items-center justify-center rounded-md p-1.5"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </OutlinedButton>
-                    </div>
-                  </div>
-
-                  {rowProbeError && (
-                    <div role="alert" className="mt-2.5 text-xs text-rose-700">
-                      {rowProbeError}
-                    </div>
-                  )}
-
-                  {rowProbe && !isEditing && (
-                    <div className="mt-3">
-                      <TestResultBox
-                        result={rowProbe}
-                        onDismiss={() =>
-                          setSinkRowProbes((prev) => {
-                            const next = { ...prev };
-                            delete next[sink.id];
-                            return next;
-                          })
-                        }
-                      />
-                    </div>
-                  )}
-
-                  {isEditing && (
-                    <form
-                      onSubmit={(e) => void handleTestAndSaveSink(e, sink.id)}
-                      noValidate
-                      aria-label={`Edit target sink ${sink.name}`}
-                      className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
-                    >
-                      <SinkStructuredFields
-                        idPrefix={`edit-sink-${sink.id}`}
-                        value={editSinkForm}
-                        onChange={(next) => {
-                          setEditSinkForm(next);
-                          setEditSinkError(null);
-                        }}
-                        canReadKeys={canReadKeys}
-                        canManageKeys={canManageKeys}
-                        keys={keysQuery.data ?? []}
-                        onCreateSecret={() => setSecretDialogTarget('edit-sink')}
-                      />
-                      {editSinkError && (
-                        <div role="alert" className="text-xs text-rose-700">
-                          {editSinkError}
+                        <div className="mt-1 text-xs font-mono text-slate-500 truncate">
+                          {configSummary(sink.config)}
                         </div>
-                      )}
-                      {editSinkProbe && <TestResultBox result={editSinkProbe} />}
-                      <div className="flex flex-wrap justify-end gap-2 pt-1">
-                        <OutlinedButton
-                          onClick={() => {
-                            setEditingSinkId(null);
-                            setEditSinkError(null);
-                            setEditSinkProbe(null);
-                          }}
-                          disabled={testSink.isPending || updateSink.isPending}
-                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          Cancel
-                        </OutlinedButton>
-                        <OutlinedButton
-                          onClick={handleTestEditSink}
-                          disabled={testSink.isPending || updateSink.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                        >
-                          {testSink.isPending && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          Test Sink
-                        </OutlinedButton>
-                        <button
-                          type="submit"
-                          disabled={testSink.isPending || updateSink.isPending}
-                          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                        >
-                          {updateSink.isPending && (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                          )}
-                          Test and Save
-                        </button>
+                        {sink.secret_id && (
+                          <div className="mt-1 text-xs text-slate-500">
+                            Secret:{' '}
+                            <span className="font-mono">
+                              {formatSecretLabel(sink.secret_id, keysById)}
+                            </span>
+                          </div>
+                        )}
                       </div>
-                    </form>
-                  )}
-                </div>
-              );
-            })}
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <OutlinedButton
+                          disabled={!canRegister || isProbingRow}
+                          onClick={() => handleTestSinkRow(sink.id)}
+                          aria-label={`Test ${sink.name}`}
+                          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium"
+                        >
+                          {isProbingRow && (
+                            <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          )}
+                          Test
+                        </OutlinedButton>
+                        <OutlinedButton
+                          disabled={!canRegister}
+                          onClick={() => handleOpenEditSink(sink)}
+                          aria-label={`Edit ${sink.name}`}
+                          aria-expanded={isEditing}
+                          className={`rounded-md px-2.5 py-1 text-xs font-medium ${
+                            isEditing ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                          }`}
+                        >
+                          Edit
+                        </OutlinedButton>
+                        <OutlinedButton
+                          tone="danger"
+                          disabled={!canRegister}
+                          onClick={() => {
+                            setDeleteError(null);
+                            setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
+                          }}
+                          aria-label={`Delete ${sink.name}`}
+                          className="inline-flex items-center justify-center rounded-md p-1.5"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </OutlinedButton>
+                      </div>
+                    </div>
+
+                    {rowProbeError && (
+                      <div role="alert" className="mt-2.5 text-xs text-rose-700">
+                        {rowProbeError}
+                      </div>
+                    )}
+
+                    {rowProbe && !isEditing && (
+                      <div className="mt-3">
+                        <TestResultBox
+                          result={rowProbe}
+                          onDismiss={() =>
+                            setSinkRowProbes((prev) => {
+                              const next = { ...prev };
+                              delete next[sink.id];
+                              return next;
+                            })
+                          }
+                        />
+                      </div>
+                    )}
+
+                    {isEditing && (
+                      <form
+                        onSubmit={(e) => void handleTestAndSaveSink(e, sink.id)}
+                        noValidate
+                        aria-label={`Edit target sink ${sink.name}`}
+                        className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
+                      >
+                        <SinkStructuredFields
+                          idPrefix={`edit-sink-${sink.id}`}
+                          value={editSinkForm}
+                          onChange={(next) => {
+                            setEditSinkForm(next);
+                            setEditSinkError(null);
+                          }}
+                          canReadKeys={canReadKeys}
+                          canManageKeys={canManageKeys}
+                          keys={keysQuery.data ?? []}
+                          onCreateSecret={() => setSecretDialogTarget('edit-sink')}
+                        />
+                        {editSinkError && (
+                          <div role="alert" className="text-xs text-rose-700">
+                            {editSinkError}
+                          </div>
+                        )}
+                        {editSinkProbe && <TestResultBox result={editSinkProbe} />}
+                        <div className="flex flex-wrap justify-end gap-2 pt-1">
+                          <OutlinedButton
+                            onClick={() => {
+                              setEditingSinkId(null);
+                              setEditSinkError(null);
+                              setEditSinkProbe(null);
+                            }}
+                            disabled={testSink.isPending || updateSink.isPending}
+                            className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          >
+                            Cancel
+                          </OutlinedButton>
+                          <OutlinedButton
+                            onClick={handleTestEditSink}
+                            disabled={testSink.isPending || updateSink.isPending}
+                            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                          >
+                            {testSink.isPending && (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                            )}
+                            Test Sink
+                          </OutlinedButton>
+                          <ActionButton
+                            type="submit"
+                            disabled={testSink.isPending}
+                            pending={updateSink.isPending}
+                            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                          >
+                            Test and Save
+                          </ActionButton>
+                        </div>
+                      </form>
+                    )}
+                  </div>
+                );
+              })}
+            </AsyncSection>
           </div>
         </section>
       </div>
@@ -1045,14 +1245,35 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </div>
         </div>
         <div className="p-4 sm:p-5 space-y-4">
-          {(connectionsQuery.data ?? []).map((conn) => (
-            <ConnectionSnapshots
-              key={conn.id}
-              connection={conn}
-              canScan={canRegister}
-              onInspect={onInspectSnapshot}
-            />
-          ))}
+          <AsyncSection
+            isLoading={connectionsQuery.isLoading}
+            error={connectionsQuery.error}
+            isEmpty={connections.length === 0}
+            loadingLabel="Loading discovered snapshots…"
+            loadingClassName="py-4"
+            errorContent={
+              <p className="text-xs text-slate-500">
+                Snapshots will appear once source connections load.
+              </p>
+            }
+            empty={
+              <EmptyState
+                surface="plain"
+                icon={GitBranch}
+                title="No snapshots discovered yet"
+                description="Snapshots appear here automatically after you register a source connection and run discovery."
+              />
+            }
+          >
+            {connections.map((conn) => (
+              <ConnectionSnapshots
+                key={conn.id}
+                connection={conn}
+                canScan={canRegister}
+                onInspect={onInspectSnapshot}
+              />
+            ))}
+          </AsyncSection>
         </div>
       </section>
 
@@ -1120,13 +1341,17 @@ function DiscoveryStatusStrip({
   isTriggering: boolean;
   onRetry: () => void;
 }) {
+  const isFailed = job.status === 'failed';
+
+  let statusClassName: string | undefined;
+  let statusContent: ReactNode = null;
+
   if (job.status === 'pending') {
     if (pendingTimedOut) {
-      return (
-        <div
-          role="status"
-          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-        >
+      statusClassName =
+        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900';
+      statusContent = (
+        <>
           <span className="inline-flex items-center gap-2">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
             <span>
@@ -1138,34 +1363,31 @@ function DiscoveryStatusStrip({
           <span className="text-amber-700 whitespace-nowrap">
             Queued {formatRelativeTime(job.created_at)}
           </span>
-        </div>
+        </>
+      );
+    } else {
+      statusClassName =
+        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700';
+      statusContent = (
+        <>
+          <span className="inline-flex items-center gap-2">
+            <Loader2
+              className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+              aria-hidden="true"
+            />
+            <span>Discovery scan queued — waiting for an active unbak-worker…</span>
+          </span>
+          <span className="text-slate-500 whitespace-nowrap">
+            {formatRelativeTime(job.created_at)}
+          </span>
+        </>
       );
     }
-    return (
-      <div
-        role="status"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
-      >
-        <span className="inline-flex items-center gap-2">
-          <Loader2
-            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
-            aria-hidden="true"
-          />
-          <span>Discovery scan queued — waiting for an active unbak-worker…</span>
-        </span>
-        <span className="text-slate-500 whitespace-nowrap">
-          {formatRelativeTime(job.created_at)}
-        </span>
-      </div>
-    );
-  }
-
-  if (job.status === 'leased') {
-    return (
-      <div
-        role="status"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900"
-      >
+  } else if (job.status === 'leased') {
+    statusClassName =
+      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900';
+    statusContent = (
+      <>
         <span className="inline-flex items-center gap-2">
           <Loader2
             className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
@@ -1179,48 +1401,53 @@ function DiscoveryStatusStrip({
         <span className="text-indigo-700 whitespace-nowrap">
           {formatRelativeTime(job.started_at ?? job.created_at)}
         </span>
-      </div>
+      </>
     );
-  }
-
-  if (job.status === 'failed') {
-    return (
-      <div
-        role="alert"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-      >
-        <span className="min-w-0 break-words">
-          <strong className="font-semibold">Discovery scan failed:</strong>{' '}
-          {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+  } else if (!isFailed) {
+    statusClassName =
+      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900';
+    statusContent = (
+      <>
+        <span>
+          Last scan completed by{' '}
+          <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
+          {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
+          {job.suggestions_registered} classification{' '}
+          {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
         </span>
-        {canScan && (
-          <OutlinedButton
-            tone="danger"
-            disabled={isTriggering}
-            onClick={onRetry}
-            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
-          >
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-            Retry Scan
-          </OutlinedButton>
-        )}
-      </div>
+        <span className="text-emerald-700 whitespace-nowrap">
+          {formatRelativeTime(job.finished_at ?? job.created_at)}
+        </span>
+      </>
     );
   }
 
   return (
-    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900">
-      <span>
-        Last scan completed by{' '}
-        <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
-        {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
-        {job.suggestions_registered} classification{' '}
-        {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
-      </span>
-      <span className="text-emerald-700 whitespace-nowrap">
-        {formatRelativeTime(job.finished_at ?? job.created_at)}
-      </span>
-    </div>
+    <>
+      <div role="status" aria-live="polite" aria-atomic="true" className={statusClassName}>
+        {statusContent}
+      </div>
+      {isFailed && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
+          <span role="alert" className="min-w-0 break-words">
+            <strong className="font-semibold">Discovery scan failed:</strong>{' '}
+            {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+          </span>
+          {canScan && (
+            <ActionButton
+              tone="outlined-danger"
+              pending={isTriggering}
+              pendingLabel="Retrying…"
+              onClick={onRetry}
+              icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
+              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+            >
+              Retry Scan
+            </ActionButton>
+          )}
+        </div>
+      )}
+    </>
   );
 }
 
@@ -1300,19 +1527,17 @@ function ConnectionSnapshots({
             ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
           </span>
         </div>
-        <button
-          type="button"
-          disabled={!canScan || isActiveJob || triggerDiscovery.isPending}
+        <ActionButton
+          disabled={!canScan}
+          pending={isActiveJob || triggerDiscovery.isPending}
+          pendingLabel="Scanning…"
           onClick={() => triggerDiscovery.mutate()}
           title={!canScan ? 'Scanning sources requires the Operator or Admin role.' : undefined}
           aria-label={`Scan for snapshots on ${connection.name}`}
-          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+          className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
         >
-          {(isActiveJob || triggerDiscovery.isPending) && (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-          )}
-          {isActiveJob || triggerDiscovery.isPending ? 'Scanning…' : 'Scan for Snapshots'}
-        </button>
+          Scan for Snapshots
+        </ActionButton>
       </div>
       {triggerDiscovery.error && (
         <div role="alert" className="mb-3 text-xs text-rose-700">
@@ -1328,58 +1553,68 @@ function ConnectionSnapshots({
           onRetry={() => triggerDiscovery.mutate()}
         />
       )}
-      {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
-      {snapshotsQuery.error && (
-        <QueryErrorBanner
-          error={snapshotsQuery.error}
-          title="Unable to load snapshots."
-          onRetry={() => void snapshotsQuery.refetch()}
-          isRetrying={snapshotsQuery.isFetching}
-          className="mb-2"
-        />
-      )}
-      {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 && (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-xs text-slate-500">
-          No snapshots discovered yet. Click <strong>Scan for Snapshots</strong> to inspect this
-          source with <code className="font-mono">unbak-worker</code>.
-        </div>
-      )}
-      <ul className="space-y-2">
-        {snapshots.map((snap) => (
-          <li
-            key={snap.id}
-            className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
-          >
-            <div className="space-y-1 min-w-0">
-              <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
-                {snap.snapshot_key}
-              </div>
-              <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
-                {snap.database_name && (
-                  <span>
-                    Database: <strong>{snap.database_name}</strong>
-                  </span>
-                )}
-                {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
-                {snap.content_hash && (
-                  <span className="font-mono text-slate-500">
-                    Hash: {formatShortHash(snap.content_hash)}
-                  </span>
-                )}
-                <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
-              </div>
-            </div>
-            <OutlinedButton
-              onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
-              aria-label={`Inspect catalog of ${snap.snapshot_key}`}
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+      <AsyncSection
+        isLoading={snapshotsQuery.isLoading}
+        error={snapshotsQuery.error}
+        isEmpty={snapshots.length === 0}
+        onRetry={() => void snapshotsQuery.refetch()}
+        isRetrying={snapshotsQuery.isFetching}
+        loadingLabel="Loading…"
+        loadingClassName="py-3 text-xs"
+        errorTitle="Unable to load snapshots."
+        errorClassName="mb-2"
+        empty={
+          <EmptyState
+            compact
+            icon={GitBranch}
+            title="No snapshots discovered yet"
+            description={
+              <>
+                Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
+                <code className="font-mono">unbak-worker</code>.
+              </>
+            }
+            className="border-dashed bg-white/70"
+          />
+        }
+      >
+        <ul className="space-y-2">
+          {snapshots.map((snap) => (
+            <li
+              key={snap.id}
+              className="rounded-lg border border-slate-200 bg-white p-3 flex flex-wrap items-center justify-between gap-4"
             >
-              Inspect Catalog
-              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </OutlinedButton>
-          </li>
-        ))}
-      </ul>
+              <div className="space-y-1 min-w-0">
+                <div className="font-mono text-sm font-semibold text-slate-900 break-all sm:break-normal">
+                  {snap.snapshot_key}
+                </div>
+                <div className="text-xs text-slate-600 flex flex-wrap gap-x-4 gap-y-1">
+                  {snap.database_name && (
+                    <span>
+                      Database: <strong>{snap.database_name}</strong>
+                    </span>
+                  )}
+                  {snap.backup_lsn && <span className="font-mono">LSN {snap.backup_lsn}</span>}
+                  {snap.content_hash && (
+                    <span className="font-mono text-slate-500">
+                      Hash: {formatShortHash(snap.content_hash)}
+                    </span>
+                  )}
+                  <span>Discovered {new Date(snap.discovered_at).toLocaleString()}</span>
+                </div>
+              </div>
+              <OutlinedButton
+                onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
+                aria-label={`Inspect catalog of ${snap.snapshot_key}`}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+              >
+                Inspect Catalog
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </OutlinedButton>
+            </li>
+          ))}
+        </ul>
+      </AsyncSection>
     </div>
   );
 }
