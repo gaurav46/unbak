@@ -73,6 +73,12 @@ pub const PREVIEW_MAX_BODY_BYTES: usize = 128 * 1024;
 /// oversized payloads while leaving headroom for empty/trivial bodies.
 pub const PQC_CHALLENGE_MAX_BODY_BYTES: usize = 1024;
 
+/// Maximum JSON request body size accepted by `/api/auth/tokens` (4 KiB).
+///
+/// Personal API token creation payloads only contain a short name (`<= 80` chars) and an integer
+/// TTL preset; this tight limit bounds per-request memory on token management endpoints.
+pub const PERSONAL_TOKEN_MAX_BODY_BYTES: usize = 4 * 1024;
+
 /// Default maximum simultaneous in-flight `POST /api/crypto/pqc-challenge` requests before load
 /// shedding with HTTP 429.
 pub const DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT: usize = 64;
@@ -351,6 +357,19 @@ pub fn build_router(mut state: AppState) -> Router {
             state.login_request_timeout,
         ));
 
+    let personal_tokens_route = Router::new()
+        .route(
+            "/api/auth/tokens",
+            get(list_api_tokens).post(create_api_token),
+        )
+        .route("/api/auth/tokens/{id}", delete(revoke_api_token))
+        .layer(DefaultBodyLimit::max(PERSONAL_TOKEN_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PERSONAL_TOKEN_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let ws_routes = Router::new().route("/api/events/ws", get(ws_events_handler));
 
     let http_routes = Router::new()
@@ -359,11 +378,6 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
-        .route(
-            "/api/auth/tokens",
-            get(list_api_tokens).post(create_api_token),
-        )
-        .route("/api/auth/tokens/{id}", delete(revoke_api_token))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
@@ -476,6 +490,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(login_route)
         .merge(preview_route)
         .merge(pqc_challenge_route)
+        .merge(personal_tokens_route)
         .merge(http_routes)
         .merge(ws_routes)
         .layer(cors)

@@ -126,6 +126,15 @@ async fn setup_fixture() -> TestFixture {
         })
         .await
         .expect("create viewer");
+    let _dual = store
+        .create_user(NewUser {
+            username: "dual.steward".to_owned(),
+            display_name: "Dual Steward Approver".to_owned(),
+            password_hash: hash_password(&secret_string("DualPass!12345")).expect("hash"),
+            roles: vec![Role::DataSteward, Role::Approver],
+        })
+        .await
+        .expect("create dual steward approver");
 
     let events = EventHub::new();
     let store_dyn: Arc<dyn MetadataStore> = store;
@@ -645,4 +654,188 @@ async fn revoking_personal_token_closes_its_websocket_with_4401_and_keeps_browse
 
     fx.events.shutdown();
     let _ = serve_handle.await;
+}
+
+#[tokio::test]
+async fn personal_token_enforces_privilege_subset_four_eyes_and_body_size_limit() {
+    let fx = setup_fixture().await;
+    let admin_session = login(&fx.app, "admin.tokens", "AdminPass!1234").await;
+    let viewer_session = login(&fx.app, "morgan.viewer", "ViewerPass!1234").await;
+
+    // 1. Oversized body (> 4 KiB) on POST /api/auth/tokens is rejected with 413 Payload Too Large.
+    let oversized_name = "x".repeat(5 * 1024);
+    let (oversized_st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&viewer_session),
+        Some(json!({ "name": oversized_name, "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(oversized_st, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 2. Privilege-subset enforcement: a viewer's personal token cannot self-escalate or call
+    //    endpoints outside the viewer's live effective permissions.
+    let (st, viewer_tok_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&viewer_session),
+        Some(json!({ "name": "viewer-subset-check", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let viewer_tok: CreateApiTokenResponse = serde_json::from_value(viewer_tok_val).expect("parse");
+
+    let (lease_denied, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&viewer_tok.access_token),
+        Some(json!({ "worker_id": "viewer-worker", "lease_secs": 30 })),
+    )
+    .await;
+    assert_eq!(lease_denied, StatusCode::FORBIDDEN);
+
+    let (users_denied, _) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users",
+        Some(&viewer_tok.access_token),
+        Some(json!({
+            "username": "escalated.user",
+            "display_name": "Escalated",
+            "password": "EscalatedPass!1234",
+            "roles": ["admin"]
+        })),
+    )
+    .await;
+    assert_eq!(users_denied, StatusCode::FORBIDDEN);
+
+    let (self_escalate_denied, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/users/{}", fx.viewer_id),
+        Some(&viewer_tok.access_token),
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(self_escalate_denied, StatusCode::FORBIDDEN);
+
+    // 3. Four-eyes enforcement (author_id != approver_id): a user holding both DataSteward
+    //    (PoliciesAuthor) and Approver (PoliciesApprove) cannot bypass four-eyes by authoring
+    //    with their session token and approving with a separate personal API token bound to the
+    //    same actor.id().
+    let dual_session = login(&fx.app, "dual.steward", "DualPass!12345").await;
+    let (st, dual_tok_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&dual_session),
+        Some(json!({ "name": "dual-approver-bot", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let dual_tok: CreateApiTokenResponse = serde_json::from_value(dual_tok_val).expect("parse");
+
+    let (st, conn_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_session),
+        Some(json!({
+            "name": "four-eyes-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create connection failed: {conn_val}"
+    );
+    let conn_id = conn_val["id"].as_str().expect("conn id");
+
+    let (st, sink_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_session),
+        Some(json!({
+            "name": "four-eyes-sink",
+            "kind": "iceberg",
+            "object_store_url": "s3://synthetic-lake/warehouse"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sink failed: {sink_val}");
+    let sink_id = sink_val["id"].as_str().expect("sink id");
+
+    let (st, pol_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&dual_session),
+        Some(json!({
+            "name": "personal-token-four-eyes-policy",
+            "description": "Verify four-eyes holds across personal tokens",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy failed: {pol_val}");
+    let policy_id = pol_val["id"].as_str().expect("policy id");
+
+    let (st, pv_val) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&dual_session),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "entity_type": "patient",
+                    "entity_key_column": "ssn",
+                    "columns": [
+                        {
+                            "column": "status",
+                            "classification": "public",
+                            "action": "keep"
+                        }
+                    ]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create version failed: {pv_val}");
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&dual_session),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Attempting to approve the same user's policy version with a separate personal API token
+    // MUST fail with 403 four_eyes_violation.
+    let (approve_st, approve_err) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&dual_tok.access_token),
+        Some(json!({ "comment": "attempting self-approval via personal token" })),
+    )
+    .await;
+    assert_eq!(approve_st, StatusCode::FORBIDDEN);
+    assert_eq!(approve_err["error"]["code"], "four_eyes_violation");
 }
