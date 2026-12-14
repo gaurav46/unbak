@@ -137,7 +137,7 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
         Some(json!({
             "name": "first-run-bak",
             "kind": "mssql-bak",
-            "config": { "uri": "file:///synthetic/demo.bak" },
+            "config": { "uri": "synthetic/demo.bak" },
             "secret_id": null
         })),
     )
@@ -492,4 +492,124 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     let verify: AuditVerifyResponse = serde_json::from_value(verify_val).expect("verify");
     assert!(verify.chain_valid);
     assert!(verify.pqc_signatures_valid);
+}
+
+#[tokio::test]
+async fn create_connection_rejects_mssql_bak_traversal_and_arbitrary_host_paths() {
+    let store = Arc::new(
+        InMemoryStore::new().with_allowed_backup_dir(std::path::PathBuf::from("/var/backups")),
+    );
+    let app = build_router(AppState::new(store.clone()));
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "op.confine",
+        "SyntheticPass!1234",
+        vec![Role::Operator],
+    )
+    .await;
+
+    for (name, config) in [
+        ("traversal-rel", json!({ "uri": "../outside/canary.txt" })),
+        (
+            "traversal-abs",
+            json!({ "uri": "/var/backups/../outside/canary.txt" }),
+        ),
+        (
+            "traversal-encoded",
+            json!({ "uri": "file:///var/backups/%2e%2e/outside/canary.txt" }),
+        ),
+        (
+            "outside-abs",
+            json!({ "uri": "/outside/does_not_exist_canary.bak" }),
+        ),
+        ("nul-byte", json!({ "path": "valid.bak\0.txt" })),
+        (
+            "bad-scheme",
+            json!({ "uri": "http://169.254.169.254/latest/meta-data" }),
+        ),
+    ] {
+        let (status, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            Some(&operator_tok),
+            Some(json!({
+                "name": name,
+                "kind": "mssql-bak",
+                "config": config,
+                "secret_id": null
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected HTTP 422 for `{name}`"
+        );
+    }
+
+    // Valid relative path and valid path inside allowed_backup_dir succeed.
+    let mut created_id = None;
+    for (name, config) in [
+        ("ok-rel", json!({ "uri": "nightly/clinic.bak" })),
+        (
+            "ok-abs",
+            json!({ "uri": "file:///var/backups/nightly/clinic.bak" }),
+        ),
+    ] {
+        let (status, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            Some(&operator_tok),
+            Some(json!({
+                "name": name,
+                "kind": "mssql-bak",
+                "config": config,
+                "secret_id": null
+            })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "expected HTTP 201 for `{name}`"
+        );
+        if created_id.is_none() {
+            created_id = body["id"].as_str().map(str::to_owned);
+        }
+    }
+
+    // Updating an existing connection via PATCH must enforce the same path confinement.
+    let conn_id = created_id.expect("created connection id");
+    let patch_path = format!("/api/connections/{conn_id}");
+    for (label, bad_config) in [
+        ("patch-traversal", json!({ "uri": "../outside/canary.txt" })),
+        ("patch-outside-abs", json!({ "uri": "/outside/canary.bak" })),
+    ] {
+        let (status, _) = send_json(
+            &app,
+            Method::PATCH,
+            &patch_path,
+            Some(&operator_tok),
+            Some(json!({ "config": bad_config })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected HTTP 422 for `{label}`"
+        );
+    }
+
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &patch_path,
+        Some(&operator_tok),
+        Some(json!({ "config": { "uri": "file:///var/backups/nightly/clinic-v2.bak" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }

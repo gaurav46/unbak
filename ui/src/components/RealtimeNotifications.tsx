@@ -12,11 +12,16 @@ import {
   X,
 } from 'lucide-react';
 import type { EventSeverity, RealtimeEvent } from '../api/types';
-import { useRealtime } from '../context/RealtimeContext';
+import {
+  useRealtimeConnection,
+  useRealtimeFeed,
+  useRealtimeToasts,
+} from '../context/RealtimeContext';
 import { formatTimestamp } from '../lib/format';
-import type { RealtimeTransportKind } from '../lib/realtime/types';
+import type { RealtimeConnectionState, RealtimeTransportKind } from '../lib/realtime/types';
 import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
 import type { NavigateOptions, ScreenId } from './AppShell';
+import { ScrollableRegion } from './ScrollableRegion';
 
 const VALID_SCREENS = new Set<ScreenId>([
   'connections',
@@ -27,6 +32,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'pipelines',
   'keys',
   'users',
+  'security',
 ]);
 
 const SCREEN_LABELS: Record<ScreenId, string> = {
@@ -38,6 +44,7 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   pipelines: 'Pipelines & Runs',
   keys: 'Keys & Secrets',
   users: 'Users & Access',
+  security: 'Security & Audit',
 };
 
 function toScreenId(raw: string): ScreenId | null {
@@ -55,7 +62,7 @@ function focusMainContent(): void {
   }
 }
 
-function transportLabel(kind: RealtimeTransportKind): string {
+function transportDebugLabel(kind: RealtimeTransportKind): string {
   switch (kind) {
     case 'shared-worker':
       return 'SharedWorker WS';
@@ -63,6 +70,51 @@ function transportLabel(kind: RealtimeTransportKind): string {
       return 'Direct WS';
     case 'mock-bus':
       return 'Live Sync';
+  }
+}
+
+function connectionStatusLabel(state: RealtimeConnectionState): string {
+  switch (state) {
+    case 'connected':
+      return 'Connected';
+    case 'connecting':
+      return 'Connecting…';
+    case 'reconnecting':
+      return 'Reconnecting…';
+    case 'disconnected':
+      return 'Offline';
+  }
+}
+
+function emptyStateContent(state: RealtimeConnectionState): {
+  title: string;
+  description: string;
+  iconWrapperClass: string;
+  Icon: typeof Radio;
+} {
+  switch (state) {
+    case 'connected':
+      return {
+        title: 'Connected',
+        description: 'Connected and listening for live updates across all screens.',
+        iconWrapperClass: 'border-emerald-200 bg-emerald-50 text-emerald-600',
+        Icon: Radio,
+      };
+    case 'connecting':
+    case 'reconnecting':
+      return {
+        title: 'Reconnecting to live updates…',
+        description: 'Activity will resume automatically when the server is reachable.',
+        iconWrapperClass: 'border-amber-200 bg-amber-50 text-amber-600',
+        Icon: WifiOff,
+      };
+    case 'disconnected':
+      return {
+        title: 'Live updates are offline.',
+        description: 'Check that the unbak server is running and reload if needed.',
+        iconWrapperClass: 'border-slate-200 bg-slate-100 text-slate-500',
+        Icon: WifiOff,
+      };
   }
 }
 
@@ -106,16 +158,9 @@ interface RealtimeHeaderControlsProps {
  * interactive Live Activity Feed bell & popover. Responsive from 375px iPhone SE to 4K Apple TV.
  */
 export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsProps) {
-  const {
-    connectionState,
-    transportKind,
-    feed,
-    unreadCount,
-    persistToasts,
-    markAllRead,
-    clearFeed,
-    setPersistToasts,
-  } = useRealtime();
+  const { connectionState, transportKind } = useRealtimeConnection();
+  const { feed, unreadCount, persistToasts, markAllRead, clearFeed, setPersistToasts } =
+    useRealtimeFeed();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bellButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -141,16 +186,29 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
         bellButtonRef.current?.focus();
       }
     };
+    const handleFocusIn = (ev: FocusEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      if (containerRef.current && !containerRef.current.contains(target)) {
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
     };
   }, [open]);
 
   const isLive = connectionState === 'connected';
   const isReconnecting = connectionState === 'reconnecting' || connectionState === 'connecting';
+  const statusLabel = connectionStatusLabel(connectionState);
+  const headerBadgeLabel = isLive ? 'Live Sync' : statusLabel;
+  const emptyState = emptyStateContent(connectionState);
+  const EmptyStateIcon = emptyState.Icon;
   const formattedUnread = unreadCount > 0 ? formatUnreadCount(unreadCount) : null;
 
   const handleJump = (event: RealtimeEvent) => {
@@ -180,8 +238,8 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
     <div ref={containerRef} className="relative flex items-center gap-1.5">
       <span
         role="group"
-        aria-label={`Live sync status: ${connectionState} via ${transportLabel(transportKind)}`}
-        title={`Real-time updates: ${connectionState} (${transportLabel(transportKind)})`}
+        aria-label={`Live sync status: ${connectionState}`}
+        title={`Real-time updates: ${statusLabel} (${transportDebugLabel(transportKind)})`}
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
           isLive
             ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
@@ -195,9 +253,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
         ) : (
           <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
         )}
-        <span className="hidden md:inline">
-          {isLive ? transportLabel(transportKind) : isReconnecting ? 'Reconnecting…' : 'Offline'}
-        </span>
+        <span className="hidden md:inline">{headerBadgeLabel}</span>
         <span className="md:hidden">{isLive ? 'Live' : isReconnecting ? 'Sync…' : 'Off'}</span>
       </span>
 
@@ -240,9 +296,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
             <div>
               <div className="text-sm font-semibold text-slate-900">Live Activity</div>
-              <div className="text-[11px] text-slate-500">
-                {transportLabel(transportKind)} · {connectionState}
-              </div>
+              <div className="text-[11px] text-slate-500">Live Sync · {statusLabel}</div>
             </div>
             <div className="flex items-center gap-1.5">
               <button
@@ -291,10 +345,22 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
             </div>
           </div>
 
-          <div className="overflow-y-auto divide-y divide-slate-100">
+          <ScrollableRegion
+            axis="y"
+            ariaLabel="Live activity feed"
+            className="divide-y divide-slate-100"
+          >
             {feed.length === 0 ? (
-              <div className="px-4 py-8 text-center text-xs text-slate-500">
-                Connected and listening for live updates across all screens.
+              <div className="flex flex-col items-center justify-center px-6 py-10 text-center">
+                <div
+                  className={`mb-3 flex h-10 w-10 items-center justify-center rounded-full border ${emptyState.iconWrapperClass}`}
+                >
+                  <EmptyStateIcon className="h-4 w-4" aria-hidden="true" />
+                </div>
+                <p className="text-sm font-medium text-slate-800">{emptyState.title}</p>
+                <p className="mt-1 max-w-[260px] text-xs leading-relaxed text-slate-500">
+                  {emptyState.description}
+                </p>
               </div>
             ) : (
               feed.map(({ event, read }) => {
@@ -328,7 +394,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
                 );
               })
             )}
-          </div>
+          </ScrollableRegion>
         </div>
       )}
     </div>
@@ -347,7 +413,7 @@ interface RealtimeToastStackProps {
  * reliably announce the very first notification.
  */
 export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
-  const { toasts, dismissToast, pauseToast, resumeToast } = useRealtime();
+  const { toasts, dismissToast, pauseToast, resumeToast } = useRealtimeToasts();
   const toastRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const hoveredToastIdsRef = useRef<Set<string>>(new Set());
 

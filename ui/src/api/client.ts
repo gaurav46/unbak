@@ -124,6 +124,10 @@ interface ErrorEnvelopeShape {
 }
 
 const MAX_PLAIN_TEXT_ERROR_CHARS = 500;
+const GATEWAY_UNREACHABLE_STATUSES = new Set([502, 503, 504]);
+
+export const SERVER_UNREACHABLE_MESSAGE =
+  'Cannot reach unbak-server. Verify that the server is running and try again.';
 
 function isHtmlBody(text: string, contentType: string | null): boolean {
   if (contentType && contentType.toLowerCase().includes('text/html')) {
@@ -132,9 +136,31 @@ function isHtmlBody(text: string, contentType: string | null): boolean {
   return /^<(?:!doctype|html|head|body)\b/i.test(text);
 }
 
+function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
+}
+
+function isFetchNetworkError(error: unknown): boolean {
+  return error instanceof TypeError && /fetch|network|load failed/i.test(error.message);
+}
+
+async function fetchOrNetworkError(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if (isAbortError(err)) {
+      throw err;
+    }
+    throw new ApiClientError(0, 'NETWORK_ERROR', SERVER_UNREACHABLE_MESSAGE);
+  }
+}
+
 async function toClientError(response: Response): Promise<ApiClientError> {
-  let code = 'HTTP_ERROR';
-  let message = `Request failed with status ${response.status}`;
+  const isGatewayUnreachable = GATEWAY_UNREACHABLE_STATUSES.has(response.status);
+  let code = isGatewayUnreachable ? 'SERVER_UNREACHABLE' : 'HTTP_ERROR';
+  let message = isGatewayUnreachable
+    ? SERVER_UNREACHABLE_MESSAGE
+    : `Request failed with status ${response.status}`;
   let rawText: string;
   try {
     rawText = (await response.text()).trim();
@@ -148,18 +174,23 @@ async function toClientError(response: Response): Promise<ApiClientError> {
 
   try {
     const body = JSON.parse(rawText) as ErrorEnvelopeShape | null;
-    if (body && typeof body === 'object') {
-      if (typeof body.error?.code === 'string' && body.error.code.trim()) {
-        code = body.error.code;
-      }
-      if (typeof body.error?.message === 'string' && body.error.message.trim()) {
-        message = body.error.message;
-      }
+    const errorObj =
+      body && typeof body === 'object' && body.error && typeof body.error === 'object'
+        ? body.error
+        : null;
+    const parsedCode =
+      typeof errorObj?.code === 'string' && errorObj.code.trim() ? errorObj.code : null;
+    const parsedMessage =
+      typeof errorObj?.message === 'string' && errorObj.message.trim() ? errorObj.message : null;
+    if (parsedCode || parsedMessage) {
+      code = parsedCode ?? 'HTTP_ERROR';
+      message = parsedMessage ?? `Request failed with status ${response.status}`;
     }
   } catch {
-    // Non-JSON response: preserve trimmed plain-text error messages (e.g. proxy or gateway errors),
-    // but avoid dumping raw HTML documents into inline UI alerts.
-    if (!isHtmlBody(rawText, response.headers.get('Content-Type'))) {
+    // Non-JSON response:
+    // - For gateway/proxy errors (502, 503, 504), keep the clear server-unreachable message.
+    // - For other statuses, preserve trimmed plain-text error messages while avoiding raw HTML.
+    if (!isGatewayUnreachable && !isHtmlBody(rawText, response.headers.get('Content-Type'))) {
       message = rawText.slice(0, MAX_PLAIN_TEXT_ERROR_CHARS);
     }
   }
@@ -183,7 +214,7 @@ export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
   if (options.body !== undefined) headers.set('Content-Type', 'application/json');
   if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
 
-  const response = await fetch(url, {
+  const response = await fetchOrNetworkError(url, {
     method: method.toUpperCase(),
     headers,
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -229,7 +260,7 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
   if (options.accept) headers.set('Accept', options.accept);
   if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
 
-  const response = await fetch(url, {
+  const response = await fetchOrNetworkError(url, {
     method: method.toUpperCase(),
     headers,
     credentials: 'same-origin',
@@ -253,5 +284,8 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
 }
 
 export function errorMessage(error: unknown, fallback = 'Request failed.'): string {
+  if (isFetchNetworkError(error)) {
+    return SERVER_UNREACHABLE_MESSAGE;
+  }
   return error instanceof Error && error.message ? error.message : fallback;
 }

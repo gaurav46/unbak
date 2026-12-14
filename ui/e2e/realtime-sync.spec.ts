@@ -37,11 +37,11 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'RT01'");
     await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
     await stewardPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+    await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /saved as draft v4/i,
     );
     await stewardPage.getByRole('button', { name: /submit v4 for approval/i }).click();
-    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+    await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /v4 submitted for approval/i,
     );
 
@@ -100,7 +100,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     // Both navigate to Pipelines & Runs; Operator starts a run -> Viewer auto-discovers the run live!
     await operatorPage.getByRole('link', { name: /pipelines & runs/i }).click();
     await viewerPage.getByRole('link', { name: /pipelines & runs/i }).click();
-    await expect(viewerPage.getByText(/start a run, or open one by id/i)).toBeVisible();
+    await expect(viewerPage.getByText(/no run selected yet/i)).toBeVisible();
 
     await operatorPage
       .getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i })
@@ -120,12 +120,12 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await signIn(viewerPage, 'pat.viewer');
 
     await adminPage.getByRole('link', { name: /users & access/i }).click();
-    await viewerPage.getByRole('link', { name: /users & access/i }).click();
+    await viewerPage.getByRole('link', { name: /security & audit/i }).click();
 
     // Viewer starts without audit:read.
-    await expect(viewerPage.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(viewerPage.getByText(/security & audit permissions required/i)).toBeVisible();
     await expect(
-      viewerPage.getByRole('tab', { name: /post-quantum security & audit/i }),
+      viewerPage.getByRole('region', { name: /post-quantum signed audit log/i }),
     ).toHaveCount(0);
 
     // Admin grants explicit `audit:read` override to `pat.viewer`.
@@ -139,9 +139,9 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await editForm.getByRole('button', { name: /save user access/i }).click();
     await expect(adminPage.getByText(/updated access for pat\.viewer/i)).toBeVisible();
 
-    // Viewer's Tab 2 live-unlocks the Post-Quantum Security & Audit tab WITHOUT logout!
+    // Viewer's Tab 2 live-unlocks the tamper-evident audit log WITHOUT logout!
     await expect(
-      viewerPage.getByRole('tab', { name: /post-quantum security & audit/i }),
+      viewerPage.getByRole('region', { name: /post-quantum signed audit log/i }),
     ).toBeVisible();
     await expect(
       viewerPage.getByRole('region', {
@@ -149,12 +149,17 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       }),
     ).toBeVisible();
 
-    // Admin revokes `pat.viewer`'s sessions -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
-    await patCard.getByRole('button', { name: /revoke sessions/i }).click();
+    // Admin revokes `pat.viewer`'s sessions via More actions menu + confirmation -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
+    await patCard.getByRole('button', { name: /more actions/i }).click();
+    await patCard.getByRole('menuitem', { name: /revoke sessions/i }).click();
+    await patCard.getByRole('button', { name: /confirm revoke/i }).click();
     await expect(viewerPage.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
-    await expect(viewerPage.getByRole('main').getByRole('status')).toContainText(
-      /session expired or was revoked/i,
-    );
+    await expect(
+      viewerPage
+        .getByRole('main')
+        .getByRole('status')
+        .filter({ hasText: /session expired or was revoked/i }),
+    ).toBeVisible();
   });
 
   test('Live Activity dialog manages focus, exposes role="group" sync pill, and persists Keep toasts open', async ({
@@ -182,10 +187,29 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
 
     // Reload and sign in again to verify the Keep toasts open preference persisted in localStorage.
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /^live notifications$/i }).click();
-    await expect(page.getByRole('button', { name: /keep toasts open/i })).toHaveAttribute(
+    const reloadedBell = page.getByRole('button', { name: /^live notifications$/i });
+    await reloadedBell.click();
+    const reloadedDialog = page.getByRole('dialog', { name: /live activity notifications/i });
+    await expect(reloadedDialog).toBeVisible();
+    await expect(reloadedDialog).toBeFocused();
+    await expect(reloadedDialog.getByRole('button', { name: /keep toasts open/i })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
+
+    // Tabbing through the popover visits the scrollable Live activity feed region, then closes on the next Tab.
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog.getByRole('button', { name: /keep toasts open/i })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(
+      reloadedDialog.getByRole('button', { name: /close notifications/i }),
+    ).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog).toBeVisible();
+    await expect(reloadedDialog.getByRole('region', { name: /live activity feed/i })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog).toBeHidden();
+    await expect(reloadedBell).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByRole('button', { name: /^light$/i })).toBeFocused();
   });
 });

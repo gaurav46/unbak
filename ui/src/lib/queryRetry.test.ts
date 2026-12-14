@@ -27,6 +27,11 @@ describe('queryRetry', () => {
     expect(shouldRetryQuery(0, networkErr)).toBe(true);
     expect(shouldRetryQuery(1, networkErr)).toBe(true);
     expect(shouldRetryQuery(MAX_QUERY_RETRIES, networkErr)).toBe(false);
+
+    const wrappedNetworkErr = new ApiClientError(0, 'NETWORK_ERROR', 'unreachable');
+    expect(shouldRetryQuery(0, wrappedNetworkErr)).toBe(true);
+    expect(shouldRetryQuery(1, wrappedNetworkErr)).toBe(true);
+    expect(shouldRetryQuery(MAX_QUERY_RETRIES, wrappedNetworkErr)).toBe(false);
   });
 
   it('does not retry 4xx client errors or aborted requests', () => {

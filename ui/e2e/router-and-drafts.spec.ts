@@ -98,7 +98,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await adminPage.getByLabel('Row rule expression').fill("facility_code = 'ADMIN04'");
     await adminPage.getByRole('button', { name: /^add rule$/i }).click();
     await adminPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(adminPage.getByRole('main').getByRole('status')).toContainText(
+    await expect(adminPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /saved as draft v4/i,
     );
 
@@ -116,7 +116,7 @@ test.describe('History API routing and guarded policy drafts', () => {
 
     // Save my edits as v5 saves the local draft on top of v4 and clears the conflict banner.
     await conflictBanner.getByRole('button', { name: /save my edits as v5/i }).click();
-    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+    await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /saved as draft v5/i,
     );
     await expect(conflictBanner).toHaveCount(0);

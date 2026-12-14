@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildWsUrl } from '../../api/client';
 import type { Permission, RealtimeEvent, UserProfile } from '../../api/types';
-import { deriveSessionKey, RealtimeClient } from './client';
+import { deriveSessionKey, RealtimeClient, type SharedWorkerLike } from './client';
 import { canUserReceiveEvent, emitSimulatedRemotePacket } from './mockRealtimeBus';
 import {
   WS_CLOSE_UNAUTHORIZED,
@@ -487,6 +487,176 @@ describe('RealtimeClient transport selection & WebSocket URL builder', () => {
       transport: 'direct-ws',
     });
     fallbackClient.dispose();
+  });
+
+  it('falls back to direct-ws on asynchronous SharedWorker onerror, re-authenticates, and handles repeated/post-disconnect/post-dispose errors safely', async () => {
+    const pair = createFakePortPair();
+    const closeSpy = vi.fn();
+    pair.tabPort.close = closeSpy;
+    const worker: SharedWorkerLike = { port: pair.tabPort, onerror: null };
+    const directSockets: FakeWebSocket[] = [];
+
+    const client = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => worker,
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        directSockets.push(ws);
+        return ws;
+      },
+    });
+    expect(client.transportKind).toBe('shared-worker');
+    expect(typeof worker.onerror).toBe('function');
+
+    const received: WorkerToTabMessage[] = [];
+    client.subscribe((msg) => received.push(msg));
+    const user = makeUser({ id: 'u-fallback' });
+    client.connect('unbak_pqt_fallback_tok', user);
+
+    // Capture the handler before fallback clears it so we can verify idempotency on repeated errors.
+    const onErrorHandler = worker.onerror;
+    onErrorHandler?.(new ErrorEvent('error', { message: 'Failed to fetch worker script' }));
+
+    expect(client.transportKind).toBe('direct-ws');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(worker.onerror).toBeNull();
+    expect(received).toContainEqual({
+      type: 'status',
+      state: 'connecting',
+      transport: 'direct-ws',
+    });
+
+    await vi.waitFor(() => {
+      expect(directSockets).toHaveLength(1);
+    });
+    directSockets[0]!.simulateOpen();
+    expect(directSockets[0]!.sent).toEqual([
+      JSON.stringify({ type: 'auth', token: 'unbak_pqt_fallback_tok' }),
+    ]);
+    directSockets[0]!.simulateFrame({
+      type: 'authenticated',
+      user_id: 'u-fallback',
+      connection_id: 'c-fallback',
+    });
+    expect(received.at(-1)).toEqual({
+      type: 'status',
+      state: 'connected',
+      transport: 'direct-ws',
+    });
+
+    // Repeated worker error events must be ignored (no duplicate WebSockets).
+    onErrorHandler?.(new ErrorEvent('error', { message: 'Duplicate error' }));
+    await Promise.resolve();
+    expect(directSockets).toHaveLength(1);
+    client.dispose();
+
+    // If the user signed out before worker.onerror fires, switch to direct-ws without reconnecting.
+    const signedOutPair = createFakePortPair();
+    const signedOutWorker: SharedWorkerLike = { port: signedOutPair.tabPort, onerror: null };
+    const signedOutSockets: FakeWebSocket[] = [];
+    const signedOutClient = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => signedOutWorker,
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        signedOutSockets.push(ws);
+        return ws;
+      },
+    });
+    const signedOutReceived: WorkerToTabMessage[] = [];
+    signedOutClient.subscribe((msg) => signedOutReceived.push(msg));
+    signedOutClient.connect('tok-signed-out', makeUser({ id: 'u-signed-out' }));
+    signedOutClient.disconnect();
+
+    signedOutWorker.onerror?.(new ErrorEvent('error', { message: 'Worker load failed' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(signedOutClient.transportKind).toBe('direct-ws');
+    expect(signedOutSockets).toHaveLength(0);
+    expect(signedOutReceived.at(-1)).toEqual({
+      type: 'status',
+      state: 'disconnected',
+      transport: 'direct-ws',
+    });
+    signedOutClient.dispose();
+
+    // Errors arriving after dispose() must not open any WebSocket or emit status updates.
+    const disposedPair = createFakePortPair();
+    const disposedWorker: SharedWorkerLike = { port: disposedPair.tabPort, onerror: null };
+    const disposedSockets: FakeWebSocket[] = [];
+    const disposedClient = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => disposedWorker,
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        disposedSockets.push(ws);
+        return ws;
+      },
+    });
+    const disposedReceived: WorkerToTabMessage[] = [];
+    disposedClient.subscribe((msg) => disposedReceived.push(msg));
+    disposedClient.connect('tok-disposed', makeUser({ id: 'u-disposed' }));
+    const staleOnError = disposedWorker.onerror;
+    disposedClient.dispose();
+
+    expect(disposedWorker.onerror).toBeNull();
+    staleOnError?.(new ErrorEvent('error', { message: 'Post-dispose error' }));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(disposedSockets).toHaveLength(0);
+    expect(disposedReceived).toHaveLength(0);
+  });
+
+  it('falls back cleanly to direct-ws if SharedWorker onerror fires synchronously during construction', async () => {
+    const pair = createFakePortPair();
+    const closeSpy = vi.fn();
+    pair.tabPort.close = closeSpy;
+    const worker: SharedWorkerLike = { port: pair.tabPort, onerror: null };
+    pair.tabPort.start = () => {
+      worker.onerror?.(new ErrorEvent('error', { message: 'Synchronous worker startup error' }));
+    };
+    const directSockets: FakeWebSocket[] = [];
+
+    const client = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => worker,
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        directSockets.push(ws);
+        return ws;
+      },
+    });
+
+    expect(client.transportKind).toBe('direct-ws');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(worker.onerror).toBeNull();
+
+    const received: WorkerToTabMessage[] = [];
+    client.subscribe((msg) => received.push(msg));
+    client.connect('unbak_pqt_sync_err_tok', makeUser({ id: 'u-sync-err' }));
+
+    await vi.waitFor(() => {
+      expect(directSockets).toHaveLength(1);
+    });
+    directSockets[0]!.simulateOpen();
+    expect(directSockets[0]!.sent).toEqual([
+      JSON.stringify({ type: 'auth', token: 'unbak_pqt_sync_err_tok' }),
+    ]);
+    directSockets[0]!.simulateFrame({
+      type: 'authenticated',
+      user_id: 'u-sync-err',
+      connection_id: 'c-sync-err',
+    });
+    expect(received.at(-1)).toEqual({
+      type: 'status',
+      state: 'connected',
+      transport: 'direct-ws',
+    });
+    client.dispose();
   });
 
   it('cancels pending direct-ws setup if disconnect or dispose runs before workerCore loads', async () => {

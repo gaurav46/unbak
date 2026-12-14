@@ -563,6 +563,76 @@ pub struct AllocationIndex {
     pub page_mtf_offsets: BTreeMap<PageId, u64>,
 }
 
+/// Streaming builder for [`AllocationIndex`] that parses `IAM`/`PFS` pages on the fly and
+/// records lightweight `(au_id, PageId, mtf_offset)` entries without retaining raw 8 KiB page
+/// buffers in memory.
+#[derive(Debug, Default)]
+pub struct AllocationIndexBuilder {
+    iam_pages: Vec<IamPage>,
+    pfs_map: PfsMap,
+    pending_offsets: Vec<(Option<u64>, PageId, u64)>,
+}
+
+impl AllocationIndexBuilder {
+    /// Construct an empty [`AllocationIndexBuilder`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`] at logical MTF offset `mtf_off`.
+    ///
+    /// # Errors
+    /// Returns [`BakError::InvalidPage`] if an `IAM` or `PFS` page is malformed.
+    pub fn observe_page(&mut self, mtf_off: u64, page: &Page<'_>) -> BakResult<()> {
+        let hdr = page.header();
+        if hdr.file_id > 0 && hdr.page_id >= 0 {
+            let data_or_lob_au = matches!(
+                hdr.page_type,
+                PageType::Data | PageType::TextMix | PageType::TextTree
+            )
+            .then(|| hdr.allocation_unit_id());
+            self.pending_offsets.push((
+                data_or_lob_au,
+                PageId::new(hdr.file_id, hdr.page_id),
+                mtf_off,
+            ));
+        }
+        match hdr.page_type {
+            PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
+                self.iam_pages.push(IamPage::parse(page)?);
+            }
+            PageType::Pfs if hdr.file_id > 0 && hdr.page_id >= 0 => {
+                self.pfs_map.insert(PfsPage::parse(page)?);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Consume this builder and produce the final [`AllocationIndex`], retaining `page_mtf_offsets`
+    /// only for `Data`/`TextMix`/`TextTree` pages whose allocation unit belongs to `relevant_aus`
+    /// (or all valid pages when `relevant_aus` is `None`).
+    #[must_use]
+    pub fn finish(self, relevant_aus: Option<&HashSet<u64>>) -> AllocationIndex {
+        let mut page_mtf_offsets = BTreeMap::new();
+        for (data_or_lob_au, pid, mtf_off) in self.pending_offsets {
+            let keep = match relevant_aus {
+                None => true,
+                Some(aus) => data_or_lob_au.is_some_and(|au| aus.contains(&au)),
+            };
+            if keep {
+                page_mtf_offsets.insert(pid, mtf_off);
+            }
+        }
+        AllocationIndex {
+            iam_pages: self.iam_pages,
+            pfs_map: self.pfs_map,
+            page_mtf_offsets,
+        }
+    }
+}
+
 impl AllocationIndex {
     /// Build an [`AllocationIndex`] by scanning `(mtf_offset, raw_page)` pairs from an MTF stream,
     /// indexing every non-zero page's MTF offset.
@@ -593,37 +663,15 @@ impl AllocationIndex {
     where
         I: IntoIterator<Item = (u64, &'a [u8])>,
     {
-        let mut index = Self::default();
+        let mut builder = AllocationIndexBuilder::new();
         for (mtf_off, raw_page) in pages {
             if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
                 continue;
             }
             let page = Page::parse(raw_page)?;
-            let hdr = page.header();
-            if hdr.file_id > 0 && hdr.page_id >= 0 {
-                let keep_offset = relevant_aus.is_none_or(|aus| {
-                    matches!(
-                        hdr.page_type,
-                        PageType::Data | PageType::TextMix | PageType::TextTree
-                    ) && aus.contains(&hdr.allocation_unit_id())
-                });
-                if keep_offset {
-                    index
-                        .page_mtf_offsets
-                        .insert(PageId::new(hdr.file_id, hdr.page_id), mtf_off);
-                }
-            }
-            match hdr.page_type {
-                PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
-                    index.iam_pages.push(IamPage::parse(&page)?);
-                }
-                PageType::Pfs if hdr.file_id > 0 && hdr.page_id >= 0 => {
-                    index.pfs_map.insert(PfsPage::parse(&page)?);
-                }
-                _ => {}
-            }
+            builder.observe_page(mtf_off, &page)?;
         }
-        Ok(index)
+        Ok(builder.finish(relevant_aus))
     }
 
     /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.

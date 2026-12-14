@@ -2277,7 +2277,6 @@ dependencies = [
  "proptest",
  "reqwest",
  "serde_json",
- "thiserror",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2342,7 +2341,7 @@ dependencies = [
  "cipher",
  "ctr",
  "futures",
- "proptest",
+ "libc",
  "ruzstd",
  "thiserror",
  "tokio",
@@ -2858,6 +2857,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "axum",
  "base64 0.23.1",
@@ -2882,10 +2883,11 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unbak-core",
+ "unbak-deid",
  "unbak-keys",
- "unbak-testkit",
+ "unbak-policy",
+ "unbak-types",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -2946,7 +2948,6 @@ dependencies = [
  "unbak-testkit",
  "unbak-types",
  "uuid",
- "zeroize",
 ]
 
 [[package]]

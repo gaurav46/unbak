@@ -79,9 +79,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
     and invalidates all pending KEM challenges on `rotate_kem`.
-  - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
-    challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
-    pending-challenge capacity of 4,096 with FIFO/expiry eviction).
+  - `POST /api/crypto/pqc-challenge` (public, capped at `PQC_CHALLENGE_MAX_BODY_BYTES` and
+    `DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT`) issues a stateless, HMAC-SHA256-authenticated
+    base64url challenge token (`nonce || expires_at || key_id || tag`) scoped to the active
+    `ML-KEM-768` `key_id` with a 60-second TTL, storing zero server-side state for unredeemed
+    challenges and recording consumed nonces (`MAX_CONSUMED_PQC_CHALLENGES = 8,192`) only after
+    ML-KEM-768 decapsulation succeeds (with a monotonic eviction watermark so capacity-evicted
+    unexpired nonces can never be replayed). Rotating `ML-KEM-768` rotates the ephemeral challenge
+    MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
+    challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
     `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
     into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
@@ -117,12 +123,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment validation:** `validate_policy_definition_with_catalog` and
-  `is_lower_env_action_forbidden` require every selected column in a `lower-env` policy to carry a
+- **Lower-environment validation:** `validate_policy_definition_with_catalog`,
+  `is_lower_env_action_forbidden`, and `PolicyCompiler::compile_preview` (used by
+  `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
   classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
   caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
   `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
   `secret` columns — both on base column rules and in row-rule `column_overrides`.
+- **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
+  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array`, `redact_array`,
+  `generalize_array`, `null_array`, `cast_array`) on `tokio::task::spawn_blocking` with
+  deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
+  cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
+  body, and deterministic type-matched synthetic fallback when a column has no suggestion). Enforces
+  cross-connection snapshot ownership (`snapshot.connection_id == policy.connection_id`), requires
+  `samples:view_masked` plus `policies:author` or `policies:approve`; opt-in unmasked previews
+  additionally require `samples:unmask` and a bounded non-empty business reason, wrap cached samples
+  in `Sensitive<Zeroizing<Vec<String>>>`, validate requests before recording a
+  `sample.preview_unmasked` audit event (metadata only), and never broadcast sample values over
+  real-time events.
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on
@@ -153,10 +172,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)
     when saturated.
 - **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only (`EnvelopeCipher`
-  under `UNBAK_KEK_FILE` when configured); browser-uploaded secrets arrive sealed to the server's
-  `ML-KEM-768` public key (`pqc_encrypted_secret`), are unwrapped into zeroizing buffers, and are
-  re-encrypted under a fresh 256-bit DEK wrapped by the KEK. Plaintext is never returned, logged,
-  or persisted in the metadata store.
+  under `UNBAK_KEK_FILE` when configured); `unbak-server` initializes the store via
+  `InMemoryStore::try_from_env()` and fails closed on startup if `UNBAK_KEK_FILE` cannot be read,
+  fails strict Unix permission validation, or contains invalid key material (falling back to an
+  ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or empty). Browser-uploaded
+  secrets arrive sealed to the server's `ML-KEM-768` public key (`pqc_encrypted_secret`), are
+  unwrapped into zeroizing buffers, and are re-encrypted under a fresh 256-bit DEK wrapped by the
+  KEK. Plaintext is never returned, logged, or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
   - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
@@ -179,6 +201,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
   control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
   and credential key-value pairs).
+- **Local `mssql-bak` connection path validation (`--allowed-backup-dir`):** `POST /api/connections`
+  and `PATCH /api/connections/{id}` validate `mssql-bak` `config.uri` and `config.path` via
+  [`store::validate_connection_config`], rejecting parent-directory traversal (`..`, `%2e%2e`),
+  backslashes, NUL/control bytes, malformed `file:` URIs, and unexpected URI schemes (HTTP `422`).
+  Relative paths are accepted for resolution inside the worker's backup root; absolute host paths
+  are rejected unless `--allowed-backup-dir` is configured on `unbak-server` and the normalized path
+  falls strictly inside that prefix. Local discovery fails closed on the worker unless the worker is
+  also started with `--allowed-backup-dir`.
 - **Connection & sink CRUD and SSRF-hardened synchronous test probes:**
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for

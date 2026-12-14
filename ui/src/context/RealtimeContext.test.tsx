@@ -1,20 +1,26 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { setBearerToken } from '../api/client';
+import { API_BASE, setBearerToken } from '../api/client';
+import { useRun } from '../api/hooks';
 import type { RealtimeEvent, RealtimeEventKind } from '../api/types';
-import { RealtimeHeaderControls } from '../components/RealtimeNotifications';
+import { RealtimeHeaderControls, RealtimeToastStack } from '../components/RealtimeNotifications';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { WS_READY_STATE_OPEN, type WebSocketLike, type WsServerFrame } from '../lib/realtime/types';
-import { MOCK_USERS } from '../mocks/data';
+import { MOCK_USERS, PIPELINE_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
+import { PipelinesRunsScreen } from '../screens/PipelinesRunsScreen';
 import { renderAppAs } from '../test/renderApp';
 import {
   applyRealtimeEventToCache,
   RealtimeContext,
   RealtimeProvider,
   useRealtimeConnectionState,
+  useRealtimeFeed,
+  useRealtimeToasts,
   type RealtimeContextValue,
 } from './RealtimeContext';
 import { SessionProvider } from './SessionContext';
@@ -269,12 +275,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
   it('updates user permissions live on profile_updated without logging out, then signs out immediately on session_revoked', async () => {
     const viewer = userByName('pat.viewer');
     const admin = userByName('casey.admin');
-    renderAppAs('pat.viewer', 'users');
+    renderAppAs('pat.viewer', 'security');
 
-    // Viewer starts without audit:read, so the Post-Quantum Security & Audit tab is hidden.
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    // Viewer starts without audit:read, so the audit log is hidden behind the permission gate.
+    expect(await screen.findByText(/security & audit permissions required/i)).toBeInTheDocument();
     expect(
-      screen.queryByRole('tab', { name: /post-quantum security & audit/i }),
+      screen.queryByRole('region', { name: /post-quantum signed audit log/i }),
     ).not.toBeInTheDocument();
 
     // Admin grants `audit:read` override to `pat.viewer` concurrently -> live profile_updated!
@@ -309,9 +315,9 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       });
     });
 
-    // Without reloading or logging out, the Post-Quantum Security & Audit tab unlocks live!
+    // Without reloading or logging out, the tamper-evident audit log unlocks live!
     expect(
-      await screen.findByRole('tab', { name: /post-quantum security & audit/i }),
+      await screen.findByRole('region', { name: /post-quantum signed audit log/i }),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole('region', {
@@ -338,9 +344,11 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     });
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
-      /session expired or was revoked/i,
-    );
+    expect(
+      within(screen.getByRole('main'))
+        .getAllByRole('status')
+        .some((el) => /session expired or was revoked/i.test(el.textContent ?? '')),
+    ).toBe(true);
   });
 
   it('exposes role="group" on sync status pill and matches visible bell badge text for 1 and 105 unread', async () => {
@@ -707,9 +715,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     // Toggle persistToasts off: only the 3 unpaused visible toasts should schedule timers
     // (toasts 1 and 2 were pruned on eviction, and toast 6 remained paused despite the duplicate ID).
+    // Reopen the popover because focusing the toast button outside containerRef dismissed it.
+    fireEvent.click(screen.getByRole('button', { name: /^live notifications/i }));
+    const reopenedToggle = screen.getByRole('button', { name: /keep toasts open/i });
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(reopenedToggle);
+    expect(reopenedToggle).toHaveAttribute('aria-pressed', 'false');
     const toastTimerCalls = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 6_500);
     expect(toastTimerCalls).toHaveLength(3);
     setTimeoutSpy.mockRestore();
@@ -1128,6 +1139,341 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       vi.advanceTimersByTime(5_000);
     });
     expect(invalidateSpy).not.toHaveBeenCalled();
+    setBearerToken(null);
+  });
+
+  it('isolates connection, feed, and toast subscriptions so unrelated events, toast expiries, and feed actions cause 0 spurious rerenders', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const operatorSession = issueMockSession('riley.operator');
+    const activeRunId = '00000000-0000-4000-800c-000000000777';
+    const activeRun = {
+      id: activeRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000771',
+          table_name: 'dbo.encounters',
+          partition_index: 0,
+          status: 'completed',
+          rows_in: 500,
+          rows_out: 490,
+          bytes_written: 32_768,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000772',
+          table_name: 'dbo.encounters',
+          partition_index: 1,
+          status: 'leased',
+          rows_in: 250,
+          rows_out: 240,
+          bytes_written: 16_384,
+        },
+      ],
+      rows_in: 750,
+      rows_out: 730,
+      bytes_written: 49_152,
+      key_versions: {},
+      triggered_by: operatorSession.user.id,
+      started_at: '2026-12-13T00:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-777',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([activeRun])),
+      http.get(`${API_BASE}/runs/${activeRunId}`, () => HttpResponse.json(activeRun)),
+    );
+
+    let liveSocket: {
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+      simulateClose: () => void;
+    } | null = null;
+
+    const createWebSocket = (): WebSocketLike => {
+      const ws: WebSocketLike & {
+        readyState: number;
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+        simulateClose: () => void;
+      } = {
+        readyState: 0,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: () => {},
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+        simulateClose: () => {
+          ws.readyState = 3;
+          ws.onclose?.({ code: 1006, reason: 'network drop' } as CloseEvent);
+        },
+      };
+      liveSocket = ws;
+      return ws;
+    };
+
+    let connectionProbeRenders = 0;
+    let pipelinesRenders = 0;
+    let runDetailProbeRenders = 0;
+    let headerRenders = 0;
+    let toastStackRenders = 0;
+
+    let capturedFeedActions: {
+      markAllRead: () => void;
+      clearFeed: () => void;
+    } | null = null;
+    let capturedDismissToast: ((eventId: string) => void) | null = null;
+
+    function ConnectionStateProbe() {
+      const state = useRealtimeConnectionState();
+      connectionProbeRenders += 1;
+      return <div data-testid="conn-isolation-probe">{state}</div>;
+    }
+
+    function RunDetailHookProbe() {
+      const { data } = useRun(activeRunId);
+      runDetailProbeRenders += 1;
+      return <div data-testid="run-detail-probe">{data?.status ?? 'loading'}</div>;
+    }
+
+    function TrackedHeaderControls(props: Parameters<typeof RealtimeHeaderControls>[0]) {
+      headerRenders += 1;
+      return RealtimeHeaderControls(props);
+    }
+
+    function TrackedToastStack(props: Parameters<typeof RealtimeToastStack>[0]) {
+      toastStackRenders += 1;
+      return RealtimeToastStack(props);
+    }
+
+    function TrackedPipelinesScreen() {
+      pipelinesRenders += 1;
+      return PipelinesRunsScreen();
+    }
+
+    function ActionsCapture() {
+      const { markAllRead, clearFeed } = useRealtimeFeed();
+      const { dismissToast } = useRealtimeToasts();
+      capturedFeedActions = { markAllRead, clearFeed };
+      capturedDismissToast = dismissToast;
+      return null;
+    }
+
+    const onNavigate = vi.fn();
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={operatorSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <ConnectionStateProbe />
+            <RunDetailHookProbe />
+            <ActionsCapture />
+            <TrackedHeaderControls onNavigate={onNavigate} />
+            <TrackedToastStack onNavigate={onNavigate} />
+            <TrackedPipelinesScreen />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    // Wait for WebSocket creation and authenticate so connectionState transitions to 'connected'.
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(liveSocket).not.toBeNull();
+      });
+    });
+    act(() => {
+      liveSocket!.simulateOpen();
+      liveSocket!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-isolation-1',
+      });
+    });
+
+    // Wait for PipelinesRunsScreen and its nested RunDetail queries to settle while connected.
+    expect(screen.getByTestId('conn-isolation-probe')).toHaveTextContent('connected');
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(screen.getByRole('article', { name: /^run /i })).toBeInTheDocument();
+        expect(queryClient.isFetching()).toBe(0);
+      });
+    });
+    expect(screen.getByRole('heading', { name: /^pipelines$/i })).toBeInTheDocument();
+    expect(screen.getByTestId('run-detail-probe')).toHaveTextContent('running');
+
+    // Switch to fake timers and zero all render counters before running the workload.
+    vi.useFakeTimers();
+    const steward = userByName('alex.steward');
+
+    // Phase 1: 20 unrelated classification_reviewed events spaced 100 ms apart.
+    // The final 4 events remain visible as toasts with staggered 6.5 s expiry timers.
+    connectionProbeRenders = 0;
+    pipelinesRenders = 0;
+    runDetailProbeRenders = 0;
+    headerRenders = 0;
+    toastStackRenders = 0;
+
+    for (let i = 0; i < 20; i += 1) {
+      act(() => {
+        liveSocket!.simulateFrame({
+          type: 'event',
+          event: remoteEvent({
+            id: `00000000-0000-4000-8fff-isol${String(i).padStart(8, '0')}`,
+            seq: 500 + i,
+            kind: 'classification_reviewed',
+            screen: 'classifications',
+            actor_id: steward.id,
+            actor_username: steward.username,
+            actor_role: 'steward',
+            resource_kind: 'classification',
+            resource_id: `suggestion-${i}`,
+            summary: `alex.steward reviewed classification ${i}`,
+          }),
+        });
+        if (i < 19) {
+          vi.advanceTimersByTime(100);
+        }
+      });
+    }
+
+    expect(
+      screen.getByRole('button', { name: /live notifications \(20 unread\)/i }),
+    ).toBeInTheDocument();
+    expect(connectionProbeRenders).toBe(0);
+    expect(pipelinesRenders).toBe(0);
+    expect(runDetailProbeRenders).toBe(0);
+    expect(headerRenders).toBeGreaterThan(0);
+    expect(toastStackRenders).toBeGreaterThan(0);
+    expect(
+      within(screen.getByRole('region', { name: /live update notifications/i })).getAllByRole(
+        'region',
+      ),
+    ).toHaveLength(4);
+
+    // Phase 2: Feed actions (markAllRead + clearFeed) must not rerender toast stack,
+    // connection-only consumers, or PipelinesRunsScreen / RunDetail.
+    connectionProbeRenders = 0;
+    pipelinesRenders = 0;
+    runDetailProbeRenders = 0;
+    toastStackRenders = 0;
+    headerRenders = 0;
+
+    act(() => {
+      capturedFeedActions!.markAllRead();
+    });
+    act(() => {
+      capturedFeedActions!.clearFeed();
+    });
+
+    expect(connectionProbeRenders).toBe(0);
+    expect(pipelinesRenders).toBe(0);
+    expect(runDetailProbeRenders).toBe(0);
+    expect(toastStackRenders).toBe(0);
+    expect(headerRenders).toBeGreaterThan(0);
+
+    // Phase 3: All 4 staggered 6.5 s toast expiries must not rerender RealtimeHeaderControls,
+    // connection-only consumers, or PipelinesRunsScreen / RunDetail.
+    connectionProbeRenders = 0;
+    pipelinesRenders = 0;
+    runDetailProbeRenders = 0;
+    headerRenders = 0;
+    toastStackRenders = 0;
+
+    for (let step = 0; step < 70; step += 1) {
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+    }
+
+    expect(
+      within(screen.getByRole('region', { name: /live update notifications/i })).queryAllByRole(
+        'region',
+      ),
+    ).toHaveLength(0);
+    expect(connectionProbeRenders).toBe(0);
+    expect(pipelinesRenders).toBe(0);
+    expect(runDetailProbeRenders).toBe(0);
+    expect(headerRenders).toBe(0);
+    expect(toastStackRenders).toBe(4);
+
+    // Phase 4: Dismissing a toast must not rerender RealtimeHeaderControls,
+    // connection-only consumers, or PipelinesRunsScreen / RunDetail.
+    const dismissEventId = '00000000-0000-4000-8fff-dismiss00001';
+    act(() => {
+      liveSocket!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          id: dismissEventId,
+          seq: 600,
+          kind: 'classification_reviewed',
+          screen: 'classifications',
+          actor_id: steward.id,
+          actor_username: steward.username,
+          actor_role: 'steward',
+          resource_kind: 'classification',
+          resource_id: 'suggestion-dismiss',
+          summary: 'alex.steward reviewed dismissible classification',
+        }),
+      });
+    });
+
+    connectionProbeRenders = 0;
+    pipelinesRenders = 0;
+    runDetailProbeRenders = 0;
+    headerRenders = 0;
+    toastStackRenders = 0;
+
+    act(() => {
+      capturedDismissToast!(dismissEventId);
+    });
+
+    expect(connectionProbeRenders).toBe(0);
+    expect(pipelinesRenders).toBe(0);
+    expect(runDetailProbeRenders).toBe(0);
+    expect(headerRenders).toBe(0);
+    expect(toastStackRenders).toBeGreaterThan(0);
+
+    // Phase 5: Connection state transitions propagate to connection consumers and header controls
+    // without rerendering RealtimeToastStack.
+    connectionProbeRenders = 0;
+    headerRenders = 0;
+    toastStackRenders = 0;
+
+    act(() => {
+      liveSocket!.simulateClose();
+    });
+
+    expect(screen.getByTestId('conn-isolation-probe')).toHaveTextContent('reconnecting');
+    expect(connectionProbeRenders).toBeGreaterThan(0);
+    expect(headerRenders).toBeGreaterThan(0);
+    expect(toastStackRenders).toBe(0);
+
+    unmount();
     setBearerToken(null);
   });
 });

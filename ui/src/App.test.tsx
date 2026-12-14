@@ -47,9 +47,11 @@ describe('sign-in', () => {
     await user.click(screen.getByRole('link', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
-      /session expired or was revoked/i,
-    );
+    expect(
+      within(screen.getByRole('main'))
+        .getAllByRole('status')
+        .some((el) => /session expired or was revoked/i.test(el.textContent ?? '')),
+    ).toBe(true);
 
     // Re-signing in as the same user resets activeScreen back to initialScreen.
     await user.type(screen.getByLabelText(/username/i), 'alex.steward');
@@ -107,14 +109,14 @@ describe('sign-in', () => {
 });
 
 describe('navigation and Connections screen', () => {
-  it('renders all eight screens against the server API', async () => {
+  it('renders all nine screens against the server API', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward');
 
     expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-    expect(within(nav).getAllByRole('link')).toHaveLength(8);
+    expect(within(nav).getAllByRole('link')).toHaveLength(9);
 
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
     expect(screen.getByText('clickhouse-lower-env')).toBeInTheDocument();
@@ -158,6 +160,11 @@ describe('navigation and Connections screen', () => {
     expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/users');
     expect(document.title).toBe('Users & Access - unbak');
+
+    await user.click(within(nav).getByRole('link', { name: /security & audit/i }));
+    expect(await screen.findByRole('heading', { name: /security & audit/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/security');
+    expect(document.title).toBe('Security & Audit - unbak');
   });
 
   it('lets an operator register a source connection and a sink', async () => {
