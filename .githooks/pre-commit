@@ -20,6 +20,7 @@ check_rust=0
 check_fuzz=0
 check_ui=0
 check_deck=0
+check_deploy_dev=0
 staged_md=()
 
 while IFS= read -r -d '' path; do
@@ -38,6 +39,9 @@ while IFS= read -r -d '' path; do
             ;;
         docs/deck/source/*|docs/deck/build.py)
             check_deck=1
+            ;;
+        deploy/dev/*.py)
+            check_deploy_dev=1
             ;;
         *.md)
             staged_md+=("$path")
@@ -94,6 +98,16 @@ if [ "$check_deck" -eq 1 ]; then
     if ! git diff --exit-code -- docs/deck/unbak-plan.html >/dev/null; then
         echo "pre-commit: docs/deck/unbak-plan.html is stale or unstaged." >&2
         echo "Fix with: python3 docs/deck/build.py && git add docs/deck/unbak-plan.html" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_deploy_dev" -eq 1 ]; then
+    require_cmd python3 "Install Python 3.10+ to run deploy/dev Python unit tests (see docs/DEVELOPMENT.md)."
+    echo "pre-commit: running deploy/dev Python unit tests..."
+    if ! python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v; then
+        echo "pre-commit: deploy/dev Python unit tests failed." >&2
+        echo "Re-run with: python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v" >&2
         exit 1
     fi
 fi
