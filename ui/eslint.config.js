@@ -1,3 +1,4 @@
+import { defineConfig, globalIgnores } from 'eslint/config';
 import js from '@eslint/js';
 import globals from 'globals';
 import jsxA11y from 'eslint-plugin-jsx-a11y';
@@ -5,10 +6,16 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import tseslint from 'typescript-eslint';
 import prettierConfig from 'eslint-config-prettier';
 
-export default tseslint.config(
-  {
-    ignores: ['dist', 'node_modules', 'coverage', 'playwright-report', 'test-results', 'public/mockServiceWorker.js', 'src/api/generated/**'],
-  },
+export default defineConfig(
+  globalIgnores([
+    'dist',
+    'node_modules',
+    'coverage',
+    'playwright-report',
+    'test-results',
+    'public/mockServiceWorker.js',
+    'src/api/generated/**',
+  ]),
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
   {

@@ -21,6 +21,7 @@ jobs:
     outputs:
       rust: ${{ steps.d.outputs.rust }}
       fuzz: ${{ steps.d.outputs.fuzz }}
+      fuzz_targets: ${{ steps.d.outputs.fuzz_targets }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -29,6 +30,19 @@ jobs:
         run: |
           echo "rust=$([ -f Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "fuzz=$([ -f fuzz/Cargo.toml ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          fuzz_targets=$(python3 - <<'PY'
+          import json, pathlib, tomllib
+          p = pathlib.Path("fuzz/Cargo.toml")
+          if p.is_file():
+              with p.open("rb") as f:
+                  data = tomllib.load(f)
+              targets = [b["name"] for b in data.get("bin", []) if isinstance(b, dict) and b.get("name")]
+          else:
+              targets = []
+          print(json.dumps(targets, separators=(",", ":")))
+          PY
+          )
+          echo "fuzz_targets=$fuzz_targets" >> "$GITHUB_OUTPUT"
 
   advisories:
     name: New security advisories
@@ -66,11 +80,15 @@ jobs:
       - run: cargo test --workspace --all-features --locked --release -- --ignored
 
   fuzz-long:
-    name: Fuzz campaign (10 min per target)
+    name: Fuzz campaign (10 min) · ${{ matrix.target }}
     needs: detect
-    if: needs.detect.outputs.fuzz == 'true'
+    if: needs.detect.outputs.fuzz == 'true' && needs.detect.outputs.fuzz_targets != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.detect.outputs.fuzz_targets) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -82,15 +100,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: fuzz
-      - run: |
-          for t in $(cargo +nightly fuzz list); do
-            echo "::group::$t"
-            cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=600 -rss_limit_mb=2048
-            echo "::endgroup::"
-          done
+          shared-key: fuzz
+      - name: Run fuzz target
+        env:
+          FUZZ_TARGET: ${{ matrix.target }}
+        run: cargo +nightly fuzz run --target x86_64-unknown-linux-gnu "$FUZZ_TARGET" -- -max_total_time=600 -rss_limit_mb=2048
       - if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-crashes
-          path: fuzz/artifacts/
+          name: fuzz-crashes-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
           retention-days: 30

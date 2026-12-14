@@ -55,7 +55,7 @@ columns:
 
 | Technique | How | Keeps |
 |---|---|---|
-| Deterministic tokenize | HMAC-SHA256(key, normalized value), encoded to the column's type and length. For format-preserving values (SSN, MRN, phone) the option is FF3-1 FPE over the digit alphabet, with fixed check digits | Joins and FKs across tables and runs, uniqueness, length/format |
+| Deterministic tokenize | HMAC-SHA256(key, normalized value), encoded to the column's type and length. For format-preserving values (SSN, MRN, phone) the option is 8-round mixed-radix Feistel FPE (`crates/unbak-deid/src/tokenize.rs`) preserving character classes and skeleton delimiters | Joins and FKs across tables and runs, uniqueness, length/format |
 | Realistic fake | A seeded generator. The seed is HMAC(key, entity key, column). Locale-aware fake names, addresses, phone numbers and emails that still pass validators | Consistency per entity (the same patient gets the same fake name everywhere), plausible UI data |
 | Date shift | Offset = HMAC(key, entity key) mod ±N days (default ±180), applied to all date/datetime columns tagged for the entity. Optional generalize-to-year for DOB, and ages over 89 bucketed | Intervals within an entity, day-of-week optional |
 | Null / redact / generalize | Null, constant, partial mask (`***-**-1234`), ZIP→3 digits (with the Safe Harbor low-population ZIP3 list → `000`), numeric bucketing, truncate timestamps | Schema shape |
@@ -95,11 +95,13 @@ as an opt-in.
 
 ## 3.6 UI surfaces (React)
 
-1. **Connections & snapshots**: register backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
-2. **Catalog explorer**: a tree of schemas and tables, and a virtualized column grid (TanStack Table) with types, size, classification, docs, and "unsupported" flags.
-3. **Classification review queue**: suggestions with evidence, bulk accept/reject, and a masked sample peek.
-4. **Policy editor**: select tables and columns, choose a rule per column, a row-rule builder with expression validation, an entity-key picker, and a **masked preview** of N rows run through the policy on a worker.
-5. **Approvals**: a diff between policy versions, an approve/reject decision with a comment, and four-eyes enforcement.
-6. **Pipelines & runs**: dry-run plan (read mode, bytes to read, estimated time, warnings), run progress (byte budget, queue depth, rows/s), history, and the compliance report.
-7. **Docs & lineage**: the dictionary, a lineage graph, and export.
-8. **Admin**: users, roles, keys (refs only), retention.
+The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShell.tsx`) wires eight screens:
+
+1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): create, edit, delete, and probe backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
+2. **Catalog Explorer** (`CatalogExplorerScreen`): a tree of schemas and tables, and a virtualized column grid (TanStack Table + TanStack Virtual) with types, size, classification, docs, and "unsupported" flags.
+3. **Classification Queue** (`ClassificationQueueScreen`): suggestions with evidence, bulk accept/reject, and an audited masked sample peek.
+4. **Policy Editor** (`PolicyEditorScreen`): select tables and columns, choose a rule per column, a row-rule builder with expression validation, an entity-key picker, and a **masked preview** of N rows run through the policy.
+5. **Approvals (Four-Eyes)** (`ApprovalsScreen`): a diff between policy versions, an approve/reject decision with a comment, and four-eyes enforcement.
+6. **Pipelines & Runs** (`PipelinesRunsScreen`): dry-run plan (read mode, bytes to read, estimated time, warnings), run progress (byte budget, queue depth, rows/s), history, lineage, and the compliance report.
+7. **Keys & Secrets** (`KeysSecretsScreen`): envelope-encrypted tokenization keys (refs only) and connector credentials.
+8. **Users & Access** (`UserManagementScreen`): users, custom roles, granular permissions (including scoped approver delegation), and post-quantum security, audit filtering, report exports, & signature verification.
