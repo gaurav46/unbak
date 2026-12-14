@@ -95,10 +95,11 @@ export function ConnectionsSnapshotsScreen({
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
+  const canReadCatalog = hasPermission('catalog:read');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
-  const policiesQuery = usePolicies();
+  const policiesQuery = usePolicies(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
 
   const createConnection = useCreateConnection();
