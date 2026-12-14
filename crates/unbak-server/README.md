@@ -101,6 +101,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     verification: the O(1) SHA-256 lookup in `api_tokens` and `profile.active` check run before
     offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
     preventing unauthenticated CPU amplification and store read-lock contention.
+  - **Self-service personal API tokens (`GET /api/auth/tokens`, `POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`):**
+    any authenticated user may mint up to 25 active named `ML-DSA-65` tokens with bounded preset
+    lifetimes (`7`, `30`, `90`, `180`, or `365` days), returned in cleartext once on creation.
+    Personal tokens inherit live effective RBAC permissions on every request, record signed
+    `auth.token.create` and `auth.token.revoke` audit entries (never logging secrets), support
+    isolated single-token revocation (closing matching WebSocket sessions with `4401` while
+    preserving browser sessions), and are immediately revoked alongside browser sessions on admin
+    `revoke-sessions`, password reset, deactivation, or permission reduction.
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`

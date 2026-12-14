@@ -2684,3 +2684,424 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
     assert!(export_events.chain_valid);
     assert!(export_events.pqc_verified);
 }
+
+#[tokio::test]
+async fn self_service_password_change_rotates_tokens_for_all_non_admin_roles_and_redacts_secrets() {
+    use unbak_server::models::{ChangePasswordRequest, ChangePasswordResponse};
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    let (admin_status, admin_login_val) =
+        pqc_login(&app, &keys, "casey.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(admin_status, StatusCode::OK);
+    let admin_login: LoginResponse =
+        serde_json::from_value(admin_login_val).expect("parse admin login");
+
+    let cases: [(&str, Role, bool); 4] = [
+        ("pat.viewer", Role::Viewer, true),
+        ("alex.steward", Role::DataSteward, false),
+        ("morgan.approver", Role::Approver, true),
+        ("sam.operator", Role::Operator, false),
+    ];
+
+    let mut all_passwords: Vec<String> = Vec::new();
+
+    for (idx, (username, role, use_pqc)) in cases.iter().enumerate() {
+        let initial_pw = format!("initial-pass-{idx}-alpha");
+        let rotated_pw = format!("rotated-pass-{idx}-omega");
+        all_passwords.push(initial_pw.clone());
+        all_passwords.push(rotated_pw.clone());
+
+        let hash = hash_password_async(secret_string(&initial_pw))
+            .await
+            .expect("hash");
+        store
+            .create_user(NewUser {
+                username: (*username).to_owned(),
+                display_name: format!("Synthetic {username}"),
+                password_hash: hash,
+                roles: vec![*role],
+            })
+            .await
+            .expect("create user");
+
+        // Sign in from two concurrent sessions (tab A and sibling tab B).
+        let (st_a, login_a_val) = pqc_login(&app, &keys, username, &initial_pw).await;
+        assert_eq!(st_a, StatusCode::OK, "login A failed for {username}");
+        let login_a: LoginResponse = serde_json::from_value(login_a_val).expect("login A");
+        assert!(
+            !login_a.user.permissions.contains(&Permission::UsersManage),
+            "{username} must not have users:manage"
+        );
+
+        let (st_b, login_b_val) = pqc_login(&app, &keys, username, &initial_pw).await;
+        assert_eq!(st_b, StatusCode::OK, "login B failed for {username}");
+        let login_b: LoginResponse = serde_json::from_value(login_b_val).expect("login B");
+
+        // 1. Wrong current password returns 401 and MUST NOT revoke active session.
+        let (wrong_st, wrong_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/change-password",
+            Some(&login_a.access_token),
+            Some(json!({
+                "current_password": "wrong-current-password",
+                "new_password": rotated_pw,
+            })),
+        )
+        .await;
+        assert_eq!(wrong_st, StatusCode::UNAUTHORIZED, "{wrong_body}");
+        let (me_after_wrong, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            Some(&login_a.access_token),
+            None,
+        )
+        .await;
+        assert_eq!(
+            me_after_wrong,
+            StatusCode::OK,
+            "401 on wrong current password must not log out {username}"
+        );
+
+        // 2. Short password (< 8 chars) returns 422.
+        let (short_st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/change-password",
+            Some(&login_a.access_token),
+            Some(json!({
+                "current_password": initial_pw,
+                "new_password": "short7",
+            })),
+        )
+        .await;
+        assert_eq!(short_st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 3. Reusing identical password returns 422.
+        let (same_st, _) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/change-password",
+            Some(&login_a.access_token),
+            Some(json!({
+                "current_password": initial_pw,
+                "new_password": initial_pw,
+            })),
+        )
+        .await;
+        assert_eq!(same_st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        // 4. Valid password change (ML-KEM-768 challenged envelopes OR plaintext over TLS).
+        let payload = if *use_pqc {
+            let cur_env = seal_password_pqc(
+                &app,
+                &keys,
+                &format!("auth.change-password.current:{}", login_a.user.id),
+                &initial_pw,
+            )
+            .await;
+            let new_env = seal_password_pqc(
+                &app,
+                &keys,
+                &format!("auth.change-password.new:{}", login_a.user.id),
+                &rotated_pw,
+            )
+            .await;
+            json!({
+                "pqc_encrypted_current_password": cur_env,
+                "pqc_encrypted_new_password": new_env,
+            })
+        } else {
+            json!({
+                "current_password": initial_pw,
+                "new_password": rotated_pw,
+            })
+        };
+
+        let (change_st, change_val) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/change-password",
+            Some(&login_a.access_token),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            change_st,
+            StatusCode::OK,
+            "change-password failed for {username}: {change_val}"
+        );
+        let changed: ChangePasswordResponse =
+            serde_json::from_value(change_val).expect("parse ChangePasswordResponse");
+        assert_eq!(changed.token_type, "Bearer");
+        assert_eq!(changed.token_signature_algorithm, PQC_SIG_ALGORITHM);
+        assert!(changed.access_token.starts_with(PQC_TOKEN_PREFIX));
+        assert_ne!(changed.access_token, login_a.access_token);
+        assert_eq!(changed.user.username, *username);
+
+        // Verify ChangePasswordResponse Debug redacts the rotated token.
+        let resp_debug = format!("{changed:?}");
+        assert!(
+            !resp_debug.contains(&changed.access_token),
+            "ChangePasswordResponse Debug leaked access_token"
+        );
+
+        // Rotated token works immediately; old tab A and sibling tab B tokens are revoked.
+        let (me_new, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            Some(&changed.access_token),
+            None,
+        )
+        .await;
+        assert_eq!(me_new, StatusCode::OK);
+
+        let (me_old_a, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            Some(&login_a.access_token),
+            None,
+        )
+        .await;
+        assert_eq!(me_old_a, StatusCode::UNAUTHORIZED);
+
+        let (me_old_b, _) = send_json(
+            &app,
+            Method::GET,
+            "/api/auth/me",
+            Some(&login_b.access_token),
+            None,
+        )
+        .await;
+        assert_eq!(me_old_b, StatusCode::UNAUTHORIZED);
+
+        // Old password fails login; new password succeeds.
+        let (old_login_st, _) = pqc_login(&app, &keys, username, &initial_pw).await;
+        assert_eq!(old_login_st, StatusCode::UNAUTHORIZED);
+
+        let (new_login_st, _) = pqc_login(&app, &keys, username, &rotated_pw).await;
+        assert_eq!(new_login_st, StatusCode::OK);
+    }
+
+    // Verify ChangePasswordRequest Debug redacts plaintext secrets.
+    let req_dto = ChangePasswordRequest {
+        current_password: Some("super-secret-current-pw".to_owned()),
+        pqc_encrypted_current_password: None,
+        new_password: Some("super-secret-new-pw".to_owned()),
+        pqc_encrypted_new_password: None,
+    };
+    let req_debug = format!("{req_dto:?}");
+    assert!(!req_debug.contains("super-secret-current-pw"));
+    assert!(!req_debug.contains("super-secret-new-pw"));
+    assert!(req_debug.contains("<redacted>"));
+
+    // Verify auth.password_changed audit entries exist for all 4 users, PQC-verified, with zero plaintext passwords.
+    let (audit_st, audit_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=auth.password_changed",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(audit_st, StatusCode::OK);
+    let audit_serialized = audit_val.to_string();
+    for pw in &all_passwords {
+        assert!(
+            !audit_serialized.contains(pw),
+            "audit log leaked plaintext password!"
+        );
+    }
+    let audit_list: AuditListResponse =
+        serde_json::from_value(audit_val).expect("parse audit list");
+    assert_eq!(audit_list.total, 4);
+    assert!(audit_list.chain_valid);
+    assert!(audit_list.pqc_verified);
+}
+
+#[tokio::test]
+async fn self_service_logout_revokes_only_caller_token_and_appends_audit_entry() {
+    use unbak_server::models::LogoutResponse;
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+
+    let hash = hash_password_async(secret_string("viewer-logout-pass-1"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "pat.viewer".to_owned(),
+            display_name: "Pat Viewer".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create viewer");
+
+    let (st1, l1_val) = pqc_login(&app, &keys, "pat.viewer", "viewer-logout-pass-1").await;
+    assert_eq!(st1, StatusCode::OK);
+    let l1: LoginResponse = serde_json::from_value(l1_val).expect("login 1");
+
+    let (st2, l2_val) = pqc_login(&app, &keys, "pat.viewer", "viewer-logout-pass-1").await;
+    assert_eq!(st2, StatusCode::OK);
+    let l2: LoginResponse = serde_json::from_value(l2_val).expect("login 2");
+
+    // Log out session 1.
+    let (logout_st, logout_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&l1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(logout_st, StatusCode::OK);
+    let logout_resp: LogoutResponse =
+        serde_json::from_value(logout_val).expect("parse LogoutResponse");
+    assert!(logout_resp.logged_out);
+
+    // Session 1 token is immediately rejected on /api/auth/me and on a replay of /api/auth/logout.
+    let (me1_st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&l1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me1_st, StatusCode::UNAUTHORIZED);
+
+    let (replay_st, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&l1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(replay_st, StatusCode::UNAUTHORIZED);
+
+    // Sibling session 2 remains valid.
+    let (me2_st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&l2.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(me2_st, StatusCode::OK);
+
+    // Audit log records auth.logout with valid PQC signature.
+    let (admin_st, admin_val) =
+        pqc_login(&app, &keys, "casey.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(admin_st, StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_value(admin_val).expect("admin login");
+
+    let (audit_st, audit_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=auth.logout",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(audit_st, StatusCode::OK);
+    let audit_list: AuditListResponse = serde_json::from_value(audit_val).expect("audit list");
+    assert_eq!(audit_list.total, 1);
+    assert_eq!(audit_list.entries[0].actor_id, Some(l1.user.id));
+    assert!(audit_list.chain_valid);
+    assert!(audit_list.pqc_verified);
+}
+
+#[tokio::test]
+async fn self_service_password_change_sheds_load_with_429_when_argon2_limiter_is_saturated() {
+    let store = Arc::new(InMemoryStore::new());
+    let hash = hash_password_async(secret_string("burst-user-pass-1"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "burst.viewer".to_owned(),
+            display_name: "Burst Viewer".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create burst viewer");
+
+    let limiter = unbak_server::Argon2Limiter::new(1);
+    let app = build_router(AppState::new(store).with_argon2_limiter(limiter));
+
+    let (login_st, login_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({
+            "username": "burst.viewer",
+            "password": "burst-user-pass-1"
+        })),
+    )
+    .await;
+    assert_eq!(login_st, StatusCode::OK);
+    let login: LoginResponse = serde_json::from_value(login_val).expect("login");
+
+    // Fire 16 concurrent wrong-current-password attempts against a 1-permit Argon2Limiter.
+    let barrier = Arc::new(tokio::sync::Barrier::new(16));
+    let mut handles = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let app = app.clone();
+        let tok = login.access_token.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            barrier.wait().await;
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/change-password")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "current_password": "wrong-password-for-burst",
+                        "new_password": "new-valid-password-999"
+                    })
+                    .to_string(),
+                ))
+                .expect("request");
+            let resp = app.oneshot(req).await.expect("oneshot");
+            let status = resp.status();
+            let retry_after = resp
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(ToOwned::to_owned);
+            (status, retry_after)
+        }));
+    }
+
+    let mut too_many = 0usize;
+    for handle in handles {
+        let (status, retry_after) = handle.await.expect("join");
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            assert_eq!(retry_after.as_deref(), Some("1"));
+            too_many += 1;
+        } else {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+    }
+    assert!(
+        too_many > 0,
+        "expected Argon2Limiter saturation to shed excess change-password requests with 429"
+    );
+}

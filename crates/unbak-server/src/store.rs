@@ -11,26 +11,27 @@ use unbak_core::{Sensitive, Zeroizing};
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{AuthUser, ZeroizingSecret};
+use crate::auth::{Argon2Limiter, AuthUser, ZeroizingSecret};
 use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
     DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
+    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateConnectionRequest,
+    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -71,6 +72,55 @@ pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
 /// serialized response body prevents excessive per-request memory allocation alongside the
 /// per-server export concurrency semaphore.
 pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum character length of a personal API token name.
+pub const MAX_API_TOKEN_NAME_LEN: usize = 80;
+
+/// Maximum number of simultaneous active personal API tokens permitted per user.
+pub const MAX_ACTIVE_API_TOKENS_PER_USER: usize = 25;
+
+/// Maximum number of historical revoked or expired personal API token records retained in memory
+/// per user (full immutable token creation and revocation history remains in the signed audit log).
+pub const MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER: usize = 100;
+
+/// Allowed expiration presets (in days) for personal API tokens.
+pub const ALLOWED_API_TOKEN_TTL_DAYS: &[u16] = &[7, 30, 90, 180, 365];
+
+/// Server maximum TTL (in days) for personal API tokens.
+pub const MAX_API_TOKEN_TTL_DAYS: u16 = 365;
+
+/// Validate and normalize a [`CreateApiTokenRequest`] name and expiration duration.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the trimmed name is empty, exceeds
+/// [`MAX_API_TOKEN_NAME_LEN`], contains control characters, or if `expires_in_days` is not one of
+/// [`ALLOWED_API_TOKEN_TTL_DAYS`] or exceeds [`MAX_API_TOKEN_TTL_DAYS`].
+pub fn validate_api_token_request(name: &str, expires_in_days: u16) -> Result<(String, i64)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "token name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_API_TOKEN_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "token name must be at most {MAX_API_TOKEN_NAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "token name must not contain control characters".to_owned(),
+        ));
+    }
+    if expires_in_days > MAX_API_TOKEN_TTL_DAYS
+        || !ALLOWED_API_TOKEN_TTL_DAYS.contains(&expires_in_days)
+    {
+        return Err(ServerError::Validation(
+            "expires_in_days must be one of 7, 30, 90, 180, or 365 days".to_owned(),
+        ));
+    }
+    Ok((trimmed.to_owned(), i64::from(expires_in_days) * 24))
+}
 
 /// Filter and pagination parameters for [`MetadataStore::list_audit`] and
 /// [`MetadataStore::list_audit_export`].
@@ -572,6 +622,29 @@ pub trait MetadataStore: Send + Sync {
         expires_at: Timestamp,
     ) -> Result<ZeroizingSecret>;
 
+    /// Mint and persist a named personal `ML-DSA-65` API token (`unbak_pqt_...`) for `actor`,
+    /// enforcing the per-user active token cap ([`MAX_ACTIVE_API_TOKENS_PER_USER`]) and recording
+    /// a signed `auth.token.create` audit entry (never logging the cleartext secret).
+    async fn create_personal_api_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateApiTokenRequest,
+    ) -> Result<CreateApiTokenResponse>;
+
+    /// List personal API token metadata owned by `user_id` ordered newest first (never returning
+    /// cleartext secrets or SHA-256 hashes).
+    async fn list_personal_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenSummary>>;
+
+    /// Revoke a single personal API token owned by `actor`, leaving other tokens and interactive
+    /// sessions active, and recording a signed `auth.token.revoke` audit entry.
+    ///
+    /// Returns [`ServerError::NotFound`] when `token_id` does not exist or belongs to another user.
+    async fn revoke_personal_api_token(
+        &self,
+        actor: &AuthUser,
+        token_id: Uuid,
+    ) -> Result<RevokeApiTokenResponse>;
+
     /// Cryptographically verify the `ML-DSA-65` signature and expiry of a `unbak_pqt_...` bearer token.
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid>;
 
@@ -682,6 +755,32 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         user_id: Uuid,
     ) -> Result<RevokeSessionsResponse>;
+
+    /// Rotate the authenticated caller's own local password after verifying `current_password`.
+    ///
+    /// Does not require `users:manage`. Implementations must verify `current_password` under the
+    /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
+    /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
+    /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
+    /// stored hash and revoke all existing bearer tokens for `actor.id()`, and append an
+    /// `auth.password_changed` audit entry without leaking plaintext secrets.
+    ///
+    /// Returns the number of previously active bearer sessions revoked.
+    async fn change_own_password(
+        &self,
+        actor: &AuthUser,
+        current_password: ZeroizingSecret,
+        new_password: ZeroizingSecret,
+        pqc_transport: &str,
+        argon2_limiter: &Argon2Limiter,
+    ) -> Result<u32>;
+
+    /// Revoke the caller's current bearer token hash and append an `auth.logout` audit entry.
+    async fn logout_session(
+        &self,
+        actor: &AuthUser,
+        token_hash: &[u8; 32],
+    ) -> Result<LogoutResponse>;
 
     /// Permanently delete a local user account (rejects self-deletion and last-active-admin deletion).
     ///

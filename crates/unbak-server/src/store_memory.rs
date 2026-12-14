@@ -39,35 +39,37 @@ use crate::auth::{
 };
 use crate::error::{Result, ServerError};
 use crate::models::{
-    AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
-    ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceColumnSummary, ComplianceReport, Connection, ConnectionOverview,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
+    ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationSuggestion,
+    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
+    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
+    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_RUNS_PAGE_LIMIT, MetadataStore,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT, MetadataStore,
     NewClassificationSuggestion, NewUser, RunListParams, has_full_admin_permissions,
     hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, validate_connection_config, validate_object_store_url,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    sanitize_error_detail, validate_api_token_request, validate_connection_config,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -186,6 +188,42 @@ impl Hash for TokenHashKey {
 struct StoredToken {
     user_id: Uuid,
     expires_at: Timestamp,
+    personal_token_id: Option<Uuid>,
+}
+
+struct StoredPersonalToken {
+    id: Uuid,
+    user_id: Uuid,
+    name: String,
+    token_hash: TokenHashKey,
+    pqc_key_id: Option<String>,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    revoked_at: Option<Timestamp>,
+}
+
+impl StoredPersonalToken {
+    fn status(&self, now: Timestamp) -> ApiTokenStatus {
+        if self.revoked_at.is_some() {
+            ApiTokenStatus::Revoked
+        } else if self.expires_at <= now {
+            ApiTokenStatus::Expired
+        } else {
+            ApiTokenStatus::Active
+        }
+    }
+
+    fn summary(&self, now: Timestamp) -> ApiTokenSummary {
+        ApiTokenSummary {
+            id: self.id,
+            name: self.name.clone(),
+            pqc_key_id: self.pqc_key_id.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            revoked_at: self.revoked_at,
+            status: self.status(now),
+        }
+    }
 }
 
 enum StoredSecretMaterial {
@@ -847,6 +885,8 @@ struct StoreInner {
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
     user_tokens: HashMap<Uuid, HashSet<TokenHashKey>>,
     token_expiries: BTreeSet<(Timestamp, [u8; 32])>,
+    personal_tokens: HashMap<Uuid, StoredPersonalToken>,
+    user_personal_tokens: HashMap<Uuid, Vec<Uuid>>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
@@ -924,6 +964,8 @@ impl StoreInner {
             tokens_by_hash: HashMap::new(),
             user_tokens: HashMap::new(),
             token_expiries: BTreeSet::new(),
+            personal_tokens: HashMap::new(),
+            user_personal_tokens: HashMap::new(),
             secrets: BTreeMap::new(),
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
@@ -1148,7 +1190,7 @@ impl StoreInner {
         }
     }
 
-    fn insert_token_locked(&mut self, user_id: Uuid, token_hash: [u8; 32], expires_at: Timestamp) {
+    fn insert_token_locked(&mut self, token_hash: [u8; 32], token: StoredToken) {
         self.prune_expired_tokens_locked(Timestamp::now());
         let key = TokenHashKey(token_hash);
         if let Some(prev) = self.tokens_by_hash.remove(&key) {
@@ -1160,15 +1202,96 @@ impl StoreInner {
                 }
             }
         }
-        self.tokens_by_hash.insert(
-            key,
-            StoredToken {
-                user_id,
-                expires_at,
-            },
-        );
+        let user_id = token.user_id;
+        let expires_at = token.expires_at;
+        self.tokens_by_hash.insert(key, token);
         self.user_tokens.entry(user_id).or_default().insert(key);
         self.token_expiries.insert((expires_at, token_hash));
+    }
+
+    fn count_active_personal_tokens_locked(&self, user_id: Uuid, now: Timestamp) -> usize {
+        self.user_personal_tokens.get(&user_id).map_or(0, |ids| {
+            ids.iter()
+                .filter(|id| {
+                    self.personal_tokens
+                        .get(id)
+                        .is_some_and(|tok| tok.status(now) == ApiTokenStatus::Active)
+                })
+                .count()
+        })
+    }
+
+    fn prune_inactive_personal_tokens_locked(&mut self, user_id: Uuid, now: Timestamp) {
+        let Some(ids) = self.user_personal_tokens.get_mut(&user_id) else {
+            return;
+        };
+        let mut inactive: Vec<(Timestamp, Uuid)> = ids
+            .iter()
+            .filter_map(|id| {
+                let tok = self.personal_tokens.get(id)?;
+                if tok.status(now) == ApiTokenStatus::Active {
+                    None
+                } else {
+                    Some((tok.created_at, *id))
+                }
+            })
+            .collect();
+        if inactive.len() <= MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER {
+            return;
+        }
+        inactive.sort();
+        let excess = inactive.len() - MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER;
+        let to_drop: HashSet<Uuid> = inactive
+            .into_iter()
+            .take(excess)
+            .map(|(_, id)| id)
+            .collect();
+        ids.retain(|id| !to_drop.contains(id));
+        for id in to_drop {
+            self.personal_tokens.remove(&id);
+        }
+    }
+
+    fn remove_user_personal_tokens_locked(&mut self, user_id: Uuid) {
+        if let Some(ids) = self.user_personal_tokens.remove(&user_id) {
+            for id in ids {
+                self.personal_tokens.remove(&id);
+            }
+        }
+    }
+
+    fn revoke_single_token_hash_locked(&mut self, user_id: Uuid, key: TokenHashKey) {
+        if let Some(tok) = self.tokens_by_hash.remove(&key) {
+            self.token_expiries.remove(&(tok.expires_at, key.0));
+        }
+        if let Some(user_set) = self.user_tokens.get_mut(&user_id) {
+            user_set.remove(&key);
+            if user_set.is_empty() {
+                self.user_tokens.remove(&user_id);
+            }
+        }
+    }
+
+    fn revoke_single_token_locked(&mut self, token_hash: [u8; 32]) -> bool {
+        let key = TokenHashKey(token_hash);
+        if let Some(tok) = self.tokens_by_hash.remove(&key) {
+            self.token_expiries.remove(&(tok.expires_at, token_hash));
+            if let Some(user_set) = self.user_tokens.get_mut(&tok.user_id) {
+                user_set.remove(&key);
+                if user_set.is_empty() {
+                    self.user_tokens.remove(&tok.user_id);
+                }
+            }
+            if let Some(personal_id) = tok.personal_token_id
+                && let Some(rec) = self.personal_tokens.get_mut(&personal_id)
+                && rec.revoked_at.is_none()
+            {
+                rec.revoked_at = Some(Timestamp::now());
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
@@ -1181,6 +1304,16 @@ impl StoreInner {
                     if tok.expires_at > now {
                         revoked_count = revoked_count.saturating_add(1);
                     }
+                }
+            }
+        }
+        if let Some(ids) = self.user_personal_tokens.get(&user_id) {
+            for id in ids {
+                if let Some(tok) = self.personal_tokens.get_mut(id)
+                    && tok.revoked_at.is_none()
+                    && tok.expires_at > now
+                {
+                    tok.revoked_at = Some(now);
                 }
             }
         }
@@ -2052,7 +2185,14 @@ impl MetadataStore for InMemoryStore {
                 id: user_id.to_string(),
             });
         }
-        guard.insert_token_locked(user_id, token_hash, expires_at);
+        guard.insert_token_locked(
+            token_hash,
+            StoredToken {
+                user_id,
+                expires_at,
+                personal_token_id: None,
+            },
+        );
         Ok(())
     }
 
@@ -5624,11 +5764,14 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<ZeroizingSecret> {
         {
             let guard = self.read()?;
-            if !guard.users.contains_key(&user_id) {
-                return Err(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                });
+            let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "authenticated user account is inactive".to_owned(),
+                ));
             }
         }
 
@@ -5646,15 +5789,239 @@ impl MetadataStore for InMemoryStore {
         let token_hash = hash_bearer_token(&token);
         {
             let mut guard = self.write()?;
-            if !guard.users.contains_key(&user_id) {
-                return Err(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                });
+            let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "authenticated user account is inactive".to_owned(),
+                ));
             }
-            guard.insert_token_locked(user_id, token_hash, expires_at);
+            guard.insert_token_locked(
+                token_hash,
+                StoredToken {
+                    user_id,
+                    expires_at,
+                    personal_token_id: None,
+                },
+            );
         }
         Ok(token)
+    }
+
+    async fn create_personal_api_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateApiTokenRequest,
+    ) -> Result<CreateApiTokenResponse> {
+        let (name, ttl_hours) = validate_api_token_request(&req.name, req.expires_in_days)?;
+        let user_id = actor.id();
+
+        {
+            let guard = self.read()?;
+            let user = guard.users.get(&user_id).ok_or_else(|| {
+                ServerError::Unauthorized("authenticated user no longer exists".to_owned())
+            })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "authenticated user account is inactive".to_owned(),
+                ));
+            }
+            if guard.count_active_personal_tokens_locked(user_id, Timestamp::now())
+                >= MAX_ACTIVE_API_TOKENS_PER_USER
+            {
+                return Err(ServerError::Conflict(format!(
+                    "maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached"
+                )));
+            }
+        }
+
+        let token_signing = {
+            let pqc = self.pqc_read()?;
+            Arc::clone(&pqc.token_signing)
+        };
+        let pqc_key_id = token_signing.key_id().to_owned();
+        let created_at = Timestamp::now();
+        let expires_at = created_at + SignedDuration::from_hours(ttl_hours);
+
+        let (token, _sig) = tokio::task::spawn_blocking(move || {
+            mint_pqc_bearer_token(&token_signing, user_id, expires_at)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("PQC token signing task failed: {e}")))??;
+
+        let token_hash = hash_bearer_token(&token);
+        let token_id = Uuid::new_v4();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (summary, audit_rx) = {
+            let mut guard = self.write()?;
+            let user = guard.users.get(&user_id).ok_or_else(|| {
+                ServerError::Unauthorized("authenticated user no longer exists".to_owned())
+            })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "authenticated user account is inactive".to_owned(),
+                ));
+            }
+            let now = Timestamp::now();
+            guard.prune_expired_tokens_locked(now);
+            guard.prune_inactive_personal_tokens_locked(user_id, now);
+            if guard.count_active_personal_tokens_locked(user_id, now)
+                >= MAX_ACTIVE_API_TOKENS_PER_USER
+            {
+                return Err(ServerError::Conflict(format!(
+                    "maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached"
+                )));
+            }
+
+            guard.insert_token_locked(
+                token_hash,
+                StoredToken {
+                    user_id,
+                    expires_at,
+                    personal_token_id: Some(token_id),
+                },
+            );
+            let stored = StoredPersonalToken {
+                id: token_id,
+                user_id,
+                name,
+                token_hash: TokenHashKey(token_hash),
+                pqc_key_id: Some(pqc_key_id),
+                created_at,
+                expires_at,
+                revoked_at: None,
+            };
+            let summary = stored.summary(now);
+            guard.personal_tokens.insert(token_id, stored);
+            guard
+                .user_personal_tokens
+                .entry(user_id)
+                .or_default()
+                .push(token_id);
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.token.create".to_owned(),
+                resource_kind: "api_token".to_owned(),
+                resource_id: summary.id.to_string(),
+                metadata: json!({
+                    "token_id": summary.id,
+                    "name": summary.name,
+                    "expires_at": summary.expires_at,
+                    "pqc_key_id": summary.pqc_key_id,
+                    "token_signature_algorithm": PQC_SIG_ALGORITHM,
+                }),
+            });
+            (summary, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+
+        Ok(CreateApiTokenResponse {
+            token: summary,
+            access_token: token.expose_secret().as_str().to_owned(),
+            token_type: "Bearer".to_owned(),
+            token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+        })
+    }
+
+    async fn list_personal_api_tokens(&self, user_id: Uuid) -> Result<Vec<ApiTokenSummary>> {
+        let guard = self.read()?;
+        let now = Timestamp::now();
+        let mut items: Vec<ApiTokenSummary> = guard
+            .user_personal_tokens
+            .get(&user_id)
+            .map(|ids| {
+                ids.iter()
+                    .filter_map(|id| guard.personal_tokens.get(id))
+                    .map(|tok| tok.summary(now))
+                    .collect()
+            })
+            .unwrap_or_default();
+        items.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(items)
+    }
+
+    async fn revoke_personal_api_token(
+        &self,
+        actor: &AuthUser,
+        token_id: Uuid,
+    ) -> Result<RevokeApiTokenResponse> {
+        let user_id = actor.id();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let (owner_id, existing_revoked, name, token_hash, expires_at) = {
+                let rec = guard.personal_tokens.get(&token_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "api_token",
+                        id: token_id.to_string(),
+                    }
+                })?;
+                (
+                    rec.user_id,
+                    rec.revoked_at,
+                    rec.name.clone(),
+                    rec.token_hash,
+                    rec.expires_at,
+                )
+            };
+
+            if owner_id != user_id {
+                return Err(ServerError::NotFound {
+                    resource: "api_token",
+                    id: token_id.to_string(),
+                });
+            }
+
+            if let Some(revoked_at) = existing_revoked {
+                (
+                    RevokeApiTokenResponse {
+                        id: token_id,
+                        name,
+                        revoked_at,
+                        status: ApiTokenStatus::Revoked,
+                    },
+                    None,
+                )
+            } else {
+                let now = Timestamp::now();
+                if let Some(rec) = guard.personal_tokens.get_mut(&token_id) {
+                    rec.revoked_at = Some(now);
+                }
+                guard.revoke_single_token_hash_locked(user_id, token_hash);
+                let response = RevokeApiTokenResponse {
+                    id: token_id,
+                    name,
+                    revoked_at: now,
+                    status: ApiTokenStatus::Revoked,
+                };
+                let audit_rx = audit_permit.enqueue(AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role: actor.primary_role_label(),
+                    action: "auth.token.revoke".to_owned(),
+                    resource_kind: "api_token".to_owned(),
+                    resource_id: response.id.to_string(),
+                    metadata: json!({
+                        "token_id": response.id,
+                        "name": response.name,
+                        "expires_at": expires_at,
+                    }),
+                });
+                (response, Some(audit_rx))
+            }
+        };
+
+        if let Some(audit_rx) = audit_rx {
+            await_audit_entry(audit_rx).await?;
+        }
+
+        Ok(response)
     }
 
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
@@ -6199,6 +6566,127 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn change_own_password(
+        &self,
+        actor: &AuthUser,
+        current_password: ZeroizingSecret,
+        new_password: ZeroizingSecret,
+        pqc_transport: &str,
+        argon2_limiter: &Argon2Limiter,
+    ) -> Result<u32> {
+        validate_password_strength(&new_password)?;
+
+        let stored_hash = {
+            let guard = self.read()?;
+            let user = guard.users.get(&actor.id()).ok_or_else(|| {
+                ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+            })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "invalid or expired bearer token".to_owned(),
+                ));
+            }
+            secret_string(user.password_hash.expose_secret().as_str())
+        };
+
+        let current_copy = secret_string(current_password.expose_secret().as_str());
+        let stored_hash_for_verify = secret_string(stored_hash.expose_secret().as_str());
+        if let Err(err) = argon2_limiter
+            .try_verify_password_async(current_copy, stored_hash_for_verify)
+            .await
+        {
+            return match err {
+                ServerError::Unauthorized(_) => Err(ServerError::Unauthorized(
+                    "current password is incorrect".to_owned(),
+                )),
+                other => Err(other),
+            };
+        }
+
+        if bool::from(
+            new_password
+                .expose_secret()
+                .as_bytes()
+                .ct_eq(current_password.expose_secret().as_bytes()),
+        ) {
+            return Err(ServerError::Validation(
+                "new password must be different from current password".to_owned(),
+            ));
+        }
+
+        let new_hash = argon2_limiter.hash_password_async(new_password).await?;
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (revoked_count, audit_rx) = {
+            let mut guard = self.write()?;
+            let user_id = actor.id();
+            let username = {
+                let user = guard.users.get_mut(&user_id).ok_or_else(|| {
+                    ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+                })?;
+                if !user.active {
+                    return Err(ServerError::Unauthorized(
+                        "invalid or expired bearer token".to_owned(),
+                    ));
+                }
+                if !bool::from(
+                    user.password_hash
+                        .expose_secret()
+                        .as_bytes()
+                        .ct_eq(stored_hash.expose_secret().as_bytes()),
+                ) {
+                    return Err(ServerError::Conflict(
+                        "password was modified concurrently; retry password change".to_owned(),
+                    ));
+                }
+                user.password_hash = secret_string(new_hash);
+                user.username.clone()
+            };
+            let revoked_count = guard.revoke_user_tokens_locked(user_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.password_changed".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "username": username,
+                    "revoked_sessions": revoked_count,
+                    "transport_crypto": pqc_transport,
+                    "token_signature_algorithm": PQC_SIG_ALGORITHM
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (revoked_count, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(revoked_count)
+    }
+
+    async fn logout_session(
+        &self,
+        actor: &AuthUser,
+        token_hash: &[u8; 32],
+    ) -> Result<LogoutResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let audit_rx = {
+            let mut guard = self.write()?;
+            guard.revoke_single_token_locked(*token_hash);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "auth.logout".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: actor.id().to_string(),
+                metadata: json!({
+                    "username": actor.profile.username
+                }),
+            };
+            audit_permit.enqueue(audit_event)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(LogoutResponse { logged_out: true })
+    }
+
     async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse> {
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
@@ -6241,6 +6729,7 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 let revoked = guard.revoke_user_tokens_locked(user_id);
+                guard.remove_user_personal_tokens_locked(user_id);
                 guard.users.remove(&user_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -8572,6 +9061,7 @@ mod tests {
                     StoredToken {
                         user_id: revoked_user.id(),
                         expires_at: exp,
+                        personal_token_id: None,
                     },
                 );
                 guard
@@ -8593,6 +9083,7 @@ mod tests {
                 StoredToken {
                     user_id: active_user.id(),
                     expires_at: future,
+                    personal_token_id: None,
                 },
             );
             guard
@@ -8610,6 +9101,7 @@ mod tests {
                     StoredToken {
                         user_id: *uid,
                         expires_at: future,
+                        personal_token_id: None,
                     },
                 );
                 guard.user_tokens.entry(*uid).or_default().insert(k);

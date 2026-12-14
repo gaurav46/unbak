@@ -26,7 +26,7 @@ pub fn build_openapi_spec() -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "bearerFormat": "ML-DSA-65",
-                    "description": "ML-DSA-65 signed bearer token prefixed with `unbak_pqt_` (issued by POST /api/auth/login)"
+                    "description": "ML-DSA-65 signed bearer token prefixed with `unbak_pqt_` (issued by POST /api/auth/login or POST /api/auth/tokens)"
                 }
             },
             "schemas": build_schemas()
@@ -301,6 +301,71 @@ fn build_paths() -> Value {
     add(
         "/api/auth/me",
         json!({ "get": op("getMe", "auth", "Return current authenticated user profile, assigned roles, and effective permissions", true, json!([]), None, "200", ref_schema("UserProfile")) }),
+    );
+    let mut change_password_op = op(
+        "changePassword",
+        "auth",
+        "Change the authenticated user's own local password (ML-KEM-768 or TLS plaintext), revoke sibling sessions, and rotate the active ML-DSA-65 bearer token",
+        true,
+        json!([]),
+        Some(req_body("ChangePasswordRequest")),
+        "200",
+        ref_schema("ChangePasswordResponse"),
+    );
+    if let Some(responses) = change_password_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "408".to_owned(),
+            json!({
+                "description": "Request Timeout (default 10 s credential timeout; empty body)"
+            }),
+        );
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (request body exceeds 16 KiB limit; empty body)"
+            }),
+        );
+        responses.insert(
+            "429".to_owned(),
+            json!({
+                "description": "Too many concurrent password verification requests (load shed); retry after the indicated delay",
+                "headers": {
+                    "Retry-After": {
+                        "description": "Suggested delay in seconds before retrying",
+                        "schema": { "type": "integer", "minimum": 1 }
+                    }
+                },
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
+    add(
+        "/api/auth/change-password",
+        json!({ "post": change_password_op }),
+    );
+    add(
+        "/api/auth/logout",
+        json!({ "post": op("logout", "auth", "Revoke the caller's current bearer token hash and record an auth.logout audit event", true, json!([]), None, "200", ref_schema("LogoutResponse")) }),
+    );
+    add(
+        "/api/auth/tokens",
+        json!({
+            "get": op("listApiTokens", "auth", "List the authenticated user's personal API token metadata ordered newest first (secrets and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ApiTokenSummary") })),
+            "post": op("createApiToken", "auth", "Create a named personal ML-DSA-65 API token (returns cleartext access_token once; up to 25 active tokens per user)", true, json!([]), Some(req_body("CreateApiTokenRequest")), "201", ref_schema("CreateApiTokenResponse"))
+        }),
+    );
+    add(
+        "/api/auth/tokens/{id}",
+        json!({
+            "delete": op("revokeApiToken", "auth", "Revoke a single personal API token owned by the authenticated user without invalidating other tokens or interactive sessions", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeApiTokenResponse"))
+        }),
     );
     add(
         "/api/permissions",
@@ -1192,6 +1257,104 @@ fn build_schemas() -> Value {
                 "pqc_transport": { "type": "string" },
                 "token_signature_algorithm": { "type": "string" },
                 "user": ref_schema("UserProfile")
+            }
+        }),
+    );
+    add(
+        "ApiTokenStatus",
+        json!({
+            "type": "string",
+            "enum": ["active", "revoked", "expired"]
+        }),
+    );
+    add(
+        "CreateApiTokenRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "expires_in_days"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "expires_in_days": { "type": "integer", "enum": [7, 30, 90, 180, 365] }
+            }
+        }),
+    );
+    add(
+        "ApiTokenSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "created_at", "expires_at", "status"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "pqc_key_id": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "revoked_at": { "type": ["string", "null"], "format": "date-time" },
+                "status": ref_schema("ApiTokenStatus")
+            }
+        }),
+    );
+    add(
+        "CreateApiTokenResponse",
+        json!({
+            "type": "object",
+            "required": ["token", "access_token", "token_type", "token_signature_algorithm"],
+            "properties": {
+                "token": ref_schema("ApiTokenSummary"),
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "token_signature_algorithm": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RevokeApiTokenResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "revoked_at", "status"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "revoked_at": { "type": "string", "format": "date-time" },
+                "status": ref_schema("ApiTokenStatus")
+            }
+        }),
+    );
+    add(
+        "ChangePasswordRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "current_password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_current_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "new_password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_new_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ChangePasswordResponse",
+        json!({
+            "type": "object",
+            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "revoked_sessions", "user"],
+            "properties": {
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "pqc_transport": { "type": "string" },
+                "token_signature_algorithm": { "type": "string" },
+                "revoked_sessions": { "type": "integer", "minimum": 0 },
+                "user": ref_schema("UserProfile")
+            }
+        }),
+    );
+    add(
+        "LogoutResponse",
+        json!({
+            "type": "object",
+            "required": ["logged_out"],
+            "properties": {
+                "logged_out": { "type": "boolean" }
             }
         }),
     );
