@@ -46,8 +46,8 @@ PR titles use Conventional Commits (CI checks this). Before pushing, run the can
 checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
 [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
 (Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run format:check`,
-lint, typecheck, tests, build, and Playwright E2E, Helm render verification, workflow policy and
-manifest version checks via `python3 .github/scripts/check_release_version.py`, deck build, and
+lint, typecheck, tests, build, and Playwright E2E, Helm render verification, workflow/container pin
+and manifest version checks (`check_container_pins.py`, `check_release_version.py`), deck build, and
 offline `lychee` link checks).
 
 Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
