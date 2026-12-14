@@ -667,4 +667,37 @@ describe('PipelinesRunsScreen', () => {
     expect(newPipelineBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newPipelineBtn).toHaveFocus();
   });
+
+  it('renders EmptyState directing to Policy Editor when zero policies and zero pipelines exist', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /open policy editor/i }));
+    expect(
+      await screen.findByRole('heading', { level: 1, name: /policy editor/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders EmptyState with Create First Pipeline when policies exist and respects pipelines:manage RBAC', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+    const { unmount } = renderAppAs('riley.operator', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /create first pipeline/i }));
+    expect(screen.getByRole('form', { name: /create pipeline/i })).toBeInTheDocument();
+    unmount();
+
+    renderAppAs('pat.viewer', 'pipelines');
+    expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /create first pipeline/i }),
+    ).not.toBeInTheDocument();
+  });
 });

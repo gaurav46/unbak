@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
+import { CheckCircle2, CheckSquare, Eye, EyeOff, Lock, ShieldAlert, XCircle } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useClassifications, useReviewClassifications, useUnmaskSample } from '../api/hooks';
+import {
+  useClassifications,
+  useConnections,
+  useReviewClassifications,
+  useUnmaskSample,
+} from '../api/hooks';
 import type {
   ClassificationLabel,
   ClassificationSuggestion,
@@ -9,6 +14,8 @@ import type {
   SuggestionStatus,
   UnmaskSampleResponse,
 } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
+import { EmptyState } from '../components/EmptyState';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
@@ -88,6 +95,7 @@ export const UNMASK_VISIBLE_MS = 120_000;
 interface ClassificationQueueScreenProps {
   selection: SnapshotSelection;
   onChangeSelection: (next: SnapshotSelection) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 const EMPTY_SELECTED_IDS = new Set<string>();
@@ -120,12 +128,14 @@ function decisionToStatus(decision: ReviewDecision): SuggestionStatus {
 export function ClassificationQueueScreen({
   selection,
   onChangeSelection,
+  onSelectScreen,
 }: ClassificationQueueScreenProps) {
   const { hasPermission } = useSession();
   // UI hints only; the server enforces both rules.
   const canReview = hasPermission('classifications:review');
   const canUnmask = hasPermission('samples:unmask');
 
+  const connectionsQuery = useConnections();
   const suggestionsQuery = useClassifications(selection.snapshotId);
   const review = useReviewClassifications(selection.snapshotId);
 
@@ -609,6 +619,24 @@ export function ClassificationQueueScreen({
       </div>
 
       <div className="space-y-3">
+        {!selection.snapshotId && !connectionsQuery.isLoading && (
+          <EmptyState
+            icon={CheckSquare}
+            headingLevel="h2"
+            title="No snapshot selected"
+            description="Register a source connection and discover a snapshot to review classification suggestions."
+            action={
+              onSelectScreen
+                ? {
+                    label: 'Go to Connections & Snapshots',
+                    onClick: () => onSelectScreen('connections'),
+                    variant: 'primary',
+                  }
+                : undefined
+            }
+            className="rounded-xl border border-slate-200 bg-white shadow-xs"
+          />
+        )}
         {suggestionsQuery.isLoading && (
           <LoadingStatus className="rounded-xl border border-slate-200 bg-white px-5 py-8 text-sm text-slate-500">
             Loading classification suggestions…

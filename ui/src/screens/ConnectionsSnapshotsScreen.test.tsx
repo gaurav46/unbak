@@ -430,4 +430,74 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(addSinkBtn).toHaveAttribute('aria-expanded', 'false');
     expect(addSinkBtn).toHaveFocus();
   });
+
+  it('renders Getting Started checklist and EmptyState panels on a fresh server and allows dismissing', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(within(onboarding).getByText('1. Register a source')).toBeInTheDocument();
+    expect(within(onboarding).getByText('2. Register a target sink')).toBeInTheDocument();
+    expect(within(onboarding).getByText('3. Discover snapshots')).toBeInTheDocument();
+    expect(within(onboarding).getByText('4. Create policy & pipeline')).toBeInTheDocument();
+
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
+    await user.click(
+      within(sourcesSection).getByRole('button', { name: /register first source/i }),
+    );
+    expect(
+      within(sourcesSection).getByRole('form', { name: /register source connection/i }),
+    ).toBeInTheDocument();
+    expect(within(sourcesSection).getByText(/\/api\/keys/i)).toBeInTheDocument();
+    await user.click(within(sourcesSection).getByRole('button', { name: /^cancel$/i }));
+
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    expect(within(sinksSection).getByText('No target sinks yet')).toBeInTheDocument();
+    await user.click(within(sinksSection).getByRole('button', { name: /register target sink/i }));
+    expect(
+      within(sinksSection).getByRole('form', { name: /register target sink/i }),
+    ).toBeInTheDocument();
+    await user.click(within(sinksSection).getByRole('button', { name: /^cancel$/i }));
+
+    const snapshotsSection = screen.getByRole('region', { name: /discovered snapshots/i });
+    expect(within(snapshotsSection).getByText('No snapshots discovered yet')).toBeInTheDocument();
+
+    // Dismissing Getting Started hides the checklist.
+    await user.click(within(onboarding).getByRole('button', { name: /dismiss getting started/i }));
+    expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+  });
+
+  it('hides onboarding and empty-state registration actions for viewers without connections:manage', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('pat.viewer', 'connections');
+
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    expect(
+      within(onboarding).queryByRole('button', { name: /add source/i }),
+    ).not.toBeInTheDocument();
+
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(within(sourcesSection).getByText('No source connections yet')).toBeInTheDocument();
+    expect(
+      within(sourcesSection).queryByRole('button', { name: /register first source/i }),
+    ).not.toBeInTheDocument();
+
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    expect(within(sinksSection).getByText('No target sinks yet')).toBeInTheDocument();
+    expect(
+      within(sinksSection).queryByRole('button', { name: /register target sink/i }),
+    ).not.toBeInTheDocument();
+  });
 });

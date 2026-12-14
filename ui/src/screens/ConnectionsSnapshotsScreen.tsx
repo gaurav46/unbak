@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { useQueryClient } from '@tanstack/react-query';
+import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Cloud,
@@ -14,20 +15,24 @@ import {
   Plus,
   RefreshCw,
   Server,
+  X,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { apiCall, errorMessage } from '../api/client';
 import {
   useConnections,
   useCreateConnection,
   useCreateSink,
   useDiscoveryJobs,
   useKeys,
+  usePolicies,
   useSinks,
   useSnapshots,
   useTriggerDiscovery,
 } from '../api/hooks';
 import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
+import type { ScreenId } from '../components/AppShell';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
+import { EmptyState } from '../components/EmptyState';
 import { OutlinedButton, Select, TextArea, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -37,6 +42,7 @@ import { formatShortHash } from '../lib/format';
 
 interface ConnectionsSnapshotsScreenProps {
   onInspectSnapshot: (selection: SnapshotSelection) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
 }
 
 const SOURCE_KINDS = [
@@ -78,7 +84,10 @@ function secretLabel(secret: SecretRef): string {
   return `${secret.name} (${secret.purpose}, v${secret.version})`;
 }
 
-export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
+export function ConnectionsSnapshotsScreen({
+  onInspectSnapshot,
+  onSelectScreen,
+}: ConnectionsSnapshotsScreenProps) {
   const { hasPermission } = useSession();
   // Mirrors the server's granular RBAC for POST /connections, POST /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
@@ -87,11 +96,44 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
+  const policiesQuery = usePolicies();
   const keysQuery = useKeys(canReadKeys);
   const createConnection = useCreateConnection();
   const createSink = useCreateSink();
 
+  const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
+  const sinks = sinksQuery.data ?? [];
+  const policies = policiesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
+
+  // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
+  // live discovery progress without duplicate network requests.
+  const snapshotQueries = useQueries({
+    queries: connections.map((conn) => ({
+      queryKey: ['connections', conn.id, 'snapshots'] as const,
+      queryFn: ({ signal }: { signal: AbortSignal }) =>
+        apiCall('get', '/connections/{id}/snapshots', {
+          path: { id: conn.id },
+          signal,
+        }),
+    })),
+  });
+
+  const [dismissedOnboarding, setDismissedOnboarding] = useState(false);
+
+  const hasConnections = connections.length > 0;
+  const hasSinks = sinks.length > 0;
+  const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
+  const hasPolicies = policies.length > 0;
+  const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
+  const isSetupComplete = hasConnections && hasSinks && hasSnapshots && hasPolicies;
+  const showOnboarding =
+    !dismissedOnboarding &&
+    connectionsQuery.isSuccess &&
+    sinksQuery.isSuccess &&
+    policiesQuery.isSuccess &&
+    snapshotsSettled &&
+    !isSetupComplete;
 
   // Source connection form state
   const [showConnForm, setShowConnForm] = useState(false);
@@ -255,12 +297,133 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
     );
   };
 
+  const onboardingSteps = [
+    {
+      id: 'source',
+      title: '1. Register a source',
+      description: 'Connect a backup or PostgreSQL source',
+      done: hasConnections,
+      action: canRegister
+        ? { label: 'Add Source', onClick: () => setShowConnForm(true) }
+        : undefined,
+    },
+    {
+      id: 'sink',
+      title: '2. Register a target sink',
+      description: 'Configure ClickHouse or Apache Iceberg',
+      done: hasSinks,
+      action: canRegister ? { label: 'Add Sink', onClick: () => setShowSinkForm(true) } : undefined,
+    },
+    {
+      id: 'snapshots',
+      title: '3. Discover snapshots',
+      description: 'Inspect tables in Catalog Explorer',
+      done: hasSnapshots,
+      action:
+        hasSnapshots && onSelectScreen
+          ? { label: 'Open Catalog', onClick: () => onSelectScreen('catalog') }
+          : undefined,
+    },
+    {
+      id: 'policy',
+      title: '4. Create policy & pipeline',
+      description: 'Define rules and run a dry-run plan',
+      done: hasPolicies,
+      action: onSelectScreen
+        ? { label: 'Open Policy Editor', onClick: () => onSelectScreen('policies') }
+        : undefined,
+    },
+  ];
+  const activeOnboardingIndex = onboardingSteps.findIndex((step) => !step.done);
+
   return (
     <div className="space-y-6">
       {!canRegister && (
         <p role="note" className="text-xs text-slate-500">
           Registering sources and sinks requires the Operator or Admin role.
         </p>
+      )}
+      {showOnboarding && (
+        <section
+          aria-labelledby="getting-started-heading"
+          className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <h2 id="getting-started-heading" className="text-sm font-semibold text-slate-900">
+              Getting Started
+            </h2>
+            <button
+              type="button"
+              aria-label="Dismiss Getting Started"
+              onClick={() => setDismissedOnboarding(true)}
+              className="rounded-md p-1 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-700"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+          <ol className="mt-4 grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-4">
+            {onboardingSteps.map((step, index) => {
+              const isActive = index === activeOnboardingIndex;
+              return (
+                <li
+                  key={step.id}
+                  className={
+                    step.done
+                      ? 'flex flex-col justify-between rounded-lg border border-emerald-200 bg-emerald-50/50 p-3.5'
+                      : isActive
+                        ? 'flex flex-col justify-between rounded-lg border border-indigo-300 bg-indigo-50/50 p-3.5'
+                        : 'flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50/50 p-3.5'
+                  }
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={
+                          step.done
+                            ? 'text-xs font-semibold text-emerald-900'
+                            : isActive
+                              ? 'text-xs font-semibold text-indigo-800'
+                              : 'text-xs font-semibold text-slate-700'
+                        }
+                      >
+                        {step.title}
+                      </span>
+                      {step.done ? (
+                        <CheckCircle2
+                          className="h-4 w-4 shrink-0 text-emerald-600"
+                          aria-hidden="true"
+                        />
+                      ) : isActive ? (
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full bg-indigo-600"
+                          aria-hidden="true"
+                        />
+                      ) : null}
+                    </div>
+                    <p
+                      className={
+                        isActive ? 'mt-1 text-xs text-slate-600' : 'mt-1 text-xs text-slate-500'
+                      }
+                    >
+                      {step.description}
+                    </p>
+                  </div>
+                  {isActive && step.action && (
+                    <div className="mt-2.5">
+                      <button
+                        type="button"
+                        onClick={step.action.onClick}
+                        className="inline-flex items-center text-xs font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+                      >
+                        {step.action.label}
+                      </button>
+                    </div>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        </section>
       )}
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
         <section
@@ -532,13 +695,15 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                                 type="text"
                                 value={connSecretId}
                                 onChange={(e) => setConnSecretId(e.target.value)}
-                                placeholder="Optional secret UUID from Keys"
+                                placeholder="Optional secret UUID (from /api/keys or CLI)"
                                 className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
                               />
                             )}
                           </div>
                           <p className="mt-1 text-[11px] text-slate-500">
-                            Secrets are envelope-encrypted and never stored in config JSON.
+                            Credentials are envelope-encrypted via{' '}
+                            <code className="font-mono">/api/keys</code> or the CLI and never stored
+                            in config JSON.
                           </p>
                         </div>
                       </div>
@@ -583,7 +748,23 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                 />
               </div>
             )}
-            {(connectionsQuery.data ?? []).map((conn) => (
+            {connectionsQuery.isSuccess && connections.length === 0 && (
+              <EmptyState
+                icon={Cloud}
+                title="No source connections yet"
+                description="Connect a SQL Server backup or PostgreSQL database using structured fields and secret IDs."
+                action={
+                  canRegister
+                    ? {
+                        label: 'Register First Source',
+                        onClick: () => setShowConnForm(true),
+                        variant: 'primary',
+                      }
+                    : undefined
+                }
+              />
+            )}
+            {connections.map((conn) => (
               <div key={conn.id} className="px-5 py-3.5">
                 <div className="flex items-center gap-2">
                   <HardDrive className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
@@ -834,13 +1015,15 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                                 type="text"
                                 value={sinkSecretId}
                                 onChange={(e) => setSinkSecretId(e.target.value)}
-                                placeholder="Optional secret UUID from Keys"
+                                placeholder="Optional secret UUID (from /api/keys or CLI)"
                                 className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
                               />
                             )}
                           </div>
                           <p className="mt-1 text-[11px] text-slate-500">
-                            Secrets are envelope-encrypted and never stored in config JSON.
+                            Credentials are envelope-encrypted via{' '}
+                            <code className="font-mono">/api/keys</code> or the CLI and never stored
+                            in config JSON.
                           </p>
                         </div>
                       </div>
@@ -885,7 +1068,23 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                 />
               </div>
             )}
-            {(sinksQuery.data ?? []).map((sink) => (
+            {sinksQuery.isSuccess && sinks.length === 0 && (
+              <EmptyState
+                icon={Server}
+                title="No target sinks yet"
+                description="Add a ClickHouse or Apache Iceberg destination for transformed outputs."
+                action={
+                  canRegister
+                    ? {
+                        label: 'Register Target Sink',
+                        onClick: () => setShowSinkForm(true),
+                        variant: 'outlined',
+                      }
+                    : undefined
+                }
+              />
+            )}
+            {sinks.map((sink) => (
               <div key={sink.id} className="px-5 py-3.5">
                 <div className="flex items-center gap-2">
                   <Layers className="h-4 w-4 text-slate-400 shrink-0" aria-hidden="true" />
@@ -927,7 +1126,14 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
           </div>
         </div>
         <div className="p-4 sm:p-5 space-y-4">
-          {(connectionsQuery.data ?? []).map((conn) => (
+          {connectionsQuery.isSuccess && connections.length === 0 && (
+            <EmptyState
+              icon={GitBranch}
+              title="No snapshots discovered yet"
+              description="Snapshots appear here automatically after you register a source connection and run discovery."
+            />
+          )}
+          {connections.map((conn) => (
             <ConnectionSnapshots
               key={conn.id}
               connection={conn}
@@ -1203,10 +1409,18 @@ function ConnectionSnapshots({
         />
       )}
       {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 && (
-        <div className="rounded-lg border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-xs text-slate-500">
-          No snapshots discovered yet. Click <strong>Scan for Snapshots</strong> to inspect this
-          source with <code className="font-mono">unbak-worker</code>.
-        </div>
+        <EmptyState
+          icon={GitBranch}
+          title="No snapshots discovered yet"
+          description={
+            <>
+              Click <strong>Scan for Snapshots</strong> to inspect this source with{' '}
+              <code className="font-mono">unbak-worker</code>.
+            </>
+          }
+          compact
+          className="rounded-lg border border-dashed border-slate-300 bg-white/70"
+        />
       )}
       <ul className="space-y-2">
         {snapshots.map((snap) => (
