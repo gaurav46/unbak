@@ -614,7 +614,8 @@ const SNAP_CLAIMS = mockId(ID.snapshot, 3);
 const SECRET_PATIENT_TOKEN = mockId(ID.secret, 1);
 const SECRET_MEMBER_TOKEN = mockId(ID.secret, 2);
 const SECRET_S3_CLINICAL = mockId(ID.secret, 3);
-const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
+export const SECRET_PG_CLAIMS = mockId(ID.secret, 4);
+export const SECRET_CLICKHOUSE_INGEST = mockId(ID.secret, 5);
 
 function initialSecrets(): SecretRef[] {
   const adminId = mockUserByUsername('casey.admin').id;
@@ -661,6 +662,17 @@ function initialSecrets(): SecretRef[] {
       version: 1,
       created_by: adminId,
       created_at: '2026-11-02T09:50:00Z',
+      rotated_at: null,
+    },
+    {
+      id: SECRET_CLICKHOUSE_INGEST,
+      name: 'clickhouse-ingest-key',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: adminId,
+      created_at: '2026-11-03T09:00:00Z',
       rotated_at: null,
     },
   ];
