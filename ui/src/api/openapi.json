@@ -168,7 +168,11 @@
         "required": [
           "chain_valid",
           "pqc_verified",
-          "entries"
+          "entries",
+          "total",
+          "limit",
+          "offset",
+          "has_more"
         ],
         "type": "object"
       },
@@ -3287,7 +3291,8 @@
     },
     "securitySchemes": {
       "bearerAuth": {
-        "bearerFormat": "OpaqueToken",
+        "bearerFormat": "ML-DSA-65",
+        "description": "ML-DSA-65 signed bearer token prefixed with `unbak_pqt_` (issued by POST /api/auth/login)",
         "scheme": "bearer",
         "type": "http"
       }
@@ -3437,6 +3442,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -3704,6 +3712,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -3800,6 +3811,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 10 s login timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -3809,6 +3823,9 @@
               }
             },
             "description": "State or uniqueness conflict"
+          },
+          "413": {
+            "description": "Payload Too Large (login request body exceeds 16 KiB limit; empty body)"
           },
           "422": {
             "content": {
@@ -3889,6 +3906,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -3976,6 +3996,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4002,7 +4025,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create or update data dictionary documentation (DataSteward/Admin)",
+        "summary": "Create or update data dictionary documentation (docs:write)",
         "tags": [
           "catalog"
         ]
@@ -4073,6 +4096,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4099,7 +4125,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Accept, reject, or override a classification suggestion (DataSteward/Approver/Admin)",
+        "summary": "Accept, reject, or override a classification suggestion (classifications:review)",
         "tags": [
           "classification"
         ]
@@ -4151,6 +4177,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -4236,6 +4265,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4262,7 +4294,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create a source connection (Operator/Admin)",
+        "summary": "Create a source connection (connections:manage)",
         "tags": [
           "connections"
         ]
@@ -4321,6 +4353,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -4419,6 +4454,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4514,6 +4552,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4600,6 +4641,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -4701,6 +4745,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4791,6 +4838,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4878,6 +4928,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4964,6 +5017,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 10 s challenge timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -4974,6 +5030,9 @@
             },
             "description": "State or uniqueness conflict"
           },
+          "413": {
+            "description": "Payload Too Large (challenge request body exceeds 1 KiB limit; empty body)"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4983,6 +5042,25 @@
               }
             },
             "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent PQC challenge requests (load shed); retry after the indicated delay",
+            "headers": {
+              "Retry-After": {
+                "description": "Suggested delay in seconds before retrying the challenge request",
+                "schema": {
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              }
+            }
           }
         },
         "summary": "Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key",
@@ -5034,6 +5112,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -5116,6 +5197,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5160,9 +5244,9 @@
                 }
               }
             },
-            "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth)"
+            "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401)"
           },
-          "401": {
+          "403": {
             "content": {
               "application/json": {
                 "schema": {
@@ -5170,7 +5254,7 @@
                 }
               }
             },
-            "description": "Unauthorized"
+            "description": "Forbidden (disallowed WebSocket Origin header)"
           },
           "429": {
             "content": {
@@ -5181,6 +5265,16 @@
               }
             },
             "description": "WebSocket concurrent connection limit exceeded (includes Retry-After)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Service Unavailable (server is shutting down)"
           }
         },
         "summary": "Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL)",
@@ -5236,6 +5330,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5262,7 +5359,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List envelope-encrypted secret references (Admin/Approver; never plaintext)",
+        "summary": "List envelope-encrypted secret references (keys:read; never plaintext)",
         "tags": [
           "keys"
         ]
@@ -5320,6 +5417,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5346,7 +5446,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create or register an envelope-encrypted secret (Admin)",
+        "summary": "Create or register an envelope-encrypted secret (keys:manage)",
         "tags": [
           "keys"
         ]
@@ -5417,6 +5517,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5443,7 +5546,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Rotate an envelope-encrypted secret version/KEK (Admin)",
+        "summary": "Rotate an envelope-encrypted secret version/KEK (keys:manage)",
         "tags": [
           "keys"
         ]
@@ -5493,6 +5596,9 @@
               }
             },
             "description": "Sink not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           }
         },
         "security": [
@@ -5549,6 +5655,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -5623,6 +5732,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -5702,6 +5814,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -5787,6 +5902,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5813,7 +5931,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create a pipeline referencing an approved policy version (Operator/Admin)",
+        "summary": "Create a pipeline referencing an approved policy version (pipelines:manage)",
         "tags": [
           "pipelines"
         ]
@@ -5874,6 +5992,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5900,7 +6021,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Compute deterministic read plan and cost estimates (DataSteward/Operator/Admin)",
+        "summary": "Compute deterministic read plan and cost estimates (pipelines:dry_run)",
         "tags": [
           "pipelines"
         ]
@@ -5971,6 +6092,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -5997,7 +6121,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Start a pipeline run and emit deterministic partitions (Operator/Admin)",
+        "summary": "Start a pipeline run and emit deterministic partitions (runs:execute)",
         "tags": [
           "runs"
         ]
@@ -6049,6 +6173,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -6134,6 +6261,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6160,7 +6290,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create a governance policy (DataSteward/Admin)",
+        "summary": "Create a governance policy (policies:author)",
         "tags": [
           "policies"
         ]
@@ -6230,6 +6360,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -6330,6 +6463,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6425,6 +6561,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6451,7 +6590,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Draft a new immutable policy version (DataSteward/Admin)",
+        "summary": "Draft a new immutable policy version (policies:author)",
         "tags": [
           "policies"
         ]
@@ -6531,6 +6670,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6557,7 +6699,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Approve a submitted policy version (Approver-only, enforces four-eyes)",
+        "summary": "Approve a submitted policy version (policies:approve; enforces four-eyes)",
         "tags": [
           "policies"
         ]
@@ -6637,6 +6779,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6663,7 +6808,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Reject a submitted policy version (Approver-only)",
+        "summary": "Reject a submitted policy version (policies:approve)",
         "tags": [
           "policies"
         ]
@@ -6733,6 +6878,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -6759,7 +6907,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Submit a draft policy version for four-eyes review (DataSteward/Admin)",
+        "summary": "Submit a draft policy version for four-eyes review (policies:author)",
         "tags": [
           "policies"
         ]
@@ -6811,6 +6959,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -6895,6 +7046,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -6982,6 +7136,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -7077,6 +7234,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -7199,6 +7359,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -7285,6 +7448,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -7383,6 +7549,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -7409,7 +7578,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Abort an uncommitted run (Operator/Admin)",
+        "summary": "Abort an uncommitted run (runs:execute)",
         "tags": [
           "runs"
         ]
@@ -7480,6 +7649,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -7506,7 +7678,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Commit a completed run and generate immutable compliance report (Operator/Admin)",
+        "summary": "Commit a completed run and generate immutable compliance report (runs:execute)",
         "tags": [
           "runs"
         ]
@@ -7566,6 +7738,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -7656,6 +7831,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -7754,6 +7932,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -7780,7 +7961,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Unmask sample values (Approver-only, mandatory reason, audited)",
+        "summary": "Unmask sample values (samples:unmask; mandatory reason, audited)",
         "tags": [
           "classification"
         ]
@@ -7832,6 +8013,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -7917,6 +8101,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -7943,7 +8130,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Create a target sink (Operator/Admin)",
+        "summary": "Create a target sink (connections:manage)",
         "tags": [
           "sinks"
         ]
@@ -8002,6 +8189,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -8100,6 +8290,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8195,6 +8388,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8281,6 +8477,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -8379,6 +8578,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8469,6 +8671,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8495,7 +8700,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List classification suggestions (masked samples omitted for Viewer)",
+        "summary": "List classification suggestions (catalog:read; masked samples require samples:view_masked)",
         "tags": [
           "classification"
         ]
@@ -8547,6 +8752,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -8631,6 +8839,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -8718,6 +8929,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -8813,6 +9027,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -8911,6 +9128,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -8998,6 +9218,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9083,6 +9306,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -9181,6 +9407,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9277,6 +9506,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {
@@ -9375,6 +9607,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9461,6 +9696,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9487,7 +9725,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Lease the next available partition via SKIP LOCKED semantics (Operator/Admin)",
+        "summary": "Lease the next available partition via SKIP LOCKED semantics (runs:execute)",
         "tags": [
           "worker"
         ]
@@ -9558,6 +9796,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9584,7 +9825,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Idempotently complete a leased partition with write manifest and lineage (Operator/Admin)",
+        "summary": "Idempotently complete a leased partition with write manifest and lineage (runs:execute)",
         "tags": [
           "worker"
         ]
@@ -9655,6 +9896,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9681,7 +9925,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Report a partition failure for retry or termination (Operator/Admin)",
+        "summary": "Report a partition failure for retry or termination (runs:execute)",
         "tags": [
           "worker"
         ]
@@ -9752,6 +9996,9 @@
             },
             "description": "Resource not found"
           },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
           "409": {
             "content": {
               "application/json": {
@@ -9778,7 +10025,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Extend a partition lease and persist value-free checkpoint (Operator/Admin)",
+        "summary": "Extend a partition lease and persist value-free checkpoint (runs:execute)",
         "tags": [
           "worker"
         ]
@@ -9827,6 +10074,9 @@
               }
             },
             "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
           },
           "409": {
             "content": {

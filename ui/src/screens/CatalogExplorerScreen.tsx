@@ -14,6 +14,7 @@ import { DetailPopover } from '../components/DetailPopover';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -94,11 +95,17 @@ export function CatalogExplorerScreen({
         accessorKey: 'name',
         header: 'Column',
         size: 210,
-        cell: (info) => (
-          <span className="font-mono text-xs font-semibold text-slate-900">
-            {String(info.getValue())}
-          </span>
-        ),
+        cell: (info) => {
+          const name = String(info.getValue());
+          return (
+            <span
+              className="block truncate font-mono text-xs font-semibold text-slate-900"
+              title={name}
+            >
+              {name}
+            </span>
+          );
+        },
       },
       {
         id: 'types',
@@ -277,14 +284,16 @@ export function CatalogExplorerScreen({
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="flex items-center gap-1.5 text-sm font-medium truncate">
+                            <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm font-medium">
                               <Table2
                                 className="h-3.5 w-3.5 shrink-0 text-slate-400"
                                 aria-hidden="true"
                               />
-                              {tbl.table_name}
+                              <span className="truncate" title={tbl.table_name}>
+                                {tbl.table_name}
+                              </span>
                             </span>
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
+                            <span className="shrink-0 whitespace-nowrap rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-mono text-slate-600">
                               {formatNumber(tbl.columns.length)} cols
                             </span>
                           </div>
@@ -386,14 +395,12 @@ export function CatalogExplorerScreen({
             </div>
           </div>
 
-          <div
+          <ScrollableRegion
             ref={scrollContainerRef}
+            axis="both"
             data-testid="virtualized-column-grid"
-            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
-            tabIndex={0}
-            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto scroll-pt-14 focus-visible:outline-offset-[-2px]"
-            role="region"
-            aria-label="Virtualized column catalog grid"
+            ariaLabel="Virtualized column catalog grid"
+            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] scroll-pt-14"
           >
             <div
               role="table"
@@ -407,13 +414,25 @@ export function CatalogExplorerScreen({
                 <div
                   role="row"
                   aria-rowindex={1}
-                  className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+                  className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-200 bg-slate-50 px-4 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500"
                 >
-                  {reactTable.getHeaderGroups()[0]?.headers.map((header, colIndex) => (
-                    <div key={header.id} role="columnheader" aria-colindex={colIndex + 1}>
-                      {flexRender(header.column.columnDef.header, header.getContext())}
-                    </div>
-                  ))}
+                  {reactTable.getHeaderGroups()[0]?.headers.map((header, colIndex) => {
+                    const isStickyColumn = header.column.id === 'name';
+                    return (
+                      <div
+                        key={header.id}
+                        role="columnheader"
+                        aria-colindex={colIndex + 1}
+                        className={
+                          isStickyColumn
+                            ? 'sticky left-0 z-20 -my-2 -ml-3 py-2 pl-3 pr-2 bg-slate-50 shadow-[1px_0_0_0_var(--md-divider)]'
+                            : undefined
+                        }
+                      >
+                        {flexRender(header.column.columnDef.header, header.getContext())}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
@@ -462,25 +481,32 @@ export function CatalogExplorerScreen({
                           height: `${virtualRow.size}px`,
                           transform: `translateY(${virtualRow.start}px)`,
                         }}
-                        className="grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 px-4 hover:bg-slate-50/90"
+                        className="group grid grid-cols-[56px_210px_200px_72px_145px_1fr_140px] items-center border-b border-slate-100 bg-white px-4 hover:bg-slate-50"
                       >
-                        {row.getAllCells().map((cell, cellIndex) => (
-                          <div
-                            key={cell.id}
-                            role="cell"
-                            aria-colindex={cellIndex + 1}
-                            className="pr-2 min-w-0"
-                          >
-                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                          </div>
-                        ))}
+                        {row.getAllCells().map((cell, cellIndex) => {
+                          const isStickyColumn = cell.column.id === 'name';
+                          return (
+                            <div
+                              key={cell.id}
+                              role="cell"
+                              aria-colindex={cellIndex + 1}
+                              className={
+                                isStickyColumn
+                                  ? 'sticky left-0 z-[1] -ml-3 flex h-full items-center bg-white group-hover:bg-slate-50 pl-3 pr-2 min-w-0 shadow-[1px_0_0_0_var(--md-divider)]'
+                                  : 'pr-2 min-w-0'
+                              }
+                            >
+                              {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })}
                 </div>
               )}
             </div>
-          </div>
+          </ScrollableRegion>
         </section>
       </div>
     </div>

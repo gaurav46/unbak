@@ -472,3 +472,166 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
     });
   }
 });
+
+test.describe('Mobile shell contrast in Light and Dark themes (390x844)', () => {
+  for (const theme of ['Light', 'Dark'] as const) {
+    test(`#mobile-user-menu and nav scroll chevron buttons meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto('/');
+      await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+      await setTheme(page, theme);
+      await signIn(page, 'casey.admin');
+
+      const scrollRightBtn = page.getByRole('button', { name: /scroll navigation right/i });
+      await expect(scrollRightBtn).toBeVisible();
+
+      // Scroll slightly so both left and right chevron buttons are visible simultaneously.
+      await scrollRightBtn.click();
+      const scrollLeftBtn = page.getByRole('button', { name: /scroll navigation left/i });
+      await expect(scrollLeftBtn).toBeVisible();
+
+      const menuTrigger = page.getByRole('button', {
+        name: /account and theme menu for casey\.admin/i,
+      });
+      await expect(menuTrigger).toBeVisible();
+      await menuTrigger.click();
+      await expect(page.locator('#mobile-user-menu')).toBeVisible();
+
+      // Axe text color-contrast audit across the open mobile menu, header, and nav rail.
+      await expectZeroContrastViolations(
+        page,
+        `Mobile shell with #mobile-user-menu open (${theme})`,
+      );
+
+      // Computed WCAG 2.2 SC 1.4.11 (>= 3:1) non-text contrast for chevron buttons, menu trigger, and #mobile-user-menu.
+      const shellChecks = await page.evaluate((minRatio) => {
+        type Rgba = [number, number, number, number];
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+        function parseColor(cssColor: string): Rgba {
+          const m = cssColor.match(
+            /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:[,/\s]+([\d.]+))?\s*\)/,
+          );
+          if (m) {
+            return [
+              Number(m[1]),
+              Number(m[2]),
+              Number(m[3]),
+              m[4] !== undefined ? Number(m[4]) : 1,
+            ];
+          }
+          if (!ctx) return [0, 0, 0, 0];
+          ctx.clearRect(0, 0, 1, 1);
+          ctx.fillStyle = cssColor;
+          ctx.fillRect(0, 0, 1, 1);
+          const [r = 0, g = 0, b = 0, a = 0] = ctx.getImageData(0, 0, 1, 1).data;
+          return [r, g, b, a / 255];
+        }
+
+        function composite(fg: Rgba, bg: Rgba): Rgba {
+          const a = fg[3];
+          if (a >= 1) return [fg[0], fg[1], fg[2], 1];
+          return [
+            fg[0] * a + bg[0] * (1 - a),
+            fg[1] * a + bg[1] * (1 - a),
+            fg[2] * a + bg[2] * (1 - a),
+            1,
+          ];
+        }
+
+        function luminance([r, g, b]: Rgba): number {
+          const toLinear = (c: number) => {
+            const s = c / 255;
+            return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+          };
+          return 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
+        }
+
+        function contrastRatio(a: Rgba, b: Rgba): number {
+          const l1 = luminance(a);
+          const l2 = luminance(b);
+          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        }
+
+        function effectiveBackground(el: Element | null): Rgba {
+          const stack: Rgba[] = [];
+          let cur: Element | null = el;
+          while (cur) {
+            const bg = parseColor(getComputedStyle(cur).backgroundColor);
+            if (bg[3] > 0) {
+              stack.push(bg);
+              if (bg[3] >= 1) break;
+            }
+            cur = cur.parentElement;
+          }
+          let out: Rgba = [255, 255, 255, 1];
+          for (let i = stack.length - 1; i >= 0; i--) {
+            out = composite(stack[i]!, out);
+          }
+          return out;
+        }
+
+        const failures: { target: string; check: string; ratio: number }[] = [];
+
+        function checkBorderAndIcon(el: Element | null, label: string, checkIcon: boolean) {
+          if (!el) {
+            failures.push({ target: label, check: 'present', ratio: 0 });
+            return;
+          }
+          const style = getComputedStyle(el);
+          const ancestorBg = effectiveBackground(el.parentElement);
+          const elBg = composite(parseColor(style.backgroundColor), ancestorBg);
+          const border = composite(parseColor(style.borderTopColor), ancestorBg);
+          const borderRatio = contrastRatio(border, ancestorBg);
+          if (borderRatio < minRatio) {
+            failures.push({
+              target: label,
+              check: 'border-vs-ancestor',
+              ratio: Number(borderRatio.toFixed(2)),
+            });
+          }
+          if (checkIcon) {
+            const fg = composite(parseColor(style.color), elBg);
+            const iconRatio = contrastRatio(fg, elBg);
+            if (iconRatio < minRatio) {
+              failures.push({
+                target: label,
+                check: 'icon-vs-button-bg',
+                ratio: Number(iconRatio.toFixed(2)),
+              });
+            }
+          }
+        }
+
+        checkBorderAndIcon(
+          document.querySelector('button[aria-label="Scroll navigation left"]'),
+          'Scroll navigation left',
+          true,
+        );
+        checkBorderAndIcon(
+          document.querySelector('button[aria-label="Scroll navigation right"]'),
+          'Scroll navigation right',
+          true,
+        );
+        checkBorderAndIcon(
+          document.querySelector('button[aria-controls="mobile-user-menu"]'),
+          'Mobile account/theme menu trigger',
+          true,
+        );
+        checkBorderAndIcon(document.getElementById('mobile-user-menu'), '#mobile-user-menu', false);
+
+        return failures;
+      }, MIN_NON_TEXT_CONTRAST);
+
+      expect(
+        shellChecks,
+        `Mobile shell non-text contrast failures in ${theme} theme: ${JSON.stringify(shellChecks)}`,
+      ).toEqual([]);
+    });
+  }
+});

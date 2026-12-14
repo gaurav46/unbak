@@ -8,6 +8,7 @@ import { OutlinedButton, TextInput } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 
@@ -182,7 +183,7 @@ export function KeysSecretsScreen() {
             )}
 
             {secrets.length > 0 && (
-              <div role="region" aria-label="Keys and secrets table" className="overflow-x-auto">
+              <ScrollableRegion ariaLabel="Keys and secrets table">
                 <table className="min-w-full text-left text-xs">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                     <tr>
@@ -255,7 +256,7 @@ export function KeysSecretsScreen() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </ScrollableRegion>
             )}
           </section>
 

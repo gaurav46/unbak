@@ -44,6 +44,7 @@ import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormC
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
@@ -234,7 +235,7 @@ export function PolicyEditorScreen({
         </ul>
       </aside>
 
-      <div className="lg:col-span-9">
+      <div className="lg:col-span-9 min-w-0">
         {policy ? (
           <PolicyVersionEditor
             key={policy.id}
@@ -707,9 +708,10 @@ function PolicyVersionEditor({
           </div>
 
           {showConflictDiff && (
-            <div
+            <ScrollableRegion
+              ariaLabel="Policy conflict diff table"
               data-testid="policy-conflict-diff"
-              className="rounded-lg border border-amber-600 bg-white overflow-x-auto"
+              className="rounded-lg border border-amber-600 bg-white"
             >
               {conflictDiff.length === 0 ? (
                 <p className="px-3.5 py-2.5 text-xs text-slate-600">
@@ -755,15 +757,15 @@ function PolicyVersionEditor({
                   </tbody>
                 </table>
               )}
-            </div>
+            </ScrollableRegion>
           )}
         </section>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+      <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
-          className="xl:col-span-4 rounded-xl border border-slate-200 bg-white shadow-xs self-start"
+          className="2xl:col-span-4 min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs self-start"
         >
           <div className="border-b border-slate-200 px-4 py-3">
             <h3 className="text-sm font-semibold text-slate-900">Tables</h3>
@@ -803,7 +805,7 @@ function PolicyVersionEditor({
           </ul>
         </section>
 
-        <div className="xl:col-span-8 min-w-0 space-y-4">
+        <div className="2xl:col-span-8 min-w-0 space-y-4">
           {activeKey && activeRule ? (
             <TableRuleEditor
               key={activeKey}
@@ -1413,14 +1415,12 @@ function TableRuleEditor({
         </div>
 
         {/* Virtualized column table */}
-        <div
+        <ScrollableRegion
           ref={scrollContainerRef}
+          axis="both"
           data-testid="policy-column-grid"
-          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
-          tabIndex={0}
-          role="region"
-          aria-label="Virtualized column allow-list"
-          className="h-[420px] sm:h-[460px] overflow-auto scroll-pt-12 focus-visible:outline-offset-[-2px]"
+          ariaLabel="Virtualized column allow-list"
+          className="h-[420px] sm:h-[460px] scroll-pt-12"
         >
           <div
             role="table"
@@ -1589,7 +1589,7 @@ function TableRuleEditor({
                               onChange={(e) =>
                                 patchColumn(name, { key_name: e.target.value || null })
                               }
-                              className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
                             >
                               <option value="">Select key…</option>
                               {col.key_name &&
@@ -1613,7 +1613,7 @@ function TableRuleEditor({
                                 patchColumn(name, { key_name: e.target.value || null })
                               }
                               placeholder="patient-token-key"
-                              className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
                             />
                           )
                         ) : (
@@ -1628,7 +1628,7 @@ function TableRuleEditor({
               </div>
             )}
           </div>
-        </div>
+        </ScrollableRegion>
       </section>
 
       <section

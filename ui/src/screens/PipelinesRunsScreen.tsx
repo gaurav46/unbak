@@ -35,6 +35,7 @@ import { OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -420,7 +421,10 @@ export function PipelinesRunsScreen({
             Loading runs…
           </LoadingStatus>
         ) : visibleRuns.length > 0 ? (
-          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs print:hidden">
+          <ScrollableRegion
+            ariaLabel="Run history table"
+            className="rounded-xl border border-slate-200 bg-white shadow-xs print:hidden"
+          >
             <table className="min-w-full text-left text-xs" aria-label="Run history">
               <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
                 <tr>
@@ -518,7 +522,7 @@ export function PipelinesRunsScreen({
                 })}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         ) : (
           <p className="text-sm text-slate-500">
             {hasActiveFilters
@@ -840,7 +844,10 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
           />
         </div>
 
-        <div className="overflow-x-auto rounded-lg border border-slate-200">
+        <ScrollableRegion
+          ariaLabel="Run partitions table"
+          className="rounded-lg border border-slate-200"
+        >
           <table className="min-w-full text-left text-xs">
             <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
               <tr>
@@ -905,7 +912,7 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
               })}
             </tbody>
           </table>
-        </div>
+        </ScrollableRegion>
 
         {canExecute && isRunActive(run) && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -1023,7 +1030,10 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
               </div>
             )}
           </div>
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
+          <ScrollableRegion
+            ariaLabel="Compliance column summary table"
+            className="rounded-lg border border-slate-200"
+          >
             <table className="min-w-full text-left text-xs">
               <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                 <tr>
@@ -1052,7 +1062,7 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
                 ))}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         </section>
       )}
 
