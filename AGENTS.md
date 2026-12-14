@@ -92,8 +92,11 @@ python3 deploy/helm/verify_render.py
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
+python3 .github/scripts/check_release_version.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
+
+Before tagging a `v*` release, verify all manifests match the target version (`python3 .github/scripts/check_release_version.py <version>`). See [docs/ci.md#release-workflow-and-local-container-builds](docs/ci.md#release-workflow-and-local-container-builds) for the staged OCI promotion flow and `sha256sum -c SHA256SUMS` / `cosign verify-blob` / `gh attestation verify` commands covering binary archives and all five SBOMs.
 
 ### Integration smoke, commits & PR titles
 

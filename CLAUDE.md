@@ -46,11 +46,12 @@ PR titles use Conventional Commits (CI checks this). Before pushing, run the can
 checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
 [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)
 (Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run format:check`,
-lint, typecheck, tests, build, and Playwright E2E, Helm render verification, workflow policy checks,
-deck build, and offline `lychee` link checks).
+lint, typecheck, tests, build, and Playwright E2E, Helm render verification, workflow policy and
+manifest version checks via `python3 .github/scripts/check_release_version.py`, deck build, and
+offline `lychee` link checks).
 
 Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
-Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml` to publish cross-platform binaries, multi-arch GHCR distroless images (`ghcr.io/gaurav46/unbak-server` and `unbak-worker`), `SHA256SUMS`, SBOMs, keyless `cosign` signatures, and SLSA build provenance.
+Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml`: `prepare` validates `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, and `ui/package.json` via `check_release_version.py`; `build-binaries`, `sbom`, and read-only `build-containers` build cross-platform archives, Rust CycloneDX SBOMs, and multi-arch (`linux/amd64`, `linux/arm64`) OCI archives + container SPDX SBOMs in parallel; gated `publish-containers` pushes, signs, and attests GHCR images (`ghcr.io/gaurav46/unbak-server`, `unbak-worker`) only after all builds succeed; and `publish-release` stages all binary archives and all five SBOMs flat in `dist/` with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA build provenance (`sha256sum -c SHA256SUMS`, `cosign verify-blob`, and `gh attestation verify` cover every archive and SBOM).
 Commits are signed off (`git commit -s`).
 
 ## Subagents
