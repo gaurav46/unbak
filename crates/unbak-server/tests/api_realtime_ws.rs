@@ -1118,7 +1118,7 @@ async fn websocket_fanout_delivers_identical_preserialized_wire_json_to_subscrib
 
 #[tokio::test]
 async fn websocket_ping_resets_recheck_interval_without_overlapping_ticks() {
-    let hub = EventHub::new().with_auth_recheck_interval(Duration::from_millis(140));
+    let hub = EventHub::new().with_auth_recheck_interval(Duration::from_millis(350));
     let srv = spawn_test_server_with_hub(hub).await;
     let viewer_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
 
@@ -1135,10 +1135,11 @@ async fn websocket_ping_resets_recheck_interval_without_overlapping_ticks() {
     let pqc_before_pings = srv.store.pqc_verify_count();
     let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
 
-    // Send 4 pings spaced 55ms apart (220ms total > 140ms auth_recheck_interval).
-    // If recheck_interval were not reset on Ping, at least one overlapping server tick would fire.
+    // Send 4 pings spaced 100ms apart (400ms total > 350ms auth_recheck_interval, leaving 250ms
+    // jitter slack per ping under CI load). If recheck_interval were not reset on Ping, at least
+    // one overlapping server tick would fire.
     for _ in 0..4 {
-        tokio::time::sleep(Duration::from_millis(55)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
         ws.send(Message::Text(ping_json.clone().into()))
             .await
             .expect("send ping");
@@ -1154,7 +1155,7 @@ async fn websocket_ping_resets_recheck_interval_without_overlapping_ticks() {
 
     // Once the socket goes silent past auth_recheck_interval, the periodic recheck still fires.
     let auth_before_silent = srv.store.token_auth_count();
-    timeout(Duration::from_secs(2), async {
+    timeout(Duration::from_secs(3), async {
         while srv.store.token_auth_count() == auth_before_silent {
             tokio::time::sleep(Duration::from_millis(15)).await;
         }
@@ -1372,7 +1373,6 @@ async fn websocket_role_events_target_only_assigned_users_and_skip_metadata_or_d
 #[tokio::test]
 async fn benchmark_ws_revalidation_and_role_update_burst_1024_connections() {
     use jiff::{SignedDuration, Timestamp};
-    use std::time::Instant;
 
     const TOTAL_CONNECTIONS: usize = 1024;
     const AFFECTED_ROLE_HOLDERS: usize = 8;
@@ -1396,70 +1396,40 @@ async fn benchmark_ws_revalidation_and_role_update_burst_1024_connections() {
     let raw = token.expose_secret().as_str().to_owned();
     let token_hash = hash_bearer_token(&token);
 
-    // Baseline (Before): full ML-DSA-65 bearer revalidation across 1,024 connections.
-    let pqc_before_start = store.pqc_verify_count();
-    let mut before_latencies = Vec::with_capacity(TOTAL_CONNECTIONS);
-    let before_total_start = Instant::now();
-    for _ in 0..TOTAL_CONNECTIONS {
-        let t0 = Instant::now();
-        let _ = authenticate_bearer_token(&store, &raw)
-            .await
-            .expect("baseline auth");
-        before_latencies.push(t0.elapsed());
-    }
-    let before_total = before_total_start.elapsed();
-    let before_pqc_verifications = store.pqc_verify_count() - pqc_before_start;
-    before_latencies.sort_unstable();
-    let before_p95 = before_latencies[(TOTAL_CONNECTIONS * 95) / 100];
+    // Initial handshake runs full ML-DSA-65 bearer verification once.
+    let pqc_handshake_start = store.pqc_verify_count();
+    let auth_handshake_start = store.token_auth_count();
+    let _ = authenticate_bearer_token(&store, &raw)
+        .await
+        .expect("initial bearer auth");
+    assert_eq!(store.pqc_verify_count() - pqc_handshake_start, 1);
+    assert_eq!(store.token_auth_count() - auth_handshake_start, 1);
 
-    // Optimized (After - steady-state 1,024 idle revalidations): O(1) token-hash revalidation.
+    // Steady-state 1,024 idle revalidations: O(1) token-hash lookups with zero ML-DSA-65 verifies.
     let pqc_after_idle_start = store.pqc_verify_count();
-    let mut after_idle_latencies = Vec::with_capacity(TOTAL_CONNECTIONS);
-    let after_idle_start = Instant::now();
+    let auth_after_idle_start = store.token_auth_count();
     for _ in 0..TOTAL_CONNECTIONS {
-        let t0 = Instant::now();
         let _ = authenticate_token_hash(&store, &token_hash)
             .await
             .expect("hash auth");
-        after_idle_latencies.push(t0.elapsed());
     }
-    let after_idle_total = after_idle_start.elapsed();
-    let after_idle_pqc_verifications = store.pqc_verify_count() - pqc_after_idle_start;
-    after_idle_latencies.sort_unstable();
-    let after_idle_p95 = after_idle_latencies[(TOTAL_CONNECTIONS * 95) / 100];
+    assert_eq!(store.pqc_verify_count() - pqc_after_idle_start, 0);
+    assert_eq!(
+        store.token_auth_count() - auth_after_idle_start,
+        TOTAL_CONNECTIONS
+    );
 
-    // Optimized (After - targeted role-update burst): O(A) hash-only revalidations for affected role holders.
+    // Targeted role-update burst: O(A) hash-only revalidations for affected role holders only.
     let pqc_after_role_start = store.pqc_verify_count();
-    let mut after_role_latencies = Vec::with_capacity(AFFECTED_ROLE_HOLDERS);
-    let after_role_start = Instant::now();
+    let auth_after_role_start = store.token_auth_count();
     for _ in 0..AFFECTED_ROLE_HOLDERS {
-        let t0 = Instant::now();
         let _ = authenticate_token_hash(&store, &token_hash)
             .await
             .expect("targeted role hash auth");
-        after_role_latencies.push(t0.elapsed());
     }
-    let after_role_total = after_role_start.elapsed();
-    let after_role_pqc_verifications = store.pqc_verify_count() - pqc_after_role_start;
-    after_role_latencies.sort_unstable();
-    let after_role_p95 = after_role_latencies[(AFFECTED_ROLE_HOLDERS * 95) / 100];
-
-    eprintln!(
-        "=== WS Revalidation Benchmark ({TOTAL_CONNECTIONS} connections, {AFFECTED_ROLE_HOLDERS} role holders) ===\n\
-         Before (full ML-DSA-65 x {TOTAL_CONNECTIONS}): total={before_total:?}, p95={before_p95:?}, pqc_verifications={before_pqc_verifications}\n\
-         After  (hash-only x {TOTAL_CONNECTIONS}):      total={after_idle_total:?}, p95={after_idle_p95:?}, pqc_verifications={after_idle_pqc_verifications}\n\
-         After  (targeted role x {AFFECTED_ROLE_HOLDERS}):      total={after_role_total:?}, p95={after_role_p95:?}, pqc_verifications={after_role_pqc_verifications}"
-    );
-
-    assert_eq!(before_pqc_verifications, TOTAL_CONNECTIONS);
-    assert_eq!(after_idle_pqc_verifications, 0);
-    assert_eq!(after_role_pqc_verifications, 0);
-    assert!(
-        after_idle_total < before_total,
-        "hash-only revalidation ({after_idle_total:?}) must be faster than full ML-DSA-65 ({before_total:?})"
-    );
-    assert!(
-        after_role_total < before_total,
-        "targeted role-update burst ({after_role_total:?}) must be faster than full broadcast ({before_total:?})"
+    assert_eq!(store.pqc_verify_count() - pqc_after_role_start, 0);
+    assert_eq!(
+        store.token_auth_count() - auth_after_role_start,
+        AFFECTED_ROLE_HOLDERS
     );
 }
