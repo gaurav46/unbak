@@ -33,9 +33,11 @@ running the CLI, server, worker and UI, and running every kind of test. In short
 
 - Git with SHA-256 repository support (2.42 or newer recommended)
 - Rust via `rustup` (`rust-toolchain.toml` pins `1.100.0` and its components), plus `cargo-deny`
-- Node.js 22 or newer, for `ui/`
+- Node.js 22 or newer, for `ui/` (plus Playwright Chromium via `cd ui && npx playwright install --with-deps chromium` for `npm run test:e2e`)
 - Docker, for the local stack (Postgres, ClickHouse, an S3-compatible object store), the backup factory and `smoke_*` tests
-- Python 3.10 or newer, for the backup factory and the deck in `docs/deck/`
+- Python 3.10 or newer, for the backup factory and the deck in `docs/deck/`, plus PyYAML (`python3-yaml`) for `deploy/helm/verify_render.py` and `.github/scripts/` workflow checks
+- Helm 3 (`v3.17.2` or compatible), for `deploy/helm/verify_render.py` chart lint and render contract checks
+- `lychee`, for offline Markdown link checks (`lychee --offline --no-progress './**/*.md'`, installed by `bash .agents/install.sh`)
 
 Enable the repository's native Git hooks once per clone (done automatically by `bash .agents/install.sh`):
 
@@ -51,10 +53,11 @@ The hooks run fast staged checks on `pre-commit` (`cargo fmt`, `ui/` `npm run fo
 2. Keep each PR focused on one change. Small PRs get reviewed faster.
 3. Write tests. Bug fixes need a regression test, and decoder fixes need a fuzz corpus entry or an oracle case.
 4. Run the canonical CI-enforced checks locally before pushing: see
+   [AGENTS.md](AGENTS.md#checks-before-every-pr) and
    [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands) (Rust
-   fmt/clippy/test/doc, `cargo deny`, UI checks including `npm run format:check`, lint, typecheck,
-   unit tests, build, and Playwright E2E, Helm render verification, deck build, and offline `lychee`
-   link checks).
+   fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run format:check`,
+   lint, typecheck, unit tests, build, and Playwright E2E, Helm render verification, workflow policy
+   checks, deck build, and offline `lychee` link checks).
 
 5. **Sign off every commit** (Developer Certificate of Origin, below): `git commit -s`.
 6. Use [Conventional Commits](https://www.conventionalcommits.org/) for the PR title, for example

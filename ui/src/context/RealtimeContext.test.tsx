@@ -715,9 +715,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     // Toggle persistToasts off: only the 3 unpaused visible toasts should schedule timers
     // (toasts 1 and 2 were pruned on eviction, and toast 6 remained paused despite the duplicate ID).
+    // Reopen the popover because focusing the toast button outside containerRef dismissed it.
+    fireEvent.click(screen.getByRole('button', { name: /^live notifications/i }));
+    const reopenedToggle = screen.getByRole('button', { name: /keep toasts open/i });
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
-    fireEvent.click(toggle);
-    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.click(reopenedToggle);
+    expect(reopenedToggle).toHaveAttribute('aria-pressed', 'false');
     const toastTimerCalls = setTimeoutSpy.mock.calls.filter(([, delay]) => delay === 6_500);
     expect(toastTimerCalls).toHaveLength(3);
     setTimeoutSpy.mockRestore();

@@ -63,6 +63,7 @@ With the mock API, sign in as `pat.viewer`, `alex.steward`, `morgan.approver`, `
 npm ci               # Install locked dependencies
 npm run gen:api      # Regenerate src/api/generated/schema.ts from src/api/openapi.json
 npm run dev          # Vite dev server with MSW mocks + cross-tab BroadcastChannel sync
+npm run format       # Prettier auto-format (src/ and e2e/)
 npm run format:check # Prettier formatting check
 npm run lint         # ESLint (typescript-eslint, react-hooks, jsx-a11y)
 npm run typecheck    # TypeScript strict + noUncheckedIndexedAccess check
