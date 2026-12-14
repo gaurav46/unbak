@@ -49,21 +49,22 @@ use crate::models::{
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
     PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
-    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_RUNS_PAGE_LIMIT, MetadataStore,
     NewClassificationSuggestion, NewUser, RunListParams, has_full_admin_permissions,
     hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, validate_object_store_url, validate_policy_definition_with_catalog,
-    validate_role_slug, validate_username,
+    sanitize_error_detail, validate_object_store_url, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -633,6 +634,20 @@ fn insert_lineage_edge_if_absent(
     }
 }
 
+type SnapshotOrderKey = (Timestamp, Uuid);
+
+#[derive(Debug, Clone)]
+struct ColumnCatalogLocation {
+    connection_id: Uuid,
+    order_key: SnapshotOrderKey,
+    schema_name: String,
+    table_name: String,
+    column_name: String,
+}
+
+type LatestConnectionClassifications =
+    BTreeMap<String, BTreeMap<String, BTreeMap<String, (SnapshotOrderKey, ClassificationLabel)>>>;
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -645,6 +660,8 @@ struct StoreInner {
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
     discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
+    column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
+    latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
@@ -713,6 +730,8 @@ impl StoreInner {
             snapshots: BTreeMap::new(),
             discovery_jobs: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
+            column_locations: BTreeMap::new(),
+            latest_classifications_by_connection: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
@@ -1003,49 +1022,102 @@ impl StoreInner {
             .cloned()
     }
 
-    fn latest_reviewed_classifications_for_connection(
-        &self,
+    fn upsert_latest_classification(
+        &mut self,
         connection_id: Uuid,
-    ) -> BTreeMap<(String, String, String), ClassificationLabel> {
-        let mut map = BTreeMap::new();
-        let mut snapshots: Vec<&SourceSnapshot> = self
-            .snapshots
-            .values()
-            .filter(|s| s.connection_id == connection_id)
-            .collect();
-        snapshots.sort_by(|a, b| {
-            a.discovered_at
-                .cmp(&b.discovered_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        for snapshot in snapshots {
-            let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
-                continue;
-            };
-            for table in tables {
-                for col in &table.columns {
-                    let label = self
-                        .latest_classification_for_column(col.id)
-                        .map(|rec| rec.label)
-                        .or_else(|| {
-                            col.classification_label
-                                .as_deref()
-                                .and_then(ClassificationLabel::from_wire_str)
-                        });
-                    if let Some(label) = label {
-                        map.insert(
-                            (
-                                table.schema_name.clone(),
-                                table.table_name.clone(),
-                                col.name.clone(),
-                            ),
-                            label,
-                        );
-                    }
+        order_key: SnapshotOrderKey,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+        label: ClassificationLabel,
+    ) {
+        let schemas = self
+            .latest_classifications_by_connection
+            .entry(connection_id)
+            .or_default();
+        let tables = if let Some(tables) = schemas.get_mut(schema_name) {
+            tables
+        } else {
+            schemas.entry(schema_name.to_owned()).or_default()
+        };
+        let columns = if let Some(columns) = tables.get_mut(table_name) {
+            columns
+        } else {
+            tables.entry(table_name.to_owned()).or_default()
+        };
+        if let Some((stored_order, stored_label)) = columns.get_mut(column_name) {
+            if order_key >= *stored_order {
+                *stored_order = order_key;
+                *stored_label = label;
+            }
+        } else {
+            columns.insert(column_name.to_owned(), (order_key, label));
+        }
+    }
+
+    fn index_snapshot_catalog(&mut self, snapshot: &SourceSnapshot, tables: &[CatalogTableDto]) {
+        let order_key = (snapshot.discovered_at, snapshot.id);
+        for table in tables {
+            for col in &table.columns {
+                self.column_locations.insert(
+                    col.id,
+                    ColumnCatalogLocation {
+                        connection_id: snapshot.connection_id,
+                        order_key,
+                        schema_name: table.schema_name.clone(),
+                        table_name: table.table_name.clone(),
+                        column_name: col.name.clone(),
+                    },
+                );
+                let label = self
+                    .latest_classification_for_column(col.id)
+                    .map(|rec| rec.label)
+                    .or_else(|| {
+                        col.classification_label
+                            .as_deref()
+                            .and_then(ClassificationLabel::from_wire_str)
+                    });
+                if let Some(label) = label {
+                    self.upsert_latest_classification(
+                        snapshot.connection_id,
+                        order_key,
+                        &table.schema_name,
+                        &table.table_name,
+                        &col.name,
+                        label,
+                    );
                 }
             }
         }
-        map
+    }
+
+    fn index_reviewed_classification(&mut self, column_id: Uuid, label: ClassificationLabel) {
+        let Some(location) = self.column_locations.get(&column_id).cloned() else {
+            return;
+        };
+        self.upsert_latest_classification(
+            location.connection_id,
+            location.order_key,
+            &location.schema_name,
+            &location.table_name,
+            &location.column_name,
+            label,
+        );
+    }
+
+    fn latest_classification_for_column_name(
+        &self,
+        connection_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+    ) -> Option<ClassificationLabel> {
+        self.latest_classifications_by_connection
+            .get(&connection_id)
+            .and_then(|schemas| schemas.get(schema_name))
+            .and_then(|tables| tables.get(table_name))
+            .and_then(|columns| columns.get(column_name))
+            .map(|(_, label)| *label)
     }
 }
 
@@ -2351,6 +2423,7 @@ impl MetadataStore for InMemoryStore {
             discovered_at: Timestamp::now(),
         };
         guard.snapshots.insert(snapshot.id, snapshot.clone());
+        guard.index_snapshot_catalog(&snapshot, &tables);
         guard.catalog_tables.insert(snapshot.id, tables);
         Ok(snapshot)
     }
@@ -2684,6 +2757,7 @@ impl MetadataStore for InMemoryStore {
                 discovered_at: now,
             };
             guard.snapshots.insert(snapshot.id, snapshot.clone());
+            guard.index_snapshot_catalog(&snapshot, &req.tables);
             guard.catalog_tables.insert(snapshot.id, req.tables);
 
             let mut suggestions_registered = 0u32;
@@ -3047,6 +3121,7 @@ impl MetadataStore for InMemoryStore {
                     .entry(column_id)
                     .or_default()
                     .push(record.clone());
+                guard.index_reviewed_classification(column_id, resolved_label);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3229,13 +3304,25 @@ impl MetadataStore for InMemoryStore {
                     (policy.connection_id, policy.environment)
                 };
 
-                let catalog_classifications =
-                    guard.latest_reviewed_classifications_for_connection(connection_id);
-                validate_policy_definition_with_catalog(
-                    environment,
-                    &req.definition,
-                    &catalog_classifications,
-                )?;
+                match environment {
+                    PolicyEnvironment::ProdAnalytics => {
+                        validate_policy_definition(environment, &req.definition)?;
+                    }
+                    PolicyEnvironment::LowerEnv => {
+                        validate_policy_definition_with_lookup(
+                            environment,
+                            &req.definition,
+                            |schema, table, column| {
+                                guard.latest_classification_for_column_name(
+                                    connection_id,
+                                    schema,
+                                    table,
+                                    column,
+                                )
+                            },
+                        )?;
+                    }
+                }
                 let definition_hash = hash_policy_definition(&req.definition)?;
 
                 let policy = guard
@@ -3353,33 +3440,47 @@ impl MetadataStore for InMemoryStore {
                     (policy.connection_id, policy.environment)
                 };
 
-                let (author_id, pv_state, pv_def) = {
+                let author_id = {
                     let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
                         ServerError::NotFound {
                             resource: "policy_version",
                             id: format!("{policy_id}:v{version}"),
                         },
                     )?;
-                    (pv.author_id, pv.state, pv.definition.clone())
+
+                    // Four-eyes rule: author cannot approve their own policy version!
+                    enforce_four_eyes(pv.author_id, actor.id())?;
+
+                    if pv.state != PolicyVersionState::InReview {
+                        return Err(ServerError::Conflict(format!(
+                            "policy version v{version} must be in_review before approval (current: {:?})",
+                            pv.state
+                        )));
+                    }
+
+                    // Re-validate governance rules right before approval against latest catalog classifications.
+                    match environment {
+                        PolicyEnvironment::ProdAnalytics => {
+                            validate_policy_definition(environment, &pv.definition)?;
+                        }
+                        PolicyEnvironment::LowerEnv => {
+                            validate_policy_definition_with_lookup(
+                                environment,
+                                &pv.definition,
+                                |schema, table, column| {
+                                    guard.latest_classification_for_column_name(
+                                        connection_id,
+                                        schema,
+                                        table,
+                                        column,
+                                    )
+                                },
+                            )?;
+                        }
+                    }
+
+                    pv.author_id
                 };
-
-                // Four-eyes rule: author cannot approve their own policy version!
-                enforce_four_eyes(author_id, actor.id())?;
-
-                if pv_state != PolicyVersionState::InReview {
-                    return Err(ServerError::Conflict(format!(
-                        "policy version v{version} must be in_review before approval (current: {pv_state:?})"
-                    )));
-                }
-
-                // Re-validate governance rules right before approval against latest catalog classifications.
-                let catalog_classifications =
-                    guard.latest_reviewed_classifications_for_connection(connection_id);
-                validate_policy_definition_with_catalog(
-                    environment,
-                    &pv_def,
-                    &catalog_classifications,
-                )?;
 
                 // Retire any previously approved version of the same policy.
                 for ((pid, ver), existing) in &mut guard.policy_versions {
@@ -9227,6 +9328,772 @@ mod tests {
             assert!(guard.pending_partitions.is_empty());
             assert!(guard.pending_by_run.is_empty());
             assert!(guard.lease_expiries.is_empty());
+        }
+    }
+
+    fn mk_catalog_table(
+        schema_name: &str,
+        table_name: &str,
+        columns: Vec<(Uuid, &str, Option<&str>)>,
+    ) -> CatalogTableDto {
+        use crate::models::CatalogColumnDto;
+
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            primary_key: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: Some(4096),
+            description: None,
+            columns: columns
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (id, name, label))| CatalogColumnDto {
+                    id,
+                    ordinal: u32::try_from(idx).unwrap_or(u32::MAX),
+                    name: name.to_owned(),
+                    native_type: "nvarchar(64)".to_owned(),
+                    logical_type: "string".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: label.map(str::to_owned),
+                    description: None,
+                })
+                .collect(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn classification_index_respects_snapshot_precedence_unclassified_newer_and_older_reviews()
+     {
+        use crate::models::{CompleteDiscoveryJobRequest, ReportedClassificationSuggestion};
+
+        let store = InMemoryStore::new();
+        let reviewer =
+            mk_fast_user(&store, "reviewer", vec![Role::DataSteward, Role::Operator]).await;
+        let conn = store
+            .create_connection(
+                &reviewer,
+                CreateConnectionRequest {
+                    name: "conn-precedence".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let t0 = Timestamp::from_second(1_700_000_000).expect("t0");
+        let t1 = Timestamp::from_second(1_700_000_100).expect("t1");
+        let t2 = Timestamp::from_second(1_700_000_200).expect("t2");
+
+        let col_snap0 = Uuid::new_v4();
+        let col_snap1 = Uuid::new_v4();
+        let col_snap2 = Uuid::new_v4();
+
+        let snap0 = SourceSnapshot {
+            id: Uuid::from_u128(10),
+            connection_id: conn.id,
+            snapshot_key: "snap-0.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            content_hash: None,
+            discovered_at: t0,
+        };
+        let snap1 = SourceSnapshot {
+            id: Uuid::from_u128(20),
+            connection_id: conn.id,
+            snapshot_key: "snap-1.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            content_hash: None,
+            discovered_at: t1,
+        };
+        let snap2 = SourceSnapshot {
+            id: Uuid::from_u128(30),
+            connection_id: conn.id,
+            snapshot_key: "snap-2.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            content_hash: None,
+            discovered_at: t2,
+        };
+
+        // Insert snap0 (Public) -> snap1 (PhiDirect) -> snap2 (unclassified).
+        {
+            let mut guard = store.write().expect("write");
+            let tables0 = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(col_snap0, "ssn", Some("public"))],
+            )];
+            guard.snapshots.insert(snap0.id, snap0.clone());
+            guard.index_snapshot_catalog(&snap0, &tables0);
+            guard.catalog_tables.insert(snap0.id, tables0);
+
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::Public)
+            );
+
+            let tables1 = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(col_snap1, "ssn", Some("phi.direct"))],
+            )];
+            guard.snapshots.insert(snap1.id, snap1.clone());
+            guard.index_snapshot_catalog(&snap1, &tables1);
+            guard.catalog_tables.insert(snap1.id, tables1);
+
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+
+            // Newer snapshot leaves `ssn` unclassified: must retain snap1's PhiDirect label.
+            let tables2 = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(col_snap2, "ssn", None)],
+            )];
+            guard.snapshots.insert(snap2.id, snap2.clone());
+            guard.index_snapshot_catalog(&snap2, &tables2);
+            guard.catalog_tables.insert(snap2.id, tables2);
+
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+        }
+
+        // Reviewing an older snapshot (snap0) must NOT overwrite newer snap1's label.
+        let older_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap0.id,
+                column_id: col_snap0,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "ssn".to_owned(),
+                suggested_label: ClassificationLabel::Confidential,
+                detector: "heuristic".to_owned(),
+                score: 0.9,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register older suggestion");
+        store
+            .review_classification(
+                &reviewer,
+                older_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("older snapshot review".to_owned()),
+                },
+            )
+            .await
+            .expect("review older snapshot");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+        }
+
+        // Reviewing the newest snapshot (snap2) DOES update the latest label, and a second review
+        // on the same snapshot overwrites it via `>=`.
+        let newest_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap2.id,
+                column_id: col_snap2,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "ssn".to_owned(),
+                suggested_label: ClassificationLabel::Secret,
+                detector: "heuristic".to_owned(),
+                score: 0.99,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register newest suggestion");
+        store
+            .review_classification(
+                &reviewer,
+                newest_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: Some("promote to secret".to_owned()),
+                },
+            )
+            .await
+            .expect("accept newest");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::Secret)
+            );
+        }
+        store
+            .review_classification(
+                &reviewer,
+                newest_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Pii),
+                    rationale: Some("override on same snapshot".to_owned()),
+                },
+            )
+            .await
+            .expect("override newest");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::Pii)
+            );
+        }
+
+        // A suggestion whose column_id is absent from catalog_tables must be ignored by the index.
+        let orphan_col = Uuid::new_v4();
+        let orphan_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap2.id,
+                column_id: orphan_col,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "ghost_col".to_owned(),
+                suggested_label: ClassificationLabel::Secret,
+                detector: "heuristic".to_owned(),
+                score: 0.5,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register orphan suggestion");
+        store
+            .review_classification(
+                &reviewer,
+                orphan_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: None,
+                },
+            )
+            .await
+            .expect("review orphan suggestion");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(
+                    conn.id,
+                    "dbo",
+                    "patients",
+                    "ghost_col"
+                ),
+                None
+            );
+        }
+
+        // complete_discovery_job must also index the newly discovered snapshot's tables & columns.
+        let job = store
+            .enqueue_discovery_job(&reviewer, conn.id)
+            .await
+            .expect("enqueue discovery");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-disc".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+
+        let col_disc = Uuid::new_v4();
+        store
+            .complete_discovery_job(
+                &reviewer,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "worker-disc".to_owned(),
+                    snapshot_key: "snap-discovery.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(col_disc, "notes", Some("free_text_possible_phi"))],
+                    )],
+                    suggestions: vec![ReportedClassificationSuggestion {
+                        table_ref: "dbo.patients".to_owned(),
+                        column_name: "notes".to_owned(),
+                        suggested_label: ClassificationLabel::FreeTextPossiblePhi,
+                        detector: "name".to_owned(),
+                        score: 0.85,
+                        match_rate: None,
+                        masked_samples: Vec::new(),
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "notes"),
+                Some(ClassificationLabel::FreeTextPossiblePhi)
+            );
+        }
+    }
+
+    fn mk_single_col_policy_def(
+        schema_name: &str,
+        table_name: &str,
+        column: &str,
+        classification: Option<ClassificationLabel>,
+        action: ColumnAction,
+    ) -> crate::models::PolicyDefinition {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: schema_name.to_owned(),
+                table_name: table_name.to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: column.to_owned(),
+                    classification,
+                    action,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_version_create_and_approve_bypass_prod_and_enforce_lower_env_conflicts() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "conn-policy-val".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "sink-policy-val".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let ssn_col = Uuid::new_v4();
+        let city_col = Uuid::new_v4();
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-v1.bak".to_owned(),
+                Some("clinical_synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![
+                        (ssn_col, "ssn", Some("phi.direct")),
+                        (city_col, "city", Some("public")),
+                    ],
+                )],
+            )
+            .await
+            .expect("register snapshot");
+
+        // ProdAnalytics policy allows unclassified Keep even when catalog has phi.direct.
+        let prod_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "prod-analytics-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create prod policy");
+        let prod_def = mk_single_col_policy_def("dbo", "patients", "ssn", None, ColumnAction::Keep);
+        let prod_v1 = store
+            .create_policy_version(
+                &author,
+                prod_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: prod_def,
+                },
+            )
+            .await
+            .expect("create prod v1");
+        store
+            .submit_policy_version(&author, prod_policy.id, prod_v1.version)
+            .await
+            .expect("submit prod v1");
+        let prod_approved = store
+            .approve_policy_version(
+                &approver,
+                prod_policy.id,
+                prod_v1.version,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect("approve prod v1");
+        assert_eq!(
+            prod_approved.policy_version.state,
+            PolicyVersionState::Approved
+        );
+
+        // LowerEnv policy rejects conflicting classification on create_policy_version.
+        let lower_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "lower-env-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create lower policy");
+        let conflicting_def = mk_single_col_policy_def(
+            "dbo",
+            "patients",
+            "ssn",
+            Some(ClassificationLabel::Public),
+            ColumnAction::Keep,
+        );
+        let err = store
+            .create_policy_version(
+                &author,
+                lower_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: conflicting_def,
+                },
+            )
+            .await
+            .expect_err("lower-env conflict must be rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // LowerEnv policy valid at draft creation is re-validated on approve_policy_version:
+        // if `city` is reclassified to `phi.direct` before approval, approval must fail.
+        let city_keep_def =
+            mk_single_col_policy_def("dbo", "patients", "city", None, ColumnAction::Keep);
+        let lower_v1 = store
+            .create_policy_version(
+                &author,
+                lower_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: city_keep_def,
+                },
+            )
+            .await
+            .expect("create lower v1 while city is public");
+        store
+            .submit_policy_version(&author, lower_policy.id, lower_v1.version)
+            .await
+            .expect("submit lower v1");
+
+        let city_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap.id,
+                column_id: city_col,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "city".to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                detector: "review".to_owned(),
+                score: 1.0,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register city suggestion");
+        store
+            .review_classification(
+                &author,
+                city_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: Some("city reclassified as phi.direct".to_owned()),
+                },
+            )
+            .await
+            .expect("reclassify city");
+
+        let approve_err = store
+            .approve_policy_version(
+                &approver,
+                lower_policy.id,
+                lower_v1.version,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect_err("approval must reject keep after phi.direct reclassification");
+        assert!(matches!(approve_err, ServerError::Validation(_)));
+
+        // LowerEnv policy with compliant Tokenize action succeeds on create and approve.
+        let safe_def =
+            mk_single_col_policy_def("dbo", "patients", "ssn", None, ColumnAction::Tokenize);
+        let lower_v2 = store
+            .create_policy_version(
+                &author,
+                lower_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: safe_def,
+                },
+            )
+            .await
+            .expect("create compliant lower v2");
+        store
+            .submit_policy_version(&author, lower_policy.id, lower_v2.version)
+            .await
+            .expect("submit lower v2");
+        let lower_approved = store
+            .approve_policy_version(
+                &approver,
+                lower_policy.id,
+                lower_v2.version,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect("approve compliant lower v2");
+        assert_eq!(
+            lower_approved.policy_version.state,
+            PolicyVersionState::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn classification_index_scales_across_large_snapshot_history() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(
+            &store,
+            "scale-author",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "scale-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "conn-large-history".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "sink-large-history".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        const SNAPSHOT_COUNT: usize = 500;
+        const COLS_PER_SNAPSHOT: usize = 20;
+        let base_ts = 1_700_000_000i64;
+        {
+            let mut guard = store.write().expect("write");
+            for snap_idx in 0..SNAPSHOT_COUNT {
+                let snap = SourceSnapshot {
+                    id: Uuid::from_u128(1_000 + snap_idx as u128),
+                    connection_id: conn.id,
+                    snapshot_key: format!("hist-{snap_idx:04}.bak"),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    content_hash: None,
+                    discovered_at: Timestamp::from_second(base_ts + snap_idx as i64)
+                        .expect("timestamp"),
+                };
+                let label = if snap_idx + 1 == SNAPSHOT_COUNT {
+                    Some("phi.direct")
+                } else {
+                    Some("public")
+                };
+                let cols: Vec<(Uuid, String, Option<&str>)> = (0..COLS_PER_SNAPSHOT)
+                    .map(|col_idx| {
+                        let col_label = if col_idx == 0 { label } else { Some("public") };
+                        (Uuid::new_v4(), format!("col_{col_idx:02}"), col_label)
+                    })
+                    .collect();
+                let table = mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    cols.iter()
+                        .map(|(id, name, lbl)| (*id, name.as_str(), *lbl))
+                        .collect(),
+                );
+                let tables = vec![table];
+                guard.snapshots.insert(snap.id, snap.clone());
+                guard.index_snapshot_catalog(&snap, &tables);
+                guard.catalog_tables.insert(snap.id, tables);
+            }
+
+            assert_eq!(guard.snapshots.len(), SNAPSHOT_COUNT);
+            assert_eq!(
+                guard.column_locations.len(),
+                SNAPSHOT_COUNT * COLS_PER_SNAPSHOT
+            );
+            // Index cardinality is bounded by unique column names, not historical snapshot count.
+            let indexed_cols = guard
+                .latest_classifications_by_connection
+                .get(&conn.id)
+                .and_then(|schemas| schemas.get("dbo"))
+                .and_then(|tables| tables.get("patients"))
+                .map(BTreeMap::len);
+            assert_eq!(indexed_cols, Some(COLS_PER_SNAPSHOT));
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "col_00"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+        }
+
+        let lower_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "scale-lower-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create lower policy");
+        let prod_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "scale-prod-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create prod policy");
+
+        let safe_lower_def =
+            mk_single_col_policy_def("dbo", "patients", "col_00", None, ColumnAction::Tokenize);
+        let prod_def =
+            mk_single_col_policy_def("dbo", "patients", "col_00", None, ColumnAction::Keep);
+
+        for _ in 0..25 {
+            let lv = store
+                .create_policy_version(
+                    &author,
+                    lower_policy.id,
+                    CreatePolicyVersionRequest {
+                        definition: safe_lower_def.clone(),
+                    },
+                )
+                .await
+                .expect("create lower version");
+            store
+                .submit_policy_version(&author, lower_policy.id, lv.version)
+                .await
+                .expect("submit lower version");
+            store
+                .approve_policy_version(
+                    &approver,
+                    lower_policy.id,
+                    lv.version,
+                    ApprovalDecisionRequest {
+                        comment: String::new(),
+                    },
+                )
+                .await
+                .expect("approve lower version");
+
+            let pv = store
+                .create_policy_version(
+                    &author,
+                    prod_policy.id,
+                    CreatePolicyVersionRequest {
+                        definition: prod_def.clone(),
+                    },
+                )
+                .await
+                .expect("create prod version");
+            store
+                .submit_policy_version(&author, prod_policy.id, pv.version)
+                .await
+                .expect("submit prod version");
+            store
+                .approve_policy_version(
+                    &approver,
+                    prod_policy.id,
+                    pv.version,
+                    ApprovalDecisionRequest {
+                        comment: String::new(),
+                    },
+                )
+                .await
+                .expect("approve prod version");
         }
     }
 }
