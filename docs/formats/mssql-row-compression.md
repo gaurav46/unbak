@@ -46,7 +46,7 @@ Status A byte (`+0`). In contrast, `ROW`-compressed (Column Descriptor / `CD`) r
 | `0x1` | `ShortZero` | `0` | Zero (`0` / `0.0`), `bit = false`, or empty string/binary |
 | `0x2..=0x9` | `ShortLen(n - 1)` | `1..=8` (`0` for `bit`) | Inline value of `1..=8` bytes; for `bit`, `0x2` encodes `true` in `0` bytes |
 | `0xA` | `Long` | `0` | Stored in the Long Data Region (`> 8` bytes or complex LOB/row-overflow pointer) |
-| `0xB` | `PageSymbol` | — | `PAGE` compression page-dictionary symbol reference (deferred to P3) |
+| `0xB` | `PageSymbol` | `0` (Long Region index) | `PAGE` compression page-dictionary symbol reference; accepted in `PAGE` context (`allow_page_symbols = true`) and resolved lazily via `page_compression.rs` for projected columns |
 | `0xC..=0xF` | Invalid | — | Rejected with `BakError::InvalidRecord` |
 
 4. **Short Data Region**:
@@ -77,6 +77,8 @@ Status A byte (`+0`). In contrast, `ROW`-compressed (Column Descriptor / `CD`) r
 
 ## 4. Mandatory Projection Pushdown (ADR 0006)
 
-`ParsedCdRecord::column_value(col_idx)` only walks 4-bit CD nibbles to compute the exact byte slice
-of projected columns. Unselected columns are never decoded, and unselected `0xA` complex pointers
-never trigger `LobPageStore` lookups.
+`parse_cd_record` (`crates/source-mssql-bak/src/record_cd.rs`) makes a single pass over the 4-bit CD
+nibble array during header parsing to precompute `col_offsets` (each column's Short Data Region byte
+offset or Long Data Region index), so `ParsedCdRecord::column_value(col_idx)` performs **O(1)**
+lookups for projected columns. Unselected columns are never decoded, and unselected `0xA` complex
+pointers never trigger `LobPageStore` lookups.

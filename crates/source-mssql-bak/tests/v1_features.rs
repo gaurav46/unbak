@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
 
+mod common;
+
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,137 +21,25 @@ use arrow_array::types::{
 use arrow_array::{Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
+use common::{
+    MssqlBakCompression, MssqlBakTrailer, MssqlBakV2Options, build_boot_page, build_data_page,
+    build_iam_page, build_pfs_page, encode_utf16le, make_int_record, make_sys_record,
+    wrap_mtf_in_mssqlbak_v2, wrap_pages_in_mtf,
+};
 use futures::{StreamExt, TryStreamExt};
 use source_mssql_bak::arrow_builder::ProjectedBatchBuilder;
+use source_mssql_bak::container::MSSQLBAK_HEADER_SIZE;
 use source_mssql_bak::lob::{
     BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_ROW_OVERFLOW, DEFAULT_MAX_LOB_BYTES,
     LOB_CHILD_LINK_SIZE, LobAddress, LobPageStore, ROW_OVERFLOW_POINTER_SIZE,
 };
 use source_mssql_bak::record_cd::{CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, parse_cd_record};
-use source_mssql_bak::selective::PFS_FLAG_ALLOCATED;
 use source_mssql_bak::{MssqlBakConfig, MssqlBakSource, PAGE_SIZE, PageLsn, PhysicalColumn};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     ByteBudget, Ctx, PartitionSpec, Projection, ReadMode, RunId, Selection, Source, TableId,
 };
 use unbak_types::LogicalType;
-
-// ---------------------------------------------------------------------------
-// Synthetic SQL Server page / catalog / MTF / MSSQLBAK v2 builder helpers
-// ---------------------------------------------------------------------------
-
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
-}
-
-fn build_data_page(
-    obj_id: i32,
-    index_id: u16,
-    file_id: i16,
-    page_id: i32,
-    lsn: PageLsn,
-    records: &[Vec<u8>],
-) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1; // header_version
-    page[1] = 1; // PageType::Data
-    page[3] = 0; // level 0
-    page[6..8].copy_from_slice(&index_id.to_le_bytes());
-    page[22..24].copy_from_slice(&(u16::try_from(records.len()).expect("slots")).to_le_bytes());
-    page[24..28].copy_from_slice(&obj_id.to_le_bytes());
-    page[32..36].copy_from_slice(&page_id.to_le_bytes());
-    page[36..38].copy_from_slice(&file_id.to_le_bytes());
-    page[40..44].copy_from_slice(&lsn.vlf_seq.to_le_bytes());
-    page[44..48].copy_from_slice(&lsn.block_offset.to_le_bytes());
-    page[48..50].copy_from_slice(&lsn.slot_number.to_le_bytes());
-
-    let mut cursor = 96usize;
-    for (idx, rec) in records.iter().enumerate() {
-        assert!(cursor + rec.len() <= PAGE_SIZE - 2 * records.len());
-        page[cursor..cursor + rec.len()].copy_from_slice(rec);
-        let slot_pos = PAGE_SIZE - 2 * (idx + 1);
-        page[slot_pos..slot_pos + 2]
-            .copy_from_slice(&(u16::try_from(cursor).expect("slot off")).to_le_bytes());
-        cursor += rec.len();
-    }
-    page
-}
-
-fn build_boot_page(db_name: &str, checkpt_lsn: PageLsn) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1;
-    page[1] = 13; // PageType::Boot
-    page[22..24].copy_from_slice(&1u16.to_le_bytes());
-    page[32..36].copy_from_slice(&9i32.to_le_bytes());
-    page[36..38].copy_from_slice(&1i16.to_le_bytes());
-    page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-
-    let name_bytes = encode_utf16le(db_name);
-    page[96 + 52..96 + 52 + name_bytes.len()].copy_from_slice(&name_bytes);
-    page[96 + 348..96 + 352].copy_from_slice(&checkpt_lsn.vlf_seq.to_le_bytes());
-    page[96 + 352..96 + 356].copy_from_slice(&checkpt_lsn.block_offset.to_le_bytes());
-    page[96 + 356..96 + 358].copy_from_slice(&checkpt_lsn.slot_number.to_le_bytes());
-    page
-}
-
-fn build_pfs_page(allocated_pages: &[usize]) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1;
-    page[1] = 11; // PageType::Pfs
-    page[22..24].copy_from_slice(&1u16.to_le_bytes());
-    page[32..36].copy_from_slice(&1i32.to_le_bytes());
-    page[36..38].copy_from_slice(&1i16.to_le_bytes());
-    page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-    page[98..100].copy_from_slice(&8092u16.to_le_bytes());
-    for &p in allocated_pages {
-        page[100 + p] = PFS_FLAG_ALLOCATED;
-    }
-    page
-}
-
-fn build_iam_page(page_id: i32, obj_id: i32, index_id: u16, extents: &[usize]) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1;
-    page[1] = 10; // PageType::Iam
-    page[6..8].copy_from_slice(&index_id.to_le_bytes());
-    page[22..24].copy_from_slice(&2u16.to_le_bytes());
-    page[24..28].copy_from_slice(&obj_id.to_le_bytes());
-    page[32..36].copy_from_slice(&page_id.to_le_bytes());
-    page[36..38].copy_from_slice(&1i16.to_le_bytes());
-    page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-    page[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&190u16.to_le_bytes());
-    page[98..100].copy_from_slice(&94u16.to_le_bytes());
-    // start_pg = (file_id: 1, page_id: 0) at slot0 + 40
-    page[96 + 40..96 + 44].copy_from_slice(&0i32.to_le_bytes());
-    page[96 + 44..96 + 46].copy_from_slice(&1i16.to_le_bytes());
-    // slot 1 extent bitmap
-    page[192..194].copy_from_slice(&7992u16.to_le_bytes());
-    for &ext in extents {
-        page[194 + ext / 8] |= 1u8 << (ext % 8);
-    }
-    page
-}
-
-fn make_sys_record(fixed_payload: &[u8], var_name_utf16: Option<&str>) -> Vec<u8> {
-    let mut rec = Vec::new();
-    let has_var = var_name_utf16.is_some();
-    rec.push(if has_var { 0x30 } else { 0x10 });
-    rec.push(0x00);
-    let fixed_len = u16::try_from(4 + fixed_payload.len()).expect("fixed_len");
-    rec.extend_from_slice(&fixed_len.to_le_bytes());
-    rec.extend_from_slice(fixed_payload);
-    // NULL bitmap: 1 column, non-null
-    rec.extend_from_slice(&1u16.to_le_bytes());
-    rec.push(0x00);
-    if let Some(name) = var_name_utf16 {
-        let name_bytes = encode_utf16le(name);
-        rec.extend_from_slice(&1u16.to_le_bytes());
-        let end = u16::try_from(rec.len() + 2 + name_bytes.len()).expect("var end");
-        rec.extend_from_slice(&end.to_le_bytes());
-        rec.extend_from_slice(&name_bytes);
-    }
-    rec
-}
 
 struct SyntheticTableDef<'a> {
     object_id: i32,
@@ -162,8 +52,8 @@ struct SyntheticTableDef<'a> {
 
 fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u8; PAGE_SIZE]> {
     // sys.sysowners: dbo (id = 1)
-    let owner_rec = make_sys_record(&1i32.to_le_bytes(), Some("dbo"));
-    let p_owners = build_data_page(27, 1, 1, 20, lsn, &[owner_rec]);
+    let owner_rec = make_sys_record(0, &1i32.to_le_bytes(), Some("dbo"));
+    let p_owners = build_data_page(27, 1, 1, 20, 0, lsn, &[owner_rec]);
 
     let mut obj_recs = Vec::new();
     let mut rs_recs = Vec::new();
@@ -179,7 +69,7 @@ fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u
         o[8] = 0;
         o[9..13].copy_from_slice(&0i32.to_le_bytes());
         o[13..15].copy_from_slice(b"U ");
-        obj_recs.push(make_sys_record(&o, Some(t.name)));
+        obj_recs.push(make_sys_record(0, &o, Some(t.name)));
 
         // sys.sysrowsets: rsid(+4), idmajor(+13), idminor(+17)=1, rcrows(+31)
         let mut rs = vec![0u8; 35];
@@ -187,7 +77,7 @@ fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u
         rs[9..13].copy_from_slice(&t.object_id.to_le_bytes());
         rs[13..17].copy_from_slice(&1i32.to_le_bytes());
         rs[27..35].copy_from_slice(&t.row_count.to_le_bytes());
-        rs_recs.push(make_sys_record(&rs, None));
+        rs_recs.push(make_sys_record(0, &rs, None));
 
         // sys.sysallocunits: auid(+4), type(+12)=1, ownerid(+13)=hobt_id, pcdata(+53)=1
         let obj_bits = u32::from_ne_bytes(t.au_obj_id.to_ne_bytes());
@@ -197,7 +87,7 @@ fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u
         au[8] = 1; // IN_ROW_DATA
         au[9..17].copy_from_slice(&t.hobt_id.to_le_bytes());
         au[49..57].copy_from_slice(&1i64.to_le_bytes());
-        au_recs.push(make_sys_record(&au, None));
+        au_recs.push(make_sys_record(0, &au, None));
 
         // Single column: `id` (int, xtype=56, len=4, fixed leaf_offset=4, leaf_null_bit=1, PK)
         let mut cp = vec![0u8; 27];
@@ -207,7 +97,7 @@ fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u
         cp[10] = 56; // int
         cp[15..17].copy_from_slice(&4i16.to_le_bytes()); // max_length = 4
         cp[23..27].copy_from_slice(&1u32.to_le_bytes()); // NOT NULL
-        col_recs.push(make_sys_record(&cp, Some("id")));
+        col_recs.push(make_sys_record(0, &cp, Some("id")));
 
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&t.hobt_id.to_le_bytes());
@@ -215,108 +105,17 @@ fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u
         rc[32..34].copy_from_slice(&1u16.to_le_bytes()); // ordkey = 1 (PK)
         rc[40..42].copy_from_slice(&4i16.to_le_bytes()); // leaf_offset = 4
         rc[44..46].copy_from_slice(&1u16.to_le_bytes()); // leaf_null_bit = 1
-        rscol_recs.push(make_sys_record(&rc, None));
+        rscol_recs.push(make_sys_record(0, &rc, None));
     }
 
     vec![
         p_owners,
-        build_data_page(34, 1, 1, 21, lsn, &obj_recs),
-        build_data_page(5, 0, 1, 22, lsn, &rs_recs),
-        build_data_page(7, 0, 1, 23, lsn, &au_recs),
-        build_data_page(41, 1, 1, 24, lsn, &col_recs),
-        build_data_page(3, 0, 1, 25, lsn, &rscol_recs),
+        build_data_page(34, 1, 1, 21, 0, lsn, &obj_recs),
+        build_data_page(5, 0, 1, 22, 0, lsn, &rs_recs),
+        build_data_page(7, 0, 1, 23, 0, lsn, &au_recs),
+        build_data_page(41, 1, 1, 24, 0, lsn, &col_recs),
+        build_data_page(3, 0, 1, 25, 0, lsn, &rscol_recs),
     ]
-}
-
-fn make_int_record(val: i32) -> Vec<u8> {
-    let mut rec = Vec::new();
-    rec.push(0x10);
-    rec.push(0x00);
-    rec.extend_from_slice(&8u16.to_le_bytes());
-    rec.extend_from_slice(&val.to_le_bytes());
-    rec.extend_from_slice(&1u16.to_le_bytes());
-    rec.push(0x00);
-    rec
-}
-
-fn wrap_pages_in_mtf(pages: &[[u8; PAGE_SIZE]]) -> Vec<u8> {
-    let mut mtf = Vec::new();
-    // TAPE header DBLK (52 + 8 = 60 bytes -> SPAD to 4096)
-    let mut tape = vec![0u8; 60];
-    tape[0..4].copy_from_slice(b"TAPE");
-    tape[8..10].copy_from_slice(&60u16.to_le_bytes());
-    mtf.extend_from_slice(&tape);
-    let mut spad = [0u8; 22];
-    spad[0..4].copy_from_slice(b"SPAD");
-    spad[8..16].copy_from_slice(&0u64.to_le_bytes());
-    mtf.extend_from_slice(&spad);
-    mtf.extend_from_slice(&[0u8; 2]); // 4-byte align
-
-    // MSDA DBLK + MQDA stream carrying all 8 KiB pages
-    let mut dblk = vec![0u8; 60];
-    dblk[0..4].copy_from_slice(b"MSDA");
-    dblk[8..10].copy_from_slice(&60u16.to_le_bytes());
-    mtf.extend_from_slice(&dblk);
-
-    let mqda_len = (pages.len() * PAGE_SIZE + 2) as u64;
-    let mut mqda = [0u8; 22];
-    mqda[0..4].copy_from_slice(b"MQDA");
-    mqda[8..16].copy_from_slice(&mqda_len.to_le_bytes());
-    mtf.extend_from_slice(&mqda);
-    mtf.extend_from_slice(&[0u8; 2]);
-    for p in pages {
-        mtf.extend_from_slice(p);
-    }
-
-    // Pad with SPAD to an exact multiple of 65536 (so MSSQLBAK v2 chunks split cleanly!)
-    let after_spad = mtf.len() + 22;
-    let target = after_spad.div_ceil(65536) * 65536;
-    let spad_len = (target - after_spad) as u64;
-    let mut spad2 = [0u8; 22];
-    spad2[0..4].copy_from_slice(b"SPAD");
-    spad2[8..16].copy_from_slice(&spad_len.to_le_bytes());
-    mtf.extend_from_slice(&spad2);
-    mtf.resize(target, 0);
-    mtf
-}
-
-fn wrap_mtf_in_mssqlbak_v2_chunks(mtf: &[u8], chunk_size: usize) -> Vec<u8> {
-    assert!(mtf.len().is_multiple_of(chunk_size));
-    assert!(chunk_size.is_multiple_of(512) && chunk_size <= 65536);
-    let sectors = u32::try_from(chunk_size / 512).expect("sectors");
-
-    let mut bak = vec![0u8; 0x1e0];
-    bak[0..8].copy_from_slice(b"MSSQLBAK");
-    bak[8..12].copy_from_slice(&2u32.to_le_bytes());
-    bak[12..16].copy_from_slice(&3u32.to_le_bytes());
-
-    let mut seek_entries = Vec::new();
-    for (idx, chunk) in mtf.chunks_exact(chunk_size).enumerate() {
-        let comp_off = bak.len() as u64;
-        let uncomp_off = (idx * chunk_size) as u64;
-        if idx % 4 == 0 {
-            seek_entries.push((uncomp_off, comp_off));
-        }
-        // Uncompressed chunk frame (flags = 0x20)
-        let w0 = 0x20u32 | (sectors << 8);
-        bak.extend_from_slice(&w0.to_le_bytes());
-        bak.extend_from_slice(&[0u8; 24]);
-        bak.extend_from_slice(chunk);
-    }
-
-    // Emit a valid 0x2c seek-index segment trailer!
-    let mut trailer_hdr = [0u8; 40];
-    trailer_hdr[0] = 0x2c;
-    trailer_hdr[28..32]
-        .copy_from_slice(&(u32::try_from(seek_entries.len()).expect("cnt")).to_le_bytes());
-    bak.extend_from_slice(&trailer_hdr);
-    for (uo, co) in seek_entries {
-        bak.extend_from_slice(&uo.to_le_bytes());
-        bak.extend_from_slice(&co.to_le_bytes());
-    }
-    let aligned = bak.len().div_ceil(4096) * 4096;
-    bak.resize(aligned, 0);
-    bak
 }
 
 fn make_ctx(budget_bytes: usize) -> Ctx {
@@ -596,7 +395,7 @@ async fn synthetic_selective_mode_skips_non_target_chunks_and_reads_exact_rows()
     let mut allocated: Vec<usize> = (0..165).collect();
     allocated.push(160);
     pages.push(build_pfs_page(&allocated));
-    pages.push(build_boot_page("synthetic_selective_db", base_lsn));
+    pages.push(build_boot_page("synthetic_selective_db", base_lsn, None));
     pages.extend(build_catalog_pages(&tables, base_lsn));
     // IAM page for target_tbl -> ONLY extent 20 (pages 160..167)!
     pages.push(build_iam_page(30, 301, 256, &[20]));
@@ -610,6 +409,7 @@ async fn synthetic_selective_mode_skips_non_target_chunks_and_reads_exact_rows()
             256,
             1,
             p,
+            0,
             base_lsn,
             &[make_int_record(p)],
         ));
@@ -621,6 +421,7 @@ async fn synthetic_selective_mode_skips_non_target_chunks_and_reads_exact_rows()
         256,
         1,
         160,
+        0,
         base_lsn,
         &[
             make_int_record(111),
@@ -629,8 +430,16 @@ async fn synthetic_selective_mode_skips_non_target_chunks_and_reads_exact_rows()
         ],
     ));
 
-    let mtf = wrap_pages_in_mtf(&pages);
-    let bak = wrap_mtf_in_mssqlbak_v2_chunks(&mtf, 65536);
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
+    let bak = wrap_mtf_in_mssqlbak_v2(
+        &mtf,
+        MssqlBakV2Options {
+            header_size: MSSQLBAK_HEADER_SIZE,
+            chunk_size: 65_536,
+            compression: MssqlBakCompression::UncompressedXpress,
+            trailer: MssqlBakTrailer::SeekIndex40 { stride: 4 },
+        },
+    );
 
     let ctx = make_ctx(64 * 1024 * 1024);
     let source = MssqlBakSource::from_bytes(bak);
@@ -731,13 +540,14 @@ async fn synthetic_fuzzy_backup_detection_flags_modified_pages_and_warns_in_plan
         },
     ];
 
-    let mut pages = vec![build_boot_page("fuzzy_test_db", checkpoint)];
+    let mut pages = vec![build_boot_page("fuzzy_test_db", checkpoint, None)];
     pages.extend(build_catalog_pages(&tables, clean_lsn));
     pages.push(build_data_page(
         401,
         256,
         1,
         50,
+        0,
         clean_lsn,
         &[make_int_record(1)],
     ));
@@ -746,6 +556,7 @@ async fn synthetic_fuzzy_backup_detection_flags_modified_pages_and_warns_in_plan
         256,
         1,
         60,
+        0,
         dirty_lsn,
         &[make_int_record(2)],
     ));
@@ -754,11 +565,12 @@ async fn synthetic_fuzzy_backup_detection_flags_modified_pages_and_warns_in_plan
         256,
         1,
         61,
+        0,
         dirty_lsn,
         &[make_int_record(3)],
     ));
 
-    let mtf = wrap_pages_in_mtf(&pages);
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
     let ctx = make_ctx(32 * 1024 * 1024);
     let source = MssqlBakSource::from_bytes(mtf);
 
@@ -828,12 +640,12 @@ async fn bounded_streaming_channel_enforces_backpressure_and_releases_permits_on
         row_count: 200,
     }];
 
-    let mut pages = vec![build_boot_page("stream_db", lsn)];
+    let mut pages = vec![build_boot_page("stream_db", lsn, None)];
     pages.extend(build_catalog_pages(&tables, lsn));
     let recs: Vec<Vec<u8>> = (1..=200i32).map(make_int_record).collect();
-    pages.push(build_data_page(501, 256, 1, 80, lsn, &recs));
+    pages.push(build_data_page(501, 256, 1, 80, 0, lsn, &recs));
 
-    let mtf = wrap_pages_in_mtf(&pages);
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
     let ctx = make_ctx(8 * 1024 * 1024);
 
     // Force tiny target_batch_bytes (32 bytes -> ~8 rows/batch => ~25 batches) over capacity-4 channel!
@@ -1011,12 +823,12 @@ async fn cancellation_unblocks_full_bounded_channel_and_releases_all_budget() {
         row_count: 200,
     }];
 
-    let mut pages = vec![build_boot_page("cancel_db", lsn)];
+    let mut pages = vec![build_boot_page("cancel_db", lsn, None)];
     pages.extend(build_catalog_pages(&tables, lsn));
     let recs: Vec<Vec<u8>> = (1..=200i32).map(make_int_record).collect();
-    pages.push(build_data_page(601, 256, 1, 80, lsn, &recs));
+    pages.push(build_data_page(601, 256, 1, 80, 0, lsn, &recs));
 
-    let mtf = wrap_pages_in_mtf(&pages);
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
     let ctx = make_ctx(8 * 1024 * 1024);
 
     let source = MssqlBakSource::from_bytes(mtf).with_config(MssqlBakConfig {
@@ -1085,12 +897,12 @@ async fn tight_budget_fails_fast_with_budget_exceeded_instead_of_self_deadlockin
         row_count: 10,
     }];
 
-    let mut pages = vec![build_boot_page("tight_db", lsn)];
+    let mut pages = vec![build_boot_page("tight_db", lsn, None)];
     pages.extend(build_catalog_pages(&tables, lsn));
     let recs: Vec<Vec<u8>> = (1..=10i32).map(make_int_record).collect();
-    pages.push(build_data_page(701, 256, 1, 80, lsn, &recs));
+    pages.push(build_data_page(701, 256, 1, 80, 0, lsn, &recs));
 
-    let mtf = wrap_pages_in_mtf(&pages);
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
     let plan_ctx = make_ctx(8 * 1024 * 1024);
 
     // 1. Read budget = `PAGE_SIZE + 8`: can hold a single 8 KiB page read window plus only 8 bytes

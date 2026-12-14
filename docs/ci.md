@@ -4,21 +4,21 @@
 
 | Workflow | Trigger | What it does | Active now? |
 |---|---|---|---|
-| `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`) so CI stays green on a docs-only tree | Yes |
+| `ci.yml` · **detect** | PR, push to `main`, merge queue | Finds which parts exist (`Cargo.toml`, `fuzz/`, `ui/`) and discovers `fuzz/Cargo.toml` targets so CI stays green on a docs-only tree | Yes |
 | `ci.yml` · **rust** | same | `cargo fmt --check`, `clippy -D warnings` (root and `fuzz/`), `cargo test`, `cargo doc -D warnings` (all `--locked`, pinned to Rust `1.100.0`) | Yes |
 | `ci.yml` · **integration-smoke** | same | Docker-backed `#[ignore]` tests named `smoke_*` (factory smoke set, ClickHouse round-trip) | Yes |
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
-| `ci.yml` · **fuzz-smoke** | same | Every `cargo-fuzz` target for 60 s (`--target x86_64-unknown-linux-gnu`); crash inputs uploaded as artifacts | Yes |
+| `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
 | `ci.yml` · **ui** | same | `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` and every external `uses:` action is pinned to a 40-character commit SHA | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), pushes multi-arch GHCR distroless images (`linux/amd64`, `linux/arm64`), generates `SHA256SUMS` + SBOMs (`cargo-cyclonedx`, `syft`), signs with keyless `cosign`, attaches SLSA provenance | Yes |
-| `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix, a 10-minute fuzz campaign per target (`--target x86_64-unknown-linux-gnu`) | Yes |
+| `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix, and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
@@ -36,7 +36,13 @@ Verify locally before pushing:
 
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
+python3 .github/scripts/check_workflow_pins.py
 ```
+
+**Action SHA pinning.** Every external `uses:` reference across `.github/workflows/*.yml` is pinned
+to a full 40-character lowercase commit SHA with a trailing version comment (for example, `# v7.0.1`)
+so upstream tag retargeting cannot inject code into CI or release runners while Dependabot continues
+to open weekly SHA update PRs.
 
 All workflows default to top-level `permissions: contents: read` (granting narrower job-level
 permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
@@ -85,6 +91,7 @@ python3 deploy/helm/verify_render.py
 
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
+python3 .github/scripts/check_workflow_pins.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
@@ -163,8 +170,6 @@ gh attestation verify oci://ghcr.io/gaurav46/unbak-server:0.1.0 --owner gaurav46
 ## Recommended next
 
 - **release-please** to generate the changelog and version bumps from Conventional Commit titles.
-- **Pin actions to commit SHAs** (Scorecard flags tags). Dependabot keeps SHA pins up to date and
-  rewrites the version comments. `pinact` or `ratchet` can do the first pass.
 - **MSRV job** (`cargo +<msrv> check --workspace`) — `Cargo.toml` already sets `rust-version = "1.100.0"`, so only adding a dedicated MSRV check job remains.
 - **Coverage** with `cargo-llvm-cov`, uploaded as an artifact; a coverage floor on the decoder and de-id crates.
 - **Scale tests** on a credentialed, maintainer-triggered workflow running on self-hosted or larger

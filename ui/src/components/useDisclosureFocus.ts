@@ -20,14 +20,14 @@ export interface UseDisclosureFocusOptions {
   fallbackFocusRef?: RefObject<HTMLElement | null>;
 }
 
-export interface DisclosureTriggerProps {
+interface DisclosureTriggerProps {
   ref: RefObject<HTMLButtonElement | null>;
   'aria-expanded': boolean;
   'aria-controls': string;
   onKeyDown: (event: KeyboardEvent<HTMLButtonElement>) => void;
 }
 
-export interface DisclosurePanelProps {
+interface DisclosurePanelProps {
   id: string;
   ref: RefObject<HTMLDivElement | null>;
   onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => void;

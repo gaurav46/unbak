@@ -1,0 +1,1233 @@
+//! Bounded synchronous connection and sink test probes.
+//!
+//! Each probe executes up to three fast, non-destructive steps capped at [`PROBE_TOTAL_TIMEOUT`]
+//! (5 seconds total) so synchronous test requests never exhaust server worker threads:
+//! 1. **Configuration schema & ADR 0008 check** — validates required connector fields and ensures
+//!    no plaintext credentials or embedded URL credentials appear in `config` / `object_store_url`.
+//! 2. **Secret reference verification** — verifies that `secret_id` (if provided) exists in the
+//!    metadata key store without ever unwrapping or returning secret plaintext.
+//! 3. **Network / storage reachability** — performs a bounded TCP handshake (or local path / URI
+//!    verification for object-store URIs) within the remaining timeout budget.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::{Duration, Instant};
+
+use tokio::net::{TcpStream, lookup_host};
+use tokio::time::timeout;
+use uuid::Uuid;
+
+use crate::models::{
+    ConnectionTestResponse, ProbeStepResult, ProbeStepStatus, TestConnectionRequest,
+    TestSinkRequest,
+};
+use crate::store::{MetadataStore, reject_credential_keys_in_config, validate_object_store_url};
+
+/// Hard upper bound on total wall-clock execution time for any synchronous test probe (5 seconds).
+pub const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Maximum duration allocated to DNS resolution + TCP connect attempts within a probe.
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Network policy governing synchronous probe targets (SSRF and DNS-rebinding defense).
+///
+/// By default, all loopback, link-local, cloud metadata, unspecified, multicast, broadcast,
+/// reserved, and private/internal network addresses (RFC 1918, CGNAT `100.64.0.0/10`, IPv6 ULA
+/// `fc00::/7`, plus IPv4-mapped/compatible IPv6 equivalents) are denied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbePolicy {
+    /// Allow probing RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), CGNAT
+    /// (`100.64.0.0/10`), and IPv6 ULA (`fc00::/7`, except cloud metadata `fd00:ec2::254`)
+    /// addresses when explicitly enabled by server configuration.
+    ///
+    /// Loopback, link-local, cloud metadata, unspecified, multicast, broadcast, and reserved
+    /// addresses remain strictly blocked.
+    pub allow_private_networks: bool,
+    /// Allow probing loopback addresses (`127.0.0.0/8`, `::1`).
+    ///
+    /// Intended strictly for integration tests binding ephemeral localhost listeners; never
+    /// exposed as a production server CLI flag.
+    pub allow_loopback: bool,
+}
+
+impl ProbePolicy {
+    /// Strict production default: blocks all private, loopback, link-local, cloud metadata,
+    /// unspecified, multicast, broadcast, and reserved addresses.
+    #[must_use]
+    pub const fn strict() -> Self {
+        Self {
+            allow_private_networks: false,
+            allow_loopback: false,
+        }
+    }
+
+    /// Explicit test-only policy allowing loopback targets (for ephemeral `127.0.0.1` listeners
+    /// in integration tests) while keeping link-local, cloud metadata, and RFC 1918 networks
+    /// blocked.
+    #[must_use]
+    pub const fn allow_loopback_for_tests() -> Self {
+        Self {
+            allow_private_networks: false,
+            allow_loopback: true,
+        }
+    }
+}
+
+/// Run a bounded synchronous multi-step test probe for a source connection configuration using the
+/// strict default [`ProbePolicy`].
+pub async fn probe_connection(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+) -> ConnectionTestResponse {
+    probe_connection_with_policy(store, req, ProbePolicy::strict()).await
+}
+
+/// Run a bounded synchronous multi-step test probe for a source connection configuration under an
+/// explicit [`ProbePolicy`].
+pub async fn probe_connection_with_policy(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+) -> ConnectionTestResponse {
+    let started = Instant::now();
+    let probe_future = run_connection_probe_steps(store, req, policy, started);
+    match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
+        Ok(steps) => finalize_response(steps, started),
+        Err(_) => {
+            let elapsed = elapsed_ms(started);
+            finalize_response(
+                vec![ProbeStepResult {
+                    name: "Probe timeout".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "Synchronous connection test exceeded the {} s timeout cap",
+                        PROBE_TOTAL_TIMEOUT.as_secs()
+                    ),
+                    hint: Some(
+                        "Verify network firewall rules and endpoint responsiveness; unreachable hosts that drop packets will time out."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed),
+                }],
+                started,
+            )
+        }
+    }
+}
+
+/// Run a bounded synchronous multi-step test probe for a target sink configuration using the
+/// strict default [`ProbePolicy`].
+pub async fn probe_sink(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+) -> ConnectionTestResponse {
+    probe_sink_with_policy(store, req, ProbePolicy::strict()).await
+}
+
+/// Run a bounded synchronous multi-step test probe for a target sink configuration under an
+/// explicit [`ProbePolicy`].
+pub async fn probe_sink_with_policy(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+    policy: ProbePolicy,
+) -> ConnectionTestResponse {
+    let started = Instant::now();
+    let probe_future = run_sink_probe_steps(store, req, policy, started);
+    match timeout(PROBE_TOTAL_TIMEOUT, probe_future).await {
+        Ok(steps) => finalize_response(steps, started),
+        Err(_) => {
+            let elapsed = elapsed_ms(started);
+            finalize_response(
+                vec![ProbeStepResult {
+                    name: "Probe timeout".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "Synchronous sink test exceeded the {} s timeout cap",
+                        PROBE_TOTAL_TIMEOUT.as_secs()
+                    ),
+                    hint: Some(
+                        "Verify sink endpoint reachability and network egress rules.".to_owned(),
+                    ),
+                    latency_ms: Some(elapsed),
+                }],
+                started,
+            )
+        }
+    }
+}
+
+async fn run_connection_probe_steps(
+    store: &dyn MetadataStore,
+    req: &TestConnectionRequest,
+    policy: ProbePolicy,
+    started: Instant,
+) -> Vec<ProbeStepResult> {
+    let mut steps = Vec::with_capacity(3);
+
+    // Step 1: Configuration schema + ADR 0008 credential check
+    let (config_step, target) = validate_connection_config(&req.kind, &req.config);
+    let config_ok = config_step.status != ProbeStepStatus::Fatal;
+    steps.push(config_step);
+
+    // Step 2: Secret reference verification
+    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    steps.push(secret_step);
+
+    // Step 3: Network / storage reachability
+    let reachability_step = if !config_ok {
+        ProbeStepResult {
+            name: "Network reachable".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Skipped reachability check because configuration validation failed"
+                .to_owned(),
+            hint: Some(
+                "Fix the required configuration fields above and re-run the test.".to_owned(),
+            ),
+            latency_ms: Some(0),
+        }
+    } else if let Some(target) = target {
+        probe_target(target, policy, remaining_budget(started)).await
+    } else {
+        ProbeStepResult {
+            name: "Network reachable".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "No network endpoint probe required for this configuration".to_owned(),
+            hint: None,
+            latency_ms: Some(0),
+        }
+    };
+    steps.push(reachability_step);
+
+    steps
+}
+
+async fn run_sink_probe_steps(
+    store: &dyn MetadataStore,
+    req: &TestSinkRequest,
+    policy: ProbePolicy,
+    started: Instant,
+) -> Vec<ProbeStepResult> {
+    let mut steps = Vec::with_capacity(3);
+
+    // Step 1: Configuration schema + ADR 0008 credential check
+    let (config_step, target) =
+        validate_sink_config(&req.kind, req.object_store_url.as_deref(), &req.config);
+    let config_ok = config_step.status != ProbeStepStatus::Fatal;
+    steps.push(config_step);
+
+    // Step 2: Secret reference verification
+    let secret_step = check_secret_reference(store, req.secret_id, req.kind.as_str()).await;
+    steps.push(secret_step);
+
+    // Step 3: Network / storage reachability
+    let reachability_step = if !config_ok {
+        ProbeStepResult {
+            name: "Network reachable".to_owned(),
+            status: ProbeStepStatus::Fatal,
+            message: "Skipped reachability check because configuration validation failed"
+                .to_owned(),
+            hint: Some(
+                "Fix the required sink configuration fields above and re-run the test.".to_owned(),
+            ),
+            latency_ms: Some(0),
+        }
+    } else if let Some(target) = target {
+        probe_target(target, policy, remaining_budget(started)).await
+    } else {
+        ProbeStepResult {
+            name: "Network reachable".to_owned(),
+            status: ProbeStepStatus::Pass,
+            message: "No network endpoint probe required for this sink configuration".to_owned(),
+            hint: None,
+            latency_ms: Some(0),
+        }
+    };
+    steps.push(reachability_step);
+
+    steps
+}
+
+enum ProbeTarget {
+    Tcp {
+        host: String,
+        port: u16,
+        label: String,
+    },
+    LocalFile,
+    CloudUri {
+        scheme: String,
+        bucket: String,
+    },
+}
+
+fn validate_connection_config(
+    kind: &str,
+    config: &serde_json::Value,
+) -> (ProbeStepResult, Option<ProbeTarget>) {
+    if let Err(err) = reject_credential_keys_in_config(config) {
+        return (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err.to_string(),
+                hint: Some(
+                    "Remove plaintext credential fields from config and attach an envelope-encrypted Secret Key instead (ADR 0008)."
+                        .to_owned(),
+                ),
+                latency_ms: Some(0),
+            },
+            None,
+        );
+    }
+
+    let Some(obj) = config.as_object() else {
+        return (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Connector config must be a JSON object".to_owned(),
+                hint: Some(
+                    "Provide structured connector settings as a key-value object.".to_owned(),
+                ),
+                latency_ms: Some(0),
+            },
+            None,
+        );
+    };
+
+    match kind.trim() {
+        "postgres" => {
+            let host = obj
+                .get("host")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let database = obj
+                .get("database")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if host.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "PostgreSQL connection requires a non-empty `host`".to_owned(),
+                        hint: Some(
+                            "Enter the PostgreSQL server hostname or IP address in the Host field."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            if database.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "PostgreSQL connection requires a non-empty `database`".to_owned(),
+                        hint: Some(
+                            "Enter the target PostgreSQL database name in the Database field."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            let port = match parse_optional_port(obj.get("port"), 5432) {
+                Ok(p) => p,
+                Err(msg) => {
+                    return (
+                        ProbeStepResult {
+                            name: "Configuration valid".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: msg,
+                            hint: Some(
+                                "Specify a valid TCP port number between 1 and 65535 (default 5432)."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(0),
+                        },
+                        None,
+                    );
+                }
+            };
+            (
+                ProbeStepResult {
+                    name: "Configuration valid".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: format!(
+                        "Required PostgreSQL fields verified (`{host}:{port}/{database}`)"
+                    ),
+                    hint: None,
+                    latency_ms: Some(0),
+                },
+                Some(ProbeTarget::Tcp {
+                    host: host.to_owned(),
+                    port,
+                    label: format!("{host}:{port}"),
+                }),
+            )
+        }
+        "mssql-bak" => {
+            let uri = obj
+                .get("uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if uri.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "SQL Server backup connection requires a non-empty `uri`"
+                            .to_owned(),
+                        hint: Some(
+                            "Provide a backup storage URI such as s3://bucket/prefix/, gs://bucket/prefix/, or file:///path/to/backups/."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            if let Err(err) = validate_object_store_url(uri) {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: err.to_string(),
+                        hint: Some(
+                            "Use an allowed URI scheme (s3://, gs://, az://, abfss://, file://, https://) without embedded credentials."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            let target = if let Some(endpoint_url) = obj
+                .get("endpoint_url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match parse_http_host_port(endpoint_url) {
+                    Some((host, port)) => Some(ProbeTarget::Tcp {
+                        label: format!("{host}:{port}"),
+                        host,
+                        port,
+                    }),
+                    None => {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: "Custom `endpoint_url` must be a valid http:// or https:// URL"
+                                    .to_owned(),
+                                hint: Some(
+                                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                        );
+                    }
+                }
+            } else {
+                parse_uri_probe_target(uri)
+            };
+            (
+                ProbeStepResult {
+                    name: "Configuration valid".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: "Required SQL Server backup URI and ADR 0008 rules verified"
+                        .to_owned(),
+                    hint: None,
+                    latency_ms: Some(0),
+                },
+                target,
+            )
+        }
+        other => (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!("Unsupported source connector kind `{other}`"),
+                hint: Some(
+                    "Choose one of the supported source kinds: `mssql-bak` or `postgres`."
+                        .to_owned(),
+                ),
+                latency_ms: Some(0),
+            },
+            None,
+        ),
+    }
+}
+
+fn validate_sink_config(
+    kind: &str,
+    object_store_url: Option<&str>,
+    config: &serde_json::Value,
+) -> (ProbeStepResult, Option<ProbeTarget>) {
+    if let Err(err) = reject_credential_keys_in_config(config) {
+        return (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err.to_string(),
+                hint: Some(
+                    "Remove plaintext credential fields from sink config and attach an envelope-encrypted Secret Key instead (ADR 0008)."
+                        .to_owned(),
+                ),
+                latency_ms: Some(0),
+            },
+            None,
+        );
+    }
+
+    if let Some(url) = object_store_url.map(str::trim).filter(|s| !s.is_empty())
+        && let Err(err) = validate_object_store_url(url)
+    {
+        return (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: err.to_string(),
+                hint: Some(
+                    "Use an allowed object store scheme (s3://, gs://, az://, abfss://, file://, https://) without query parameters or embedded credentials."
+                        .to_owned(),
+                ),
+                latency_ms: Some(0),
+            },
+            None,
+        );
+    }
+
+    let Some(obj) = config.as_object() else {
+        return (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Sink config must be a JSON object".to_owned(),
+                hint: Some("Provide structured sink settings as a key-value object.".to_owned()),
+                latency_ms: Some(0),
+            },
+            None,
+        );
+    };
+
+    match kind.trim() {
+        "clickhouse" => {
+            let endpoint = obj
+                .get("endpoint")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let database = obj
+                .get("database")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if endpoint.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "ClickHouse sink requires a non-empty `endpoint` URL".to_owned(),
+                        hint: Some(
+                            "Enter the ClickHouse HTTP(S) endpoint (for example http://clickhouse.example.com:8123)."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            let Some((host, port)) = parse_http_host_port(endpoint) else {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "ClickHouse `endpoint` must be a valid http:// or https:// URL"
+                            .to_owned(),
+                        hint: Some(
+                            "Format the ClickHouse endpoint as http://host:8123 or https://host:8443 without embedded credentials."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            };
+            if database.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "ClickHouse sink requires a non-empty `database`".to_owned(),
+                        hint: Some(
+                            "Specify the target ClickHouse database name in the Database field."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            (
+                ProbeStepResult {
+                    name: "Configuration valid".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: format!(
+                        "Required ClickHouse fields verified (`{host}:{port}/{database}`)"
+                    ),
+                    hint: None,
+                    latency_ms: Some(0),
+                },
+                Some(ProbeTarget::Tcp {
+                    label: format!("{host}:{port}"),
+                    host,
+                    port,
+                }),
+            )
+        }
+        "iceberg" => {
+            let warehouse = object_store_url.map(str::trim).unwrap_or("");
+            let namespace = obj
+                .get("namespace")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            if warehouse.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "Apache Iceberg sink requires a non-empty `object_store_url`"
+                            .to_owned(),
+                        hint: Some(
+                            "Enter the Iceberg warehouse base URL (for example s3://warehouse-bucket/iceberg/)."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            if namespace.is_empty() {
+                return (
+                    ProbeStepResult {
+                        name: "Configuration valid".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: "Apache Iceberg sink requires a non-empty `namespace`".to_owned(),
+                        hint: Some(
+                            "Specify the Iceberg catalog namespace in the Namespace field."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(0),
+                    },
+                    None,
+                );
+            }
+            let target = if let Some(catalog_uri) = obj
+                .get("catalog_uri")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                match parse_http_host_port(catalog_uri) {
+                    Some((host, port)) => Some(ProbeTarget::Tcp {
+                        label: format!("{host}:{port}"),
+                        host,
+                        port,
+                    }),
+                    None => {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message:
+                                    "Iceberg `catalog_uri` must be a valid http:// or https:// URL"
+                                        .to_owned(),
+                                hint: Some(
+                                    "Enter an http:// or https:// catalog URI or leave it blank to use the built-in SQL catalog."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                        );
+                    }
+                }
+            } else {
+                parse_uri_probe_target(warehouse)
+            };
+            (
+                ProbeStepResult {
+                    name: "Configuration valid".to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message: format!(
+                        "Required Apache Iceberg warehouse URL and namespace `{namespace}` verified"
+                    ),
+                    hint: None,
+                    latency_ms: Some(0),
+                },
+                target,
+            )
+        }
+        other => (
+            ProbeStepResult {
+                name: "Configuration valid".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: format!("Unsupported sink engine `{other}`"),
+                hint: Some(
+                    "Choose one of the supported sink engines: `clickhouse` or `iceberg`."
+                        .to_owned(),
+                ),
+                latency_ms: Some(0),
+            },
+            None,
+        ),
+    }
+}
+
+async fn check_secret_reference(
+    store: &dyn MetadataStore,
+    secret_id: Option<Uuid>,
+    kind: &str,
+) -> ProbeStepResult {
+    let step_start = Instant::now();
+    match secret_id {
+        Some(id) => match store.list_secrets().await {
+            Ok(secrets) => {
+                if let Some(found) = secrets.into_iter().find(|s| s.id == id) {
+                    ProbeStepResult {
+                        name: "Secret reference".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message: format!(
+                            "Envelope-encrypted key `{}` (v{}) verified",
+                            found.name, found.version
+                        ),
+                        hint: None,
+                        latency_ms: Some(elapsed_ms(step_start)),
+                    }
+                } else {
+                    ProbeStepResult {
+                        name: "Secret reference".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!("Secret reference `{id}` was not found in Keys"),
+                        hint: Some(
+                            "Select an existing key from the Secret Key dropdown or register one in Keys before saving."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(elapsed_ms(step_start)),
+                    }
+                }
+            }
+            Err(_) => ProbeStepResult {
+                name: "Secret reference".to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "Unable to query metadata key store to verify secret reference".to_owned(),
+                hint: Some(
+                    "Retry the test or inspect control-plane server logs for metadata store errors."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(step_start)),
+            },
+        },
+        None => ProbeStepResult {
+            name: "Secret reference".to_owned(),
+            status: ProbeStepStatus::Warning,
+            message: format!("No Secret Key attached for `{kind}`"),
+            hint: Some(
+                "Attach an envelope-encrypted Secret Key if this endpoint requires credentials or pinned TLS certificates."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        },
+    }
+}
+
+/// Validate a single resolved IP address against the SSRF [`ProbePolicy`].
+///
+/// Always denies unspecified (`0.0.0.0/8`, `::`), link-local and cloud metadata
+/// (`169.254.0.0/16`, `fe80::/10`, `fec0::/10`, `fd00:ec2::254`), multicast, broadcast, and
+/// reserved ranges (including IPv4-mapped and IPv4-compatible IPv6 equivalents). Denies loopback
+/// unless `policy.allow_loopback` is set, and denies RFC 1918 / CGNAT (`100.64.0.0/10`) / IPv6
+/// ULA (`fc00::/7`) unless `policy.allow_private_networks` is set.
+pub fn validate_probe_ip(ip: IpAddr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    match ip {
+        IpAddr::V4(v4) => validate_ipv4(v4, policy),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return validate_ipv4(mapped, policy);
+            }
+            if !v6.is_unspecified()
+                && !v6.is_loopback()
+                && let Some(compat) = v6.to_ipv4()
+            {
+                return validate_ipv4(compat, policy);
+            }
+            validate_ipv6(v6, policy)
+        }
+    }
+}
+
+fn validate_ipv4(v4: Ipv4Addr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    let octets = v4.octets();
+    if v4.is_unspecified() || octets[0] == 0 {
+        return Err("unspecified address (0.0.0.0/8)");
+    }
+    if v4.is_loopback() {
+        if policy.allow_loopback {
+            return Ok(());
+        }
+        return Err("loopback address (127.0.0.0/8)");
+    }
+    if v4.is_link_local() {
+        return Err("link-local or cloud metadata address (169.254.0.0/16)");
+    }
+    if v4.is_multicast() {
+        return Err("multicast address (224.0.0.0/4)");
+    }
+    if v4.is_broadcast() {
+        return Err("broadcast address (255.255.255.255)");
+    }
+    if octets[0] >= 240 {
+        return Err("reserved address (240.0.0.0/4)");
+    }
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return Err("IETF protocol assignment address (192.0.0.0/24)");
+    }
+    if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+        return Err("benchmarking address (198.18.0.0/15)");
+    }
+    if v4.is_documentation() {
+        return Err("documentation address (TEST-NET)");
+    }
+    if v4.is_private() {
+        if policy.allow_private_networks {
+            return Ok(());
+        }
+        return Err("private RFC 1918 network address");
+    }
+    // RFC 6598 Shared Address Space / CGNAT: 100.64.0.0/10
+    if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+        if policy.allow_private_networks {
+            return Ok(());
+        }
+        return Err("shared CGNAT network address (100.64.0.0/10)");
+    }
+    Ok(())
+}
+
+fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &'static str> {
+    let segments = v6.segments();
+    if v6.is_unspecified() {
+        return Err("unspecified IPv6 address (::)");
+    }
+    if v6.is_loopback() {
+        if policy.allow_loopback {
+            return Ok(());
+        }
+        return Err("loopback IPv6 address (::1)");
+    }
+    // AWS EC2 IPv6 IMDS endpoint: fd00:ec2::254 (unconditionally blocked even if ULA is allowed)
+    if segments == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+        return Err("cloud metadata IPv6 address (fd00:ec2::254)");
+    }
+    // Link-local fe80::/10
+    if (segments[0] & 0xffc0) == 0xfe80 {
+        return Err("link-local IPv6 address (fe80::/10)");
+    }
+    // Deprecated site-local fec0::/10
+    if (segments[0] & 0xffc0) == 0xfec0 {
+        return Err("site-local IPv6 address (fec0::/10)");
+    }
+    if v6.is_multicast() {
+        return Err("multicast IPv6 address (ff00::/8)");
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+            || segments[2] == 0x0001)
+    {
+        return Err("NAT64 translated IPv6 address (64:ff9b::/96 or 64:ff9b:1::/48)");
+    }
+    // IPv4-translated addresses ::ffff:0:0:0/96 (RFC 2765)
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0
+    {
+        return Err("IPv4-translated IPv6 address (::ffff:0:0:0/96)");
+    }
+    // Discard-only prefix 100::/64 (RFC 6666)
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return Err("discard-only IPv6 address (100::/64)");
+    }
+    // Teredo 2001::/32 (RFC 4380) and 6to4 2002::/16 (RFC 3056) tunneling prefixes
+    if (segments[0] == 0x2001 && segments[1] == 0x0000) || segments[0] == 0x2002 {
+        return Err("IPv6 tunneling prefix (Teredo/6to4)");
+    }
+    // Documentation prefix 2001:db8::/32 (RFC 3849)
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return Err("documentation IPv6 address (2001:db8::/32)");
+    }
+    // Unique Local Address fc00::/7
+    if (segments[0] & 0xfe00) == 0xfc00 {
+        if policy.allow_private_networks {
+            return Ok(());
+        }
+        return Err("unique-local IPv6 address (fc00::/7)");
+    }
+    Ok(())
+}
+
+fn validate_probe_hostname(
+    host: &str,
+    policy: ProbePolicy,
+) -> std::result::Result<(), &'static str> {
+    let trimmed = host.trim();
+    if trimmed.contains('%') {
+        return Err("scoped IPv6 zone identifier is not permitted");
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() {
+        return Err("empty target hostname");
+    }
+    if normalized == "metadata.google.internal"
+        || normalized.ends_with(".metadata.google.internal")
+        || normalized == "metadata.goog"
+        || normalized.ends_with(".metadata.goog")
+    {
+        return Err("cloud metadata hostname");
+    }
+    if !policy.allow_loopback && (normalized == "localhost" || normalized.ends_with(".localhost")) {
+        return Err("loopback hostname (localhost)");
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        validate_probe_ip(ip, policy)?;
+    }
+    Ok(())
+}
+
+async fn probe_target(
+    target: ProbeTarget,
+    policy: ProbePolicy,
+    budget: Duration,
+) -> ProbeStepResult {
+    let step_start = Instant::now();
+    let connect_budget = budget.min(PROBE_CONNECT_TIMEOUT);
+
+    match target {
+        ProbeTarget::Tcp { host, port, label } => {
+            if let Err(reason) = validate_probe_hostname(&host, policy) {
+                return ProbeStepResult {
+                    name: "Network reachable".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("Target `{label}` is blocked by SSRF policy ({reason})"),
+                    hint: Some(
+                        "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by control-plane security policy."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                };
+            }
+            if connect_budget.is_zero() {
+                return ProbeStepResult {
+                    name: "Network reachable".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("Timed out before connecting to `{label}`"),
+                    hint: Some(
+                        "Check network latency and firewall rules for the target host.".to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                };
+            }
+
+            // Resolve DNS first within the probe timeout budget, validate every resolved IP, and
+            // connect directly to a validated SocketAddr so DNS rebinding cannot redirect the TCP
+            // handshake to an internal or cloud-metadata address.
+            let resolved_addrs: Vec<SocketAddr> =
+                match timeout(connect_budget, lookup_host((host.as_str(), port))).await {
+                    Ok(Ok(addrs)) => addrs.collect(),
+                    Ok(Err(io_err)) => {
+                        return ProbeStepResult {
+                            name: "Network reachable".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: format!(
+                                "DNS resolution for `{label}` failed ({})",
+                                io_err.kind()
+                            ),
+                            hint: Some(
+                                "Verify the hostname spelling and control-plane DNS configuration."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                    Err(_) => {
+                        return ProbeStepResult {
+                            name: "Network reachable".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: format!(
+                                "DNS resolution for `{label}` timed out after {} ms",
+                                elapsed_ms(step_start)
+                            ),
+                            hint: Some(
+                                "Verify DNS responsiveness from the control-plane network."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                };
+
+            if resolved_addrs.is_empty() {
+                return ProbeStepResult {
+                    name: "Network reachable".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!("DNS resolution for `{label}` returned no addresses"),
+                    hint: Some(
+                        "Verify the hostname has a valid A or AAAA DNS record.".to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                };
+            }
+
+            for addr in &resolved_addrs {
+                if let Err(reason) = validate_probe_ip(addr.ip(), policy) {
+                    return ProbeStepResult {
+                        name: "Network reachable".to_owned(),
+                        status: ProbeStepStatus::Fatal,
+                        message: format!(
+                            "Target `{label}` resolved to a blocked address ({reason})"
+                        ),
+                        hint: Some(
+                            "Probing loopback, link-local, cloud metadata, and disallowed internal addresses is blocked by control-plane security policy."
+                                .to_owned(),
+                        ),
+                        latency_ms: Some(elapsed_ms(step_start)),
+                    };
+                }
+            }
+
+            let mut last_err_kind: Option<std::io::ErrorKind> = None;
+            let mut timed_out = false;
+            for addr in resolved_addrs {
+                let remaining = connect_budget.saturating_sub(step_start.elapsed());
+                if remaining.is_zero() {
+                    timed_out = true;
+                    break;
+                }
+                match timeout(remaining, TcpStream::connect(addr)).await {
+                    Ok(Ok(_stream)) => {
+                        return ProbeStepResult {
+                            name: "Network reachable".to_owned(),
+                            status: ProbeStepStatus::Pass,
+                            message: format!(
+                                "TCP handshake to `{label}` succeeded in {} ms",
+                                elapsed_ms(step_start)
+                            ),
+                            hint: None,
+                            latency_ms: Some(elapsed_ms(step_start)),
+                        };
+                    }
+                    Ok(Err(io_err)) => {
+                        last_err_kind = Some(io_err.kind());
+                    }
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                }
+            }
+
+            if timed_out {
+                ProbeStepResult {
+                    name: "Network reachable".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "TCP connection to `{label}` timed out after {} ms",
+                        elapsed_ms(step_start)
+                    ),
+                    hint: Some(
+                        "Verify the host is reachable from the control plane and no firewall is dropping SYN packets."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                }
+            } else {
+                ProbeStepResult {
+                    name: "Network reachable".to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message: format!(
+                        "TCP connection to `{label}` failed ({})",
+                        last_err_kind.unwrap_or(std::io::ErrorKind::Other)
+                    ),
+                    hint: Some(
+                        "Verify the hostname, port, DNS resolution, and firewall/security-group rules."
+                            .to_owned(),
+                    ),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                }
+            }
+        }
+        ProbeTarget::LocalFile => ProbeStepResult {
+            name: "Storage reachable".to_owned(),
+            status: ProbeStepStatus::Warning,
+            message:
+                "Local file:// URI parsed; local paths are verified by workers at execution time"
+                    .to_owned(),
+            hint: Some(
+                "Ensure worker nodes have read/write permissions for this path; the control plane does not probe local filesystems."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        },
+        ProbeTarget::CloudUri { scheme, bucket } => ProbeStepResult {
+            name: "Storage reachable".to_owned(),
+            status: ProbeStepStatus::Warning,
+            message: format!(
+                "Object-store URI parsed (`{scheme}://{bucket}`); bucket access is verified by workers at discovery time"
+            ),
+            hint: Some(
+                "Ensure worker workload identity or the attached Secret Key has read/write permissions for this bucket."
+                    .to_owned(),
+            ),
+            latency_ms: Some(elapsed_ms(step_start)),
+        },
+    }
+}
+
+fn parse_optional_port(
+    val: Option<&serde_json::Value>,
+    default_port: u16,
+) -> std::result::Result<u16, String> {
+    let Some(v) = val else {
+        return Ok(default_port);
+    };
+    if v.is_null() {
+        return Ok(default_port);
+    }
+    if let Some(n) = v.as_u64() {
+        return u16::try_from(n)
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be an integer between 1 and 65535".to_owned());
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return Ok(default_port);
+        }
+        return trimmed
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p > 0)
+            .ok_or_else(|| "Port must be an integer between 1 and 65535".to_owned());
+    }
+    Err("Port must be an integer between 1 and 65535".to_owned())
+}
+
+fn parse_http_host_port(url: &str) -> Option<(String, u16)> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        let r = trimmed.strip_prefix("https://")?;
+        (443u16, r)
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    // IPv6 bracket notation: [::1]:8123 or [::1]
+    if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let (host, after_bracket) = ipv6_rest.split_once(']')?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = if after_bracket.is_empty() {
+            default_port
+        } else {
+            let port_str = after_bracket.strip_prefix(':')?;
+            port_str.parse::<u16>().ok().filter(|&p| p > 0)?
+        };
+        return Some((host.to_owned(), port));
+    }
+    if let Some((host, port_str)) = authority.rsplit_once(':') {
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok().filter(|&p| p > 0)?;
+        Some((host.to_owned(), port))
+    } else {
+        Some((authority.to_owned(), default_port))
+    }
+}
+
+fn parse_uri_probe_target(uri: &str) -> Option<ProbeTarget> {
+    let trimmed = uri.trim();
+    if trimmed.strip_prefix("file://").is_some() {
+        return Some(ProbeTarget::LocalFile);
+    }
+    if let Some((host, port)) = parse_http_host_port(trimmed) {
+        return Some(ProbeTarget::Tcp {
+            label: format!("{host}:{port}"),
+            host,
+            port,
+        });
+    }
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let bucket = rest.split('/').next().unwrap_or("").trim();
+    if bucket.is_empty() {
+        return None;
+    }
+    Some(ProbeTarget::CloudUri {
+        scheme: scheme.to_ascii_lowercase(),
+        bucket: bucket.to_owned(),
+    })
+}
+
+fn remaining_budget(started: Instant) -> Duration {
+    PROBE_TOTAL_TIMEOUT.saturating_sub(started.elapsed())
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn finalize_response(steps: Vec<ProbeStepResult>, started: Instant) -> ConnectionTestResponse {
+    let mut status = ProbeStepStatus::Pass;
+    for step in &steps {
+        match step.status {
+            ProbeStepStatus::Fatal => {
+                status = ProbeStepStatus::Fatal;
+                break;
+            }
+            ProbeStepStatus::Warning => {
+                status = ProbeStepStatus::Warning;
+            }
+            ProbeStepStatus::Pass => {}
+        }
+    }
+    ConnectionTestResponse {
+        ok: status != ProbeStepStatus::Fatal,
+        status,
+        total_latency_ms: elapsed_ms(started),
+        steps,
+    }
+}
