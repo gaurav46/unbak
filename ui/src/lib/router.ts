@@ -9,6 +9,7 @@ interface RouteParams {
   policyId?: string;
   versionId?: string;
   table?: string;
+  column?: string;
   runId?: string;
   pipelineId?: string;
   userId?: string;
@@ -49,7 +50,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
   connections: ['connectionId'],
   catalog: ['connectionId', 'snapshotId', 'table'],
-  classifications: ['connectionId', 'snapshotId'],
+  classifications: ['connectionId', 'snapshotId', 'table', 'column'],
   policies: ['policyId', 'table'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId'],
@@ -159,6 +160,31 @@ export function serializeRoute(route: AppRoute): string {
 export function routesEqual(a: AppRoute, b: AppRoute): boolean {
   if (a.screen !== b.screen) return false;
   return serializeRoute(a) === serializeRoute(b);
+}
+
+/**
+ * Build a shareable absolute URL for a typed {@link AppRoute}.
+ */
+export function buildAbsoluteRouteUrl(route: AppRoute): string {
+  const relative = serializeRoute(route);
+  if (typeof window === 'undefined' || !window.location?.origin) {
+    return relative;
+  }
+  return new URL(relative, window.location.origin).toString();
+}
+
+/**
+ * Returns true when an anchor click uses a non-primary button or modifier key so the browser
+ * handles new-tab/new-window navigation natively.
+ */
+export function isModifiedClick(event: {
+  button: number;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+}): boolean {
+  return event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey;
 }
 
 /**

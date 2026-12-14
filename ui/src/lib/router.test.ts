@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { RealtimeEvent } from '../api/types';
 import {
+  buildAbsoluteRouteUrl,
+  isModifiedClick,
   isScreenId,
   parseRoute,
   resolveInitialRoute,
@@ -48,6 +50,48 @@ describe('router', () => {
       params: { connectionId: 'conn-1', snapshotId: 'snap-2' },
     });
     expect(serializeRoute(catalogRoute)).toBe('/catalog?connectionId=conn-1&snapshotId=snap-2');
+
+    const classificationRoute = parseRoute(
+      '/classifications',
+      '?connectionId=conn-1&snapshotId=snap-2&table=dbo.Patients&column=ssn',
+    );
+    expect(classificationRoute).toEqual({
+      screen: 'classifications',
+      params: {
+        connectionId: 'conn-1',
+        snapshotId: 'snap-2',
+        table: 'dbo.Patients',
+        column: 'ssn',
+      },
+    });
+    expect(serializeRoute(classificationRoute)).toBe(
+      '/classifications?connectionId=conn-1&snapshotId=snap-2&table=dbo.Patients&column=ssn',
+    );
+    expect(buildAbsoluteRouteUrl(classificationRoute)).toBe(
+      `${window.location.origin}/classifications?connectionId=conn-1&snapshotId=snap-2&table=dbo.Patients&column=ssn`,
+    );
+
+    expect(
+      isModifiedClick({
+        button: 0,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    ).toBe(false);
+    expect(
+      isModifiedClick({
+        button: 1,
+        metaKey: false,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      }),
+    ).toBe(true);
+    expect(
+      isModifiedClick({ button: 0, metaKey: true, ctrlKey: false, shiftKey: false, altKey: false }),
+    ).toBe(true);
 
     const policyRoute = parseRoute('/policies/', '?policyId=pol-1&table=dbo.Patients&ignored=1');
     expect(policyRoute).toEqual({

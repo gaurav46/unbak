@@ -20,6 +20,7 @@ import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPi
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
+import { isModifiedClick, serializeRoute } from '../lib/router';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -30,12 +31,21 @@ type CatalogTableFeatures = typeof CATALOG_TABLE_FEATURES;
 
 interface CatalogExplorerScreenProps {
   selection: SnapshotSelection;
+  selectedTable?: string | null;
   onChangeSelection: (next: SnapshotSelection) => void;
+  onInspectClassification?: (target: {
+    connectionId: string | null;
+    snapshotId: string | null;
+    table: string;
+    column: string;
+  }) => void;
 }
 
 export function CatalogExplorerScreen({
   selection,
+  selectedTable = null,
   onChangeSelection,
+  onInspectClassification,
 }: CatalogExplorerScreenProps) {
   const catalogQuery = useCatalog(selection.snapshotId);
   const announce = useLiveAnnounce();
@@ -47,9 +57,17 @@ export function CatalogExplorerScreen({
 
   const tables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data]);
   const activeTable: CatalogTable | undefined = useMemo(
-    () => tables.find((t) => t.id === selectedTableId) ?? tables[0],
-    [tables, selectedTableId],
+    () =>
+      tables.find((t) => t.id === selectedTableId) ??
+      (selectedTable
+        ? tables.find((t) => `${t.schema_name}.${t.table_name}` === selectedTable)
+        : undefined) ??
+      tables[0],
+    [tables, selectedTableId, selectedTable],
   );
+  const activeTableRef = activeTable
+    ? `${activeTable.schema_name}.${activeTable.table_name}`
+    : null;
   const activeColumns = useMemo(() => activeTable?.columns ?? [], [activeTable]);
 
   const filteredColumns = useMemo(() => {
@@ -133,7 +151,42 @@ export function CatalogExplorerScreen({
         accessorKey: 'classification_label',
         header: 'Classification',
         size: 145,
-        cell: ({ row }) => <ClassificationBadge label={row.original.classification_label} />,
+        cell: ({ row }) => {
+          const label = row.original.classification_label;
+          if (!activeTableRef) {
+            return <ClassificationBadge label={label} />;
+          }
+          const href = serializeRoute({
+            screen: 'classifications',
+            params: {
+              ...(selection.connectionId ? { connectionId: selection.connectionId } : {}),
+              ...(selection.snapshotId ? { snapshotId: selection.snapshotId } : {}),
+              table: activeTableRef,
+              column: row.original.name,
+            },
+          });
+          return (
+            <a
+              href={href}
+              title={`Review ${activeTableRef}.${row.original.name} in Classification Queue`}
+              aria-label={`${label ?? 'unclassified'}: review ${row.original.name} classification`}
+              onClick={(event) => {
+                if (isModifiedClick(event)) return;
+                if (!onInspectClassification) return;
+                event.preventDefault();
+                onInspectClassification({
+                  connectionId: selection.connectionId,
+                  snapshotId: selection.snapshotId,
+                  table: activeTableRef,
+                  column: row.original.name,
+                });
+              }}
+              className="inline-flex rounded-lg hover:opacity-85 transition-opacity focus-visible:outline-2 focus-visible:outline-solid"
+            >
+              <ClassificationBadge label={label} />
+            </a>
+          );
+        },
       },
       {
         accessorKey: 'description',
@@ -180,7 +233,13 @@ export function CatalogExplorerScreen({
           ),
       },
     ],
-    [popoverResetKey],
+    [
+      popoverResetKey,
+      activeTableRef,
+      selection.connectionId,
+      selection.snapshotId,
+      onInspectClassification,
+    ],
   );
 
   const reactTable = useTable({

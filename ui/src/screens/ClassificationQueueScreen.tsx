@@ -96,7 +96,10 @@ export const UNMASK_VISIBLE_MS = 120_000;
 
 interface ClassificationQueueScreenProps {
   selection: SnapshotSelection;
+  selectedTable?: string | null;
+  selectedColumn?: string | null;
   onChangeSelection: (next: SnapshotSelection) => void;
+  onClearDeepLinkFilter?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
 }
 
@@ -129,7 +132,10 @@ function decisionToStatus(decision: ReviewDecision): SuggestionStatus {
 
 export function ClassificationQueueScreen({
   selection,
+  selectedTable = null,
+  selectedColumn = null,
   onChangeSelection,
+  onClearDeepLinkFilter,
   onSelectScreen,
 }: ClassificationQueueScreenProps) {
   const { hasPermission } = useSession();
@@ -142,8 +148,8 @@ export function ClassificationQueueScreen({
   const review = useReviewClassifications(selection.snapshotId);
 
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
-  const [searchText, setSearchText] = useState('');
-  const [tableFilter, setTableFilter] = useState('');
+  const [searchText, setSearchText] = useState(() => selectedColumn ?? '');
+  const [tableFilter, setTableFilter] = useState(() => selectedTable ?? '');
   const [labelFilter, setLabelFilter] = useState<'' | ClassificationLabel>('');
   const [minScore, setMinScore] = useState(0);
   const [bulkOverrideLabel, setBulkOverrideLabel] = useState<ClassificationLabel>('phi.quasi');
@@ -151,6 +157,14 @@ export function ClassificationQueueScreen({
   const [pendingCardDecisions, setPendingCardDecisions] = useState<
     ReadonlyMap<string, ReviewDecision>
   >(() => new Map());
+
+  const routeFilterKey = `${selectedTable ?? ''}\0${selectedColumn ?? ''}`;
+  const [trackedRouteFilterKey, setTrackedRouteFilterKey] = useState(routeFilterKey);
+  if (trackedRouteFilterKey !== routeFilterKey) {
+    setTrackedRouteFilterKey(routeFilterKey);
+    setTableFilter(selectedTable ?? '');
+    setSearchText(selectedColumn ?? '');
+  }
 
   const [queueState, setQueueState] = useState<{
     snapshotId: string | null;
@@ -441,7 +455,7 @@ export function ClassificationQueueScreen({
             idPrefix="classifications"
             value={selection}
             onChange={(next) => {
-              if (next.snapshotId !== selection.snapshotId) {
+              if (selection.snapshotId !== null && next.snapshotId !== selection.snapshotId) {
                 setTableFilter('');
                 viewGenRef.current += 1;
                 currentViewRef.current = {
@@ -620,14 +634,15 @@ export function ClassificationQueueScreen({
               {hasActiveFilters && (
                 <button
                   type="button"
-                  onClick={() =>
+                  onClick={() => {
                     applyFilterChange({
                       searchText: '',
                       tableFilter: '',
                       labelFilter: '',
                       minScore: 0,
-                    })
-                  }
+                    });
+                    onClearDeepLinkFilter?.();
+                  }}
                   className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
                 >
                   Clear filters

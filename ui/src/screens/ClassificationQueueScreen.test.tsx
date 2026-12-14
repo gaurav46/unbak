@@ -662,6 +662,28 @@ describe('ClassificationQueueScreen', () => {
     );
   });
 
+  it('hydrates table and column query parameters from the URL and clears them on Clear filters', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/classifications?table=dbo.Patients&column=ssn');
+    renderAppAs('alex.steward', 'connections');
+
+    expect(
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByRole('article')).toHaveLength(1);
+    expect(screen.getByLabelText(/filter by table/i)).toHaveValue('dbo.Patients');
+    expect(screen.getByLabelText(/filter suggestions by table or column/i)).toHaveValue('ssn');
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    await waitFor(() => {
+      expect(screen.getAllByRole('article')).toHaveLength(5);
+    });
+    expect(new URLSearchParams(window.location.search).get('table')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('column')).toBeNull();
+  });
+
   it('scopes per-card Accepting… pending feedback to the clicked suggestion while keeping sibling cards interactive', async () => {
     const user = userEvent.setup();
     let resolveReview!: () => void;

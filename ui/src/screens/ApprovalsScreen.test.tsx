@@ -1,8 +1,9 @@
 import { screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { POLICY_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -373,6 +374,36 @@ describe('ApprovalsScreen', () => {
     expect(
       await screen.findByText(/no policy versions are waiting for review/i),
     ).toBeInTheDocument();
+  });
+
+  it('copies a shareable review link and opens the policy in Policy Editor', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    const copyBtn = within(peer).getByRole('button', { name: /copy link/i });
+    await user.click(copyBtn);
+    expect(writeText).toHaveBeenCalledWith(
+      expect.stringContaining(`/approvals?policyId=${POLICY_CLINICAL}&versionId=`),
+    );
+    expect(within(peer).getByRole('button', { name: /link copied/i })).toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /copied link to lower-env clinical de-id v3/i,
+    );
+
+    const openLink = within(peer).getByRole('link', { name: /open in policy editor/i });
+    expect(openLink).toHaveAttribute('href', `/policies?policyId=${POLICY_CLINICAL}`);
+    await user.click(openLink);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Policy Editor', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/policies');
+    expect(new URLSearchParams(window.location.search).get('policyId')).toBe(POLICY_CLINICAL);
   });
 
   it('shows Approving… and Rejecting… pending states with aria-busy while decision mutations are in flight', async () => {
