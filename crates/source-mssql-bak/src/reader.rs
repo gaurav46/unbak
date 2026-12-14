@@ -116,14 +116,66 @@ enum BakReaderInner {
     Custom(Arc<dyn BakReadAt>),
 }
 
+/// Open a local path and verify via `fstat` (`File::metadata`) that the opened descriptor refers
+/// to a regular file, rejecting directories, FIFOs, and device nodes.
+///
+/// On Unix, passes `O_NONBLOCK` during `open` so a FIFO without a writer cannot block the worker
+/// thread before the `is_file()` check runs. When `nofollow` is `true`, also passes `O_NOFOLLOW`
+/// on Unix so a symlink swap after canonicalization fails closed instead of following the link.
+fn open_regular_file(path: &Path, nofollow: bool) -> io::Result<(File, u64)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = libc::O_NONBLOCK;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    #[cfg(not(unix))]
+    let _ = nofollow;
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "backup path must refer to a regular file",
+        ));
+    }
+    Ok((file, meta.len()))
+}
+
 impl BakReader {
-    /// Open a local `.bak` file for safe positioned range reads.
+    /// Open a local `.bak` regular file for safe positioned range reads.
+    ///
+    /// Rejects directories, FIFOs, and device nodes (opening with `O_NONBLOCK` on Unix so a FIFO
+    /// cannot block the caller). Follows symlinks to regular files for CLI ergonomics.
     ///
     /// # Errors
-    /// Returns [`BakError::Core`] wrapping [`CoreError::Io`] if opening or stat-ing `path` fails.
+    /// Returns [`BakError::Core`] wrapping [`CoreError::Io`] if opening or stat-ing `path` fails
+    /// or `path` does not refer to a regular file.
     pub fn open_path(path: &Path) -> BakResult<Self> {
-        let file = File::open(path).map_err(CoreError::Io)?;
-        let len = file.metadata().map_err(CoreError::Io)?.len();
+        let (file, len) = open_regular_file(path, false).map_err(CoreError::Io)?;
+        Ok(Self(BakReaderInner::File {
+            file: PositionedFile::new(file),
+            len,
+        }))
+    }
+
+    /// Open a local `.bak` regular file without following a final-component symlink (`O_NOFOLLOW`
+    /// on Unix) and with `O_NONBLOCK` + `fstat` regular-file verification.
+    ///
+    /// Intended for confined data-plane workers opening an already-canonicalized path so a
+    /// concurrent symlink swap cannot escape the allowed backup root between canonicalization and
+    /// `open`.
+    ///
+    /// # Errors
+    /// Returns [`BakError::Core`] wrapping [`CoreError::Io`] if opening or stat-ing `path` fails,
+    /// `path` is a symlink on Unix, or `path` does not refer to a regular file.
+    pub fn open_path_nofollow(path: &Path) -> BakResult<Self> {
+        let (file, len) = open_regular_file(path, true).map_err(CoreError::Io)?;
         Ok(Self(BakReaderInner::File {
             file: PositionedFile::new(file),
             len,
@@ -281,5 +333,75 @@ mod tests {
         assert!(matches!(oob, BakError::UnexpectedEof { .. }));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn open_path_rejects_directories() {
+        let dir = std::env::temp_dir().join(format!("unbak_reader_dir_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let err = BakReader::open_path(&dir).expect_err("directory must be rejected");
+        assert!(matches!(err, BakError::Core(CoreError::Io(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_path_rejects_device_nodes_and_fifos_without_blocking() {
+        // Character device (/dev/null) must be rejected.
+        let dev_err =
+            BakReader::open_path(Path::new("/dev/null")).expect_err("/dev/null must be rejected");
+        assert!(matches!(dev_err, BakError::Core(CoreError::Io(_))));
+
+        // Named pipe (FIFO) must be rejected immediately without blocking on a writer.
+        let dir = std::env::temp_dir().join(format!("unbak_reader_fifo_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let fifo = dir.join("test.fifo");
+        let _ = std::fs::remove_file(&fifo);
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let fifo_err = BakReader::open_path(&fifo).expect_err("FIFO must be rejected");
+        assert!(matches!(fifo_err, BakError::Core(CoreError::Io(_))));
+
+        let fifo_nofollow_err =
+            BakReader::open_path_nofollow(&fifo).expect_err("FIFO must be rejected with nofollow");
+        assert!(matches!(
+            fifo_nofollow_err,
+            BakError::Core(CoreError::Io(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_path_nofollow_rejects_symlinks_while_open_path_follows_them() {
+        let dir = std::env::temp_dir().join(format!("unbak_reader_symlink_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let target = dir.join("target.bak");
+        let link = dir.join("link.bak");
+        std::fs::write(&target, b"synthetic-bak-bytes").expect("write target");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).expect("create symlink");
+
+        // Regular file opens cleanly with both helpers.
+        let direct = BakReader::open_path_nofollow(&target).expect("regular file should open");
+        assert_eq!(direct.len(), 19);
+
+        // CLI-oriented `open_path` still follows symlinks to regular files.
+        let followed = BakReader::open_path(&link).expect("open_path should follow symlink");
+        assert_eq!(followed.len(), 19);
+
+        // Confined `open_path_nofollow` rejects symlinks with O_NOFOLLOW.
+        let err = BakReader::open_path_nofollow(&link)
+            .expect_err("open_path_nofollow must reject symlinks");
+        assert!(matches!(err, BakError::Core(CoreError::Io(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
