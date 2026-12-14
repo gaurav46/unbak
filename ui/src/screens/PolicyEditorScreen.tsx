@@ -44,6 +44,7 @@ import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormC
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
@@ -707,9 +708,10 @@ function PolicyVersionEditor({
           </div>
 
           {showConflictDiff && (
-            <div
+            <ScrollableRegion
+              ariaLabel="Policy conflict diff table"
               data-testid="policy-conflict-diff"
-              className="rounded-lg border border-amber-600 bg-white overflow-x-auto"
+              className="rounded-lg border border-amber-600 bg-white"
             >
               {conflictDiff.length === 0 ? (
                 <p className="px-3.5 py-2.5 text-xs text-slate-600">
@@ -755,7 +757,7 @@ function PolicyVersionEditor({
                   </tbody>
                 </table>
               )}
-            </div>
+            </ScrollableRegion>
           )}
         </section>
       )}
@@ -1413,14 +1415,12 @@ function TableRuleEditor({
         </div>
 
         {/* Virtualized column table */}
-        <div
+        <ScrollableRegion
           ref={scrollContainerRef}
+          axis="both"
           data-testid="policy-column-grid"
-          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
-          tabIndex={0}
-          role="region"
-          aria-label="Virtualized column allow-list"
-          className="h-[420px] sm:h-[460px] overflow-auto scroll-pt-12 focus-visible:outline-offset-[-2px]"
+          ariaLabel="Virtualized column allow-list"
+          className="h-[420px] sm:h-[460px] scroll-pt-12"
         >
           <div
             role="table"
@@ -1628,7 +1628,7 @@ function TableRuleEditor({
               </div>
             )}
           </div>
-        </div>
+        </ScrollableRegion>
       </section>
 
       <section

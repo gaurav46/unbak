@@ -13,6 +13,7 @@ import type { CatalogColumn, CatalogTable } from '../api/types';
 import { DetailPopover } from '../components/DetailPopover';
 import { Checkbox, TextInput } from '../components/FormControls';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
 import { ClassificationBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -391,14 +392,12 @@ export function CatalogExplorerScreen({
             </div>
           </div>
 
-          <div
+          <ScrollableRegion
             ref={scrollContainerRef}
+            axis="both"
             data-testid="virtualized-column-grid"
-            // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
-            tabIndex={0}
-            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] overflow-auto scroll-pt-14 focus-visible:outline-offset-[-2px]"
-            role="region"
-            aria-label="Virtualized column catalog grid"
+            ariaLabel="Virtualized column catalog grid"
+            className="h-[460px] sm:h-[520px] min-[1800px]:h-[640px] scroll-pt-14"
           >
             <div
               role="table"
@@ -504,7 +503,7 @@ export function CatalogExplorerScreen({
                 </div>
               )}
             </div>
-          </div>
+          </ScrollableRegion>
         </section>
       </div>
     </div>
