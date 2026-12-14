@@ -25,6 +25,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'policies',
   'approvals',
   'pipelines',
+  'keys',
   'users',
 ]);
 
@@ -35,6 +36,7 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   policies: 'Policy Editor',
   approvals: 'Approvals',
   pipelines: 'Pipelines & Runs',
+  keys: 'Keys & Secrets',
   users: 'Users & Access',
 };
 
