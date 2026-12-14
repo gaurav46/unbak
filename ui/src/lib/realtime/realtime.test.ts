@@ -610,6 +610,55 @@ describe('RealtimeClient transport selection & WebSocket URL builder', () => {
     expect(disposedReceived).toHaveLength(0);
   });
 
+  it('falls back cleanly to direct-ws if SharedWorker onerror fires synchronously during construction', async () => {
+    const pair = createFakePortPair();
+    const closeSpy = vi.fn();
+    pair.tabPort.close = closeSpy;
+    const worker: SharedWorkerLike = { port: pair.tabPort, onerror: null };
+    pair.tabPort.start = () => {
+      worker.onerror?.(new ErrorEvent('error', { message: 'Synchronous worker startup error' }));
+    };
+    const directSockets: FakeWebSocket[] = [];
+
+    const client = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => worker,
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        directSockets.push(ws);
+        return ws;
+      },
+    });
+
+    expect(client.transportKind).toBe('direct-ws');
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(worker.onerror).toBeNull();
+
+    const received: WorkerToTabMessage[] = [];
+    client.subscribe((msg) => received.push(msg));
+    client.connect('unbak_pqt_sync_err_tok', makeUser({ id: 'u-sync-err' }));
+
+    await vi.waitFor(() => {
+      expect(directSockets).toHaveLength(1);
+    });
+    directSockets[0]!.simulateOpen();
+    expect(directSockets[0]!.sent).toEqual([
+      JSON.stringify({ type: 'auth', token: 'unbak_pqt_sync_err_tok' }),
+    ]);
+    directSockets[0]!.simulateFrame({
+      type: 'authenticated',
+      user_id: 'u-sync-err',
+      connection_id: 'c-sync-err',
+    });
+    expect(received.at(-1)).toEqual({
+      type: 'status',
+      state: 'connected',
+      transport: 'direct-ws',
+    });
+    client.dispose();
+  });
+
   it('cancels pending direct-ws setup if disconnect or dispose runs before workerCore loads', async () => {
     const socketsOnDisconnect: FakeWebSocket[] = [];
     const disconnectClient = new RealtimeClient({

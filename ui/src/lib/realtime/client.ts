@@ -337,12 +337,17 @@ export class RealtimeClient {
     const wsUrl = options.wsUrl ?? buildWsUrl('/events/ws');
     const createWs = options.createWebSocket ?? ((url: string) => new WebSocket(url));
 
+    let workerTransport: ActiveTransport | null = null;
+    let directFallback: ActiveTransport | null = null;
+
     const fallbackToDirectWs = () => {
       if (this.disposed || this.fallbackTriggered) return;
       this.fallbackTriggered = true;
       const session = this.activeSession;
-      this.transport.dispose();
-      this.transport = createDirectWsTransport(wsUrl, createWs, emit);
+      workerTransport?.dispose();
+      workerTransport = null;
+      directFallback = createDirectWsTransport(wsUrl, createWs, emit);
+      this.transport = directFallback;
       if (session) {
         emit({ type: 'status', state: 'connecting', transport: 'direct-ws' });
         this.transport.connect(session.token, session.user);
@@ -351,32 +356,32 @@ export class RealtimeClient {
       }
     };
 
-    if (options.createSharedWorker) {
-      try {
-        this.transport = createSharedWorkerTransport(
-          wsUrl,
-          options.createSharedWorker,
-          emit,
-          fallbackToDirectWs,
-        );
-        return;
-      } catch {
-        // Fall through to direct WebSocket.
-      }
-    } else if (typeof SharedWorker !== 'undefined') {
-      try {
-        this.transport = createSharedWorkerTransport(
-          wsUrl,
-          () =>
+    const workerFactory =
+      options.createSharedWorker ??
+      (typeof SharedWorker !== 'undefined'
+        ? () =>
             new SharedWorker(new URL('./sharedWorker.ts', import.meta.url), {
               type: 'module',
               name: 'unbak-realtime-ws',
-            }),
-          emit,
-          fallbackToDirectWs,
-        );
+            })
+        : null);
+
+    if (workerFactory) {
+      try {
+        const created = createSharedWorkerTransport(wsUrl, workerFactory, emit, fallbackToDirectWs);
+        if (directFallback) {
+          created.dispose();
+          this.transport = directFallback;
+          return;
+        }
+        workerTransport = created;
+        this.transport = created;
         return;
       } catch {
+        if (directFallback) {
+          this.transport = directFallback;
+          return;
+        }
         // Some strict browser / private-window contexts block SharedWorker construction:
         // transparently fall back to direct WebSocket.
       }
