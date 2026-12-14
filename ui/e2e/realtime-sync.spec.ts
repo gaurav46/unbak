@@ -197,13 +197,16 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       'true',
     );
 
-    // Tabbing past the last button in the popover closes the dialog and focuses the next header control.
+    // Tabbing through the popover visits the scrollable Live activity feed region, then closes on the next Tab.
     await page.keyboard.press('Tab');
     await expect(reloadedDialog.getByRole('button', { name: /keep toasts open/i })).toBeFocused();
     await page.keyboard.press('Tab');
     await expect(
       reloadedDialog.getByRole('button', { name: /close notifications/i }),
     ).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog).toBeVisible();
+    await expect(reloadedDialog.getByRole('region', { name: /live activity feed/i })).toBeFocused();
     await page.keyboard.press('Tab');
     await expect(reloadedDialog).toBeHidden();
     await expect(reloadedBell).toHaveAttribute('aria-expanded', 'false');

@@ -176,19 +176,66 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
     expect(dialog).toHaveFocus();
 
-    // Tab through controls inside the popover.
+    // Tab through controls inside the popover, including the scrollable Live activity feed region.
     await user.tab();
     expect(within(dialog).getByRole('button', { name: /keep toasts open/i })).toHaveFocus();
     await user.tab();
     expect(within(dialog).getByRole('button', { name: /close notifications/i })).toHaveFocus();
+    await user.tab();
+    expect(within(dialog).getByRole('region', { name: /live activity feed/i })).toHaveFocus();
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
 
-    // Tabbing past the last popover button closes the dialog without stealing focus.
+    // Tabbing past the scrollable feed region exits containerRef and closes the dialog without stealing focus.
     await user.tab();
     expect(
       screen.queryByRole('dialog', { name: /live activity notifications/i }),
     ).not.toBeInTheDocument();
     expect(bell).toHaveAttribute('aria-expanded', 'false');
     expect(nextControl).toHaveFocus();
+  });
+
+  it('keeps the popover open when clicking non-focusable body or Mark all notifications read, and dismisses on outside mousedown', async () => {
+    const user = userEvent.setup();
+    const markAllReadSpy = vi.fn();
+    render(
+      <RealtimeContext.Provider
+        value={makeContextValue('connected', 'shared-worker', {
+          feed: [{ event: SAMPLE_EVENT, read: false }],
+          markAllRead: markAllReadSpy,
+        })}
+      >
+        <div>
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+          <p>Outside non-focusable content</p>
+        </div>
+      </RealtimeContext.Provider>,
+    );
+
+    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+    await user.click(bell);
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+
+    // Clicking non-focusable popover body keeps the popover open.
+    await user.click(within(dialog).getByText(SAMPLE_EVENT.summary));
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+
+    // Clicking Mark all notifications read invokes markAllRead and keeps the popover open.
+    await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
+    expect(markAllReadSpy).toHaveBeenCalledTimes(1);
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+
+    // Clicking a non-focusable element outside containerRef dismisses via mousedown.
+    await user.click(screen.getByText('Outside non-focusable content'));
+    expect(
+      screen.queryByRole('dialog', { name: /live activity notifications/i }),
+    ).not.toBeInTheDocument();
+    expect(bell).toHaveAttribute('aria-expanded', 'false');
   });
 
   it('keeps the popover open on Shift+Tab onto the bell button and closes on the next Shift+Tab outside', async () => {
