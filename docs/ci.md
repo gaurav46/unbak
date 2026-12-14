@@ -12,12 +12,12 @@
 | `ci.yml` · **ui** | same | `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` and every external `uses:` action is pinned to a 40-character commit SHA | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, and release manifest versions (`Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`) stay consistent | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
-| `release.yml` | `v*` tag, manual dry-run | Builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), pushes multi-arch GHCR distroless images (`linux/amd64`, `linux/arm64`), generates `SHA256SUMS` + SBOMs (`cargo-cyclonedx`, `syft`), signs with keyless `cosign`, attaches SLSA provenance | Yes |
+| `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`) in parallel, gates GHCR promotion (`publish-containers`) behind all builds, and publishes flat release archives + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix, and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
@@ -92,6 +92,7 @@ python3 deploy/helm/verify_render.py
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
+python3 .github/scripts/check_release_version.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
@@ -135,10 +136,20 @@ Do these in **Settings** on GitHub; they can't be committed.
 
 ## Release workflow and local container builds
 
-`.github/workflows/release.yml` builds and publishes verifiable releases for all three binaries (`unbak`, `unbak-server`, `unbak-worker`) and both container images (`ghcr.io/gaurav46/unbak-server`, `ghcr.io/gaurav46/unbak-worker`):
+`.github/workflows/release.yml` builds and publishes verifiable releases for all three binaries (`unbak`, `unbak-server`, `unbak-worker`) and both container images (`ghcr.io/gaurav46/unbak-server`, `ghcr.io/gaurav46/unbak-worker`) using a staged promotion pipeline:
 
-- **Tagged releases (`v*`)**: pushing a tag such as `v0.1.0` builds release archives (cross-compiled with `cargo-zigbuild` for Linux `x86_64`, Linux `aarch64`, and Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), builds and pushes multi-arch (`linux/amd64`, `linux/arm64`) distroless images tagged with the semver version stripped of the `v` prefix (matching `deploy/helm/unbak/Chart.yaml`), generates `SHA256SUMS`, Rust CycloneDX SBOMs (`cargo-cyclonedx`), and container SPDX SBOMs (`syft`), signs container digests and `SHA256SUMS` with keyless `cosign`, attaches SLSA build provenance (`actions/attest-build-provenance`), and creates the GitHub Release.
-- **Dry-runs (`workflow_dispatch`)**: manually triggering the workflow builds all binary targets, generates `SHA256SUMS` and SBOMs, and validates container builds without pushing to GHCR or publishing a GitHub Release.
+- **Concurrency**: Overlapping runs on the same ref serialize via `release-${{ github.event_name }}-${{ github.ref }}`. Manual `workflow_dispatch` dry-runs cancel superseded runs, while `v*` tag releases never cancel mid-publish.
+- **Manifest version check (`prepare`)**: Before any build job starts, `prepare` checks out the repository (`persist-credentials: false`) and runs `.github/scripts/check_release_version.py` against `Cargo.toml` (`[workspace.package].version`), `deploy/helm/unbak/Chart.yaml` (`version` and `appVersion`), and `ui/package.json` (`version`). On `v*` tag pushes it validates every manifest against the stripped tag version; on dry-runs (and in `ci.yml`) it runs in consistency mode. Verify locally before tagging a release:
+
+  ```bash
+  python3 .github/scripts/check_release_version.py          # consistency mode
+  python3 .github/scripts/check_release_version.py 0.1.0    # match a planned release tag
+  ```
+
+- **Read-only parallel builds (`build-binaries`, `sbom`, `build-containers`)**: Binary archives (cross-compiled with `cargo-zigbuild` for Linux `x86_64`, Linux `aarch64`, and Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and multi-arch (`linux/amd64`, `linux/arm64`) OCI layout archives + container SPDX SBOMs (`syft` scanning `oci-archive:`) all build in parallel with read-only permissions (`contents: read`) and never push to GHCR.
+- **Gated container promotion (`publish-containers`)**: Runs only on `v*` tags (`is_release == 'true'`) after `prepare`, `build-binaries`, `sbom`, and `build-containers` all succeed. Downloads both OCI archives, pushes both multi-arch manifests to `ghcr.io/gaurav46/unbak-{server,worker}` (`<version>` and `sha-<short_sha>`) with `crane`, signs each pushed digest with keyless `cosign`, and attaches SLSA build provenance (`actions/attest-build-provenance`, `push-to-registry: true`). If any build or SBOM target fails, zero container images are pushed to GHCR.
+- **Unified release publishing (`publish-release`)**: Stages all binary archives (`*.tar.gz`, `*.zip`) and all five SBOM files (`*.cdx.json`, `*-container.spdx.json`) flat into `dist/`, generates `dist/SHA256SUMS` covering every binary archive and all five SBOMs, signs `dist/SHA256SUMS` with keyless `cosign sign-blob`, attaches SLSA build provenance to every archive, all five SBOMs, and `SHA256SUMS`, and publishes the GitHub Release.
+- **Dry-runs (`workflow_dispatch`)**: Runs `prepare` (consistency mode), `build-binaries`, `sbom`, `build-containers`, and `publish-release` dry-run bundling (`SHA256SUMS` + all five SBOMs) while skipping `publish-containers`, GHCR login/push, signing, and GitHub Release creation.
 
 Build and verify the distroless containers locally:
 
@@ -152,14 +163,25 @@ docker run --rm --user 65532:65532 --read-only --cap-drop ALL \
   -p 8080:8080 unbak-server:local --bind=0.0.0.0:8080
 ```
 
-Verify published release artifacts:
+Verify published release artifacts (download all GitHub Release assets into one directory):
 
 ```bash
+# Verifies every binary archive (*.tar.gz, *.zip) and all five SBOMs (*.cdx.json, *-container.spdx.json)
 sha256sum -c SHA256SUMS
+
+# Verify the keyless cosign signature over SHA256SUMS
 cosign verify-blob --bundle SHA256SUMS.sigstore.json \
   --certificate-identity-regexp 'https://github.com/gaurav46/unbak/.github/workflows/release.yml@refs/tags/v.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
   SHA256SUMS
+
+# Verify SLSA provenance for binary archives, all five SBOMs, and SHA256SUMS
+gh attestation verify unbak-0.1.0-x86_64-unknown-linux-gnu.tar.gz --owner gaurav46
+gh attestation verify unbak-cli-0.1.0.cdx.json --owner gaurav46
+gh attestation verify unbak-server-0.1.0-container.spdx.json --owner gaurav46
+gh attestation verify SHA256SUMS --owner gaurav46
+
+# Verify signed multi-arch container images and their SLSA provenance
 cosign verify \
   --certificate-identity-regexp 'https://github.com/gaurav46/unbak/.github/workflows/release.yml@refs/tags/v.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com \
