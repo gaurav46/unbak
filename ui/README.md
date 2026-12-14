@@ -4,7 +4,7 @@ React + TypeScript + Vite single-page console for `unbak` governance, de-identif
 
 ## Screens
 
-Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) provides **9 authenticated screens** (10 screens total):
+Before sign-in, `App.tsx` renders **`LoginScreen`** (`src/screens/LoginScreen.tsx`). Once authenticated, `AppShell` (`src/components/AppShell.tsx`) provides **9 authenticated screens**:
 
 1. **Connections & Snapshots**: register source connections (`mssql-bak`, `postgres`) and ClickHouse/Iceberg sinks; list the snapshots discovered for each source.
 2. **Catalog Explorer**: connection → snapshot picker, schema/table tree and a virtualized column grid (`@tanstack/react-table` + `@tanstack/react-virtual`) for tables with 1,000+ columns.
@@ -54,7 +54,7 @@ The UI talks to `unbak-server`'s control-plane API, served unversioned under `/a
 
 ## Sign-in & Post-Quantum Transport
 
-Before transmitting any password (`POST /api/auth/login`, `POST /api/users`, or `POST /api/users/{id}/reset-password`), `src/lib/pqcKem.ts` (using shared helpers in `src/lib/pqcCommon.ts`) fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys` and encapsulates the credential using `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM` bound to operation and principal AAD. For login (`POST /api/auth/login`), `SessionContext` (`src/context/SessionContext.tsx`) also requests a single-use challenge from `POST /api/crypto/pqc-challenge` and seals the password via `encapsulateChallengedPassword` (`src/lib/pqcKem.ts`), binding the challenge into AAD as `${aadPrefix}:${challenge}` (e.g., `auth.login:${username}:${challenge}`). Zero plaintext passwords leave the browser.
+Before transmitting any password or secret (`POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, or `POST /api/keys`), the UI fetches the server's active `ML-KEM-768` public key from `GET /api/crypto/pqc-keys` and requests a single-use challenge from `POST /api/crypto/pqc-challenge`. `encapsulateChallengedPassword` in `src/lib/pqcKem.ts` (called directly from `src/context/SessionContext.tsx` and `src/screens/user-management/UsersTab.tsx`, and via `sealSecretForUpload` in `src/lib/secretEnvelope.ts` from `src/components/CreateSecretDialog.tsx`, using shared helpers in `src/lib/pqcCommon.ts`) encapsulates the credential or secret with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`, binding the operation, principal/resource, and challenge into AAD as `${aadPrefix}:${challenge}` (`auth.login:<username>:<challenge>`, `users.create:<username>:<challenge>`, `users.reset-password:<user_id>:<challenge>`, and `keys.create:<name>:<purpose>:<challenge>`). Zero plaintext passwords or secrets leave the browser.
 
 The server responds with an `ML-DSA-65`-signed bearer token (`unbak_pqt_...`) plus the user's effective `permissions` list. The token is kept in memory only, so a reload signs the user out, and a 401 or `session_revoked` WebSocket event returns immediately to the login screen.
 
