@@ -6,7 +6,7 @@
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { base64ToBytes, textEncoder } from './pqcCommon';
 
-export const PQC_AUDIT_SIG_CONTEXT = 'unbak:pqc-audit:ml-dsa-65:v1';
+const PQC_AUDIT_SIG_CONTEXT = 'unbak:pqc-audit:ml-dsa-65:v1';
 export const PQC_AUDIT_SIG_CONTEXT_BYTES = textEncoder.encode(PQC_AUDIT_SIG_CONTEXT);
 
 export interface AuditEntryVerificationInput {
@@ -16,7 +16,7 @@ export interface AuditEntryVerificationInput {
   pqc_signature_b64?: string | null;
 }
 
-export interface AuditBatchVerificationEntryResult {
+interface AuditBatchVerificationEntryResult {
   seq: number;
   valid: boolean;
 }

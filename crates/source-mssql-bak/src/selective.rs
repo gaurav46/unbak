@@ -1115,10 +1115,13 @@ fn merge_contiguous_chunk_runs(sorted_unique: &[usize]) -> BakResult<Vec<(usize,
     Ok(runs)
 }
 
-/// Extract an 8 KiB SQL Server page slice at logical `page_mtf_offset` from selectively
-/// decompressed [`DecompressedChunkRun`]s (sorted by `uncompressed_offset`) using binary search.
+/// Locate the `(run_idx, byte_offset)` of an 8 KiB SQL Server page at logical `page_mtf_offset`
+/// within selectively decompressed [`DecompressedChunkRun`]s (sorted by `uncompressed_offset`).
 #[must_use]
-pub fn slice_page_from_runs(runs: &[DecompressedChunkRun], page_mtf_offset: u64) -> Option<&[u8]> {
+pub(crate) fn locate_page_in_runs(
+    runs: &[DecompressedChunkRun],
+    page_mtf_offset: u64,
+) -> Option<(usize, usize)> {
     let idx = runs.partition_point(|run| {
         let run_len_u64 = u64::try_from(run.bytes.len()).unwrap_or(0);
         run.uncompressed_offset.saturating_add(run_len_u64) <= page_mtf_offset
@@ -1130,9 +1133,20 @@ pub fn slice_page_from_runs(runs: &[DecompressedChunkRun], page_mtf_offset: u64)
     if page_mtf_offset >= run.uncompressed_offset && page_end <= run_end {
         let rel_start = usize::try_from(page_mtf_offset - run.uncompressed_offset).ok()?;
         let rel_end = rel_start.checked_add(PAGE_SIZE)?;
-        return run.bytes.get(rel_start..rel_end);
+        if rel_end <= run.bytes.len() {
+            return Some((idx, rel_start));
+        }
     }
     None
+}
+
+/// Extract an 8 KiB SQL Server page slice at logical `page_mtf_offset` from selectively
+/// decompressed [`DecompressedChunkRun`]s (sorted by `uncompressed_offset`) using binary search.
+#[must_use]
+pub fn slice_page_from_runs(runs: &[DecompressedChunkRun], page_mtf_offset: u64) -> Option<&[u8]> {
+    let (run_idx, rel_start) = locate_page_in_runs(runs, page_mtf_offset)?;
+    let rel_end = rel_start.checked_add(PAGE_SIZE)?;
+    runs.get(run_idx)?.bytes.get(rel_start..rel_end)
 }
 
 #[cfg(test)]

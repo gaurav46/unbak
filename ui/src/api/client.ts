@@ -18,7 +18,7 @@ export type ApiRoute = SpecPath extends infer P
     : never
   : never;
 
-export type HttpMethod = 'get' | 'post' | 'put' | 'patch' | 'delete';
+type HttpMethod = 'get' | 'post' | 'put' | 'patch' | 'delete';
 
 type PathItem<R extends ApiRoute> = paths[`${typeof API_BASE}${R}`];
 

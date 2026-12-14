@@ -12,7 +12,7 @@
 | `ci.yml` · **ui** | same | `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` and every external `uses:` action is pinned to a 40-character commit SHA | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -36,7 +36,13 @@ Verify locally before pushing:
 
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
+python3 .github/scripts/check_workflow_pins.py
 ```
+
+**Action SHA pinning.** Every external `uses:` reference across `.github/workflows/*.yml` is pinned
+to a full 40-character lowercase commit SHA with a trailing version comment (for example, `# v7.0.1`)
+so upstream tag retargeting cannot inject code into CI or release runners while Dependabot continues
+to open weekly SHA update PRs.
 
 All workflows default to top-level `permissions: contents: read` (granting narrower job-level
 permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
@@ -85,6 +91,7 @@ python3 deploy/helm/verify_render.py
 
 ```bash
 python3 .github/scripts/check_workflow_timeouts.py
+python3 .github/scripts/check_workflow_pins.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
@@ -163,8 +170,6 @@ gh attestation verify oci://ghcr.io/gaurav46/unbak-server:0.1.0 --owner gaurav46
 ## Recommended next
 
 - **release-please** to generate the changelog and version bumps from Conventional Commit titles.
-- **Pin actions to commit SHAs** (Scorecard flags tags). Dependabot keeps SHA pins up to date and
-  rewrites the version comments. `pinact` or `ratchet` can do the first pass.
 - **MSRV job** (`cargo +<msrv> check --workspace`) — `Cargo.toml` already sets `rust-version = "1.100.0"`, so only adding a dedicated MSRV check job remains.
 - **Coverage** with `cargo-llvm-cov`, uploaded as an artifact; a coverage floor on the decoder and de-id crates.
 - **Scale tests** on a credentialed, maintainer-triggered workflow running on self-hosted or larger
