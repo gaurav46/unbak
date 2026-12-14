@@ -423,4 +423,41 @@ describe('ApprovalsScreen', () => {
       server.events.removeListener('request:start', onRequest);
     }
   });
+
+  it('shows Approving… and Rejecting… pending states with aria-busy while decision mutations are in flight', async () => {
+    const user = userEvent.setup();
+    let resolveApprove!: () => void;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions/:version/approve`, async () => {
+        await new Promise<void>((r) => {
+          resolveApprove = r;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000003',
+          policy_id: '00000000-0000-4000-8008-000000000001',
+          version: 3,
+          status: 'approved',
+          spec: { version: 1, mode: 'lower-env', default_action: 'drop', tables: {} },
+          created_by: '00000000-0000-4000-8001-000000000002',
+          created_at: '2026-12-01T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+
+    const approvingBtn = await within(peer).findByRole('button', { name: /approving…/i });
+    expect(approvingBtn).toBeDisabled();
+    expect(approvingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(within(peer).getByRole('button', { name: /reject policy v3/i })).toBeDisabled();
+
+    resolveApprove();
+    expect(await screen.findByTestId('approval-status-region')).toHaveTextContent(
+      /approved lower-env clinical de-id v3/i,
+    );
+  });
 });

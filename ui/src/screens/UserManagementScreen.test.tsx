@@ -33,15 +33,32 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
 
     // Wait for seeded ML-DSA-65 audit entries to load, then verify locally in browser!
     expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+    const clientStatus = screen.getByTestId('client-verify-status');
+    expect(clientStatus).toHaveAttribute('role', 'status');
+    expect(clientStatus).toHaveAttribute('aria-live', 'polite');
+    expect(clientStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(clientStatus).toBeEmptyDOMElement();
+
+    const serverStatus = screen.getByTestId('server-verify-status');
+    expect(serverStatus).toHaveAttribute('role', 'status');
+    expect(serverStatus).toHaveAttribute('aria-live', 'polite');
+    expect(serverStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(serverStatus).toBeEmptyDOMElement();
+
     await user.click(
       screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
     );
-    expect(
-      await screen.findByText(/audit signatures verified locally in browser/i),
-    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(clientStatus).toHaveTextContent(/audit signatures verified locally in browser/i);
+    });
+    expect(screen.getByTestId('client-verify-status')).toBe(clientStatus);
 
     await user.click(screen.getByRole('button', { name: /server verify/i }));
-    expect(await screen.findByText(/server cryptographic audit verification/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(serverStatus).toHaveTextContent(/server cryptographic audit verification/i);
+    });
+    expect(screen.getByTestId('server-verify-status')).toBe(serverStatus);
   });
 
   it('lets Admin filter, create (ML-KEM-768), edit access with overrides, reset password, revoke sessions, deactivate, and delete users', async () => {
@@ -868,6 +885,49 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(
       await screen.findByRole('region', { name: /sign-in security status/i }),
     ).toBeInTheDocument();
+  });
+
+  it('exposes LoadingStatus with role="status" while user directory, role definitions, and audit log load', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/users`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/roles`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/audit`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json({
+          entries: [],
+          total: 0,
+          limit: 50,
+          offset: 0,
+          chain_valid: true,
+          pqc_verified: true,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    const usersLoading = await screen.findByText(/loading user directory…/i);
+    expect(usersLoading).toHaveAttribute('role', 'status');
+    expect(usersLoading).toHaveAttribute('aria-live', 'polite');
+    expect(usersLoading).toHaveAttribute('aria-atomic', 'true');
+
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    const rolesLoading = await screen.findByText(/loading role definitions…/i);
+    expect(rolesLoading).toHaveAttribute('role', 'status');
+    expect(rolesLoading).toHaveAttribute('aria-live', 'polite');
+    expect(rolesLoading).toHaveAttribute('aria-atomic', 'true');
+
+    await user.click(screen.getByRole('tab', { name: /post-quantum security & audit/i }));
+    const auditLoading = await screen.findByText(/loading audit log…/i);
+    expect(auditLoading).toHaveAttribute('role', 'status');
+    expect(auditLoading).toHaveAttribute('aria-live', 'polite');
+    expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
   });
 
   it('filters audit entries, shows filtered verification scope banner, resets filters, and exports CSV/JSON', async () => {

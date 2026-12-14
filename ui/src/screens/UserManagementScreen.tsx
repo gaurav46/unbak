@@ -59,6 +59,7 @@ import type {
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
@@ -384,7 +385,11 @@ function UsersTab({ currentUserId, callerPermissions, permissions, pqcKeys }: Us
   };
 
   if (usersQuery.isLoading) {
-    return <p className="text-sm text-slate-600">Loading user directory…</p>;
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-600">
+        Loading user directory…
+      </LoadingStatus>
+    );
   }
   if (usersQuery.error) {
     return (
@@ -1378,7 +1383,11 @@ function RolesTab({ permissions }: RolesTabProps) {
   const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
   if (rolesQuery.isLoading) {
-    return <p className="text-sm text-slate-600">Loading role definitions…</p>;
+    return (
+      <LoadingStatus as="p" className="text-sm text-slate-600">
+        Loading role definitions…
+      </LoadingStatus>
+    );
   }
   if (rolesQuery.error) {
     return (
@@ -2625,250 +2634,236 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit, canReadRoles }: Pqc
             </div>
           </div>
 
-          {/* Inline Audit Filter Bar */}
-          <div
-            role="search"
-            aria-label="Filter audit log"
-            className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-3"
-          >
-            <div className="flex flex-wrap items-end gap-3">
-              <div>
-                <label
-                  htmlFor="audit-filter-start-date"
-                  className="block text-[11px] font-medium text-slate-600 mb-1"
-                >
-                  Start date
-                </label>
-                <TextInput
-                  id="audit-filter-start-date"
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => updateFilter(setStartDate)(e.target.value)}
-                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="audit-filter-end-date"
-                  className="block text-[11px] font-medium text-slate-600 mb-1"
-                >
-                  End date
-                </label>
-                <TextInput
-                  id="audit-filter-end-date"
-                  type="date"
-                  value={endDate}
-                  onChange={(e) => updateFilter(setEndDate)(e.target.value)}
-                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                />
-              </div>
-              <div>
-                <label
-                  htmlFor="audit-filter-action"
-                  className="block text-[11px] font-medium text-slate-600 mb-1"
-                >
-                  Action
-                </label>
-                <Select
-                  id="audit-filter-action"
-                  value={actionFilter}
-                  onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
-                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                >
-                  <option value="">All actions</option>
-                  {AUDIT_ACTION_OPTIONS.map((act) => (
-                    <option key={act} value={act}>
-                      {act}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div>
-                <label
-                  htmlFor="audit-filter-resource"
-                  className="block text-[11px] font-medium text-slate-600 mb-1"
-                >
-                  Resource
-                </label>
-                <Select
-                  id="audit-filter-resource"
-                  value={resourceFilter}
-                  onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
-                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                >
-                  <option value="">All resources</option>
-                  {AUDIT_RESOURCE_OPTIONS.map((res) => (
-                    <option key={res} value={res}>
-                      {res}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-              <div>
-                <label
-                  htmlFor="audit-filter-actor-role"
-                  className="block text-[11px] font-medium text-slate-600 mb-1"
-                >
-                  Actor role
-                </label>
-                <Select
-                  id="audit-filter-actor-role"
-                  value={actorRoleFilter}
-                  onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
-                  className="h-9 rounded-lg px-2.5 py-1 text-xs"
-                >
-                  <option value="">All roles</option>
-                  {actorRoleOptions.map((role) => (
-                    <option key={role} value={role}>
-                      {formatRoleLabel(role)}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={resetAuditFilters}
-              disabled={!hasActiveFilters && auditOffset === 0}
-              className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2"
+          <div>
+            {/* Inline Audit Filter Bar */}
+            <div
+              role="search"
+              aria-label="Filter audit log"
+              className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-end justify-between gap-3"
             >
-              Reset filters
-            </button>
+              <div className="flex flex-wrap items-end gap-3">
+                <div>
+                  <label
+                    htmlFor="audit-filter-start-date"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    Start date
+                  </label>
+                  <TextInput
+                    id="audit-filter-start-date"
+                    type="date"
+                    value={startDate}
+                    onChange={(e) => updateFilter(setStartDate)(e.target.value)}
+                    className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="audit-filter-end-date"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    End date
+                  </label>
+                  <TextInput
+                    id="audit-filter-end-date"
+                    type="date"
+                    value={endDate}
+                    onChange={(e) => updateFilter(setEndDate)(e.target.value)}
+                    className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="audit-filter-action"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    Action
+                  </label>
+                  <Select
+                    id="audit-filter-action"
+                    value={actionFilter}
+                    onChange={(e) => updateFilter(setActionFilter)(e.target.value)}
+                    className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                  >
+                    <option value="">All actions</option>
+                    {AUDIT_ACTION_OPTIONS.map((act) => (
+                      <option key={act} value={act}>
+                        {act}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="audit-filter-resource"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    Resource
+                  </label>
+                  <Select
+                    id="audit-filter-resource"
+                    value={resourceFilter}
+                    onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
+                    className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                  >
+                    <option value="">All resources</option>
+                    {AUDIT_RESOURCE_OPTIONS.map((res) => (
+                      <option key={res} value={res}>
+                        {res}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="audit-filter-actor-role"
+                    className="block text-[11px] font-medium text-slate-600 mb-1"
+                  >
+                    Actor role
+                  </label>
+                  <Select
+                    id="audit-filter-actor-role"
+                    value={actorRoleFilter}
+                    onChange={(e) => updateFilter(setActorRoleFilter)(e.target.value)}
+                    className="h-9 rounded-lg px-2.5 py-1 text-xs"
+                  >
+                    <option value="">All roles</option>
+                    {actorRoleOptions.map((role) => (
+                      <option key={role} value={role}>
+                        {formatRoleLabel(role)}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={resetAuditFilters}
+                disabled={!hasActiveFilters && auditOffset === 0}
+                className="text-xs font-medium text-slate-600 hover:text-indigo-700 hover:underline disabled:opacity-50 pb-2"
+              >
+                Reset filters
+              </button>
+            </div>
+
+            {dateRangeInvalid && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+                <span>Start date must be on or before end date.</span>
+              </div>
+            )}
+
+            {exportError && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+                <span>{exportError}</span>
+              </div>
+            )}
+
+            {exportTruncatedNotice && (
+              <div
+                role="status"
+                className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+              >
+                <AlertTriangle
+                  className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>{exportTruncatedNotice}</span>
+              </div>
+            )}
+
+            {isScopedClientVerify && !dateRangeInvalid && (
+              <div
+                role="note"
+                className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+              >
+                <AlertTriangle
+                  className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  {hasActiveFilters ? (
+                    <>
+                      Active filters narrow the view to{' '}
+                      <strong>
+                        {entries.length} visible filtered{' '}
+                        {entries.length === 1 ? 'entry' : 'entries'}
+                      </strong>
+                      {isPartialPage
+                        ? ` (page ${currentPage} of ${totalPages}, ${totalEntries} matching)`
+                        : ''}
+                      . Client-side ML-DSA-65 verification covers only the visible filtered entries;
+                      use <strong>Server verify</strong> to check the full audit chain.
+                    </>
+                  ) : (
+                    <>
+                      Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> (
+                      entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification
+                      checks only the currently loaded page; use <strong>Server verify</strong> to
+                      verify the complete audit chain.
+                    </>
+                  )}
+                </span>
+              </div>
+            )}
+
+            <LiveStatusRegion
+              message={
+                clientVerifyError
+                  ? clientVerifyError
+                  : clientVerifyResult
+                    ? `Client-side NIST FIPS 204 ML-DSA-65 verification: ${clientVerifyResult.validCount}/${clientVerifyResult.checked} ${
+                        hasActiveFilters
+                          ? 'visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).'
+                          : isPartialPage
+                            ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
+                            : 'audit signatures verified locally in browser.'
+                      }`
+                    : null
+              }
+              tone={
+                clientVerifyError || (clientVerifyResult && !clientVerifyResult.allValid)
+                  ? 'error'
+                  : isScopedClientVerify
+                    ? 'info'
+                    : 'success'
+              }
+              testId="client-verify-status"
+              alertTestId="client-verify-alert"
+              className="mt-4"
+            />
+
+            <LiveStatusRegion
+              message={
+                serverVerify.error
+                  ? errorMessage(serverVerify.error, 'Server audit verification failed.')
+                  : serverVerify.data
+                    ? `Server cryptographic audit verification: ${serverVerify.data.signed_entries}/${serverVerify.data.entries_checked} ${serverVerify.data.algorithm} signatures valid · SHA-256 chain ${serverVerify.data.chain_valid ? 'valid' : 'BROKEN'}${serverVerify.data.error ? ` (${serverVerify.data.error})` : ''}.`
+                    : null
+              }
+              tone={
+                serverVerify.error ||
+                (serverVerify.data &&
+                  !(serverVerify.data.chain_valid && serverVerify.data.pqc_signatures_valid))
+                  ? 'error'
+                  : 'success'
+              }
+              testId="server-verify-status"
+              alertTestId="server-verify-alert"
+              className="mt-4"
+            />
           </div>
-
-          {dateRangeInvalid && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
-            >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-              <span>Start date must be on or before end date.</span>
-            </div>
-          )}
-
-          {exportError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
-            >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-              <span>{exportError}</span>
-            </div>
-          )}
-
-          {exportTruncatedNotice && (
-            <div
-              role="status"
-              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-            >
-              <AlertTriangle
-                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
-                aria-hidden="true"
-              />
-              <span>{exportTruncatedNotice}</span>
-            </div>
-          )}
-
-          {isScopedClientVerify && !dateRangeInvalid && (
-            <div
-              role="note"
-              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
-            >
-              <AlertTriangle
-                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
-                aria-hidden="true"
-              />
-              <span>
-                {hasActiveFilters ? (
-                  <>
-                    Active filters narrow the view to{' '}
-                    <strong>
-                      {entries.length} visible filtered {entries.length === 1 ? 'entry' : 'entries'}
-                    </strong>
-                    {isPartialPage
-                      ? ` (page ${currentPage} of ${totalPages}, ${totalEntries} matching)`
-                      : ''}
-                    . Client-side ML-DSA-65 verification covers only the visible filtered entries;
-                    use <strong>Server verify</strong> to check the full audit chain.
-                  </>
-                ) : (
-                  <>
-                    Viewing page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> (
-                    entries {rangeStart}–{rangeEnd} of {totalEntries}). Client-side verification
-                    checks only the currently loaded page; use <strong>Server verify</strong> to
-                    verify the complete audit chain.
-                  </>
-                )}
-              </span>
-            </div>
-          )}
-
-          {clientVerifyError && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-900 flex items-center gap-2"
-            >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-              <span>{clientVerifyError}</span>
-            </div>
-          )}
-
-          {clientVerifyResult && (
-            <div
-              role="status"
-              className={`rounded-xl border px-4 py-3 text-sm flex items-center gap-2 ${
-                clientVerifyResult.allValid
-                  ? isScopedClientVerify
-                    ? 'border-amber-200 bg-amber-50 text-amber-950'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-900'
-              }`}
-            >
-              <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>
-                Client-side NIST FIPS 204 ML-DSA-65 verification:{' '}
-                <strong>
-                  {clientVerifyResult.validCount}/{clientVerifyResult.checked}
-                </strong>{' '}
-                {hasActiveFilters
-                  ? 'visible filtered audit signatures verified locally in browser (use Server verify to check the full chain).'
-                  : isPartialPage
-                    ? `audit signatures on this page verified locally in browser (${totalEntries} total entries — use Server verify for full-chain verification).`
-                    : 'audit signatures verified locally in browser.'}
-              </span>
-            </div>
-          )}
-
-          {serverVerify.error && (
-            <div
-              role="alert"
-              className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900"
-            >
-              {errorMessage(serverVerify.error, 'Server audit verification failed.')}
-            </div>
-          )}
-
-          {serverVerify.data && (
-            <div
-              role="status"
-              className={`rounded-xl border px-4 py-2.5 text-xs ${
-                serverVerify.data.chain_valid && serverVerify.data.pqc_signatures_valid
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                  : 'border-rose-200 bg-rose-50 text-rose-900'
-              }`}
-            >
-              Server cryptographic audit verification:{' '}
-              <strong>
-                {serverVerify.data.signed_entries}/{serverVerify.data.entries_checked}
-              </strong>{' '}
-              {serverVerify.data.algorithm} signatures valid · SHA-256 chain{' '}
-              {serverVerify.data.chain_valid ? 'valid' : 'BROKEN'}
-              {serverVerify.data.error ? ` (${serverVerify.data.error})` : ''}.
-            </div>
-          )}
-
           {auditQuery.isLoading ? (
-            <p className="text-sm text-slate-600">Loading audit log…</p>
+            <LoadingStatus as="p" className="text-sm text-slate-600">
+              Loading audit log…
+            </LoadingStatus>
           ) : auditQuery.error ? (
             <QueryErrorBanner
               error={auditQuery.error}
