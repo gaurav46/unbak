@@ -806,4 +806,39 @@ describe('ClassificationQueueScreen', () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole('switch', { name: /enable clinical-custom-ids/i })).toBeDisabled();
   });
+
+  it('validates duplicate rule IDs client-side and restores focus on Escape in RulePackEditorDrawer', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'classifications');
+
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+    const addButton = await screen.findByRole('button', { name: /add rule pack/i });
+    await user.click(addButton);
+
+    const drawer = await screen.findByRole('dialog', { name: /add rule pack/i });
+    await user.type(within(drawer).getByLabelText(/pack name/i), 'dup-check-pack');
+    await user.click(within(drawer).getByRole('button', { name: /add rule/i }));
+
+    const ruleIdInputs = within(drawer).getAllByLabelText(/rule id/i);
+    const patternInputs = within(drawer).getAllByLabelText(/regex pattern/i);
+    expect(ruleIdInputs).toHaveLength(2);
+
+    await user.type(ruleIdInputs[0]!, 'custom.dup_id');
+    await user.type(patternInputs[0]!, 'dup_a');
+    await user.type(ruleIdInputs[1]!, 'CUSTOM.DUP_ID');
+    await user.type(patternInputs[1]!, 'dup_b');
+
+    await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
+
+    expect(await within(drawer).findByRole('alert')).toHaveTextContent(
+      /duplicate rule id `CUSTOM\.DUP_ID`/i,
+    );
+    expect(within(drawer).getByLabelText(/pack name/i)).toHaveValue('dup-check-pack');
+
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /add rule pack/i })).not.toBeInTheDocument();
+    });
+    expect(addButton).toHaveFocus();
+  });
 });
