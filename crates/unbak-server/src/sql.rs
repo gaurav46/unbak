@@ -563,6 +563,16 @@ mod tests {
         assert!(MIGRATION_0007_UP.contains("ADD COLUMN pipeline_name TEXT"));
         assert!(MIGRATION_0007_UP.contains("ALTER COLUMN pipeline_id DROP NOT NULL"));
         assert!(MIGRATION_0007_UP.contains("ON DELETE SET NULL"));
+        let delete_reports_pos = MIGRATION_0007_DOWN
+            .find("DELETE FROM compliance_reports")
+            .expect("0007 down migration must delete referencing compliance_reports");
+        let delete_runs_pos = MIGRATION_0007_DOWN
+            .find("DELETE FROM runs")
+            .expect("0007 down migration must delete orphaned runs");
+        assert!(
+            delete_reports_pos < delete_runs_pos,
+            "0007 down migration must delete referencing compliance_reports before runs (ON DELETE RESTRICT)"
+        );
         assert!(MIGRATION_0007_DOWN.contains("ALTER COLUMN pipeline_id SET NOT NULL"));
         assert!(MIGRATION_0007_DOWN.contains("DROP COLUMN IF EXISTS pipeline_name"));
         assert!(LIST_RUNS_SQL.contains("pipeline_name"));

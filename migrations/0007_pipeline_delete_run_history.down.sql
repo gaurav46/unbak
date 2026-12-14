@@ -1,5 +1,12 @@
 -- Roll back pipeline deletion run-history preservation.
 
+-- Remove compliance_reports referencing orphaned runs first to satisfy
+-- compliance_reports.run_id ON DELETE RESTRICT before deleting orphaned runs.
+DELETE FROM compliance_reports
+WHERE run_id IN (
+    SELECT id FROM runs WHERE pipeline_id IS NULL
+);
+
 DELETE FROM runs
 WHERE pipeline_id IS NULL;
 
