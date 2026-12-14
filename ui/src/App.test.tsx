@@ -107,14 +107,14 @@ describe('sign-in', () => {
 });
 
 describe('navigation and Connections screen', () => {
-  it('renders all seven screens against the server API', async () => {
+  it('renders all eight screens against the server API', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward');
 
     expect(screen.getByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-    expect(within(nav).getAllByRole('link')).toHaveLength(7);
+    expect(within(nav).getAllByRole('link')).toHaveLength(8);
 
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
     expect(screen.getByText('clickhouse-lower-env')).toBeInTheDocument();
@@ -143,9 +143,16 @@ describe('navigation and Connections screen', () => {
     expect(document.title).toBe('Approvals (Four-Eyes) - unbak');
 
     await user.click(within(nav).getByRole('link', { name: /pipelines & runs/i }));
-    expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/pipelines');
     expect(document.title).toBe('Pipelines & Runs - unbak');
+
+    await user.click(within(nav).getByRole('link', { name: /keys & secrets/i }));
+    expect(await screen.findByRole('heading', { name: /keys & secrets/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/keys');
+    expect(document.title).toBe('Keys & Secrets - unbak');
 
     await user.click(within(nav).getByRole('link', { name: /users & access/i }));
     expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
@@ -161,10 +168,7 @@ describe('navigation and Connections screen', () => {
     await user.click(screen.getByRole('button', { name: /add source/i }));
     await user.type(screen.getByLabelText(/connection name/i), 'clinical-gcs-east');
     await user.selectOptions(screen.getByLabelText(/source kind/i), 'mssql-bak');
-    const config = screen.getByLabelText(/config \(json, no secrets\)/i);
-    await user.clear(config);
-    await user.click(config);
-    await user.paste('{"uri": "gs://synthetic-clinical/bak/"}');
+    await user.type(screen.getByLabelText(/backup uri/i), 'gs://synthetic-clinical/bak/');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 
     expect(await findConnection('clinical-gcs-east')).toBeInTheDocument();
@@ -174,6 +178,7 @@ describe('navigation and Connections screen', () => {
     await user.type(screen.getByLabelText(/sink name/i), 'iceberg-qa-lake');
     await user.selectOptions(screen.getByLabelText(/sink engine/i), 'iceberg');
     await user.type(screen.getByLabelText(/object store url/i), 's3://synthetic-qa/iceberg/');
+    await user.type(screen.getByLabelText(/^namespace$/i), 'qa_lake');
     await user.click(screen.getByRole('button', { name: /save sink/i }));
 
     expect(await screen.findByText('iceberg-qa-lake')).toBeInTheDocument();
@@ -186,8 +191,11 @@ describe('navigation and Connections screen', () => {
 
     await user.click(screen.getByRole('button', { name: /add source/i }));
     await user.type(screen.getByLabelText(/connection name/i), 'broken');
-    const config = screen.getByLabelText(/config \(json, no secrets\)/i);
-    await user.clear(config);
+    await user.type(screen.getByLabelText(/backup uri/i), 's3://synthetic-clinical/bak/');
+    await user.click(
+      screen.getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
+    );
+    const config = screen.getByLabelText(/advanced json \(optional, no secrets\)/i);
     await user.type(config, 'not json');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 
@@ -231,7 +239,9 @@ describe('navigation and Connections screen', () => {
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
 
-    expect(await screen.findByText('clinical-lowerenv-to-clickhouse')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' }),
+    ).toBeInTheDocument();
   });
 
   it('deep-links to the exact approval item when clicking a live notification toast', async () => {
