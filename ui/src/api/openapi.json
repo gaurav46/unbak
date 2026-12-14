@@ -524,6 +524,65 @@
         ],
         "type": "string"
       },
+      "ColumnPreviewResult": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column": {
+            "type": "string"
+          },
+          "dropped": {
+            "type": "boolean"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "sample_source": {
+            "$ref": "#/components/schemas/PreviewSampleSource"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewSamplePair"
+            },
+            "type": "array"
+          },
+          "warnings": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "column",
+          "action",
+          "classification",
+          "logical_type",
+          "key_name",
+          "sample_source",
+          "samples",
+          "dropped",
+          "warnings"
+        ],
+        "type": "object"
+      },
       "CommitRunRequest": {
         "properties": {
           "commit_id": {
@@ -1969,6 +2028,82 @@
         ],
         "type": "object"
       },
+      "PolicyPreviewRequest": {
+        "properties": {
+          "column": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table_rule": {
+            "$ref": "#/components/schemas/PolicyTableRule"
+          },
+          "use_unmasked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "table_rule"
+        ],
+        "type": "object"
+      },
+      "PolicyPreviewResponse": {
+        "properties": {
+          "audit_entry_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnPreviewResult"
+            },
+            "type": "array"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "snapshot_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_id",
+          "snapshot_id",
+          "schema_name",
+          "table_name",
+          "columns",
+          "audit_entry_id"
+        ],
+        "type": "object"
+      },
       "PolicyRowRule": {
         "properties": {
           "column_overrides": {
@@ -2232,6 +2367,32 @@
           "retired_signing_keys"
         ],
         "type": "object"
+      },
+      "PreviewSamplePair": {
+        "properties": {
+          "input": {
+            "type": "string"
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "input",
+          "output"
+        ],
+        "type": "object"
+      },
+      "PreviewSampleSource": {
+        "enum": [
+          "catalog_masked",
+          "catalog_unmasked",
+          "synthetic"
+        ],
+        "type": "string"
       },
       "ProbeStepResult": {
         "properties": {
@@ -6391,6 +6552,109 @@
           }
         ],
         "summary": "Export policy and version metadata for backup or environment promotion",
+        "tags": [
+          "policies"
+        ]
+      }
+    },
+    "/api/policies/{id}/preview": {
+      "post": {
+        "operationId": "previewPolicyColumns",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PolicyPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PolicyPreviewResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "413": {
+            "description": "Payload Too Large (preview request body exceeds 128 KiB limit; empty body)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked or audited unmasked samples (samples:view_masked + policies:author|policies:approve; samples:unmask when use_unmasked)",
         "tags": [
           "policies"
         ]

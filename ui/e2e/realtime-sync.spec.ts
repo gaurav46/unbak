@@ -37,11 +37,11 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'RT01'");
     await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
     await stewardPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+    await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /saved as draft v4/i,
     );
     await stewardPage.getByRole('button', { name: /submit v4 for approval/i }).click();
-    await expect(stewardPage.getByRole('main').getByRole('status')).toContainText(
+    await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
       /v4 submitted for approval/i,
     );
 

@@ -485,6 +485,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/policies/{id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked or audited unmasked samples (samples:view_masked + policies:author|policies:approve; samples:unmask when use_unmasked) */
+        post: operations["previewPolicyColumns"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies/{id}/versions": {
         parameters: {
             query?: never;
@@ -1169,6 +1186,17 @@ export interface components {
         };
         /** @enum {string} */
         ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast";
+        ColumnPreviewResult: {
+            action: components["schemas"]["ColumnAction"];
+            classification: components["schemas"]["ClassificationLabel"] | null;
+            column: string;
+            dropped: boolean;
+            key_name: string | null;
+            logical_type: string;
+            sample_source: components["schemas"]["PreviewSampleSource"];
+            samples: components["schemas"]["PreviewSamplePair"][];
+            warnings: string[];
+        };
         CommitRunRequest: {
             commit_id: string;
             fuzzy_pages_measured?: number;
@@ -1540,6 +1568,25 @@ export interface components {
             policy: components["schemas"]["Policy"];
             version: components["schemas"]["PolicyVersion"];
         };
+        PolicyPreviewRequest: {
+            column?: string | null;
+            reason?: string | null;
+            /** Format: uuid */
+            snapshot_id?: string | null;
+            table_rule: components["schemas"]["PolicyTableRule"];
+            use_unmasked?: boolean;
+        };
+        PolicyPreviewResponse: {
+            /** Format: uuid */
+            audit_entry_id: string | null;
+            columns: components["schemas"]["ColumnPreviewResult"][];
+            /** Format: uuid */
+            policy_id: string;
+            schema_name: string;
+            /** Format: uuid */
+            snapshot_id: string | null;
+            table_name: string;
+        };
         PolicyRowRule: {
             column_overrides?: {
                 [key: string]: components["schemas"]["ColumnAction"];
@@ -1610,6 +1657,12 @@ export interface components {
             retired_signing_keys: components["schemas"]["PqcKeySummary"][];
             token_signing: components["schemas"]["PqcKeySummary"];
         };
+        PreviewSamplePair: {
+            input: string;
+            output: string | null;
+        };
+        /** @enum {string} */
+        PreviewSampleSource: "catalog_masked" | "catalog_unmasked" | "synthetic";
         ProbeStepResult: {
             hint?: string | null;
             latency_ms?: number | null;
@@ -4398,6 +4451,92 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    previewPolicyColumns: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PolicyPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyPreviewResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Payload Too Large (preview request body exceeds 128 KiB limit; empty body) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation error */
             422: {

@@ -20,6 +20,8 @@ import type {
   Policy,
   PolicyDefinition,
   PolicyExport,
+  PolicyPreviewRequest,
+  PolicyPreviewResponse,
   PolicyVersionState,
   ResetPasswordRequest,
   ReviewClassificationRequest,
@@ -342,6 +344,22 @@ export function useSubmitPolicyVersion(policyId: string) {
         path: { id: policyId, v: version },
       }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['policies'] }),
+  });
+}
+
+/**
+ * Statelessly preview column de-identification transforms and `PolicyCompiler` warnings on
+ * cached masked (or audited unmasked) samples without mutating saved policy versions.
+ */
+export function previewPolicyColumns(
+  policyId: string,
+  body: PolicyPreviewRequest,
+  signal?: AbortSignal,
+): Promise<PolicyPreviewResponse> {
+  return apiCall('post', '/policies/{id}/preview', {
+    path: { id: policyId },
+    body,
+    signal,
   });
 }
 
