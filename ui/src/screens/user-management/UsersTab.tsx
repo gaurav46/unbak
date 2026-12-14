@@ -90,7 +90,7 @@ export function UsersTab({ currentUserId, callerPermissions, permissions }: User
 
   // Only fetch PQC public keys when creating a user or resetting a password so client-side
   // ML-KEM-768 credential encapsulation works without surfacing raw key telemetry in the directory.
-  const pqcKeysQuery = usePqcKeys(showCreateForm || resetUserId !== null);
+  const pqcKeysQuery = usePqcKeys({ enabled: showCreateForm || resetUserId !== null });
   const pqcKeys = pqcKeysQuery.data;
 
   useEffect(() => {

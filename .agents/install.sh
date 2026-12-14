@@ -135,3 +135,8 @@ if [ -f ui/package.json ]; then
         (cd ui && npm install)
     fi
 fi
+
+# Enable versioned repository git hooks when running inside a Git work tree.
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    git config core.hooksPath .githooks
+fi

@@ -582,12 +582,20 @@ export function useRunLineage(runId: string | null, enabled: boolean) {
 // Post-Quantum Cryptography, Users, Roles, Permissions & Audit Log
 // ---------------------------------------------------------------------------------------------
 
-export function usePqcKeys(enabled = true) {
+export interface UsePqcKeysOptions {
+  enabled?: boolean;
+  refetchOnWindowFocus?: boolean;
+}
+
+export function usePqcKeys(options?: UsePqcKeysOptions) {
   return useQuery({
     queryKey: ['crypto', 'pqc-keys'],
     queryFn: ({ signal }) => apiCall('get', '/crypto/pqc-keys', { signal }),
-    enabled,
+    enabled: options?.enabled ?? true,
     staleTime: 60_000,
+    ...(options?.refetchOnWindowFocus !== undefined
+      ? { refetchOnWindowFocus: options.refetchOnWindowFocus }
+      : {}),
   });
 }
 

@@ -13,8 +13,8 @@ export type ThemePreference = 'light' | 'dark' | 'system';
 /** What is actually painted. */
 export type ResolvedTheme = 'light' | 'dark';
 
-export const THEME_PREFERENCES: readonly ThemePreference[] = ['light', 'dark', 'system'];
-export const DEFAULT_THEME_PREFERENCE: ThemePreference = 'light';
+const THEME_PREFERENCES: readonly ThemePreference[] = ['light', 'dark', 'system'];
+const DEFAULT_THEME_PREFERENCE: ThemePreference = 'light';
 /** Only the theme choice is stored: it is not sensitive and survives a sign-out. */
 export const THEME_STORAGE_KEY = 'unbak.theme';
 
@@ -52,7 +52,7 @@ export function resolveTheme(preference: ThemePreference, prefersDark: boolean):
 }
 
 /** Paints the theme on `<html>`; `src/index.css` keys the dark palette off `data-theme`. */
-export function applyTheme(theme: ResolvedTheme) {
+function applyTheme(theme: ResolvedTheme) {
   document.documentElement.dataset.theme = theme;
 }
 

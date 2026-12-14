@@ -3,7 +3,7 @@ import type { ScreenId } from '../components/AppShell';
 
 export type AccessTab = 'users' | 'roles';
 
-export interface RouteParams {
+interface RouteParams {
   connectionId?: string;
   snapshotId?: string;
   policyId?: string;
@@ -21,7 +21,7 @@ export interface AppRoute {
   params: RouteParams;
 }
 
-export const SCREEN_PATHS: Record<ScreenId, string> = {
+const SCREEN_PATHS: Record<ScreenId, string> = {
   connections: '/connections',
   catalog: '/catalog',
   classifications: '/classifications',

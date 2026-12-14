@@ -24,8 +24,6 @@ import type {
 } from '../lib/realtime/types';
 import { useSession } from './SessionContext';
 
-export { resolveRealtimeInvalidations };
-
 const MAX_FEED_ITEMS = 40;
 const MAX_VISIBLE_TOASTS = 4;
 const TOAST_TTL_MS = 6_500;
