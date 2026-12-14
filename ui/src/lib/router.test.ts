@@ -208,4 +208,74 @@ describe('router', () => {
       ),
     ).toBeNull();
   });
+
+  it('enforces max-length cap and rejects ASCII control characters in route params', () => {
+    const maxLen = 'a'.repeat(256);
+    const overMax = 'a'.repeat(257);
+
+    expect(parseRoute('/policies', `?policyId=${maxLen}`)).toEqual({
+      screen: 'policies',
+      params: { policyId: maxLen },
+    });
+    expect(parseRoute('/policies', `?policyId=${overMax}`)).toEqual({
+      screen: 'policies',
+      params: {},
+    });
+    expect(serializeRoute({ screen: 'policies', params: { policyId: overMax } })).toBe('/policies');
+
+    const controlCases = [
+      'pol\u0000id',
+      'pol\rid',
+      'pol\nid',
+      'pol\tid',
+      'pol\u001fid',
+      'pol\u007fid',
+      '\npol-1',
+      'pol-1\r\n',
+    ];
+    for (const bad of controlCases) {
+      const search = `?policyId=${encodeURIComponent(bad)}`;
+      expect(parseRoute('/policies', search)).toEqual({ screen: 'policies', params: {} });
+      expect(serializeRoute({ screen: 'policies', params: { policyId: bad } })).toBe('/policies');
+    }
+  });
+
+  it('prevents open redirects and unsafe href schemes during path and query parsing', () => {
+    const unsafePaths = [
+      '//evil.example/approvals',
+      '/\\evil.example/approvals',
+      'https://evil.example/approvals',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'constructor',
+      '__proto__',
+    ];
+
+    for (const unsafePath of unsafePaths) {
+      const route = parseRoute(unsafePath, '?policyId=pol-1', 'connections');
+      expect(route).toEqual({ screen: 'connections', params: {} });
+
+      const serialized = serializeRoute(route);
+      expect(serialized).toBe('/connections');
+      expect(serialized.startsWith('//')).toBe(false);
+      expect(serialized).not.toMatch(/^(javascript|data|vbscript|https?):/i);
+
+      const absolute = buildAbsoluteRouteUrl(route);
+      expect(new URL(absolute).origin).toBe(window.location.origin);
+      expect(new URL(absolute).pathname).toBe('/connections');
+    }
+
+    const withSchemeParam = parseRoute(
+      '/approvals',
+      `?policyId=${encodeURIComponent('javascript:alert(1)')}&versionId=${encodeURIComponent('//evil.example')}`,
+    );
+    const serialized = serializeRoute(withSchemeParam);
+    expect(serialized).toMatch(/^\/approvals\?/);
+    expect(serialized.startsWith('//')).toBe(false);
+
+    const absolute = buildAbsoluteRouteUrl(withSchemeParam);
+    const parsedUrl = new URL(absolute);
+    expect(parsedUrl.origin).toBe(window.location.origin);
+    expect(parsedUrl.pathname).toBe('/approvals');
+  });
 });

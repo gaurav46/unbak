@@ -80,10 +80,24 @@ function normalizePathname(pathname: string): string {
   return withoutTrailing.startsWith('/') ? withoutTrailing : `/${withoutTrailing}`;
 }
 
+const MAX_PARAM_LENGTH = 256;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function cleanParam(value: string | null | undefined): string | undefined {
   if (!value) return undefined;
+  if (hasAsciiControlChar(value)) return undefined;
   const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+  if (trimmed.length === 0 || trimmed.length > MAX_PARAM_LENGTH) return undefined;
+  return trimmed;
 }
 
 /**
@@ -96,7 +110,9 @@ export function parseRoute(
   fallbackScreen: ScreenId = 'connections',
 ): AppRoute {
   const normalized = normalizePathname(pathname);
-  const screen = PATH_TO_SCREEN[normalized] ?? fallbackScreen;
+  const screen = Object.hasOwn(PATH_TO_SCREEN, normalized)
+    ? (PATH_TO_SCREEN[normalized] ?? fallbackScreen)
+    : fallbackScreen;
   const searchParams = new URLSearchParams(search);
   const params: RouteParams = {};
 
