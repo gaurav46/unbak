@@ -17,6 +17,7 @@ env:
 jobs:
   detect:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.d.outputs.rust }}
       fuzz: ${{ steps.d.outputs.fuzz }}
@@ -34,6 +35,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:

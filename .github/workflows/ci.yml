@@ -26,6 +26,7 @@ jobs:
   detect:
     name: Detect components
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.d.outputs.rust }}
       fuzz: ${{ steps.d.outputs.fuzz }}
@@ -45,6 +46,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -65,6 +67,7 @@ jobs:
     needs: [detect, rust]
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -80,6 +83,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -94,6 +98,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.fuzz == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
@@ -124,6 +129,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.ui == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: ui
@@ -156,6 +162,7 @@ jobs:
   docs:
     name: Docs · deck up to date, links
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
@@ -174,6 +181,7 @@ jobs:
   helm:
     name: Helm · lint and render contract
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
@@ -188,11 +196,28 @@ jobs:
           fi
           python3 deploy/helm/verify_render.py
 
+  workflows:
+    name: Workflows · timeout policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify workflow job timeouts
+        run: |
+          if ! python3 -c "import yaml" 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+          python3 .github/scripts/check_workflow_timeouts.py
+          python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
+
   containers:
     name: Containers · build (${{ matrix.target }})
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -216,6 +241,7 @@ jobs:
     name: PR title · Conventional Commits
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - env:
           TITLE: ${{ github.event.pull_request.title }}
@@ -231,6 +257,7 @@ jobs:
     # Enforced once the repository is public (set repository variable ENFORCE_DCO=true).
     if: github.event_name == 'pull_request' && vars.ENFORCE_DCO == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
@@ -260,6 +287,7 @@ jobs:
     # secrets, so maintainers re-run it on merge (push to main).
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     env:
       TERMS: ${{ secrets.INTERNAL_TERMS_REGEX }}
       BASE: ${{ github.event.pull_request.base.sha }}
