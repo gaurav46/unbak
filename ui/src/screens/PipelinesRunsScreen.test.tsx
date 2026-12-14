@@ -468,9 +468,13 @@ describe('PipelinesRunsScreen', () => {
       within(detail).getByText('sink write timeout after 30s on stage_9f4a21c8'),
     ).toBeInTheDocument();
 
-    // Copy Run ID button provides immediate feedback.
+    // Copy Run ID button provides immediate visual feedback and announces politely via LiveAnnouncerProvider.
     await user.click(within(detail).getByRole('button', { name: /copy run id/i }));
     expect(within(detail).getByRole('button', { name: /copied/i })).toBeInTheDocument();
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer).toHaveAttribute('role', 'status');
+    expect(announcer).toHaveAttribute('aria-live', 'polite');
+    expect(announcer).toHaveTextContent(new RegExp(`copied run id ${failedRunId}`, 'i'));
 
     // Filtering by pipeline keeps the active run selected when it still matches.
     await screen.findByRole('option', { name: 'clinical-lowerenv-to-clickhouse' });

@@ -34,24 +34,24 @@ crates/
   unbak-core/          traits (Source, Sink, Transform, KeyProvider), byte budget, pipeline runtime, partitions, checkpoints
   unbak-types/         logical type system + Arrow mapping; per-connector type mappers register here
   unbak-policy/        policy model, compiler (policy → projection + row predicate + transform plan)
-  unbak-deid/          tokenize (HMAC, FF3-1 FPE), fakers, date shift, generalize
-  unbak-keys/          envelope encryption: KEK providers (file/env first), DEK wrap/unwrap, zeroize + mlock
+  unbak-deid/          tokenize (HMAC-SHA256, 8-round mixed-radix Feistel FPE), fakers, date shift, generalize
+  unbak-keys/          envelope encryption (AES-256-GCM + ML-KEM-768/ML-DSA-65 PQC): file KEK provider, DEK wrap/unwrap, safe zeroizing SecretBytes (#![forbid(unsafe_code)])
   unbak-classify/      name/type rules, value profilers (regex, Luhn, NPI, SSN, MRN, DOB…), scoring
-  unbak-storage/       object_store-backed range reader for S3, Azure Blob/ADLS Gen2, GCS and local files
   source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, encryption, pages, records, catalog, LOB, diff, PAGE, columnstore
+  source-postgres/     PostgreSQL streaming PGCOPY binary codec (`PgCopyStreamDecoder`), projection/predicate pushdown, key-range partitioning
   sink-clickhouse/     Native format encoder, HTTP/TCP insert, stage + swap, dedup tokens, shard-aware writers
-  sink-iceberg/        iceberg-rust writer, Parquet, SQL catalog in unbak's Postgres, coordinator commit
+  sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer, LakeCatalog SQL catalog in unbak's Postgres, coordinator commit
   unbak-server/        Axum API, auth (local → OIDC), RBAC, run planner + partition queue (SKIP LOCKED leases), audit
   unbak-worker/        lease loop, sandbox profile, runs partitions, reports stats + lineage
   unbak-cli/           catalog, classify, plan (dry run), run, verify, lake views; JSON output for embedding
   unbak-testkit/       backup factory driver, oracle diff, synthetic PHI generator, leak scanner
 ui/                    React + TS + Vite
-deploy/                docker-compose.yml (dev), helm/ (prod)
+deploy/                docker-compose.yml (dev), helm/ (prod, bootstrap secrets & worker login exchange)
 fuzz/                  cargo-fuzz targets per decoder
 ```
 
-Later crates are added in their phases: `source-postgres`, `source-mysql`, `source-cdc-*`,
-`sink-delta`, and KEK providers for Vault, Azure Key Vault, AWS KMS and GCP KMS.
+Later crates are added in their phases: `source-mysql`, `source-cdc-*`, `sink-delta`, and KEK
+providers for Vault, Azure Key Vault, AWS KMS and GCP KMS.
 
 ## 2.3 Plugin contracts (the modularity seam)
 
@@ -92,8 +92,9 @@ Key rules:
 - **Projection pushdown is mandatory.** The policy compiler produces the minimal column set, and
   sources must not decode unselected columns (LOBs included). This applies the deny-by-default rule
   at the I/O layer.
-- **Row predicates** are DataFusion physical expressions evaluated on Arrow batches. Sources that can
-  push them down (live SQL sources) say so in `SourceCaps`.
+- **Row predicates** are evaluated on Arrow batches by the custom safe recursive-descent evaluator
+  in `unbak-policy` (`crates/unbak-policy/src/predicate.rs`). Sources that can push them down (live
+  SQL sources) say so in `SourceCaps`.
 - **Logical type system** (`unbak-types`): each source maps native types to logical types, and each
   sink maps logical types to DDL. That avoids N×M mappers.
 - **Incremental and CDC (P4):** `SourceCaps::incremental` plus a `ChangeBatch` (op, LSN or position)
@@ -143,7 +144,7 @@ chains, row-overflow) are resolved by a bounded cross-partition LOB fetch, not b
 | Runs | `pipeline` (source + policy version + sink + target mode + schedule), `run`, `run_partition` (lease, attempts, checkpoint, write manifest), `run_stats` |
 | Lineage | `lineage_edge` (src column → rule → dst column, per run) |
 | Governance | `approval`, `audit_log` (append-only, hash-chained), `sample_access` |
-| Iceberg | `iceberg_tables`, `iceberg_namespace_properties` (the iceberg-rust SQL catalog schema, in its own Postgres schema) |
+| Iceberg | `iceberg_tables`, `iceberg_namespace_properties` (the `LakeCatalog` SQL catalog schema in its own Postgres schema) |
 | Auth | `user`, `role_binding`, `api_token` |
 
 You chose a database-only policy store. Policy versions are immutable rows, and the UI diffs between them.
@@ -152,8 +153,8 @@ a policy between environments, but the database is the source of truth.
 
 ## 2.7 Lake sink: Iceberg with a SQL catalog
 
-- The catalog is iceberg-rust's SQL catalog, stored in a dedicated `iceberg` schema in unbak's
-  Postgres. There is no extra service to run.
+- The catalog is `sink-iceberg`'s `LakeCatalog` SQL catalog, stored in a dedicated `iceberg` schema
+  in unbak's Postgres. There is no extra service to run.
 - Data and metadata files go to any object store: S3-compatible (AWS, MinIO, Ceph, R2), Azure
   Blob/ADLS Gen2, GCS, or a local or mounted path. One `object_store` URL per sink.
 - **How DuckDB finds the tables:** `unbak lake views` writes a DuckDB SQL script (and

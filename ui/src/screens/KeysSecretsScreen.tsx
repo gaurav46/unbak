@@ -1,11 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useRef, useState, type FormEvent } from 'react';
 import { AlertTriangle, KeyRound, Plus, RefreshCw, ShieldAlert } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
 import { OutlinedButton, TextInput } from '../components/FormControls';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 
@@ -41,35 +44,17 @@ export function KeysSecretsScreen() {
   const [rotateError, setRotateError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
-  const rotateTriggerRef = useRef<HTMLElement | null>(null);
 
   const closeRotateModal = useCallback(() => {
     setRotatingSecret(null);
   }, []);
 
   const openRotateModal = (secret: SecretRef) => {
-    rotateTriggerRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setRotatingSecret(secret);
     setRotateKekId(secret.kek_id);
     setRotateReason('');
     setRotateError(null);
   };
-
-  useEffect(() => {
-    if (!rotatingSecret) return;
-    rotateKekInputRef.current?.focus();
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        closeRotateModal();
-      }
-    };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-      rotateTriggerRef.current?.focus();
-    };
-  }, [rotatingSecret, closeRotateModal]);
 
   const handleRotateSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -123,26 +108,24 @@ export function KeysSecretsScreen() {
           </div>
         </section>
       ) : (
-        <>
+        <div>
           {!canManageKeys && (
             <p
               role="note"
-              className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600"
+              className="mb-6 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600"
             >
               Read-only key view: creating and rotating envelope-encrypted keys requires the{' '}
               <code className="font-mono">keys:manage</code> permission (Admin role).
             </p>
           )}
 
-          {statusMessage && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
-            >
-              {statusMessage}
-            </div>
-          )}
+          <LiveStatusRegion
+            message={statusMessage}
+            tone="success"
+            testId="keys-status-region"
+            className="mb-6"
+            onDismiss={() => setStatusMessage(null)}
+          />
 
           <section
             aria-labelledby="keys-heading"
@@ -178,7 +161,9 @@ export function KeysSecretsScreen() {
             </div>
 
             {keysQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading keys…</div>
+              <LoadingStatus className="px-5 py-6 text-sm text-slate-500">
+                Loading keys…
+              </LoadingStatus>
             )}
             {keysQuery.error && (
               <div className="p-5">
@@ -198,7 +183,7 @@ export function KeysSecretsScreen() {
             )}
 
             {secrets.length > 0 && (
-              <div role="region" aria-label="Keys and secrets table" className="overflow-x-auto">
+              <ScrollableRegion ariaLabel="Keys and secrets table">
                 <table className="min-w-full text-left text-xs">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                     <tr>
@@ -271,7 +256,7 @@ export function KeysSecretsScreen() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </ScrollableRegion>
             )}
           </section>
 
@@ -288,20 +273,15 @@ export function KeysSecretsScreen() {
             }}
           />
 
-          {rotatingSecret && (
-            <div
-              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
-              role="presentation"
-              onClick={(e) => {
-                if (e.target === e.currentTarget) closeRotateModal();
-              }}
-            >
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="rotate-key-dialog-title"
-                className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
-              >
+          <ModalDialog
+            open={rotatingSecret !== null}
+            onClose={closeRotateModal}
+            labelledBy="rotate-key-dialog-title"
+            initialFocusRef={rotateKekInputRef}
+            preventClose={rotateKey.isPending}
+          >
+            {rotatingSecret && (
+              <>
                 <div className="border-b border-slate-200 px-5 py-3.5">
                   <h3 id="rotate-key-dialog-title" className="text-sm font-semibold text-slate-900">
                     Rotate Key: <span className="font-mono">{rotatingSecret.name}</span>
@@ -380,6 +360,7 @@ export function KeysSecretsScreen() {
 
                   <div className="flex justify-end gap-2 pt-1">
                     <OutlinedButton
+                      disabled={rotateKey.isPending}
                       onClick={closeRotateModal}
                       className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
                     >
@@ -394,10 +375,10 @@ export function KeysSecretsScreen() {
                     </button>
                   </div>
                 </form>
-              </div>
-            </div>
-          )}
-        </>
+              </>
+            )}
+          </ModalDialog>
+        </div>
       )}
     </div>
   );

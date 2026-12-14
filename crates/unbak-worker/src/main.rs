@@ -52,6 +52,10 @@ struct WorkerArgs {
     /// Poll interval in milliseconds when the partition queue is empty.
     #[arg(long, default_value_t = 500)]
     poll_interval_ms: u64,
+
+    /// Allowed root directory for local `mssql-bak` backup files (fails closed if omitted).
+    #[arg(long)]
+    allowed_backup_dir: Option<PathBuf>,
 }
 
 async fn run_worker(
@@ -92,6 +96,7 @@ async fn run_worker(
     let mut cfg = WorkerConfig::new(args.worker_id.clone());
     cfg.byte_budget_bytes = args.memory_limit_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
+    cfg.allowed_backup_dir = args.allowed_backup_dir;
     let runner = WorkerRunner::new(cfg)?;
 
     tracing::info!(
@@ -283,8 +288,19 @@ mod tests {
             ])
             .is_err()
         );
-        // Valid token-file mode.
-        assert!(WorkerArgs::try_parse_from(["unbak-worker", "--token-file", "/tmp/tok"]).is_ok());
+        // Valid token-file mode with optional --allowed-backup-dir.
+        let parsed = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/tok",
+            "--allowed-backup-dir",
+            "/var/lib/unbak/backups",
+        ])
+        .expect("parse --allowed-backup-dir");
+        assert_eq!(
+            parsed.allowed_backup_dir,
+            Some(PathBuf::from("/var/lib/unbak/backups"))
+        );
         // Valid credentials mode.
         assert!(
             WorkerArgs::try_parse_from([

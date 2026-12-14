@@ -1,25 +1,65 @@
-import { useState, type FormEvent } from 'react';
-import { KeyRound, LogIn, Shield } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { AlertTriangle, KeyRound, Loader2, LogIn, RefreshCw, Shield } from 'lucide-react';
+import { ApiClientError, errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/hooks';
+import { OutlinedButton } from '../components/FormControls';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { shortFingerprint } from '../lib/pqcCommon';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
+const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
+
+function offlineKeyErrorDetail(error: unknown): string {
+  if (
+    error instanceof ApiClientError &&
+    (error.code === 'SERVER_UNREACHABLE' || error.code === 'NETWORK_ERROR')
+  ) {
+    return OFFLINE_KEY_FETCH_MESSAGE;
+  }
+  return errorMessage(error, OFFLINE_KEY_FETCH_MESSAGE);
+}
+
 export function LoginScreen() {
   useDocumentTitle('Sign in');
   const { login, sessionEndedReason } = useSession();
-  const pqcKeysQuery = usePqcKeys();
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true });
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [retryingError, setRetryingError] = useState<unknown>(null);
+
+  const kemKey = pqcKeysQuery.data?.credential_kem;
+  const isOffline = pqcKeysQuery.isError || retryingError !== null;
+  const isRetrying = pqcKeysQuery.isFetching || retryingError !== null;
+  const offlineError = pqcKeysQuery.isError ? pqcKeysQuery.error : retryingError;
+  const canSubmit = Boolean(kemKey) && !isOffline;
+
+  const prevDataUpdatedAt = useRef(pqcKeysQuery.dataUpdatedAt);
+  useEffect(() => {
+    if (pqcKeysQuery.dataUpdatedAt > prevDataUpdatedAt.current && !pqcKeysQuery.isError && kemKey) {
+      setError(null);
+    }
+    prevDataUpdatedAt.current = pqcKeysQuery.dataUpdatedAt;
+  }, [pqcKeysQuery.dataUpdatedAt, pqcKeysQuery.isError, kemKey]);
+
+  const handleRetry = async () => {
+    setRetryingError(pqcKeysQuery.error ?? new Error(OFFLINE_KEY_FETCH_MESSAGE));
+    try {
+      const result = await pqcKeysQuery.refetch();
+      if (!result.isError && result.data?.credential_kem) {
+        setError(null);
+      }
+    } finally {
+      setRetryingError(null);
+    }
+  };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!username.trim() || !password) return;
+    if (!canSubmit || !username.trim() || !password) return;
     setPending(true);
     setError(null);
     try {
@@ -27,10 +67,14 @@ export function LoginScreen() {
     } catch (err) {
       setError(errorMessage(err, 'Sign-in failed.'));
       setPending(false);
+      if (
+        err instanceof ApiClientError &&
+        (err.code === 'SERVER_UNREACHABLE' || err.code === 'NETWORK_ERROR')
+      ) {
+        void pqcKeysQuery.refetch();
+      }
     }
   };
-
-  const kemKey = pqcKeysQuery.data?.credential_kem;
 
   return (
     <main className="relative min-h-screen bg-surface flex items-center justify-center px-4 py-16">
@@ -48,20 +92,65 @@ export function LoginScreen() {
           </div>
         </div>
 
-        <section
-          aria-label="Post-quantum transport status"
-          className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900"
-        >
-          <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <div className="min-w-0">
-            <div className="font-semibold">ML-KEM-768 + ML-DSA-65 active</div>
-            <div className="truncate font-mono text-[11px] opacity-85">
-              {kemKey
-                ? `${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`
-                : 'Fetching NIST FIPS 203 public key…'}
+        {isOffline ? (
+          <section
+            aria-label="Post-quantum transport status"
+            className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+          >
+            <div role="alert" className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+              <div className="min-w-0">
+                <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
+                <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
+                  {offlineKeyErrorDetail(offlineError)}
+                </div>
+              </div>
             </div>
-          </div>
-        </section>
+            <OutlinedButton
+              tone="danger"
+              disabled={isRetrying}
+              onClick={() => void handleRetry()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
+            </OutlinedButton>
+          </section>
+        ) : kemKey ? (
+          <section
+            aria-label="Post-quantum transport status"
+            className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900"
+          >
+            <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <div className="font-semibold">ML-KEM-768 + ML-DSA-65 active</div>
+              <div className="truncate font-mono text-[11px] opacity-85">
+                {`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
+              </div>
+            </div>
+          </section>
+        ) : (
+          <section
+            aria-label="Post-quantum transport status"
+            className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+          >
+            <div role="status" className="flex items-center gap-2.5 min-w-0">
+              <Loader2
+                className="h-4 w-4 shrink-0 animate-spin text-slate-500"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
+                <div className="truncate font-mono text-[11px] text-slate-500">
+                  Fetching NIST FIPS 203 public key…
+                </div>
+              </div>
+            </div>
+          </section>
+        )}
 
         {sessionEndedReason && (
           <div
@@ -117,8 +206,8 @@ export function LoginScreen() {
 
           <button
             type="submit"
-            disabled={pending}
-            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            disabled={pending || !canSubmit}
+            className="inline-flex w-full items-center justify-center gap-2 rounded-full bg-indigo-600 px-3 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <LogIn className="h-4 w-4" aria-hidden="true" />
             {pending ? 'Encapsulating & signing in…' : 'Sign in'}

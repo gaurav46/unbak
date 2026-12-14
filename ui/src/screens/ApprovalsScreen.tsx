@@ -14,6 +14,7 @@ import { useApprovalQueue, usePolicyDecision, type ApprovalQueueEntry } from '..
 import { Checkbox, TextArea } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
@@ -317,7 +318,14 @@ function ApprovalCard({
         {diff.length === 0 ? (
           <p className="text-xs text-slate-500">No changes.</p>
         ) : (
-          <div className="overflow-x-auto rounded-lg border border-slate-200">
+          <ScrollableRegion
+            ariaLabel={
+              previous
+                ? `${policy.name} diff v${previous.version.version} to v${version.version}`
+                : `${policy.name} policy diff v${version.version}`
+            }
+            className="rounded-lg border border-slate-200"
+          >
             <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
@@ -358,7 +366,7 @@ function ApprovalCard({
                 ))}
               </tbody>
             </table>
-          </div>
+          </ScrollableRegion>
         )}
       </div>
 

@@ -292,4 +292,56 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       { timeout: FILTER_ANNOUNCE_DEBOUNCE_MS + 1000 },
     );
   });
+
+  it('truncates sidebar table names with title tooltip, keeps column badges single-line, and sticks Column cells', async () => {
+    renderAppAs('alex.steward', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const sidebar = screen.getByRole('complementary', { name: /schema and table tree/i });
+    const wideTableButton = within(sidebar).getByRole('button', { name: /WideClinicalRegistry/ });
+    const tableNameSpan = within(wideTableButton).getByText('WideClinicalRegistry');
+    expect(tableNameSpan).toHaveClass('truncate');
+    expect(tableNameSpan).toHaveAttribute('title', 'WideClinicalRegistry');
+    expect(tableNameSpan.parentElement).toHaveClass('min-w-0', 'flex-1');
+
+    const colBadge = within(wideTableButton).getByText(/1,040 cols/i);
+    expect(colBadge).toHaveClass('shrink-0', 'whitespace-nowrap');
+
+    // Verify Column header and body cells are sticky on the left edge with opaque backgrounds.
+    const table = screen.getByRole('table', { name: 'dbo.Patients' });
+    const columnHeader = within(table).getByRole('columnheader', { name: 'Column' });
+    expect(columnHeader).toHaveClass('sticky', 'left-0', 'bg-slate-50');
+
+    const dataRows = within(table).getAllByRole('row').slice(1);
+    expect(dataRows.length).toBeGreaterThan(0);
+    const firstRowCells = within(dataRows[0]!).getAllByRole('cell');
+    expect(firstRowCells[1]).toHaveClass(
+      'sticky',
+      'left-0',
+      'z-[1]',
+      'bg-white',
+      'group-hover:bg-slate-50',
+    );
+  });
+
+  it('exposes LoadingStatus with role="status" for catalog tree and nested inside role="cell" for columns', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json({ tables: [] });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    const treeLoading = await screen.findByText(/loading catalog tree…/i);
+    expect(treeLoading).toHaveAttribute('role', 'status');
+    expect(treeLoading).toHaveAttribute('aria-live', 'polite');
+    expect(treeLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const columnsLoading = screen.getByText(/loading columns…/i);
+    expect(columnsLoading).toHaveAttribute('role', 'status');
+    expect(columnsLoading).toHaveAttribute('aria-live', 'polite');
+    expect(columnsLoading).toHaveAttribute('aria-atomic', 'true');
+    expect(columnsLoading.parentElement).toHaveAttribute('role', 'cell');
+  });
 });

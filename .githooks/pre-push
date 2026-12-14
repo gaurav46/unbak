@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Native pre-push hook for unbak.
+# Runs slower workspace static checks for changed areas before pushing.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+is_zero_oid() {
+    [[ "$1" =~ ^0+$ ]]
+}
+
+require_cmd() {
+    local cmd="$1"
+    local hint="$2"
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "pre-push: required tool '$cmd' is not installed." >&2
+        echo "$hint" >&2
+        exit 1
+    fi
+}
+
+check_rust=0
+check_fuzz=0
+check_ui=0
+
+record_path() {
+    local path="$1"
+    [ -n "$path" ] || return 0
+    case "$path" in
+        fuzz/Cargo.toml|fuzz/Cargo.lock|fuzz/*)
+            check_fuzz=1
+            ;;
+        deny.toml)
+            check_rust=1
+            check_fuzz=1
+            ;;
+        crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|*.rs)
+            check_rust=1
+            ;;
+    esac
+    case "$path" in
+        ui/*)
+            check_ui=1
+            ;;
+    esac
+}
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+    [ -n "${local_oid:-}" ] || continue
+
+    # Branch deletion on remote; nothing to validate.
+    if is_zero_oid "$local_oid"; then
+        continue
+    fi
+
+    if ! is_zero_oid "${remote_oid:-}" && git cat-file -e "${remote_oid}^{commit}" 2>/dev/null; then
+        while IFS= read -r -d '' path; do
+            record_path "$path"
+        done < <(git diff --name-only -z "${remote_oid}..${local_oid}")
+    else
+        while IFS= read -r -d '' path; do
+            record_path "$path"
+        done < <(git log --name-only -z --pretty=format: "$local_oid" --not --remotes)
+    fi
+done
+
+if [ "$check_fuzz" -eq 1 ] && [ ! -f fuzz/Cargo.toml ]; then
+    check_fuzz=0
+fi
+
+if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
+    require_cmd cargo "Install the Rust toolchain (see docs/DEVELOPMENT.md) and ensure cargo is on PATH."
+    require_cmd cargo-deny "Install cargo-deny by running: bash .agents/install.sh"
+fi
+
+if [ "$check_rust" -eq 1 ]; then
+    echo "pre-push: running cargo clippy..."
+    if ! cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; then
+        echo "pre-push: cargo clippy failed." >&2
+        echo "Fix warnings and re-run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings" >&2
+        exit 1
+    fi
+
+    echo "pre-push: running cargo deny check..."
+    if ! cargo deny --all-features --locked check; then
+        echo "pre-push: cargo deny check failed." >&2
+        echo "Re-run: cargo deny --all-features --locked check" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_fuzz" -eq 1 ] && [ -f fuzz/Cargo.toml ]; then
+    echo "pre-push: running fuzz cargo clippy..."
+    if ! cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings; then
+        echo "pre-push: fuzz cargo clippy failed." >&2
+        echo "Fix warnings and re-run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings" >&2
+        exit 1
+    fi
+
+    echo "pre-push: running fuzz cargo deny check..."
+    if ! cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check; then
+        echo "pre-push: fuzz cargo deny check failed." >&2
+        echo "Re-run: cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_ui" -eq 1 ]; then
+    require_cmd npm "Install Node.js 22+ and UI dependencies with: (cd ui && npm ci)"
+    if [ ! -d ui/node_modules ]; then
+        echo "pre-push: ui/node_modules is missing." >&2
+        echo "Install UI dependencies with: (cd ui && npm ci) (or bash .agents/install.sh)" >&2
+        exit 1
+    fi
+    echo "pre-push: running UI typecheck..."
+    if ! (cd ui && npm run typecheck); then
+        echo "pre-push: UI typecheck failed." >&2
+        echo "Fix TypeScript errors and re-run: (cd ui && npm run typecheck)" >&2
+        exit 1
+    fi
+fi
