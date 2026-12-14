@@ -14,7 +14,7 @@
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` and every external `uses:` action is pinned to a 40-character commit SHA | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
-| `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
+| `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync) | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), pushes multi-arch GHCR distroless images (`linux/amd64`, `linux/arm64`), generates `SHA256SUMS` + SBOMs (`cargo-cyclonedx`, `syft`), signs with keyless `cosign`, attaches SLSA provenance | Yes |
