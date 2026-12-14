@@ -17,6 +17,7 @@ import { formatTimestamp } from '../lib/format';
 import type { RealtimeTransportKind } from '../lib/realtime/types';
 import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
 import type { NavigateOptions, ScreenId } from './AppShell';
+import { ScrollableRegion } from './ScrollableRegion';
 
 const VALID_SCREENS = new Set<ScreenId>([
   'connections',
@@ -291,7 +292,11 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
             </div>
           </div>
 
-          <div className="overflow-y-auto divide-y divide-slate-100">
+          <ScrollableRegion
+            axis="y"
+            ariaLabel="Live activity feed"
+            className="divide-y divide-slate-100"
+          >
             {feed.length === 0 ? (
               <div className="px-4 py-8 text-center text-xs text-slate-500">
                 Connected and listening for live updates across all screens.
@@ -328,7 +333,7 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
                 );
               })
             )}
-          </div>
+          </ScrollableRegion>
         </div>
       )}
     </div>
