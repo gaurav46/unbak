@@ -21,6 +21,7 @@ jobs:
   review:
     if: vars.ENABLE_CODE_SCANNING == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write

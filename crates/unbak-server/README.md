@@ -108,8 +108,20 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
-  as `phi.direct` (rejected as a validation error).
+- **Lower-environment validation:** `validate_policy_definition_with_catalog` and
+  `is_lower_env_action_forbidden` require every selected column in a `lower-env` policy to carry a
+  classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
+  caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
+  `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
+  `secret` columns — both on base column rules and in row-rule `column_overrides`.
+- **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
+  `sink_id`, and `target_mode` to match the bound policy.
+- **Lineage edge deduplication:** lineage edges are deduplicated per run on
+  `(run_id, source_table, source_column, rule, dest_table, dest_column)` via
+  `insert_lineage_edge_if_absent` (keyed by `LineageEdgeKey`) in `InMemoryStore` and
+  `INSERT_LINEAGE_EDGE_SQL`
+  (`ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column) DO NOTHING`)
+  in Postgres SQL.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via

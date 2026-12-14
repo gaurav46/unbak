@@ -26,6 +26,7 @@ jobs:
   detect:
     if: vars.ENABLE_CODE_SCANNING == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       rust: ${{ steps.d.outputs.rust }}
       ui: ${{ steps.d.outputs.ui }}
@@ -42,6 +43,7 @@ jobs:
     name: Analyze workflows
     needs: detect
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       security-events: write
@@ -61,6 +63,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       security-events: write
@@ -81,6 +84,7 @@ jobs:
     needs: detect
     if: needs.detect.outputs.ui == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       security-events: write

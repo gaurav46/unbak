@@ -15,7 +15,7 @@ pub mod error;
 pub mod lineage;
 pub mod runner;
 
-pub use client::{DiscoveryLeaseClient, HttpLeaseClient, PartitionLeaseClient};
+pub use client::{DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient};
 pub use discovery::{
     DEFAULT_DISCOVERY_SAMPLE_ROWS, discover_and_classify_source, execute_discovery_job,
     poll_discovery_once, poll_discovery_once_with, sanitize_discovery_error,

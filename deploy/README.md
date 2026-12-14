@@ -82,6 +82,8 @@ Stop the stack (add `-v` to also delete its volumes: databases, build cache and 
 docker compose -f deploy/docker-compose.yml --profile app --profile ui down
 ```
 
+> **Postgres migrations on existing volumes:** `postgres:16-alpine` runs `/docker-entrypoint-initdb.d/*.sql` scripts only when initializing an empty volume and skips them on existing volumes. If you already have an older `postgres_data` volume and need newly added migrations applied, recreate the volume with `docker compose -f deploy/docker-compose.yml down -v` before starting the stack again.
+
 Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` image; the upstream MinIO images are no longer published on Docker Hub):
 
 - S3 API: `http://127.0.0.1:9002` (path-style addressing; any region, for example `us-east-1`)
@@ -97,11 +99,11 @@ Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` imag
 The production Helm chart lives in [`deploy/helm/unbak/`](helm/unbak/Chart.yaml) with documented defaults in [`deploy/helm/unbak/values.yaml`](helm/unbak/values.yaml).
 
 > **Current runtime limits:**
-> - **Control-plane storage & routes:** `unbak-server` initializes `InMemoryStore` (`crates/unbak-server/src/main.rs`) and exposes `/healthz`, `/api/events/ws`, and `/api/*` only (`crates/unbak-server/src/api.rs`). State is ephemeral and not shared across replicas or pod restarts; React UI assets, `/metrics`, OIDC SSO, JSON logs, and a DEK re-wrap job are not yet implemented.
-> - **Worker execution:** `unbak-worker` currently runs a no-op lease handler returning `rows_in: 0`, `rows_out: 0`, `bytes_written: 0`, and `artifact_ids: ["noop-<id>"]` (`crates/unbak-worker/src/main.rs`).
+> - **Control-plane storage & routes:** `unbak-server` initializes `InMemoryStore` (`crates/unbak-server/src/main.rs`) and exposes `/healthz`, `/api/events/ws`, and `/api/*` only (`crates/unbak-server/src/api.rs`). State and `ML-DSA-65` sessions are ephemeral and not shared across replicas or pod restarts — keep `server.replicaCount: 1` until Postgres persistence ships (Helm rendering fails closed for `server.replicaCount > 1` unless `server.allowMultiReplicaInMemory: true` is set for testing). React UI assets, `/metrics`, OIDC SSO, JSON logs, and a DEK re-wrap job are not yet implemented.
+> - **Worker execution:** `unbak-worker` currently runs a no-op lease handler returning `rows_in: 0`, `rows_out: 0`, `bytes_written: 0`, and `artifact_ids: ["noop-<id>"]` (`crates/unbak-worker/src/main.rs`). In default `credentials` mode, workers exchange `--username` and `--password-file` via `POST /api/auth/login` for an in-memory `ML-DSA-65` (`unbak_pqt_`) bearer token and automatically re-authenticate with bounded backoff on HTTP 401 (after 12-hour session expiry or a server pod restart).
 > - **Active CLI flags:**
->   - `unbak-server` (6 flags in `crates/unbak-server/src/main.rs`): `--bind`, repeatable `--cors-origin`, `--bootstrap-admin-user`, `--bootstrap-admin-password-file`, `--bootstrap-approver-user`, and `--bootstrap-approver-password-file`. The Helm chart passes `--bind=0.0.0.0:<server.listenPort>` and optional repeatable `--cors-origin=<origin>` from `server.corsOrigins`.
->   - `unbak-worker` (5 flags in `crates/unbak-worker/src/main.rs`): `--server-url`, `--worker-id`, `--token-file`, `--memory-limit-bytes`, and `--poll-interval-ms`. The Helm chart passes all 5 (`--worker-id=$(UNBAK_WORKER_ID)` and `--poll-interval-ms` from `worker.concurrency.leasePollIntervalSeconds * 1000`).
+>   - `unbak-server` (6 flags in `crates/unbak-server/src/main.rs`): `--bind`, repeatable `--cors-origin`, `--bootstrap-admin-user`, `--bootstrap-admin-password-file`, `--bootstrap-approver-user`, and `--bootstrap-approver-password-file`. The Helm chart passes `--bind=0.0.0.0:<server.listenPort>`, optional repeatable `--cors-origin=<origin>` from `server.corsOrigins`, `--bootstrap-admin-user` / `--bootstrap-admin-password-file` from `server.bootstrap.admin`, and optional `--bootstrap-approver-user` / `--bootstrap-approver-password-file` from `server.bootstrap.approver`.
+>   - `unbak-worker` (7 flags in `crates/unbak-worker/src/main.rs`): `--server-url`, `--worker-id`, `--username` + `--password-file` (default `worker.auth.mode=credentials`) or `--token-file` (`worker.auth.mode=tokenFile`), `--memory-limit-bytes`, and `--poll-interval-ms`. The Helm chart wires `--worker-id=$(UNBAK_WORKER_ID)`, `--poll-interval-ms` from `worker.concurrency.leasePollIntervalSeconds * 1000`, and the configured auth flags.
 > - **Environment variables:** Both binaries read **only `RUST_LOG`** for plain-text `tracing_subscriber::fmt` logging (`crates/unbak-server/src/main.rs`, `crates/unbak-worker/src/main.rs`). Every other environment variable injected by the Helm templates — `DATABASE_URL`, all `UNBAK_*` variables (including `UNBAK_KEK_FILE`, `UNBAK_OIDC_*`, `UNBAK_LOG_FORMAT`, `UNBAK_METRICS_ENABLED`, `UNBAK_SAMPLE_RETENTION_DAYS`, `UNBAK_DB_*`, `UNBAK_ICEBERG_*`, `UNBAK_RUN_MIGRATIONS`, `UNBAK_SCRATCH_DIR`, `UNBAK_OBJECT_STORE_*`), and `OTEL_EXPORTER_OTLP_ENDPOINT` — is ignored today (`UNBAK_WORKER_ID` is only expanded by Kubernetes into `--worker-id=$(UNBAK_WORKER_ID)`). Secret mounts and env wiring remain provisioned and validated at render time so Risk R7 blast-radius separation is enforced ahead of those milestones.
 > - **Shutdown signals:** Both binaries listen only for `SIGINT` (`tokio::signal::ctrl_c()`) and do not handle `SIGTERM`. In Kubernetes, pod termination sends `SIGTERM`, so pods will wait until `terminationGracePeriodSeconds` elapses before `SIGKILL`.
 > - **Container images:** The repository's multi-stage distroless `Dockerfile` provides `unbak-server` and `unbak-worker` targets (validated on PRs by `.github/workflows/ci.yml`), and `.github/workflows/release.yml` publishes multi-arch `ghcr.io/gaurav46/unbak-server:<version>` and `ghcr.io/gaurav46/unbak-worker:<version>` images on `v*` tags (semver stripped of the `v` prefix, matching `appVersion: "0.1.0"`). Until a `v0.1.0` release tag is published, build locally from the repo root with `docker build --target unbak-server` and `docker build --target unbak-worker`, push to your registry, and override `server.image` and `worker.image` (or `global.imageRegistry`) before installing.
@@ -118,7 +120,7 @@ The production Helm chart lives in [`deploy/helm/unbak/`](helm/unbak/Chart.yaml)
 
 ### Step 1: Provision External Secrets (Separate Blast Radii)
 
-Create **independent** Secrets sourced from distinct secret-store policies — **never** bundle the KEK, Postgres connection string, or worker bearer token into the same Secret (the Helm chart enforces this separation at render time and fails if any names collide):
+Create **independent** Secrets sourced from distinct secret-store policies — **never** bundle the KEK, Postgres connection string, bootstrap admin/approver passwords, or worker credentials into the same Secret (the Helm chart enforces this separation at render time and fails if any names collide):
 
 ```bash
 kubectl create namespace unbak
@@ -132,11 +134,20 @@ kubectl -n unbak create secret generic unbak-postgres-credentials \
 kubectl -n unbak create secret generic unbak-kek \
   --from-file=kek.json=/path/to/sealed/kek.json
 
-# 3. Dedicated worker bearer-token Secret (authenticates worker lease/heartbeat API calls)
-kubectl -n unbak create secret generic unbak-worker-auth \
-  --from-literal=token='<WORKER_BEARER_TOKEN>'
+# 3. Dedicated bootstrap admin password Secret (provisions the initial control-plane admin account)
+kubectl -n unbak create secret generic unbak-bootstrap-admin \
+  --from-literal=password='<BOOTSTRAP_ADMIN_PASSWORD>'
 
-# 4. (Optional) OIDC client secret when enabling SSO
+# 4. (Optional) Dedicated bootstrap approver password Secret (separate four-eyes approver account)
+kubectl -n unbak create secret generic unbak-bootstrap-approver \
+  --from-literal=password='<BOOTSTRAP_APPROVER_PASSWORD>'
+
+# 5. Dedicated worker credentials Secret (exchanged via POST /api/auth/login for ML-DSA-65 tokens;
+#    must be a separate Kubernetes Secret from unbak-bootstrap-admin per Risk R7)
+kubectl -n unbak create secret generic unbak-worker-auth \
+  --from-literal=password='<WORKER_ACCOUNT_PASSWORD>'
+
+# 6. (Optional) OIDC client secret when enabling SSO
 kubectl -n unbak create secret generic unbak-oidc-secret \
   --from-literal=client-secret='<OIDC_CLIENT_SECRET>'
 ```
@@ -149,7 +160,7 @@ kubectl -n unbak create secret generic unbak-oidc-secret \
 kek:
   existingSecretName: "unbak-kek"
   keyName: "kek.json"
-  # Sibling directory of worker.auth.mountPath (/run/secrets/unbak/worker/token).
+  # Sibling directory separate from bootstrap and worker.auth mount paths.
   mountPath: "/run/secrets/unbak/kek/kek.json"
   # 288 decimal (0440 octal, -r--r-----): readable by non-root UID 65532 via
   # fsGroup: 65532, satisfies unbak-keys `(mode & 0o027) == 0`, unambiguous in YAML 1.1/1.2.
@@ -169,7 +180,22 @@ server:
   image:
     repository: registry.example.com/unbak-server
     tag: "0.1.0"
-  replicaCount: 2
+  # Keep replicaCount: 1 while InMemoryStore is active (state and ML-DSA-65
+  # sessions are not shared across replicas; Helm fails closed if > 1).
+  replicaCount: 1
+  bootstrap:
+    admin:
+      user: "admin"
+      existingSecretName: "unbak-bootstrap-admin"
+      passwordKey: "password"
+      mountPath: "/run/secrets/unbak/bootstrap-admin/password"
+      defaultMode: 288
+    approver:
+      user: "approver"
+      existingSecretName: "unbak-bootstrap-approver"
+      passwordKey: "password"
+      mountPath: "/run/secrets/unbak/bootstrap-approver/password"
+      defaultMode: 288
   sampleRetentionDays: 7
   # Optional explicit CORS origins passed as repeatable --cors-origin flags:
   corsOrigins: []
@@ -187,9 +213,14 @@ worker:
     targetCPUUtilizationPercentage: 70
     targetMemoryUtilizationPercentage: 80
   auth:
+    # "credentials" (default) exchanges username/password via POST /api/auth/login
+    # for an in-memory ML-DSA-65 bearer token and refreshes automatically on HTTP 401.
+    # Set mode: "tokenFile" only if using externally minted ML-DSA-65 bearer tokens.
+    mode: "credentials"
+    username: "admin"
     existingSecretName: "unbak-worker-auth"
-    keyName: "token"
-    mountPath: "/run/secrets/unbak/worker/token"
+    keyName: "password"
+    mountPath: "/run/secrets/unbak/worker/password"
     defaultMode: 288
   # ~4 GiB ByteBudget (u32::MAX = unbak_core::MAX_BUDGET_CAPACITY) paired with 6 GiB container memory limit (Goal G3)
   byteBudgetBytes: 4294967295
@@ -296,9 +327,9 @@ helm upgrade --install unbak deploy/helm/unbak \
   --wait
 ```
 
-The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, or `worker.auth.existingSecretName` is omitted, or if any of those Secret names collide (enforcing Risk R7 blast-radius separation at render time). It also fails closed at render time if `kek.mountPath` or `worker.auth.mountPath` is relative, ends with `/`, or shares/nests parent directories (both Secrets are mounted read-only without `subPath`, so they must live in sibling directories such as `/run/secrets/unbak/kek/kek.json` and `/run/secrets/unbak/worker/token`), or if `worker.byteBudgetBytes` is outside `1..=4294967295` (`unbak_core::MAX_BUDGET_CAPACITY`) or `worker.concurrency.leasePollIntervalSeconds < 0.001`. Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
+The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName`, `server.bootstrap.admin.existingSecretName` (unless `server.bootstrap.allowEmptyAdmin: true`), or `worker.auth.existingSecretName` is omitted, if any of those Secret names (including `server.bootstrap.approver.existingSecretName`) collide (enforcing Risk R7 blast-radius separation at render time), or if `server.replicaCount > 1` while `InMemoryStore` is active (unless `server.allowMultiReplicaInMemory: true` is set for testing). It also fails closed at render time if any Secret `mountPath` (`kek.mountPath`, `worker.auth.mountPath`, or enabled `server.bootstrap.*.mountPath`) is relative, ends with `/`, or shares/nests parent directories (all Secrets are mounted read-only without `subPath`, so they must live in sibling directories under `/run/secrets/unbak/`), if `worker.auth.mode` is neither `"credentials"` nor `"tokenFile"` (or `worker.auth.username` is empty in `"credentials"` mode), or if `worker.byteBudgetBytes` is outside `1..=4294967295` (`unbak_core::MAX_BUDGET_CAPACITY`) or `worker.concurrency.leasePollIntervalSeconds < 0.001`. Likewise, when `networkPolicy.enabled` is `true`, rendering fails closed if any enabled egress target (`networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, or `networkPolicy.server.oidcEgress` when `oidc.enabled` is `true`) does not configure at least one explicit peer (`cidrs`, `namespaceSelector`, or `podSelector`). Disable unused targets explicitly (for example `networkPolicy.worker.clickhouse.enabled: false`), or set `networkPolicy.enabled: false` in local dev clusters without a NetworkPolicy CNI.
 
-> **Transport security (mTLS / TLS):** By default, `unbak-worker` reaches `unbak-server` over the cluster-internal `ClusterIP` Service carrying its bearer token (`--token-file /run/secrets/unbak/worker/token`). Production clusters **must** enforce CNI/service-mesh mTLS (Cilium, Istio, or Linkerd) or enable TLS on `unbak-server` so worker bearer tokens and wrapped-secret responses are encrypted in transit.
+> **Transport security (mTLS / TLS):** By default, `unbak-worker` reaches `unbak-server` over the cluster-internal `ClusterIP` Service, exchanging its credentials (`--username` / `--password-file /run/secrets/unbak/worker/password`) via `POST /api/auth/login` for an in-memory `ML-DSA-65` bearer token. Production clusters **must** enforce CNI/service-mesh mTLS (Cilium, Istio, or Linkerd) or enable TLS on `unbak-server` so worker login credentials, bearer tokens, and wrapped-secret responses are encrypted in transit.
 
 ### Security Hardening Enforced by Default
 
@@ -313,7 +344,7 @@ The chart fails closed if `kek.existingSecretName`, `postgres.existingSecretName
 | `NetworkPolicy` ingress / egress | Port `8080` from workers + configured UI/Ingress/metrics peers; fail-closed egress peers for Postgres and OIDC | **Default-deny all ingress (`ingress: []`)**; fail-closed egress peers; default object-store egress excludes RFC1918 and link-local/IMDS (`169.254.0.0/16`) |
 | Ephemeral disk | Bounded `/tmp` (`64Mi`) | Bounded encrypted-spill `emptyDir` (`10Gi` `sizeLimit`) |
 | KEK mount | Read-only `/run/secrets/unbak/kek/kek.json` via `/run/secrets/unbak/kek` (`288` / `0440`, no `subPath`) | Read-only `/run/secrets/unbak/kek/kek.json` via `/run/secrets/unbak/kek` (`288` / `0440`, no `subPath`) |
-| Worker auth token | N/A | Dedicated read-only `/run/secrets/unbak/worker/token` via sibling `/run/secrets/unbak/worker` (`288` / `0440`, `--token-file`, no `subPath`) |
+| Bootstrap & worker auth Secrets | Dedicated read-only `/run/secrets/unbak/bootstrap-admin/password` (and optional `bootstrap-approver/password`) (`288` / `0440`, no `subPath`) | Dedicated read-only `/run/secrets/unbak/worker/password` via sibling `/run/secrets/unbak/worker` (`288` / `0440`, `--username` + `--password-file` default or `--token-file`, no `subPath`) |
 
 ---
 

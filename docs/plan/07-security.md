@@ -1,20 +1,35 @@
 # 7 · Security
 
-## Threats and controls
+This document separates active, code-verified runtime and CI protections (**Implemented Controls**) from roadmap items not yet implemented (**Planned Controls**).
+
+## Implemented Controls
+
+### Threats and active controls
 
 | Threat | Control |
 |---|---|
-| Hostile backup files (from third parties) | Rust, no `unsafe` in decoders, checked arithmetic, a length check on every header field, decompression-bomb limits (a block can't claim more than 64 KiB × unit), all allocations through the ByteBudget, fuzzing, and a sandboxed worker (read-only root, no inbound port, resource limits) |
-| Key exposure (backup certificates and passwords, tokenization and date-shift keys) | **Envelope encryption in the metadata DB** ([ADR 0008](../adr/0008-keys-in-metadata-db.md), [ADR 0012](../adr/0012-rbac-permissions-and-pqc.md)): each secret is encrypted with its own DEK (AES-256-GCM, its id as AAD), and the DEK is wrapped by a KEK (v1) or hybrid `ML-KEM-768 + classical KEK` via `HKDF-SHA256` (v2) that is **never stored in the DB**. The KEK is mounted as a secret file, rotatable, with a key id per row. Workers fetch wrapped secrets for their lease only and unwrap them in `mlock`ed memory, zeroized on exit. Never in argv, env (except the KEK path), logs or errors. EKM-held keys are refused |
-| Database dump or backup of the metadata DB is stolen | Holds only ciphertext and wrapped DEKs. Useless without the KEK (and v2 ML-KEM-768 decapsulation key), which live in a separate secret store, and the docs say so plainly |
-| PHI leaving by mistake | Deny by default, mandatory projection pushdown, lower-env validation, four-eyes approval (unconditional `author_id != approver_id`), canary leak scan in CI and optionally per run |
-| PHI in the control plane | Samples are masked by default, unmasking needs `samples:unmask` and is audited, sample retention is limited (default 7 days), and the server never streams row data |
-| PHI in logs, traces, errors | Typed `Sensitive<T>` wrappers with redacting `Debug`/`Display`, a clippy lint or CI grep for raw value formatting in decoder/de-id crates, and the canary log scan |
+| Hostile backup files (from third parties) | Safe Rust (`#![forbid(unsafe_code)]`), checked arithmetic, a length check on every header field, decompression-bomb limits (a block can't claim more than 64 KiB × unit), all data-scaling allocations through `ByteBudget`, fuzz targets in `fuzz/fuzz_targets/`, and a sandboxed worker deployment profile (read-only root, no inbound port, resource limits) |
+| Key exposure (backup certificates and passwords, tokenization and date-shift keys) | **Envelope encryption in the metadata DB** ([ADR 0008](../adr/0008-keys-in-metadata-db.md), [ADR 0012](../adr/0012-rbac-permissions-and-pqc.md)): `crates/unbak-keys` enforces `#![forbid(unsafe_code)]` and unwraps key material into non-reallocating `Zeroizing` `SecretBytes` buffers (`Zeroizing<Box<[u8]>>`) deterministically zeroized on drop. Each secret is encrypted with its own DEK (AES-256-GCM, its id as AAD), and the DEK is wrapped by a KEK (v1) or hybrid `ML-KEM-768 + classical KEK` via `HKDF-SHA256` (v2) that is **never stored in the DB**. The KEK is mounted as a secret file (`UNBAK_KEK_FILE`), rotatable, with a key id per row. Never in argv, env (except the KEK path), logs, or errors. EKM-held keys are refused |
+| Database dump or backup of the metadata DB is stolen | Holds only ciphertext and wrapped DEKs. Useless without the KEK (and v2 `ML-KEM-768` decapsulation key), which live in a separate secret store, and the docs say so plainly |
+| PHI leaving by mistake | Deny by default, mandatory projection pushdown, lower-env validation, four-eyes approval (unconditional `author_id != approver_id`), canary leak scan in tests/CI |
+| PHI in the control plane | Samples are masked by default, unmasking requires the `samples:unmask` permission (enforced server-side and reflected in the UI) and is audited, and the server never streams row data |
+| PHI in logs, traces, errors | Typed `Sensitive<T>` wrappers with redacting `Debug`/`Display` and the canary log scan |
 | Over-privileged sinks | The ClickHouse user may INSERT only into stage/scratch tables. Swaps are done by a separate role used only by the commit step. Object-store credentials are scoped to the sink's prefix |
-| Object-store access | Source credentials are read-only and scoped to one container or prefix, and expire where the provider allows. LOB spill files are encrypted with an in-memory key, under a disk quota, and deleted on exit |
-| Auth, sessions & harvest-now-decrypt-later credentials | Argon2id password hashing + browser-to-server **NIST FIPS 203 `ML-KEM-768` + `HKDF-SHA256` + `AES-256-GCM`** credential encapsulation (zero plaintext passwords leave the browser), **NIST FIPS 204 `ML-DSA-65`** signed bearer tokens (`unbak_pqt_...`) with SHA-256 hash revocation checks, granular 16-permission RBAC with custom roles & `deny`-wins overrides, and server-enforced self-lockout / last-admin / instant session-revocation guardrails ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md)) |
-| Supply chain | `cargo-deny` (licences: blocks GPL/AGPL; advisories; bans), `cargo-audit`, `npm audit`, pinned toolchain, pure-Rust PQC (`ml-kem`, `ml-dsa`, `@noble/post-quantum`, zero `openssl`), SBOM, signed images and release artifacts, reproducible builds where practical |
-| Tamper with or forge audit trail | Append-only, SHA-256 hash-chained `audit_log` with detached **NIST FIPS 204 `ML-DSA-65`** signatures on every entry, archived retired verifying keys across rotations, server verification (`POST /api/audit/verify`), independent browser-side verification, and periodic anchors exported to WORM storage |
+| Object-store access | Source credentials are read-only and scoped to one container or prefix, and expire where the provider allows |
+| Auth, sessions, RBAC & harvest-now-decrypt-later credentials | Argon2id password hashing with per-instance concurrency limiting (`DEFAULT_ARGON2_MAX_CONCURRENCY = 4`, reserving headroom for admin mutations) + browser-to-server **NIST FIPS 203 `ML-KEM-768` + `HKDF-SHA256` + `AES-256-GCM`** credential encapsulation (zero plaintext passwords leave the browser), **NIST FIPS 204 `ML-DSA-65`** signed bearer tokens (`unbak_pqt_...`) verified with O(1) SHA-256 hash and active-user lookup before `spawn_blocking` PQC signature verification, granular 16-permission RBAC with custom roles and `deny`-wins overrides, and server-enforced administration guardrails covering last-active-admin, self-lockout, immediate session revocation, high-risk auditing, four-eyes separation, privilege-subset, non-self-escalation, and target-dominance ([ADR 0012](../adr/0012-rbac-permissions-and-pqc.md)) |
+| HTTP & WebSocket resource exhaustion / CSWSH | `POST /api/auth/login` enforces concurrency load shedding (HTTP `429`), a `16 KiB` body limit (`LOGIN_MAX_BODY_BYTES`), and a `10 s` request timeout (`DEFAULT_LOGIN_REQUEST_TIMEOUT`); non-WebSocket HTTP routes enforce a `30 s` default timeout (`DEFAULT_HTTP_REQUEST_TIMEOUT`). `GET /api/events/ws` enforces `Origin` validation (HTTP `403`), `16 KiB` message/frame caps, `64` isolated pre-auth handshake slots (`DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS`), `1024` global and `16` per-user authenticated socket caps (`DEFAULT_MAX_WS_CONNECTIONS_PER_USER`) with RFC 6455 close code `1013`, and a `30 s` `Ping` PQC re-verification cooldown ([ADR 0013](../adr/0013-realtime-websockets-sharedworker.md)) |
+| Tamper with or forge audit trail | Append-only, SHA-256 hash-chained `audit_log` with detached **NIST FIPS 204 `ML-DSA-65`** signatures on every entry, archived retired verifying keys across rotations, server verification at `GET /api/audit/verify` offloaded to `spawn_blocking` and concurrency-limited (`MAX_CONCURRENT_AUDIT_VERIFICATIONS = 2`, returning `429` on permit timeout), and independent off-thread browser-side verification |
+| Supply chain & CI checks | `cargo-deny` (`licenses`, `advisories`, `bans`, `sources`; blocks GPL/AGPL and `openssl`) runs in `.github/workflows/ci.yml`, pinned Rust toolchain (`rust-toolchain.toml`), pure-Rust PQC (`ml-kem`, `ml-dsa`, `@noble/post-quantum`, zero `openssl`), opt-in CodeQL (`.github/workflows/codeql.yml`), Dependency Review (`.github/workflows/dependency-review.yml`), and OpenSSF Scorecard (`.github/workflows/scorecard.yml`) workflows gated on `vars.ENABLE_CODE_SCANNING == 'true'`, plus `.github/workflows/release.yml` generating CycloneDX (Rust) and SPDX (container) SBOMs for tagged releases (`v*`) and manual `workflow_dispatch` dry-runs alongside keyless `cosign` signatures and SLSA build provenance attestations (`actions/attest-build-provenance`) on tagged releases |
+
+## Planned Controls
+
+The following controls are planned roadmap items and are **not** yet implemented or enforced in the current runtime or PR CI:
+
+- **Process-level worker memory locking (`mlockall`):** Calling `mlockall` and disabling core dumps at hardened worker startup (keeping `unbak-keys` 100% safe Rust without `unsafe` `mlock` calls).
+- **Automated 7-day sample retention TTL:** Time-bound background expiry and pruning of stored column samples.
+- **Encrypted LOB spill files:** Encrypting temporary LOB spill files with an ephemeral in-memory key under a strict disk quota and deleting them on exit.
+- **WORM audit anchors:** Periodically exporting signed audit-chain checkpoints/anchors to external WORM storage.
+- **Additional PR CI scanners and checks:** Running `cargo-audit`, `npm audit`, custom Semgrep rules (for "no value formatting" and "no `unsafe`"), and PR-level SBOM/provenance verification checks (complementing the release-time SBOM, keyless `cosign`, and SLSA provenance workflow in `.github/workflows/release.yml`).
 
 ## Open-source specifics
 
@@ -22,8 +37,8 @@
   advisories) and a response SLA. Decoder crashes found by fuzzing count as security issues until triaged.
 - **Contributions to security-critical crates** (decoders, keys, de-id, policy, auth) need a
   maintainer review plus the `security-reviewer` pass, and CODEOWNERS enforces it.
-- **Static analysis:** clippy (pedantic set for the critical crates), cargo-audit, cargo-deny,
-  fuzzing (OSS-Fuzz application once public), CodeQL for the TypeScript UI, and Semgrep rules for
-  "no value formatting" and "no `unsafe`".
+- **Static analysis:** clippy (`-D warnings` workspace-wide and pedantic set for critical crates),
+  `cargo-deny`, fuzzing smoke runs in CI (OSS-Fuzz application once public), and opt-in CodeQL /
+  Dependency Review / OpenSSF Scorecard workflows when `ENABLE_CODE_SCANNING == 'true'`.
 - **No secrets in CI for PRs from forks.** Scale tests and anything credentialed run only on
   maintainer-approved workflows.
