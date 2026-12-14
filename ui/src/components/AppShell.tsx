@@ -300,7 +300,7 @@ export function AppShell({
             <nav
               ref={navRef}
               aria-label="Primary navigation"
-              className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain scroll-pr-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              className="flex lg:flex-col min-w-0 flex-1 lg:flex-none gap-1 lg:gap-2 overflow-x-auto overscroll-x-contain scroll-px-10 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
             >
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
@@ -429,7 +429,7 @@ export function AppShell({
                   aria-controls="mobile-user-menu"
                   aria-label={`Account and theme menu for ${user.username}`}
                   onClick={() => setMobileMenuOpen((open) => !open)}
-                  className="sm:hidden inline-flex h-9 items-center gap-1 rounded-full border border-outline-variant bg-surface-container-low pl-1 pr-2 text-xs font-semibold text-on-surface hover:bg-surface-container transition-colors"
+                  className="sm:hidden inline-flex h-9 items-center gap-1 rounded-full border border-outline bg-surface-container-low pl-1 pr-2 text-xs font-semibold text-on-surface hover:bg-surface-container transition-colors"
                 >
                   <span
                     aria-hidden="true"
@@ -447,7 +447,7 @@ export function AppShell({
                     role="dialog"
                     aria-label="Account and theme menu"
                     tabIndex={-1}
-                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline-variant bg-white shadow-lg p-3 space-y-3 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline bg-white shadow-lg p-3 space-y-3 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
                   >
                     <div className="space-y-2 border-b border-slate-200 pb-2.5">
                       <div className="flex items-center gap-2 text-sm text-on-surface">
