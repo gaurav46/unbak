@@ -23,14 +23,14 @@ use crate::models::{
     DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
-    Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
+    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -679,6 +679,31 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         user_id: Uuid,
     ) -> Result<RevokeSessionsResponse>;
+
+    /// Rotate the authenticated caller's own local password after verifying `current_password`.
+    ///
+    /// Does not require `users:manage`. Implementations must verify `current_password` under the
+    /// bounded `Argon2Limiter` (returning [`ServerError::TooManyRequests`] under saturation and
+    /// [`ServerError::Unauthorized`] if incorrect), validate `new_password` strength, reject reuse
+    /// of the identical password, hash `new_password` under `Argon2Limiter`, atomically replace the
+    /// stored hash and revoke all existing bearer tokens for `actor.id()`, and append an
+    /// `auth.password_changed` audit entry without leaking plaintext secrets.
+    ///
+    /// Returns the number of previously active bearer sessions revoked.
+    async fn change_own_password(
+        &self,
+        actor: &AuthUser,
+        current_password: ZeroizingSecret,
+        new_password: ZeroizingSecret,
+        pqc_transport: &str,
+    ) -> Result<u32>;
+
+    /// Revoke the caller's current bearer token hash and append an `auth.logout` audit entry.
+    async fn logout_session(
+        &self,
+        actor: &AuthUser,
+        token_hash: &[u8; 32],
+    ) -> Result<LogoutResponse>;
 
     /// Permanently delete a local user account (rejects self-deletion and last-active-admin deletion).
     ///

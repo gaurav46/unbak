@@ -49,8 +49,8 @@ use crate::models::{
     DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
     DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
     ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
@@ -65,7 +65,8 @@ use crate::store::{
     NewClassificationSuggestion, NewUser, RunListParams, has_full_admin_permissions,
     hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
     sanitize_error_detail, validate_connection_config, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    validate_password_strength, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -1111,6 +1112,22 @@ impl StoreInner {
         );
         self.user_tokens.entry(user_id).or_default().insert(key);
         self.token_expiries.insert((expires_at, token_hash));
+    }
+
+    fn revoke_single_token_locked(&mut self, token_hash: [u8; 32]) -> bool {
+        let key = TokenHashKey(token_hash);
+        if let Some(tok) = self.tokens_by_hash.remove(&key) {
+            self.token_expiries.remove(&(tok.expires_at, token_hash));
+            if let Some(user_set) = self.user_tokens.get_mut(&tok.user_id) {
+                user_set.remove(&key);
+                if user_set.is_empty() {
+                    self.user_tokens.remove(&tok.user_id);
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     fn revoke_user_tokens_locked(&mut self, user_id: Uuid) -> u32 {
@@ -5850,6 +5867,119 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn change_own_password(
+        &self,
+        actor: &AuthUser,
+        current_password: ZeroizingSecret,
+        new_password: ZeroizingSecret,
+        pqc_transport: &str,
+    ) -> Result<u32> {
+        validate_password_strength(&new_password)?;
+
+        let stored_hash = {
+            let guard = self.read()?;
+            let user = guard.users.get(&actor.id()).ok_or_else(|| {
+                ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+            })?;
+            if !user.active {
+                return Err(ServerError::Unauthorized(
+                    "invalid or expired bearer token".to_owned(),
+                ));
+            }
+            secret_string(user.password_hash.expose_secret().as_str())
+        };
+
+        let current_copy = secret_string(current_password.expose_secret().as_str());
+        if let Err(err) = self
+            .argon2_limiter
+            .try_verify_password_async(current_copy, stored_hash)
+            .await
+        {
+            return match err {
+                ServerError::Unauthorized(_) => Err(ServerError::Unauthorized(
+                    "current password is incorrect".to_owned(),
+                )),
+                other => Err(other),
+            };
+        }
+
+        if bool::from(
+            new_password
+                .expose_secret()
+                .as_bytes()
+                .ct_eq(current_password.expose_secret().as_bytes()),
+        ) {
+            return Err(ServerError::Validation(
+                "new password must be different from current password".to_owned(),
+            ));
+        }
+
+        let new_hash = self
+            .argon2_limiter
+            .hash_password_async(new_password)
+            .await?;
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (revoked_count, audit_rx) = {
+            let mut guard = self.write()?;
+            let user_id = actor.id();
+            let username = {
+                let user = guard.users.get_mut(&user_id).ok_or_else(|| {
+                    ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+                })?;
+                if !user.active {
+                    return Err(ServerError::Unauthorized(
+                        "invalid or expired bearer token".to_owned(),
+                    ));
+                }
+                user.password_hash = secret_string(new_hash);
+                user.username.clone()
+            };
+            let revoked_count = guard.revoke_user_tokens_locked(user_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.password_changed".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "username": username,
+                    "revoked_sessions": revoked_count,
+                    "transport_crypto": pqc_transport,
+                    "token_signature_algorithm": PQC_SIG_ALGORITHM
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (revoked_count, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(revoked_count)
+    }
+
+    async fn logout_session(
+        &self,
+        actor: &AuthUser,
+        token_hash: &[u8; 32],
+    ) -> Result<LogoutResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let audit_rx = {
+            let mut guard = self.write()?;
+            guard.revoke_single_token_locked(*token_hash);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "auth.logout".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: actor.id().to_string(),
+                metadata: json!({
+                    "username": actor.profile.username
+                }),
+            };
+            audit_permit.enqueue(audit_event)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(LogoutResponse { logged_out: true })
     }
 
     async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse> {

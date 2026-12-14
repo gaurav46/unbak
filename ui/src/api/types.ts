@@ -6,6 +6,9 @@ export type Role = Schemas['Role'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
+export type ChangePasswordRequest = Schemas['ChangePasswordRequest'];
+export type ChangePasswordResponse = Schemas['ChangePasswordResponse'];
+export type LogoutResponse = Schemas['LogoutResponse'];
 
 export type Connection = Schemas['Connection'];
 export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];

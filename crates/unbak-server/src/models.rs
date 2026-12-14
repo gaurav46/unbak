@@ -744,6 +744,90 @@ impl fmt::Debug for LoginResponse {
     }
 }
 
+/// Request body for `POST /api/auth/change-password` (self-service for any authenticated active user).
+///
+/// Accepts both current and new passwords as FIPS 203 `ML-KEM-768 + AES-256-GCM` envelopes
+/// (preferred for browser UI) or plaintext over TLS (CLI/automation compatibility).
+/// Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    /// Optional plaintext current password over TLS (redacted in logs).
+    #[serde(default)]
+    pub current_password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated current password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_current_password: Option<PqcEncryptedEnvelope>,
+    /// Optional plaintext new password over TLS (redacted in logs).
+    #[serde(default)]
+    pub new_password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated new password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_new_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for ChangePasswordRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangePasswordRequest")
+            .field("current_password", &"<redacted>")
+            .field(
+                "pqc_encrypted_current_password",
+                &self
+                    .pqc_encrypted_current_password
+                    .as_ref()
+                    .map(|e| &e.key_id),
+            )
+            .field("new_password", &"<redacted>")
+            .field(
+                "pqc_encrypted_new_password",
+                &self.pqc_encrypted_new_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Response returned by `POST /api/auth/change-password` containing a freshly rotated
+/// `ML-DSA-65` bearer token for the active caller after revoking all prior sessions.
+///
+/// Custom [`fmt::Debug`] redacts `access_token`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ChangePasswordResponse {
+    /// Freshly minted post-quantum (`ML-DSA-65`) signed bearer token for the active caller.
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Expiration timestamp in UTC.
+    pub expires_at: Timestamp,
+    /// Credential transport protection used (`"ML-KEM-768+AES-256-GCM"` or `"plaintext-over-tls"`).
+    pub pqc_transport: String,
+    /// Signature algorithm protecting the issued bearer token (`"ML-DSA-65"`).
+    pub token_signature_algorithm: String,
+    /// Number of previously active bearer sessions revoked.
+    pub revoked_sessions: u32,
+    /// Refreshed authenticated user profile.
+    pub user: UserProfile,
+}
+
+impl fmt::Debug for ChangePasswordResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChangePasswordResponse")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("expires_at", &self.expires_at)
+            .field("pqc_transport", &self.pqc_transport)
+            .field("token_signature_algorithm", &self.token_signature_algorithm)
+            .field("revoked_sessions", &self.revoked_sessions)
+            .field("user", &self.user)
+            .finish()
+    }
+}
+
+/// Response returned by `POST /api/auth/logout`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogoutResponse {
+    /// Always `true` once the caller's bearer token hash has been revoked.
+    pub logged_out: bool,
+}
+
 /// Envelope-encrypted secret reference returned by APIs (ADR 0008 — NEVER contains plaintext).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SecretRef {

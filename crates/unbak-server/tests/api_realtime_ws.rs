@@ -1433,3 +1433,96 @@ async fn benchmark_ws_revalidation_and_role_update_burst_1024_connections() {
         AFFECTED_ROLE_HOLDERS
     );
 }
+
+#[tokio::test]
+async fn self_service_password_change_revokes_sibling_ws_and_rotated_token_connects_cleanly() {
+    let srv = spawn_test_server().await;
+
+    // Sign in as viewer from two separate sessions (active tab + sibling tab).
+    let active_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+    let sibling_token = login(&srv.app, "ws.viewer", "viewer-pass-123").await;
+    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+
+    // Connect sibling viewer WS and an unrelated admin WS.
+    let (mut sibling_ws, _) = connect_async(&srv.ws_url).await.expect("sibling connect");
+    sibling_ws
+        .send(Message::Text(auth_frame_json(&sibling_token).into()))
+        .await
+        .expect("sibling auth");
+    assert!(matches!(
+        read_ws_frame(&mut sibling_ws).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    let (mut admin_ws, _) = connect_async(&srv.ws_url).await.expect("admin connect");
+    admin_ws
+        .send(Message::Text(auth_frame_json(&admin_token).into()))
+        .await
+        .expect("admin auth");
+    assert!(matches!(
+        read_ws_frame(&mut admin_ws).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    // Rotate password from active session via POST /api/auth/change-password.
+    let (status, body) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&active_token),
+        Some(json!({
+            "current_password": "viewer-pass-123",
+            "new_password": "viewer-pass-rotated-456"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "change-password failed: {body}");
+    let rotated_token = body["access_token"]
+        .as_str()
+        .expect("rotated access_token")
+        .to_owned();
+
+    // Sibling viewer WS must immediately receive SessionRevoked and close with 4401.
+    assert!(matches!(
+        read_ws_frame(&mut sibling_ws).await,
+        WsServerFrame::SessionRevoked { .. }
+    ));
+    expect_close_code(&mut sibling_ws, WS_CLOSE_UNAUTHORIZED).await;
+
+    // Unrelated admin WS stays open and responds to Ping.
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("ping json");
+    admin_ws
+        .send(Message::Text(ping_json.clone().into()))
+        .await
+        .expect("admin ping");
+    let admin_reply = read_ws_frame(&mut admin_ws).await;
+    assert!(
+        matches!(
+            admin_reply,
+            WsServerFrame::Pong | WsServerFrame::Event { .. }
+        ),
+        "unexpected admin reply: {admin_reply:?}"
+    );
+
+    // Rotated token authenticates a fresh WS connection cleanly.
+    let (mut rotated_ws, _) = connect_async(&srv.ws_url).await.expect("rotated connect");
+    rotated_ws
+        .send(Message::Text(auth_frame_json(&rotated_token).into()))
+        .await
+        .expect("rotated auth");
+    assert!(matches!(
+        read_ws_frame(&mut rotated_ws).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+    rotated_ws
+        .send(Message::Text(ping_json.into()))
+        .await
+        .expect("rotated ping");
+    assert!(matches!(
+        read_ws_frame(&mut rotated_ws).await,
+        WsServerFrame::Pong
+    ));
+
+    srv.events.shutdown_token().cancel();
+    let _ = srv.serve_handle.await;
+}

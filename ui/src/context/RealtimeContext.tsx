@@ -128,7 +128,7 @@ function initialTransportKind(options?: RealtimeClientOptions): RealtimeTranspor
 
 export function RealtimeProvider({ children, clientOptions }: RealtimeProviderProps) {
   const queryClient = useQueryClient();
-  const { user, applyLiveProfileUpdate, revokeSession } = useSession();
+  const { user, tokenVersion, applyLiveProfileUpdate, revokeSession } = useSession();
   const userId = user?.id ?? null;
 
   const clientRef = useRef<RealtimeClient | null>(null);
@@ -423,7 +423,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       return;
     }
     client.connect(token, user);
-  }, [userId, clearAllToastTimers]); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally keyed on userId so live profile updates reuse the open socket
+  }, [userId, tokenVersion, clearAllToastTimers]); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally keyed on userId + tokenVersion so live profile updates reuse the open socket while password-change token rotations re-auth it
 
   const feed = userId && sessionFeed.ownerId === userId ? sessionFeed.items : EMPTY_FEED;
   const toasts = userId && sessionToasts.ownerId === userId ? sessionToasts.items : EMPTY_TOASTS;

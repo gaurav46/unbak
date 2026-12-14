@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
@@ -22,7 +22,8 @@ use uuid::Uuid;
 
 use crate::audit::AuditEvent;
 use crate::auth::{
-    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
+    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
+    secret_string,
 };
 use crate::error::{ApiJson, ApiPath, ApiQuery, Result, ServerError};
 use crate::events::{
@@ -30,23 +31,23 @@ use crate::events::{
 };
 use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionTestResponse, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
-    LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    CatalogResponse, ChangePasswordRequest, ChangePasswordResponse, ClassificationRecord,
+    ClassificationSuggestion, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    ConnectionTestResponse, CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateUserRequest, DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
+    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
+    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ResetPasswordRequest, ReviewClassificationRequest, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -326,6 +327,7 @@ pub fn build_router(mut state: AppState) -> Router {
 
     let login_route = Router::new()
         .route("/api/auth/login", post(login))
+        .route("/api/auth/change-password", post(change_password))
         .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
@@ -359,6 +361,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
+        .route("/api/auth/logout", post(logout))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
@@ -622,6 +625,92 @@ async fn login(
 
 async fn get_me(user: AuthUser) -> Json<UserProfile> {
     Json(user.profile)
+}
+
+async fn change_password(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<ChangePasswordRequest>,
+) -> Result<Json<ChangePasswordResponse>> {
+    let current_aad = format!("auth.change-password.current:{}", user.id());
+    let (current_password, current_transport) = resolve_credential_password(
+        &state,
+        &current_aad,
+        req.pqc_encrypted_current_password.as_ref(),
+        req.current_password.as_deref(),
+    )
+    .await?;
+
+    let new_aad = format!("auth.change-password.new:{}", user.id());
+    let (new_password, new_transport) = resolve_credential_password(
+        &state,
+        &new_aad,
+        req.pqc_encrypted_new_password.as_ref(),
+        req.new_password.as_deref(),
+    )
+    .await?;
+
+    let pqc_transport = if current_transport == PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+        && new_transport == PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+    {
+        PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+    } else {
+        PLAINTEXT_TRANSPORT_LABEL
+    };
+
+    let revoked_sessions = state
+        .store
+        .change_own_password(&user, current_password, new_password, pqc_transport)
+        .await?;
+
+    let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let token = state
+        .store
+        .mint_pqc_session_token(user.id(), "session", expires_at)
+        .await?;
+    let refreshed_user = state.store.get_user(user.id()).await?;
+
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user.id().to_string(),
+        None,
+        format!(
+            "{} changed their password and revoked {} active session(s)",
+            user.profile.username, revoked_sessions
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+
+    Ok(Json(ChangePasswordResponse {
+        access_token: token.expose_secret().as_str().to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_at,
+        pqc_transport: pqc_transport.to_owned(),
+        token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+        revoked_sessions,
+        user: refreshed_user,
+    }))
+}
+
+async fn logout(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LogoutResponse>> {
+    let raw_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
+        })?;
+    let token_hash = hash_bearer_token(&secret_string(raw_token));
+    let response = state.store.logout_session(&user, &token_hash).await?;
+    Ok(Json(response))
 }
 
 async fn list_permissions(_user: AuthUser) -> Json<Vec<PermissionInfo>> {

@@ -52,6 +52,10 @@ export interface ApiCallOptions<Op> {
   query?: ParamsOf<Op, 'query'>;
   body?: RequestBodyOf<Op>;
   signal?: AbortSignal;
+  /** Skip triggering the global 401 unauthorized session-expiry listener for this request. */
+  skipUnauthorizedHandler?: boolean;
+  /** Override the module-level bearer token for this single request (used for best-effort logout). */
+  bearerTokenOverride?: string;
 }
 
 export class ApiClientError extends Error {
@@ -210,9 +214,10 @@ export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
 ): Promise<SuccessBody<Operation<R, M>>> {
   const url = buildApiUrl(route, options.path, options.query);
 
+  const activeToken = options.bearerTokenOverride ?? bearerToken;
   const headers = new Headers({ Accept: 'application/json' });
   if (options.body !== undefined) headers.set('Content-Type', 'application/json');
-  if (bearerToken) headers.set('Authorization', `Bearer ${bearerToken}`);
+  if (activeToken) headers.set('Authorization', `Bearer ${activeToken}`);
 
   const response = await fetchOrNetworkError(url, {
     method: method.toUpperCase(),
@@ -223,7 +228,7 @@ export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
   });
 
   if (!response.ok) {
-    if (response.status === 401 && bearerToken) {
+    if (response.status === 401 && activeToken && !options.skipUnauthorizedHandler) {
       unauthorizedListener?.();
     }
     throw await toClientError(response);
