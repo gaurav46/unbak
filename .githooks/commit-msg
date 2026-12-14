@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Native commit-msg hook for unbak.
+# Enforces DCO Signed-off-by trailer on non-merge commits.
+set -euo pipefail
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+    echo "commit-msg: commit message file not found." >&2
+    exit 1
+fi
+
+# Skip merge commits (matches .github/workflows/ci.yml dco job).
+merge_head="$(git rev-parse --git-path MERGE_HEAD)"
+if [ -f "$merge_head" ]; then
+    exit 0
+fi
+
+if ! git stripspace --strip-comments < "$msg_file" \
+    | git interpret-trailers --parse \
+    | grep -qiE '^Signed-off-by:[[:space:]]+.+'; then
+    echo "commit-msg: missing DCO Signed-off-by trailer." >&2
+    echo "Re-run your commit with: git commit -s" >&2
+    exit 1
+fi

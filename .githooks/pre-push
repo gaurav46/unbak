@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Native pre-push hook for unbak.
+# Runs slower workspace static checks for changed areas before pushing.
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+is_zero_oid() {
+    [[ "$1" =~ ^0+$ ]]
+}
+
+check_rust=0
+check_ui=0
+
+record_path() {
+    local path="$1"
+    [ -n "$path" ] || return 0
+    case "$path" in
+        crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|deny.toml|*.rs)
+            check_rust=1
+            ;;
+    esac
+    case "$path" in
+        ui/*)
+            check_ui=1
+            ;;
+    esac
+}
+
+while read -r local_ref local_oid remote_ref remote_oid; do
+    [ -n "${local_oid:-}" ] || continue
+
+    # Branch deletion on remote; nothing to validate.
+    if is_zero_oid "$local_oid"; then
+        continue
+    fi
+
+    if ! is_zero_oid "${remote_oid:-}" && git cat-file -e "${remote_oid}^{commit}" 2>/dev/null; then
+        while IFS= read -r path; do
+            record_path "$path"
+        done < <(git diff --name-only "${remote_oid}..${local_oid}")
+    else
+        while IFS= read -r path; do
+            record_path "$path"
+        done < <(git log --name-only --pretty=format: "$local_oid" --not --remotes)
+    fi
+done
+
+if [ "$check_rust" -eq 1 ]; then
+    echo "pre-push: running cargo clippy..."
+    if ! cargo clippy --workspace --all-targets --all-features --locked -- -D warnings; then
+        echo "pre-push: cargo clippy failed." >&2
+        echo "Fix warnings and re-run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings" >&2
+        exit 1
+    fi
+
+    echo "pre-push: running cargo deny check..."
+    if ! command -v cargo-deny >/dev/null 2>&1; then
+        echo "pre-push: cargo-deny is not installed." >&2
+        echo "Install it by running: bash .agents/install.sh" >&2
+        exit 1
+    fi
+    if ! cargo deny --all-features --locked check; then
+        echo "pre-push: cargo deny check failed." >&2
+        echo "Re-run: cargo deny --all-features --locked check" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_ui" -eq 1 ]; then
+    echo "pre-push: running UI typecheck..."
+    if ! (cd ui && npm run typecheck); then
+        echo "pre-push: UI typecheck failed." >&2
+        echo "Fix TypeScript errors and re-run: (cd ui && npm run typecheck)" >&2
+        exit 1
+    fi
+fi

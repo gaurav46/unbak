@@ -37,6 +37,14 @@ running the CLI, server, worker and UI, and running every kind of test. In short
 - Docker, for the local stack (Postgres, ClickHouse, an S3-compatible object store), the backup factory and `smoke_*` tests
 - Python 3.10 or newer, for the backup factory and the deck in `docs/deck/`
 
+Enable the repository's native Git hooks once per clone (done automatically by `bash .agents/install.sh`):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hooks run fast staged checks on `pre-commit` (`cargo fmt`, `ui/` `npm run format:check` and `npm run lint`, `docs/deck/unbak-plan.html` freshness, and offline `lychee` link checks), enforce `Signed-off-by` on `commit-msg`, and run `cargo clippy`, `cargo deny check`, and `ui/` `npm run typecheck` on `pre-push`.
+
 ## Making a change
 
 1. Fork the repository and create a branch from `main` (`feat/…`, `fix/…`, `docs/…`).
@@ -44,8 +52,9 @@ running the CLI, server, worker and UI, and running every kind of test. In short
 3. Write tests. Bug fixes need a regression test, and decoder fixes need a fuzz corpus entry or an oracle case.
 4. Run the canonical CI-enforced checks locally before pushing: see
    [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands) (Rust
-   fmt/clippy/test/doc, `cargo deny`, UI checks including Playwright E2E, Helm render verification,
-   deck build, and offline `lychee` link checks).
+   fmt/clippy/test/doc, `cargo deny`, UI checks including `npm run format:check`, lint, typecheck,
+   unit tests, build, and Playwright E2E, Helm render verification, deck build, and offline `lychee`
+   link checks).
 
 5. **Sign off every commit** (Developer Certificate of Origin, below): `git commit -s`.
 6. Use [Conventional Commits](https://www.conventionalcommits.org/) for the PR title, for example

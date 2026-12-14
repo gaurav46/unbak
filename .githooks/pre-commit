@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Native pre-commit hook for unbak.
+# Enable with: git config core.hooksPath .githooks (or bash .agents/install.sh)
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+check_rust=0
+check_fuzz=0
+check_ui=0
+check_deck=0
+staged_md=()
+
+while IFS= read -r -d '' path; do
+    case "$path" in
+        fuzz/*.rs|fuzz/*/*.rs|fuzz/*/*/*.rs|fuzz/Cargo.toml)
+            check_fuzz=1
+            ;;
+        *.rs|Cargo.toml|*/Cargo.toml|rustfmt.toml)
+            check_rust=1
+            ;;
+    esac
+
+    case "$path" in
+        ui/*)
+            check_ui=1
+            ;;
+        docs/deck/source/*|docs/deck/build.py)
+            check_deck=1
+            ;;
+        *.md)
+            staged_md+=("$path")
+            ;;
+    esac
+done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if [ "$check_rust" -eq 1 ]; then
+    echo "pre-commit: checking Rust formatting..."
+    if ! cargo fmt --all --check; then
+        echo "pre-commit: Rust formatting check failed." >&2
+        echo "Fix with: cargo fmt --all" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_fuzz" -eq 1 ]; then
+    echo "pre-commit: checking fuzz crate formatting..."
+    if ! cargo fmt --manifest-path fuzz/Cargo.toml --all --check; then
+        echo "pre-commit: fuzz Rust formatting check failed." >&2
+        echo "Fix with: cargo fmt --manifest-path fuzz/Cargo.toml --all" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_ui" -eq 1 ]; then
+    echo "pre-commit: checking UI formatting and lint..."
+    if ! (cd ui && npm run format:check); then
+        echo "pre-commit: UI formatting check failed." >&2
+        echo 'Fix with: (cd ui && npx prettier --write "src/**/*.{ts,tsx,css}" "e2e/**/*.ts")' >&2
+        exit 1
+    fi
+    if ! (cd ui && npm run lint); then
+        echo "pre-commit: UI lint check failed." >&2
+        echo "Fix lint errors and re-verify with: (cd ui && npm run lint)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_deck" -eq 1 ]; then
+    echo "pre-commit: verifying docs/deck/unbak-plan.html is up to date..."
+    python3 docs/deck/build.py >/dev/null
+    if ! git diff --exit-code -- docs/deck/unbak-plan.html >/dev/null; then
+        echo "pre-commit: docs/deck/unbak-plan.html is stale or unstaged." >&2
+        echo "Fix with: python3 docs/deck/build.py && git add docs/deck/unbak-plan.html" >&2
+        exit 1
+    fi
+fi
+
+if [ "${#staged_md[@]}" -gt 0 ]; then
+    if command -v lychee >/dev/null 2>&1; then
+        echo "pre-commit: checking offline Markdown links..."
+        if ! lychee --offline --no-progress "${staged_md[@]}"; then
+            echo "pre-commit: broken offline Markdown link(s) detected." >&2
+            echo "Re-run with: lychee --offline --no-progress ${staged_md[*]}" >&2
+            exit 1
+        fi
+    else
+        echo "pre-commit: warning: lychee is not installed; skipping offline Markdown link check." >&2
+        echo "Install lychee (and cargo-deny) by running: bash .agents/install.sh" >&2
+    fi
+fi
