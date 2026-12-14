@@ -214,6 +214,46 @@ class CheckDocSyncTest(unittest.TestCase):
                 msg=f"expected unmatched SecurityAuditScreen.tsx error, got {errors}",
             )
 
+    def test_ui_readme_authenticated_and_total_screen_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _create_valid_fixture(root)
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Screens\n\n"
+                "Provides **3 authenticated screens** (4 screens total):\n\n"
+                "1. **Connections & Snapshots**: sources and sinks.\n"
+                "2. **Users & Access**: users and roles.\n"
+                "3. **Security & Audit**: PQC keys and audit verification.\n\n"
+                "## Real-Time Updates\n\n"
+                "All 3 authenticated screens stay synchronized.\n",
+            )
+            count, errors = check_doc_sync.check_ui_screens(root)
+            self.assertEqual(count, 3)
+            self.assertEqual(errors, [])
+
+            _write(
+                root,
+                "ui/README.md",
+                "# UI\n\n"
+                "## Screens\n\n"
+                "Provides **2 authenticated screens** (5 screens total):\n\n"
+                "1. **Connections & Snapshots**: sources and sinks.\n"
+                "2. **Users & Access**: users and roles.\n"
+                "3. **Security & Audit**: PQC keys and audit verification.\n",
+            )
+            _, errors = check_doc_sync.check_ui_screens(root)
+            self.assertTrue(
+                any("2 authenticated screens" in err for err in errors),
+                msg=f"expected stale authenticated count error, got {errors}",
+            )
+            self.assertTrue(
+                any("5 screens total" in err for err in errors),
+                msg=f"expected stale total count error, got {errors}",
+            )
+
     def test_clap_parser_multiline_and_explicit_long(self) -> None:
         sample = """
 struct SampleArgs {

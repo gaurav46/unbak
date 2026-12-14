@@ -52,7 +52,7 @@ while IFS= read -r -d '' path; do
     esac
 done < <(git diff --cached --name-only -z --diff-filter=ACMR)
 
-if [ "$check_doc_sync" -eq 0 ] && [ -n "$(git diff --cached --name-only --diff-filter=D)" ]; then
+if [ "$check_doc_sync" -eq 0 ] && ! git diff --cached --quiet --diff-filter=D; then
     check_doc_sync=1
 fi
 

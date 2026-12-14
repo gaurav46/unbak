@@ -40,8 +40,9 @@ Start here for repository-wide rules and CI-enforced checks.
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
 (`cargo fmt --all --check`, `cd ui && npm run format:check && npm run lint`, `docs/deck/build.py`
-freshness, and offline `lychee`), enforce DCO `Signed-off-by` on `commit-msg`, and run
-`cargo clippy`, `cargo deny --all-features --locked check`, and `cd ui && npm run typecheck` on `pre-push`.
+freshness, `python3 .github/scripts/check_doc_sync.py`, and offline `lychee`), enforce DCO
+`Signed-off-by` on `commit-msg`, and run `cargo clippy`, `cargo deny --all-features --locked check`,
+and `cd ui && npm run typecheck` on `pre-push`.
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
 (also listed in [docs/ci.md#pre-pr-verification-commands](docs/ci.md#pre-pr-verification-commands)):
@@ -78,6 +79,7 @@ npm run test:e2e
 ```bash
 python3 docs/deck/build.py
 git diff --exit-code -- docs/deck/unbak-plan.html
+python3 .github/scripts/check_doc_sync.py
 lychee --offline --no-progress './**/*.md'
 ```
 

@@ -38,7 +38,8 @@ NUMBER_WORDS: dict[str, int] = {
 }
 
 SCREEN_COUNT_RE = re.compile(
-    r"\b(?:all\s+)?(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+screens\b",
+    r"\b(?:all\s+)?(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+    r"(?:\s+authenticated)?\s+screens(?P<total>\s+total)?\b",
     re.IGNORECASE,
 )
 BACKTICK_FLAG_RE = re.compile(r"`(--[a-z][a-z0-9-]*)`")
@@ -238,15 +239,15 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
     if not readme_path.is_file():
         return 0, [f"{readme_path}: file does not exist"]
 
-    screen_files = sorted(
+    all_screen_files = sorted(
         p.name
         for p in screens_dir.iterdir()
         if p.is_file()
         and p.name.endswith("Screen.tsx")
         and not p.name.endswith(".test.tsx")
         and not p.name.endswith(".spec.tsx")
-        and p.name != "LoginScreen.tsx"
     )
+    screen_files = [name for name in all_screen_files if name != "LoginScreen.tsx"]
     if not screen_files:
         return 0, [f"{screens_dir}: no *Screen.tsx components found"]
 
@@ -279,7 +280,13 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
         for match in SCREEN_COUNT_RE.finditer(line):
             raw_count = match.group("count").lower()
             claimed = int(raw_count) if raw_count.isdigit() else NUMBER_WORDS[raw_count]
-            if claimed != len(screen_files):
+            if match.group("total"):
+                if claimed != len(all_screen_files):
+                    errors.append(
+                        f"ui/README.md:{lineno}: mentions '{match.group(0)}' "
+                        f"but ui/src/screens/ has {len(all_screen_files)} total screen components"
+                    )
+            elif claimed != len(screen_files):
                 errors.append(
                     f"ui/README.md:{lineno}: mentions '{match.group(0)}' "
                     f"but ui/src/screens/ has {len(screen_files)} authenticated screen components"
