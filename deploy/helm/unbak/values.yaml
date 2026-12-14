@@ -38,8 +38,8 @@ kek:
   keyName: "kek.json"
   # Container path exported as UNBAK_KEK_FILE. Mounted read-only from the parent
   # directory (without subPath) so kubelet propagates secret updates atomically.
-  # Must live in a sibling directory separate from worker.auth.mountPath (render
-  # fails closed if parent directories match or nest).
+  # Must live in a sibling directory separate from server.bootstrap.*.mountPath
+  # and worker.auth.mountPath (render fails closed if parent directories match or nest).
   # Note: unbak-server currently uses InMemoryStore and ignores UNBAK_KEK_FILE
   # until the Postgres persistence milestone ships.
   mountPath: "/run/secrets/unbak/kek/kek.json"
@@ -81,7 +81,39 @@ postgres:
 # Stateless API server. Never streams raw row data; enforces RBAC, four-eyes
 # approval, masked sampling, and append-only hash-chained audit logging.
 server:
-  replicaCount: 2
+  # Current runtime limit: unbak-server uses InMemoryStore (state and ML-DSA-65
+  # sessions are not shared across replicas). Helm rendering fails closed if
+  # replicaCount > 1 unless allowMultiReplicaInMemory is explicitly set to true
+  # for testing. Raise to 2-3 once Postgres persistence ships.
+  replicaCount: 1
+  # Set to true ONLY for testing multi-replica manifests while InMemoryStore is active.
+  allowMultiReplicaInMemory: false
+
+  # Bootstrap control-plane accounts (required while InMemoryStore is active so
+  # operators and workers can authenticate via POST /api/auth/login).
+  # Keep bootstrap Secrets strictly separate from KEK, Postgres, and worker auth
+  # Secrets (enforced at render time per Risk R7).
+  bootstrap:
+    # Set to true ONLY in tests that intentionally deploy without a bootstrap admin.
+    allowEmptyAdmin: false
+    admin:
+      user: "admin"
+      # REQUIRED (unless bootstrap.allowEmptyAdmin is true): Pre-created Secret
+      # holding the bootstrap admin password.
+      existingSecretName: ""
+      passwordKey: "password"
+      # Mounted read-only from parent directory (no subPath) in a sibling directory
+      # separate from kek.mountPath, approver.mountPath, and worker.auth.mountPath.
+      mountPath: "/run/secrets/unbak/bootstrap-admin/password"
+      # 288 decimal (0440 octal, -r--r-----): readable by UID 65532 via fsGroup: 65532.
+      defaultMode: 288
+    approver:
+      # Optional four-eyes approver account. Leave existingSecretName empty to omit.
+      user: "approver"
+      existingSecretName: ""
+      passwordKey: "password"
+      mountPath: "/run/secrets/unbak/bootstrap-approver/password"
+      defaultMode: 288
 
   # Built from the in-repo distroless Dockerfile (`--target unbak-server`,
   # verified in .github/workflows/ci.yml) and published to GHCR on `v*` tags by
@@ -247,16 +279,28 @@ worker:
             value: 1
             periodSeconds: 120
 
-  # REQUIRED: Dedicated Secret containing the worker bearer token for
+  # REQUIRED: Dedicated Secret containing worker authentication material for
   # authenticating partition leases and heartbeats against unbak-server.
-  # Must be distinct from `kek.existingSecretName` and `postgres.existingSecretName`
-  # (enforced at Helm render time per Risk R7).
+  # Must be distinct from `kek.existingSecretName`, `postgres.existingSecretName`,
+  # and `server.bootstrap.*.existingSecretName` (enforced at render time per Risk R7).
   auth:
+    # Authentication mode for unbak-worker:
+    # - "credentials" (default): passes --username and --password-file; unbak-worker
+    #   exchanges credentials via POST /api/auth/login for an in-memory ML-DSA-65
+    #   bearer token and re-authenticates automatically on HTTP 401.
+    # - "tokenFile": passes --token-file for externally minted ML-DSA-65 tokens.
+    mode: "credentials"
+    # Control-plane username used when mode is "credentials" (must hold runs:execute,
+    # e.g. Operator or Admin role).
+    username: "admin"
     existingSecretName: ""
-    keyName: "token"
+    # Secret key holding the password (when mode="credentials") or bearer token
+    # (when mode="tokenFile"). When empty, defaults to "password" for credentials
+    # mode and "token" for tokenFile mode.
+    keyName: ""
     # Mounted read-only from the parent directory (without subPath) so kubelet
-    # propagates token rotations atomically; passed via `--token-file`.
-    mountPath: "/run/secrets/unbak/worker/token"
+    # propagates secret rotations atomically.
+    mountPath: "/run/secrets/unbak/worker/password"
     # 288 decimal (0440 octal, -r--r-----): readable by UID 65532 via fsGroup: 65532.
     defaultMode: 288
 
