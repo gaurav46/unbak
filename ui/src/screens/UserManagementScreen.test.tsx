@@ -937,6 +937,122 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
   });
 
+  it('filters audit entries, shows filtered verification scope banner, resets filters, and exports CSV/JSON', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-audit-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/roles`, () =>
+          HttpResponse.json([
+            {
+              id: '00000000-0000-4000-8002-000000000099',
+              name: 'compliance_auditor',
+              display_name: 'Compliance Auditor',
+              description: 'Custom read-only compliance auditor role',
+              is_builtin: false,
+              permissions: ['audit:read'],
+              user_count: 1,
+              created_at: '2026-12-06T00:00:00Z',
+              updated_at: '2026-12-06T00:00:00Z',
+            },
+          ]),
+        ),
+      );
+      renderAppAs('casey.admin', 'users');
+
+      await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+
+      await within(auditSection).findByText(/intact & pqc-signed/i);
+
+      // Custom roles from useRoles() are populated dynamically in the Actor role filter.
+      const actorRoleSelect = within(auditSection).getByLabelText(/^actor role$/i);
+      expect(
+        await within(actorRoleSelect).findByRole('option', { name: /compliance auditor/i }),
+      ).toBeInTheDocument();
+
+      // Filter by action = policy.version.approve and actor role = approver.
+      await user.selectOptions(
+        within(auditSection).getByLabelText(/^action$/i),
+        'policy.version.approve',
+      );
+      await user.selectOptions(actorRoleSelect, 'approver');
+
+      // Filtered verification scope banner must warn that client-side verification covers only visible filtered entries.
+      expect(
+        await within(auditSection).findByText(
+          /client-side ml-dsa-65 verification covers only the visible filtered entries/i,
+        ),
+      ).toBeInTheDocument();
+      // Must match >= 1 real audit entry (not 0 matching entries).
+      expect(await within(auditSection).findByText(/1 matching entry/i)).toBeInTheDocument();
+      expect(
+        within(auditSection).getAllByText('policy.version.approve', { selector: 'span' }).length,
+      ).toBeGreaterThanOrEqual(1);
+
+      // Export CSV and JSON trigger blob downloads.
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      await waitFor(() => {
+        expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      });
+      await user.click(within(auditSection).getByRole('button', { name: /export json/i }));
+      await waitFor(() => {
+        expect(createObjectUrlSpy).toHaveBeenCalledTimes(2);
+      });
+
+      // Surface X-Audit-Export-Truncated warning notice when an export is capped.
+      server.use(
+        http.get(`${API_BASE}/audit/export`, () => {
+          return new HttpResponse('seq,action\r\n1,policy.version.approve\r\n', {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/csv; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="unbak-audit-log.csv"',
+              'X-Audit-Export-Truncated': 'true',
+            },
+          });
+        }),
+      );
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      expect(
+        await within(auditSection).findByText(
+          /audit export was capped at the server export limit/i,
+        ),
+      ).toBeInTheDocument();
+
+      // Invalid date range shows clear alert.
+      await user.type(within(auditSection).getByLabelText(/start date/i), '2026-12-20');
+      await user.type(within(auditSection).getByLabelText(/end date/i), '2026-12-01');
+      expect(await within(auditSection).findByRole('alert')).toHaveTextContent(
+        /start date must be on or before end date/i,
+      );
+
+      // Reset filters clears all filter controls and restores the unfiltered audit log including audit.export entries.
+      await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+      expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^actor role$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/start date/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/end date/i)).toHaveValue('');
+      expect(
+        await within(auditSection).findAllByText('audit.export', { selector: 'span' }),
+      ).toHaveLength(2);
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
   it('shows Delegated tag & separation-of-duties notice for Approver, disables self-escalation controls, and mirrors server RBAC checks in MSW', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');

@@ -3,10 +3,12 @@ import {
   Activity,
   Check,
   Copy,
+  Download,
   FileCheck,
   KeyRound,
   Play,
   Plus,
+  Printer,
   RotateCcw,
   ScanSearch,
   ShieldCheck,
@@ -37,6 +39,13 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import {
+  formatComplianceReportCsv,
+  formatComplianceReportJson,
+  formatLineageCsv,
+  formatLineageJson,
+  triggerBlobDownload,
+} from '../lib/export';
 import {
   formatBytes,
   formatDuration,
@@ -200,7 +209,7 @@ export function PipelinesRunsScreen({
 
   return (
     <div className="space-y-6">
-      <section aria-labelledby="pipelines-heading" className="space-y-3">
+      <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
         <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
           {({ open, triggerProps, panelProps, toggle }) => (
             <>
@@ -327,7 +336,7 @@ export function PipelinesRunsScreen({
       )}
 
       <section aria-labelledby="runs-heading" className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
           <h2 id="runs-heading" className="text-base font-semibold text-slate-900">
             Runs
           </h2>
@@ -411,7 +420,7 @@ export function PipelinesRunsScreen({
             Loading runs…
           </LoadingStatus>
         ) : visibleRuns.length > 0 ? (
-          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs">
+          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white shadow-xs print:hidden">
             <table className="min-w-full text-left text-xs" aria-label="Run history">
               <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
                 <tr>
@@ -752,10 +761,10 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
   };
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4 print-run-report">
       <article
         aria-label={`Run ${run.id}`}
-        className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-4"
+        className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-4 print:hidden"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -932,15 +941,56 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
       {committed && report && (
         <section
           aria-labelledby="compliance-heading"
-          className="rounded-xl border border-emerald-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
+          className="print-compliance-section rounded-xl border border-emerald-200 bg-white p-4 sm:p-5 shadow-xs space-y-3"
         >
-          <h3
-            id="compliance-heading"
-            className="flex items-center gap-2 text-sm font-semibold text-slate-900"
-          >
-            <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
-            Compliance report
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3
+              id="compliance-heading"
+              className="flex items-center gap-2 text-sm font-semibold text-slate-900"
+            >
+              <FileCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+              Compliance report
+            </h3>
+            <div className="flex flex-wrap items-center gap-2 print:hidden">
+              <OutlinedButton
+                onClick={() =>
+                  triggerBlobDownload(
+                    formatComplianceReportCsv(report),
+                    `compliance-report-${run.id.slice(0, 8)}.csv`,
+                    'text/csv; charset=utf-8',
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export CSV
+              </OutlinedButton>
+              <OutlinedButton
+                onClick={() =>
+                  triggerBlobDownload(
+                    formatComplianceReportJson(report),
+                    `compliance-report-${run.id.slice(0, 8)}.json`,
+                    'application/json; charset=utf-8',
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export JSON
+              </OutlinedButton>
+              <OutlinedButton
+                onClick={() => window.print()}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              >
+                <Printer className="h-3.5 w-3.5" aria-hidden="true" />
+                Print PDF
+              </OutlinedButton>
+            </div>
+          </div>
+          <p className="hidden print:block text-xs font-mono text-slate-600">
+            Run {run.id} · Policy version {report.policy_version_id} · Generated{' '}
+            {formatTimestamp(report.created_at)}
+          </p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs text-slate-700">
             <div className="flex items-center gap-1.5">
               <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
@@ -1006,16 +1056,46 @@ function RunDetail({ runId, canExecute, onRunStarted, copiedId, onCopyId }: RunD
         </section>
       )}
 
-      {committed && (lineageQuery.data?.length ?? 0) > 0 && (
+      {committed && lineageQuery.data && lineageQuery.data.length > 0 && (
         <section
           aria-labelledby="lineage-heading"
-          className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs"
+          className="print-lineage-section rounded-xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-2"
         >
-          <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900 mb-2">
-            Column lineage
-          </h3>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 id="lineage-heading" className="text-sm font-semibold text-slate-900">
+              Column lineage
+            </h3>
+            <div className="flex flex-wrap items-center gap-2 print:hidden">
+              <OutlinedButton
+                onClick={() =>
+                  triggerBlobDownload(
+                    formatLineageCsv(lineageQuery.data),
+                    `column-lineage-${run.id.slice(0, 8)}.csv`,
+                    'text/csv; charset=utf-8',
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export CSV
+              </OutlinedButton>
+              <OutlinedButton
+                onClick={() =>
+                  triggerBlobDownload(
+                    formatLineageJson(lineageQuery.data),
+                    `column-lineage-${run.id.slice(0, 8)}.json`,
+                    'application/json; charset=utf-8',
+                  )
+                }
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export JSON
+              </OutlinedButton>
+            </div>
+          </div>
           <ul className="space-y-1 text-xs font-mono text-slate-700">
-            {lineageQuery.data?.map((e) => (
+            {lineageQuery.data.map((e) => (
               <li key={e.id} className="break-all sm:break-normal">
                 {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
               </li>
