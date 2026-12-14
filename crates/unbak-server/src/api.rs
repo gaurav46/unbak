@@ -268,7 +268,11 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE]);
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .expose_headers([
+            header::CONTENT_DISPOSITION,
+            header::HeaderName::from_static("x-audit-export-truncated"),
+        ]);
     if allowed_origins.is_empty() {
         base
     } else {
@@ -2250,5 +2254,111 @@ mod audit_export_tests {
             .expect("build request 2");
         let resp2 = app.oneshot(req2).await.expect("send after release");
         assert_eq!(resp2.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn export_audit_cors_exposes_disposition_and_truncation_headers_for_allowed_origin() {
+        use super::{AppState, build_router};
+        use crate::auth::{hash_password, secret_string};
+        use crate::models::Role;
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryStore::new());
+        let password_hash =
+            hash_password(&secret_string("Synthetic-Cors-Pass-1!")).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "export.cors.admin".to_owned(),
+                display_name: "Export CORS Admin".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let app = build_router(
+            AppState::new(store).with_allowed_origins(["http://localhost:5173".to_owned()]),
+        );
+
+        let login_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "username": "export.cors.admin",
+                    "password": "Synthetic-Cors-Pass-1!"
+                })
+                .to_string(),
+            ))
+            .expect("build login request");
+        let login_resp = app.clone().oneshot(login_req).await.expect("login");
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), usize::MAX)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let raw_token = login_json["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned();
+
+        let allowed_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=csv")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::ORIGIN, "http://localhost:5173")
+            .body(Body::empty())
+            .expect("build allowed origin request");
+        let allowed_resp = app
+            .clone()
+            .oneshot(allowed_req)
+            .await
+            .expect("send allowed");
+        assert_eq!(allowed_resp.status(), StatusCode::OK);
+        assert_eq!(
+            allowed_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:5173")
+        );
+        let exposed = allowed_resp
+            .headers()
+            .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .expect("Access-Control-Expose-Headers must be present")
+            .to_ascii_lowercase();
+        let exposed_list: Vec<&str> = exposed.split(',').map(str::trim).collect();
+        assert!(
+            exposed_list.contains(&"content-disposition"),
+            "expected content-disposition in Access-Control-Expose-Headers, got: {exposed}"
+        );
+        assert!(
+            exposed_list.contains(&"x-audit-export-truncated"),
+            "expected x-audit-export-truncated in Access-Control-Expose-Headers, got: {exposed}"
+        );
+
+        // Disallowed origin must still not receive Access-Control-Allow-Origin.
+        let denied_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=csv")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .header(header::ORIGIN, "https://untrusted.example")
+            .body(Body::empty())
+            .expect("build denied origin request");
+        let denied_resp = app.oneshot(denied_req).await.expect("send denied");
+        assert_eq!(denied_resp.status(), StatusCode::OK);
+        assert!(
+            denied_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
     }
 }
