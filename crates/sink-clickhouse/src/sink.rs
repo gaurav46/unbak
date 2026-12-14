@@ -2,7 +2,7 @@
 //! insert/commit credentials, [`unbak_core::ByteBudget`]-bounded Native encoding, and
 //! deterministic deduplication tokens.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -12,9 +12,9 @@ use reqwest::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 use unbak_core::{
-    BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionId,
-    PartitionWrite, Result, RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId,
-    TargetSchema, TypeMapper, WriteMode, Zeroizing,
+    BudgetPermit, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY, Partition, PartitionWrite, Result,
+    RunId, SendableBatchStream, Sensitive, Sink, StageHandle, TableId, TargetSchema, TypeMapper,
+    WriteMode, Zeroizing, validate_commit_writes,
 };
 
 use crate::native::PreparedNativeBlock;
@@ -872,29 +872,7 @@ impl Sink for ClickHouseSink {
         handle: StageHandle,
         writes: Vec<PartitionWrite>,
     ) -> Result<CommitInfo> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-
-        let mut seen: BTreeSet<PartitionId> = BTreeSet::new();
-        let mut total_rows: u64 = 0;
-        let mut total_bytes: u64 = 0;
-
-        for write in &writes {
-            if !seen.insert(write.partition_id) {
-                return Err(Error::DuplicatePartition {
-                    partition_id: write.partition_id.to_hex(),
-                });
-            }
-            total_rows = total_rows.checked_add(write.rows_written).ok_or_else(|| {
-                Error::data("sink-clickhouse::commit", "total_rows counter overflow")
-            })?;
-            total_bytes = total_bytes
-                .checked_add(write.bytes_written)
-                .ok_or_else(|| {
-                    Error::data("sink-clickhouse::commit", "total_bytes counter overflow")
-                })?;
-        }
+        let tally = validate_commit_writes(ctx, &writes, "sink-clickhouse::commit")?;
 
         let target_table = self.resolve_table_name(&handle.target_table)?;
         validate_ident(&handle.stage_id, "stage_table")?;
@@ -912,9 +890,9 @@ impl Sink for ClickHouseSink {
             database = %self.config.database,
             target_table = %target_table,
             stage_table = %handle.stage_id,
-            partitions = writes.len(),
-            total_rows,
-            total_bytes,
+            partitions = tally.partitions_committed,
+            total_rows = tally.total_rows,
+            total_bytes = tally.total_bytes,
             "atomically exchanging ClickHouse target and staging tables"
         );
 
@@ -939,9 +917,9 @@ impl Sink for ClickHouseSink {
 
         Ok(CommitInfo {
             commit_id: format!("ch-exchange-{}-{}", ctx.run_id(), handle.stage_id),
-            partitions_committed: writes.len(),
-            total_rows,
-            total_bytes,
+            partitions_committed: tally.partitions_committed,
+            total_rows: tally.total_rows,
+            total_bytes: tally.total_bytes,
         })
     }
 

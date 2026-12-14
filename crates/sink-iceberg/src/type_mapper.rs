@@ -1,18 +1,19 @@
 //! Apache Iceberg v2 [`TypeMapper`] implementation, deterministic field ID assignment, and strict
 //! identifier validation.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde::{Deserialize, Serialize};
-use unbak_core::{Error, Result, TargetSchema, WriteMode};
+use unbak_core::{
+    Error, Result, RunIdHyphenPolicy, TargetSchema, WriteMode, validate_target_schema,
+};
 use unbak_types::{LogicalType, TypeError, TypeMapper};
 
-/// Maximum permitted byte length for an Iceberg namespace, table, or column identifier.
-pub const MAX_IDENT_LEN: usize = 255;
+pub use unbak_core::{MAX_IDENT_LEN, validate_ident};
 
 /// Canonical Apache Iceberg v2 primitive data types.
 ///
@@ -185,48 +186,16 @@ impl IcebergTypeMapper {
     ///
     /// # Errors
     /// Returns [`Error::InvalidInput`] if the schema has zero columns, invalid/duplicate column
-    /// names, or unknown/duplicate primary-key columns; or [`Error::Type`] if any Arrow field
-    /// cannot be mapped to a canonical [`LogicalType`].
+    /// names, or duplicate primary-key columns; [`Error::UnknownColumn`] if a primary-key column
+    /// does not exist in the schema; or [`Error::Type`] if any Arrow field cannot be mapped to a
+    /// canonical [`LogicalType`].
     pub fn build_iceberg_schema(
         &self,
         schema: &TargetSchema,
         mode: WriteMode,
     ) -> Result<IcebergSchema> {
+        let validated = validate_target_schema(schema, "IcebergTypeMapper::build_iceberg_schema")?;
         let arrow_fields = schema.arrow_schema.fields();
-        if arrow_fields.is_empty() {
-            return Err(Error::data(
-                "IcebergTypeMapper::build_iceberg_schema",
-                "target schema must contain at least one column",
-            ));
-        }
-
-        let mut seen_cols: BTreeSet<&str> = BTreeSet::new();
-        for field in arrow_fields {
-            validate_ident(field.name(), "column")?;
-            if !seen_cols.insert(field.name().as_str()) {
-                return Err(Error::data(
-                    "IcebergTypeMapper::build_iceberg_schema",
-                    format!("duplicate column `{}` in target schema", field.name()),
-                ));
-            }
-        }
-
-        let mut pk_set: BTreeSet<&str> = BTreeSet::new();
-        for pk_col in &schema.primary_key {
-            validate_ident(pk_col, "primary_key")?;
-            if !seen_cols.contains(pk_col.as_str()) {
-                return Err(Error::data(
-                    "IcebergTypeMapper::build_iceberg_schema",
-                    format!("primary key column `{pk_col}` does not exist in target schema"),
-                ));
-            }
-            if !pk_set.insert(pk_col.as_str()) {
-                return Err(Error::data(
-                    "IcebergTypeMapper::build_iceberg_schema",
-                    format!("duplicate primary key column `{pk_col}`"),
-                ));
-            }
-        }
 
         let mut fields = Vec::with_capacity(arrow_fields.len());
         let mut field_id_by_name: HashMap<&str, (i32, bool)> =
@@ -247,7 +216,7 @@ impl IcebergTypeMapper {
             })?;
 
             let logical = LogicalType::from_arrow_field(field)?;
-            let is_pk = pk_set.contains(field.name().as_str());
+            let is_pk = validated.primary_key_names.contains(field.name().as_str());
             let nullable = match mode {
                 WriteMode::Raw => field.is_nullable(),
                 WriteMode::Lake => {
@@ -362,50 +331,6 @@ impl TypeMapper for IcebergTypeMapper {
     }
 }
 
-/// Strictly validate an Iceberg / SQL identifier (`[A-Za-z_][A-Za-z0-9_]{0,254}`).
-///
-/// Restricting identifiers to ASCII letters, digits, and underscores prevents SQL injection,
-/// path traversal, and catalog key ambiguities across namespaces, tables, columns, and catalog
-/// names.
-///
-/// # Errors
-/// Returns [`Error::InvalidInput`] if `ident` is empty, exceeds [`MAX_IDENT_LEN`], or contains
-/// disallowed characters.
-pub fn validate_ident(ident: &str, role: &'static str) -> Result<()> {
-    let bytes = ident.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return Err(Error::data(
-            "validate_ident",
-            format!("{role} identifier must not be empty"),
-        ));
-    };
-    if bytes.len() > MAX_IDENT_LEN {
-        return Err(Error::data(
-            "validate_ident",
-            format!(
-                "{role} identifier length {} exceeds maximum {MAX_IDENT_LEN}",
-                bytes.len()
-            ),
-        ));
-    }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(Error::data(
-            "validate_ident",
-            format!("{role} identifier must start with an ASCII letter or underscore"),
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(Error::data(
-            "validate_ident",
-            format!("{role} identifier must contain only ASCII letters, digits, and underscores"),
-        ));
-    }
-    Ok(())
-}
-
 /// Validate and normalize a run identifier for safe embedding in stage identifiers and snapshot
 /// summaries (`[A-Za-z0-9_-]{1,128}`).
 ///
@@ -413,30 +338,7 @@ pub fn validate_ident(ident: &str, role: &'static str) -> Result<()> {
 /// Returns [`Error::InvalidInput`] if `run_id` is empty, exceeds 128 bytes, or contains
 /// characters outside `[A-Za-z0-9_-]`.
 pub fn sanitize_run_id_segment(run_id: &str) -> Result<String> {
-    if run_id.is_empty() {
-        return Err(Error::data(
-            "sanitize_run_id_segment",
-            "run_id must not be empty",
-        ));
-    }
-    if run_id.len() > 128 {
-        return Err(Error::data(
-            "sanitize_run_id_segment",
-            format!("run_id length {} exceeds maximum 128", run_id.len()),
-        ));
-    }
-    let mut out = String::with_capacity(run_id.len());
-    for byte in run_id.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-' {
-            out.push(char::from(byte));
-        } else {
-            return Err(Error::data(
-                "sanitize_run_id_segment",
-                "run_id must contain only ASCII alphanumerics, underscores, and hyphens",
-            ));
-        }
-    }
-    Ok(out)
+    unbak_core::sanitize_run_id_segment(run_id, RunIdHyphenPolicy::Preserve)
 }
 
 #[cfg(test)]
@@ -689,7 +591,7 @@ mod tests {
                 .is_err()
         );
 
-        // Unknown primary key column rejected.
+        // Unknown primary key column returns Error::UnknownColumn.
         let unknown_pk = TargetSchema {
             table: TableId::new("dbo", "t"),
             arrow_schema: Arc::new(Schema::new(vec![
@@ -697,11 +599,13 @@ mod tests {
             ])),
             primary_key: vec!["missing_pk".to_owned()],
         };
-        assert!(
-            mapper
-                .build_iceberg_schema(&unknown_pk, WriteMode::Raw)
-                .is_err()
-        );
+        assert!(matches!(
+            mapper.build_iceberg_schema(&unknown_pk, WriteMode::Raw),
+            Err(Error::UnknownColumn {
+                ref table,
+                ref column,
+            }) if table == "dbo.t" && column == "missing_pk"
+        ));
 
         // Duplicate primary key column rejected.
         let dup_pk = TargetSchema {

@@ -14,16 +14,18 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`) into `unbak_types::LogicalType`.
 - **Clean-room `PGCOPY` binary wire codec** (`copy_binary`): parses and encodes PostgreSQL's
   `PGCOPY\n\xff\r\n\0` binary wire format, including PostgreSQL's base-10000 `numeric` wire layout,
-  PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs, and `NULL`
-  handling.
+  PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs, `NULL`
+  handling, and an incremental chunk-boundary-agnostic decoder (`PgCopyStreamDecoder`) that streams
+  Arrow `RecordBatch`es as wire chunks arrive without buffering full partitions.
 - **Injection-safe SQL query generator** (`query`): builds `COPY (SELECT <projected> FROM
   "schema"."table" WHERE <key_range> AND <predicate>) TO STDOUT (FORMAT binary)` with strict
   PostgreSQL identifier quoting (`"..."` doubling internal quotes) and AST-validated predicate
   pushdown.
 - **Partition-aware `Source` connector** (`source`): `PostgresSource` implementing
   `unbak_core::Source` (`kind() == "postgres"`) with deterministic key-range partitioning
-  (`PartitionSpec::Range`), pluggable `PostgresBackend` trait for live drivers, and a deterministic
-  in-memory `PGCOPY` backend (`InMemoryPostgresBackend`) for offline testing.
+  (`PartitionSpec::Range`), pluggable chunked `PostgresBackend` trait (`copy_to_stdout_stream`) for
+  live drivers, per-batch `BudgetPermit` handoff over a bounded channel, and a deterministic
+  streaming in-memory `PGCOPY` backend (`InMemoryPostgresBackend`) for offline testing.
 
 ## Safety and Security Invariants
 

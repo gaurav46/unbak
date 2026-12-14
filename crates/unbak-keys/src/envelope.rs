@@ -11,7 +11,7 @@ use unbak_core::SecretBytes;
 use zeroize::Zeroizing;
 
 use crate::error::{KeyError, Result};
-use crate::kek::{KEK_LEN, KekProvider};
+use crate::kek::{KEK_LEN, KekMaterial, KekProvider};
 use crate::pqc::{MlKem768Keypair, PQC_CREDENTIAL_ENVELOPE_ALGORITHM, derive_hybrid_kek};
 
 /// Algorithm tag stored on v1 classical AES-256-GCM [`WrappedSecret`] envelopes.
@@ -138,46 +138,12 @@ impl EnvelopeCipher {
     ) -> Result<WrappedSecret> {
         let secret_id = secret_id.into();
         let purpose = purpose.into();
-        validate_metadata(&secret_id, &purpose)?;
+        let encrypted = encrypt_plaintext_with_fresh_dek(&secret_id, &purpose, plaintext)?;
 
-        let mut dek = Zeroizing::new([0_u8; DEK_LEN]);
-        let mut data_nonce = [0_u8; NONCE_LEN];
-        let mut dek_nonce = [0_u8; NONCE_LEN];
-        fill_random(&mut dek[..])?;
-        fill_random(&mut data_nonce[..])?;
-        fill_random(&mut dek_nonce[..])?;
-
-        let data_aad = build_data_aad(&secret_id, &purpose);
-        let data_cipher = cipher_from_32_bytes(&dek[..])?;
-        let ciphertext = data_cipher
-            .encrypt(
-                &Nonce::from(data_nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &data_aad,
-                },
-            )
-            .map_err(|_| KeyError::EncryptionFailed {
-                secret_id: secret_id.clone(),
-                stage: "secret-encrypt",
-            })?;
-
-        let kek_id = self.kek_provider.active_kek_id().await?;
-        let kek = self.kek_provider.get_kek(&kek_id).await?;
-        let dek_aad = build_dek_wrap_aad(&secret_id, &kek_id);
+        let (kek_id, kek) = self.resolve_target_kek(None).await?;
         let kek_cipher = cipher_from_32_bytes(kek.expose_secret())?;
-        let wrapped_dek = kek_cipher
-            .encrypt(
-                &Nonce::from(dek_nonce),
-                Payload {
-                    msg: &dek[..],
-                    aad: &dek_aad,
-                },
-            )
-            .map_err(|_| KeyError::EncryptionFailed {
-                secret_id: secret_id.clone(),
-                stage: "dek-wrap",
-            })?;
+        let (wrapped_dek, dek_nonce) =
+            wrap_dek_with_cipher(&kek_cipher, &secret_id, &kek_id, &encrypted.dek)?;
 
         Ok(WrappedSecret {
             secret_id,
@@ -187,8 +153,8 @@ impl EnvelopeCipher {
             version: ENVELOPE_VERSION_V1,
             wrapped_dek,
             dek_nonce,
-            ciphertext,
-            data_nonce,
+            ciphertext: encrypted.ciphertext,
+            data_nonce: encrypted.data_nonce,
             kem_ciphertext: None,
             pqc_key_id: None,
         })
@@ -210,32 +176,9 @@ impl EnvelopeCipher {
     ) -> Result<WrappedSecret> {
         let secret_id = secret_id.into();
         let purpose = purpose.into();
-        validate_metadata(&secret_id, &purpose)?;
+        let encrypted = encrypt_plaintext_with_fresh_dek(&secret_id, &purpose, plaintext)?;
 
-        let mut dek = Zeroizing::new([0_u8; DEK_LEN]);
-        let mut data_nonce = [0_u8; NONCE_LEN];
-        let mut dek_nonce = [0_u8; NONCE_LEN];
-        fill_random(&mut dek[..])?;
-        fill_random(&mut data_nonce[..])?;
-        fill_random(&mut dek_nonce[..])?;
-
-        let data_aad = build_data_aad(&secret_id, &purpose);
-        let data_cipher = cipher_from_32_bytes(&dek[..])?;
-        let ciphertext = data_cipher
-            .encrypt(
-                &Nonce::from(data_nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &data_aad,
-                },
-            )
-            .map_err(|_| KeyError::EncryptionFailed {
-                secret_id: secret_id.clone(),
-                stage: "secret-encrypt",
-            })?;
-
-        let kek_id = self.kek_provider.active_kek_id().await?;
-        let kek = self.kek_provider.get_kek(&kek_id).await?;
+        let (kek_id, kek) = self.resolve_target_kek(None).await?;
         let (kem_ct, kem_ss) = kem_key.encapsulate_raw()?;
         let hybrid_kek = derive_hybrid_kek(
             kek.expose_secret(),
@@ -246,20 +189,9 @@ impl EnvelopeCipher {
             kem_key.key_id(),
         )?;
 
-        let dek_aad = build_dek_wrap_aad(&secret_id, &kek_id);
         let kek_cipher = cipher_from_32_bytes(&hybrid_kek[..])?;
-        let wrapped_dek = kek_cipher
-            .encrypt(
-                &Nonce::from(dek_nonce),
-                Payload {
-                    msg: &dek[..],
-                    aad: &dek_aad,
-                },
-            )
-            .map_err(|_| KeyError::EncryptionFailed {
-                secret_id: secret_id.clone(),
-                stage: "dek-wrap",
-            })?;
+        let (wrapped_dek, dek_nonce) =
+            wrap_dek_with_cipher(&kek_cipher, &secret_id, &kek_id, &encrypted.dek)?;
 
         Ok(WrappedSecret {
             secret_id,
@@ -269,8 +201,8 @@ impl EnvelopeCipher {
             version: ENVELOPE_VERSION_V2,
             wrapped_dek,
             dek_nonce,
-            ciphertext,
-            data_nonce,
+            ciphertext: encrypted.ciphertext,
+            data_nonce: encrypted.data_nonce,
             kem_ciphertext: Some(kem_ct),
             pqc_key_id: Some(kem_key.key_id().to_owned()),
         })
@@ -319,29 +251,10 @@ impl EnvelopeCipher {
         validate_wrapped_header(wrapped)?;
 
         let dek = self.unwrap_dek(wrapped).await?;
-        let target_kek_id = match new_kek_id {
-            Some(id) => id.to_owned(),
-            None => self.kek_provider.active_kek_id().await?,
-        };
-        let target_kek = self.kek_provider.get_kek(&target_kek_id).await?;
-
-        let mut new_dek_nonce = [0_u8; NONCE_LEN];
-        fill_random(&mut new_dek_nonce[..])?;
-
-        let new_dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &target_kek_id);
+        let (target_kek_id, target_kek) = self.resolve_target_kek(new_kek_id).await?;
         let target_cipher = cipher_from_32_bytes(target_kek.expose_secret())?;
-        let new_wrapped_dek = target_cipher
-            .encrypt(
-                &Nonce::from(new_dek_nonce),
-                Payload {
-                    msg: &dek[..],
-                    aad: &new_dek_aad,
-                },
-            )
-            .map_err(|_| KeyError::EncryptionFailed {
-                secret_id: wrapped.secret_id.clone(),
-                stage: "dek-wrap",
-            })?;
+        let (new_wrapped_dek, new_dek_nonce) =
+            wrap_dek_with_cipher(&target_cipher, &wrapped.secret_id, &target_kek_id, &dek)?;
 
         Ok(WrappedSecret {
             secret_id: wrapped.secret_id.clone(),
@@ -372,11 +285,7 @@ impl EnvelopeCipher {
     ) -> Result<WrappedSecret> {
         validate_wrapped_pqc_header(wrapped, old_kem_key)?;
         let dek = self.unwrap_dek_pqc(old_kem_key, wrapped).await?;
-        let target_kek_id = match new_kek_id {
-            Some(id) => id.to_owned(),
-            None => self.kek_provider.active_kek_id().await?,
-        };
-        let target_kek = self.kek_provider.get_kek(&target_kek_id).await?;
+        let (target_kek_id, target_kek) = self.resolve_target_kek(new_kek_id).await?;
         let (kem_ct, kem_ss) = new_kem_key.encapsulate_raw()?;
         let hybrid_kek = derive_hybrid_kek(
             target_kek.expose_secret(),
@@ -387,22 +296,9 @@ impl EnvelopeCipher {
             new_kem_key.key_id(),
         )?;
 
-        let mut new_dek_nonce = [0_u8; NONCE_LEN];
-        fill_random(&mut new_dek_nonce[..])?;
-        let new_dek_aad = build_dek_wrap_aad(&wrapped.secret_id, &target_kek_id);
         let target_cipher = cipher_from_32_bytes(&hybrid_kek[..])?;
-        let new_wrapped_dek = target_cipher
-            .encrypt(
-                &Nonce::from(new_dek_nonce),
-                Payload {
-                    msg: &dek[..],
-                    aad: &new_dek_aad,
-                },
-            )
-            .map_err(|_| KeyError::EncryptionFailed {
-                secret_id: wrapped.secret_id.clone(),
-                stage: "dek-wrap",
-            })?;
+        let (new_wrapped_dek, new_dek_nonce) =
+            wrap_dek_with_cipher(&target_cipher, &wrapped.secret_id, &target_kek_id, &dek)?;
 
         Ok(WrappedSecret {
             secret_id: wrapped.secret_id.clone(),
@@ -417,6 +313,18 @@ impl EnvelopeCipher {
             kem_ciphertext: Some(kem_ct),
             pqc_key_id: Some(new_kem_key.key_id().to_owned()),
         })
+    }
+
+    async fn resolve_target_kek(
+        &self,
+        target_kek_id: Option<&str>,
+    ) -> Result<(String, KekMaterial)> {
+        let kek_id = match target_kek_id {
+            Some(id) => id.to_owned(),
+            None => self.kek_provider.active_kek_id().await?,
+        };
+        let kek = self.kek_provider.get_kek(&kek_id).await?;
+        Ok((kek_id, kek))
     }
 
     async fn unwrap_dek(&self, wrapped: &WrappedSecret) -> Result<Zeroizing<[u8; DEK_LEN]>> {
@@ -461,6 +369,32 @@ impl EnvelopeCipher {
     }
 }
 
+fn wrap_dek_with_cipher(
+    kek_cipher: &Aes256Gcm,
+    secret_id: &str,
+    kek_id: &str,
+    dek: &Zeroizing<[u8; DEK_LEN]>,
+) -> Result<(Vec<u8>, [u8; NONCE_LEN])> {
+    let mut dek_nonce = [0_u8; NONCE_LEN];
+    fill_random(&mut dek_nonce[..])?;
+
+    let dek_aad = build_dek_wrap_aad(secret_id, kek_id);
+    let wrapped_dek = kek_cipher
+        .encrypt(
+            &Nonce::from(dek_nonce),
+            Payload {
+                msg: &dek[..],
+                aad: &dek_aad,
+            },
+        )
+        .map_err(|_| KeyError::EncryptionFailed {
+            secret_id: secret_id.to_owned(),
+            stage: "dek-wrap",
+        })?;
+
+    Ok((wrapped_dek, dek_nonce))
+}
+
 fn decrypt_dek_with_cipher(
     kek_cipher: &Aes256Gcm,
     wrapped: &WrappedSecret,
@@ -489,6 +423,46 @@ fn decrypt_dek_with_cipher(
     let mut dek = Zeroizing::new([0_u8; DEK_LEN]);
     dek.copy_from_slice(&raw_dek);
     Ok(dek)
+}
+
+struct EncryptedSecret {
+    dek: Zeroizing<[u8; DEK_LEN]>,
+    data_nonce: [u8; NONCE_LEN],
+    ciphertext: Vec<u8>,
+}
+
+fn encrypt_plaintext_with_fresh_dek(
+    secret_id: &str,
+    purpose: &str,
+    plaintext: &[u8],
+) -> Result<EncryptedSecret> {
+    validate_metadata(secret_id, purpose)?;
+
+    let mut dek = Zeroizing::new([0_u8; DEK_LEN]);
+    let mut data_nonce = [0_u8; NONCE_LEN];
+    fill_random(&mut dek[..])?;
+    fill_random(&mut data_nonce[..])?;
+
+    let data_aad = build_data_aad(secret_id, purpose);
+    let data_cipher = cipher_from_32_bytes(&dek[..])?;
+    let ciphertext = data_cipher
+        .encrypt(
+            &Nonce::from(data_nonce),
+            Payload {
+                msg: plaintext,
+                aad: &data_aad,
+            },
+        )
+        .map_err(|_| KeyError::EncryptionFailed {
+            secret_id: secret_id.to_owned(),
+            stage: "secret-encrypt",
+        })?;
+
+    Ok(EncryptedSecret {
+        dek,
+        data_nonce,
+        ciphertext,
+    })
 }
 
 fn decrypt_secret_with_dek(
