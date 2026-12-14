@@ -20,6 +20,7 @@ check_rust=0
 check_fuzz=0
 check_ui=0
 check_deck=0
+check_doc_sync=0
 staged_md=()
 
 while IFS= read -r -d '' path; do
@@ -43,7 +44,17 @@ while IFS= read -r -d '' path; do
             staged_md+=("$path")
             ;;
     esac
+
+    case "$path" in
+        .github/CODEOWNERS|.github/scripts/check_doc_sync.py|ui/src/screens/*|crates/unbak-server/src/main.rs|crates/unbak-worker/src/main.rs|*.md)
+            check_doc_sync=1
+            ;;
+    esac
 done < <(git diff --cached --name-only -z --diff-filter=ACMR)
+
+if [ "$check_doc_sync" -eq 0 ] && [ -n "$(git diff --cached --name-only --diff-filter=D)" ]; then
+    check_doc_sync=1
+fi
 
 if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
     require_cmd cargo "Install the Rust toolchain (see docs/DEVELOPMENT.md) and ensure cargo is on PATH."
@@ -94,6 +105,16 @@ if [ "$check_deck" -eq 1 ]; then
     if ! git diff --exit-code -- docs/deck/unbak-plan.html >/dev/null; then
         echo "pre-commit: docs/deck/unbak-plan.html is stale or unstaged." >&2
         echo "Fix with: python3 docs/deck/build.py && git add docs/deck/unbak-plan.html" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_doc_sync" -eq 1 ]; then
+    require_cmd python3 "Install Python 3.10+ to run doc-sync contract checks (see docs/DEVELOPMENT.md)."
+    echo "pre-commit: verifying doc-sync contracts..."
+    if ! python3 .github/scripts/check_doc_sync.py; then
+        echo "pre-commit: doc-sync contract check failed." >&2
+        echo "Re-run with: python3 .github/scripts/check_doc_sync.py" >&2
         exit 1
     fi
 fi

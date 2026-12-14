@@ -385,6 +385,12 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
+Check doc-sync contracts (`.github/CODEOWNERS` paths, `ui/README.md` screen inventory, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+
+```bash
+python3 .github/scripts/check_doc_sync.py
+```
+
 Check relative Markdown links the way CI does:
 
 ```bash
@@ -410,14 +416,14 @@ git config core.hooksPath .githooks
 ```
 
 The hooks run automatically during normal Git workflows:
-- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, and offline Markdown links (`lychee --offline --no-progress`) when `.md` files are staged.
+- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
 - `pre-push`: runs `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `(cd ui && npm run typecheck)` when relevant paths changed.
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
 `cargo deny`, UI `format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`, `docs/deck/build.py`,
-`lychee --offline --no-progress './**/*.md'`, and `python3 deploy/helm/verify_render.py`), sign off
+`python3 .github/scripts/check_doc_sync.py`, `lychee --offline --no-progress './**/*.md'`, and `python3 deploy/helm/verify_render.py`), sign off
 every commit with `git commit -s`, and use a Conventional Commits PR title. The full process, review
 rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
