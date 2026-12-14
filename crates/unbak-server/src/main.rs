@@ -59,6 +59,10 @@ struct ServerArgs {
     #[arg(long, requires = "bootstrap_approver_user")]
     bootstrap_approver_password_file: Option<std::path::PathBuf>,
 
+    /// Explicit allowed directory prefix for absolute local `mssql-bak` connection paths.
+    #[arg(long)]
+    allowed_backup_dir: Option<std::path::PathBuf>,
+
     /// Allow synchronous connection/sink test probes to connect to RFC 1918, CGNAT, and IPv6 ULA
     /// private networks. Loopback, link-local, and cloud metadata addresses remain blocked.
     #[arg(long, default_value_t = false)]
@@ -113,10 +117,12 @@ async fn build_app_with_store_init<F>(
 where
     F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
 {
-    let store = Arc::new(
-        init_store()
-            .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?,
-    );
+    let mut store = init_store()
+        .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
+    if let Some(ref dir) = args.allowed_backup_dir {
+        store = store.with_allowed_backup_dir(dir.clone());
+    }
+    let store = Arc::new(store);
     let argon2_limiter = store.argon2_limiter();
     // Pre-initialize the dummy Argon2id hash once at startup so concurrent first login requests
     // for nonexistent accounts do not pay or race on initialization.
@@ -425,6 +431,7 @@ mod tests {
             bootstrap_admin_password_file: None,
             bootstrap_approver_user: None,
             bootstrap_approver_password_file: None,
+            allowed_backup_dir: None,
             probe_allow_private_networks: false,
         };
 
@@ -438,6 +445,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
             },
@@ -450,6 +458,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
             },
@@ -462,6 +471,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
             },
@@ -476,6 +486,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    allowed_backup_dir: None,
                     probe_allow_private_networks: false,
                 }
             },
