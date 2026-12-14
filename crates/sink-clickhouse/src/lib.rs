@@ -22,7 +22,8 @@ pub use native::{
 };
 pub use sink::{
     ClickHouseConfig, ClickHouseCredentials, ClickHouseSink, DEFAULT_BATCH_BUDGET_BYTES,
-    DEFAULT_DEDUP_WINDOW, DEFAULT_REQUEST_TIMEOUT, DEFAULT_TARGET_INSERT_BYTES,
+    DEFAULT_DEDUP_WINDOW, DEFAULT_MAX_IN_FLIGHT_FLUSHES, DEFAULT_REQUEST_TIMEOUT,
+    DEFAULT_TARGET_INSERT_BYTES,
 };
 pub use type_mapper::{
     ClickHouseTypeMapper, DecimalWireWidth, MAX_IDENT_LEN, build_create_table_ddl,

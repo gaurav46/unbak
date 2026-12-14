@@ -11,7 +11,9 @@
 //!        `Nullable(...)`.
 //!      - Column binary payload in ClickHouse little-endian representation.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
@@ -19,6 +21,7 @@ use arrow_array::{
     LargeStringArray, RecordBatch, StringArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array,
 };
+use arrow_schema::SchemaRef;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error, Result, WriteMode};
 use unbak_types::{LogicalType, TypeMapper};
@@ -140,6 +143,67 @@ pub async fn encode_record_batch(
     encode_record_batch_with_options(batch, WriteMode::Raw, &[], None, budget, cancel).await
 }
 
+/// Validated per-schema ClickHouse Native column metadata cached across batches sharing the same
+/// Arrow [`SchemaRef`] pointer.
+#[derive(Debug)]
+pub(crate) struct CachedNativeSchema {
+    schema: SchemaRef,
+    columns: Vec<CachedColumnSchema>,
+}
+
+#[derive(Debug)]
+struct CachedColumnSchema {
+    name: String,
+    logical: LogicalType,
+    target_nullable: bool,
+    ch_type: String,
+}
+
+impl CachedNativeSchema {
+    pub(crate) fn prepare(
+        schema: &SchemaRef,
+        mode: WriteMode,
+        primary_key: &[String],
+    ) -> Result<Self> {
+        let fields = schema.fields();
+        let pk_set: BTreeSet<&str> = primary_key.iter().map(String::as_str).collect();
+        let mapper = ClickHouseTypeMapper;
+
+        let mut columns = Vec::with_capacity(fields.len());
+        for field in fields {
+            let name = field.name();
+            validate_ident(name, "column")?;
+            let logical = LogicalType::from_arrow_field(field)?;
+            let target_nullable = match mode {
+                WriteMode::Raw => field.is_nullable(),
+                WriteMode::Lake => {
+                    if pk_set.contains(name.as_str()) {
+                        field.is_nullable()
+                    } else {
+                        true
+                    }
+                }
+            };
+            let ch_type = mapper.to_sink_ddl(&logical, target_nullable)?;
+            columns.push(CachedColumnSchema {
+                name: name.clone(),
+                logical,
+                target_nullable,
+                ch_type,
+            });
+        }
+
+        Ok(Self {
+            schema: Arc::clone(schema),
+            columns,
+        })
+    }
+
+    pub(crate) fn matches(&self, schema: &SchemaRef) -> bool {
+        Arc::ptr_eq(&self.schema, schema)
+    }
+}
+
 /// Pre-validated and measured ClickHouse `FORMAT Native` block ready to be appended into a
 /// caller-owned payload buffer after reserving [`Self::encoded_bytes`] from a [`ByteBudget`].
 ///
@@ -213,13 +277,101 @@ impl<'a> PreparedNativeBlock<'a> {
                 name: name.as_str(),
                 logical,
                 target_nullable,
-                ch_type,
+                ch_type: Cow::Owned(ch_type),
                 array: array.as_ref(),
             });
         }
 
         let encoded_bytes = compute_block_byte_len(&columns, num_rows)?;
         let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
+
+        Ok(Self {
+            columns,
+            num_rows,
+            rows_u64,
+            encoded_bytes,
+        })
+    }
+
+    /// Validate `batch` arrays against pre-validated [`CachedNativeSchema`] metadata and compute
+    /// the exact ClickHouse `FORMAT Native` encoded byte length without re-validating identifiers
+    /// or re-formatting DDL type strings.
+    pub(crate) fn prepare_with_schema(
+        batch: &'a RecordBatch,
+        cached: &'a CachedNativeSchema,
+    ) -> Result<Self> {
+        let num_cols = cached.columns.len();
+        let num_rows = batch.num_rows();
+
+        if num_cols != batch.num_columns() {
+            return Err(Error::bug(
+                "RecordBatch schema field count does not match column count",
+            ));
+        }
+
+        let mut columns = Vec::with_capacity(num_cols);
+        for (idx, col_schema) in cached.columns.iter().enumerate() {
+            let array = batch.column(idx);
+            if !col_schema.target_nullable && array.null_count() > 0 {
+                return Err(Error::data(
+                    "encode_record_batch",
+                    format!(
+                        "column `{}` contains {} nulls but target column is non-nullable",
+                        col_schema.name,
+                        array.null_count()
+                    ),
+                ));
+            }
+
+            columns.push(ColumnPlan {
+                name: col_schema.name.as_str(),
+                logical: col_schema.logical.clone(),
+                target_nullable: col_schema.target_nullable,
+                ch_type: Cow::Borrowed(col_schema.ch_type.as_str()),
+                array: array.as_ref(),
+            });
+        }
+
+        let encoded_bytes = compute_block_byte_len(&columns, num_rows)?;
+        let rows_u64 = usize_to_u64(num_rows, "num_rows")?;
+
+        Ok(Self {
+            columns,
+            num_rows,
+            rows_u64,
+            encoded_bytes,
+        })
+    }
+
+    /// Reconstruct a [`PreparedNativeBlock`] from a previously measured `batch` and
+    /// [`CachedNativeSchema`] without re-scanning variable-length columns.
+    ///
+    /// [`Self::append_to`] still verifies that the number of bytes written equals `encoded_bytes`.
+    pub(crate) fn from_prepared_parts(
+        batch: &'a RecordBatch,
+        cached: &'a CachedNativeSchema,
+        encoded_bytes: usize,
+        rows_u64: u64,
+    ) -> Result<Self> {
+        let num_cols = cached.columns.len();
+        let num_rows = batch.num_rows();
+
+        if num_cols != batch.num_columns() {
+            return Err(Error::bug(
+                "RecordBatch schema field count does not match column count",
+            ));
+        }
+
+        let mut columns = Vec::with_capacity(num_cols);
+        for (idx, col_schema) in cached.columns.iter().enumerate() {
+            columns.push(ColumnPlan {
+                name: col_schema.name.as_str(),
+                logical: col_schema.logical.clone(),
+                target_nullable: col_schema.target_nullable,
+                ch_type: Cow::Borrowed(col_schema.ch_type.as_str()),
+                array: batch.column(idx).as_ref(),
+            });
+        }
 
         Ok(Self {
             columns,
@@ -341,7 +493,7 @@ struct ColumnPlan<'a> {
     name: &'a str,
     logical: LogicalType,
     target_nullable: bool,
-    ch_type: String,
+    ch_type: Cow<'a, str>,
     array: &'a dyn Array,
 }
 
@@ -1167,7 +1319,7 @@ mod tests {
             name: "col_a",
             logical: LogicalType::Int64,
             target_nullable: false,
-            ch_type: "Int64".to_owned(),
+            ch_type: Cow::Borrowed("Int64"),
             array: &str_arr,
         };
         assert!(downcast_array::<Int64Array>(&bad_downcast_plan, "Int64Array").is_err());
@@ -1180,7 +1332,7 @@ mod tests {
             name: "fsb",
             logical: LogicalType::FixedSizeBinary(-1),
             target_nullable: false,
-            ch_type: "FixedString(0)".to_owned(),
+            ch_type: Cow::Borrowed("FixedString(0)"),
             array: &fsb4,
         };
         assert!(compute_column_payload_len(&neg_fsb_plan, 1).is_err());
@@ -1192,7 +1344,7 @@ mod tests {
             name: "fsb",
             logical: LogicalType::FixedSizeBinary(8),
             target_nullable: false,
-            ch_type: "FixedString(8)".to_owned(),
+            ch_type: Cow::Borrowed("FixedString(8)"),
             array: &fsb4,
         };
         assert!(compute_column_payload_len(&mismatch_fsb_plan, 1).is_err());
@@ -1203,7 +1355,7 @@ mod tests {
             name: "uid",
             logical: LogicalType::Uuid,
             target_nullable: false,
-            ch_type: "UUID".to_owned(),
+            ch_type: Cow::Borrowed("UUID"),
             array: &fsb4,
         };
         assert!(write_column_payload(&bad_uuid_plan, 1, &mut out).is_err());
@@ -1306,5 +1458,51 @@ mod tests {
         let len_before = combined.len();
         assert!(bad_prepared.append_to(&mut combined).is_err());
         assert_eq!(combined.len(), len_before);
+    }
+
+    #[test]
+    fn cached_native_schema_matches_by_pointer_and_encodes_identically() {
+        let schema1 = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("label", false).unwrap(),
+        ]));
+        let schema2 = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
+            LogicalType::Utf8.to_arrow_field("label", false).unwrap(),
+        ]));
+
+        let pk = vec!["id".to_owned()];
+        let cached = CachedNativeSchema::prepare(&schema1, WriteMode::Lake, &pk).unwrap();
+        assert!(cached.matches(&Arc::clone(&schema1)));
+        assert!(!cached.matches(&schema2));
+
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema1),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+                Arc::new(StringArray::from(vec!["a", "bb", "ccc"])),
+            ],
+        )
+        .unwrap();
+
+        let baseline = PreparedNativeBlock::prepare(&batch, WriteMode::Lake, &pk).unwrap();
+        let mut baseline_out = Vec::new();
+        baseline.append_to(&mut baseline_out).unwrap();
+
+        let from_cache = PreparedNativeBlock::prepare_with_schema(&batch, &cached).unwrap();
+        assert_eq!(from_cache.encoded_bytes(), baseline.encoded_bytes());
+        assert_eq!(from_cache.rows(), baseline.rows());
+
+        let reconstructed = PreparedNativeBlock::from_prepared_parts(
+            &batch,
+            &cached,
+            from_cache.encoded_bytes(),
+            from_cache.rows(),
+        )
+        .unwrap();
+        let mut cached_out = Vec::new();
+        reconstructed.append_to(&mut cached_out).unwrap();
+
+        assert_eq!(cached_out, baseline_out);
     }
 }
