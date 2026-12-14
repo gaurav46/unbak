@@ -14,3 +14,9 @@ each in its own schema.
 - There is no git dependency for policy changes. Review happens in-app (diff plus four-eyes approval).
 - Postgres is a hard dependency in every deployment, including dev Compose. Its availability and
   backups matter: it holds the lake catalog and the wrapped keys.
+
+## Implementation status
+`unbak-server` uses Axum (`axum`), but does **not** depend on `sqlx` or `utoipa`. Reversible
+PostgreSQL migrations (`0001`–`0005`) and canonical SQL queries are embedded directly via
+`include_str!` in `crates/unbak-server/src/sql.rs`, and the OpenAPI 3.1.0 specification is
+generated programmatically with `serde_json` in `crates/unbak-server/src/openapi.rs`.

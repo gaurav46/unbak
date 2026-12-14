@@ -15,3 +15,10 @@ Arrow: ClickHouse Native (a near-copy from columnar data) and Parquet for Iceber
 - There is a small encoding cost compared with writing ClickHouse Native straight from decoder column
   builders. It is measured in P0, and a specialized fast path is allowed if it matters.
 - No `unsafe` in decoder crates. Fuzz every decoder.
+
+## Implementation status
+The workspace uses Apache Arrow (`arrow-array`, `arrow-cast`, `arrow-ipc`, `arrow-schema`,
+`arrow-select`) and `parquet` as the interchange layer, but row predicates do **not** depend on
+`DataFusion`. Instead, `crates/unbak-policy/src/predicate.rs` implements a custom, safe
+recursive-descent row-predicate parser and Arrow evaluator supporting comparisons, boolean logic,
+`IS [NOT] NULL`, `[NOT] IN`, and ReDoS-safe `RLIKE`.

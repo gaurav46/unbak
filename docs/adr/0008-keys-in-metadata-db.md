@@ -29,3 +29,10 @@ required.
   docs require a KEK backup procedure.
 - Approvers and admins can rotate keys from the UI. Rotating a tokenization key breaks join
   continuity with earlier loads, and the UI warns about that.
+
+## Implementation status
+The workspace `Cargo.toml` enforces `unsafe_code = "forbid"`, so `crates/unbak-keys/src/lib.rs`
+remains 100% safe Rust and does **not** issue per-buffer `mlock` syscalls. Unwrapped key material
+is held in non-reallocating, zeroizing `unbak_core::SecretBytes` (`Zeroizing<Box<[u8]>>`) buffers;
+hardened worker deployments apply process-level memory locking (`mlockall`) and disable core dumps
+at worker startup.

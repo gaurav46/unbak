@@ -55,8 +55,10 @@ Observed `flags` values:
 - `0x2c`: End-of-segment marker **with seek index**; followed by a 40-byte trailer header where:
   - `+28..32`: `entry_count: u32` LE
   - `+40..`: `entry_count` pairs of `(uncompressed_offset: u64 LE, compressed_offset: u64 LE)`
-  mapping logical uncompressed MTF offsets to physical compressed chunk offsets for future
-  selective range reads. Zero-padded to the next 4 KiB boundary.
+  mapping logical uncompressed MTF offsets to physical compressed chunk offsets. Selective Mode
+  actively uses these entries via `locate_chunk_via_seek_index` (`crates/source-mssql-bak/src/selective.rs`)
+  as a lower-bound hint before binary-searching `container.chunks`, allowing non-target compressed
+  chunks to be skipped. Zero-padded to the next 4 KiB boundary.
 
 Concatenating all decompressed chunks and interleaved 4 KiB `SFMB` blocks yields the exact MTF 1.0
 stream (verified byte-length identical to uncompressed `p0_none.bak`: 3,330,048 bytes, with
