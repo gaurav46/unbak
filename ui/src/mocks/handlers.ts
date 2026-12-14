@@ -17,6 +17,9 @@ import { getRunPollIntervalMs } from '../api/hooks';
 import type {
   AbortRunRequest,
   ApprovalDecisionRequest,
+  ClassificationLabel,
+  ColumnAction,
+  ColumnPreviewResult,
   ComplianceReport,
   ConnectionTestResponse,
   CreateConnectionRequest,
@@ -32,8 +35,14 @@ import type {
   LoginRequest,
   Permission,
   PermissionOverride,
+  PolicyColumnRule,
+  PolicyEnvironment,
+  PolicyPreviewRequest,
+  PolicyPreviewResponse,
   PolicyVersionState,
   PqcEncryptedEnvelope,
+  PreviewSamplePair,
+  PreviewSampleSource,
   ProbeStepResult,
   RealtimeEvent,
   RealtimeEventKind,
@@ -2976,6 +2985,212 @@ export const handlers: HttpHandler[] = [
         .map(enrichMockApprovalRecord),
     };
   }),
+  route('post', '/policies/{id}/preview', async ({ params, request, caller }) => {
+    requirePermission(caller, 'samples:view_masked');
+    requireAnyPermission(caller, ['policies:author', 'policies:approve']);
+    const body = await jsonBody<PolicyPreviewRequest>(request);
+    if (body.reason && body.reason.length > 1024) {
+      throw validation('reason exceeds maximum length of 1024 bytes');
+    }
+    if (body.use_unmasked) {
+      requirePermission(caller, 'samples:unmask');
+      if (!body.reason?.trim()) {
+        throw validation('unmasked preview requires a non-empty business reason');
+      }
+    }
+
+    const policy = findPolicy(params.id ?? '');
+    const tableRule = body.table_rule;
+    if (!tableRule?.schema_name?.trim() || !tableRule?.table_name?.trim()) {
+      throw validation('table_rule schema_name and table_name must be non-empty');
+    }
+    if (!tableRule.columns || tableRule.columns.length === 0) {
+      throw validation('table_rule must include at least one column to preview');
+    }
+    if (tableRule.columns.length > 64) {
+      throw validation('table_rule.columns exceeds maximum of 64 columns per preview request');
+    }
+    const seenColumns = new Set<string>();
+    for (const col of tableRule.columns) {
+      if (!col.column?.trim()) {
+        throw validation('table_rule.columns entries must have non-empty column names');
+      }
+      if (seenColumns.has(col.column)) {
+        throw validation(`duplicate column \`${col.column}\` in table_rule.columns`);
+      }
+      seenColumns.add(col.column);
+    }
+
+    const targetColumns: PolicyColumnRule[] = body.column
+      ? tableRule.columns.filter((c) => c.column === body.column)
+      : tableRule.columns;
+    if (targetColumns.length === 0) {
+      throw validation(`column \`${body.column ?? ''}\` is not in table_rule.columns`);
+    }
+
+    let snapshotId: string | null = body.snapshot_id ?? null;
+    if (snapshotId) {
+      const snap = state.snapshots.find((s) => s.id === snapshotId);
+      if (!snap) {
+        throw notFound('snapshot', snapshotId);
+      }
+      if (snap.connection_id !== policy.connection_id) {
+        throw validation(
+          `snapshot \`${snapshotId}\` does not belong to policy connection \`${policy.connection_id}\``,
+        );
+      }
+    } else {
+      const snaps = state.snapshots
+        .filter((s) => s.connection_id === policy.connection_id)
+        .sort((a, b) => b.discovered_at.localeCompare(a.discovered_at));
+      snapshotId = snaps[0]?.id ?? null;
+    }
+
+    const tableRef = `${tableRule.schema_name}.${tableRule.table_name}`;
+    const catalog = snapshotId ? state.catalogs.get(snapshotId) : undefined;
+    const catalogTable = catalog?.tables.find(
+      (t) => `${t.schema_name}.${t.table_name}` === tableRef,
+    );
+
+    const accessedColumns: string[] = [];
+    let totalUnmasked = 0;
+
+    const results: ColumnPreviewResult[] = targetColumns.map((colRule) => {
+      const catCol = catalogTable?.columns.find((c) => c.name === colRule.column);
+      const logicalType = catCol?.logical_type ?? 'utf8';
+      const catalogLabel = (catCol?.classification_label ?? null) as ClassificationLabel | null;
+      // In lower-env, reviewed catalog classifications are authoritative (matching server).
+      const effectiveLabel: ClassificationLabel | null =
+        policy.environment === 'lower-env'
+          ? (catalogLabel ?? colRule.classification ?? null)
+          : (colRule.classification ?? catalogLabel);
+
+      const warnings = mockPreviewWarnings(
+        policy.environment,
+        tableRef,
+        tableRule.entity_type ?? null,
+        tableRule.entity_key_column ?? null,
+        colRule,
+        effectiveLabel,
+        catalogLabel,
+        catCol?.unsupported_reason ?? null,
+      );
+
+      const effectiveKeyName =
+        colRule.action === 'tokenize' ||
+        colRule.action === 'fake' ||
+        colRule.action === 'date_shift'
+          ? colRule.key_name?.trim() || 'ephemeral-preview-key'
+          : null;
+
+      const suggestion = snapshotId
+        ? state.suggestions.find(
+            (s) =>
+              s.snapshot_id === snapshotId &&
+              s.table_ref === tableRef &&
+              s.column_name === colRule.column,
+          )
+        : undefined;
+
+      // Built-in masked/unmasked catalog samples for already-classified `dbo.Patients.mrn`.
+      const approvedMrn =
+        tableRef === 'dbo.Patients' && colRule.column === 'mrn'
+          ? {
+              masked: [
+                'MRN-****-4821',
+                'MRN-****-1094',
+                'MRN-****-7732',
+                'MRN-****-3318',
+                'MRN-****-9506',
+              ],
+              unmasked: [
+                'MRN-8820-4821',
+                'MRN-4190-1094',
+                'MRN-6631-7732',
+                'MRN-2049-3318',
+                'MRN-5140-9506',
+              ],
+            }
+          : null;
+
+      let sampleSource: PreviewSampleSource = 'synthetic';
+      let inputs: string[] = [];
+
+      if (body.use_unmasked) {
+        const unmasked = suggestion
+          ? state.unmaskedSamples.get(suggestion.id)
+          : approvedMrn?.unmasked;
+        if (unmasked && unmasked.length > 0) {
+          sampleSource = 'catalog_unmasked';
+          inputs = unmasked.slice(0, 10);
+          accessedColumns.push(colRule.column);
+          totalUnmasked += inputs.length;
+        }
+      }
+      if (inputs.length === 0) {
+        const masked = suggestion?.masked_samples ?? approvedMrn?.masked;
+        if (masked && masked.length > 0) {
+          sampleSource = 'catalog_masked';
+          inputs = masked.slice(0, 10);
+        } else {
+          sampleSource = 'synthetic';
+          inputs = mockSyntheticSamples(colRule.column, logicalType, effectiveLabel);
+        }
+      }
+
+      const entityType = colRule.entity_type?.trim() || tableRule.entity_type?.trim() || 'patient';
+      const samples = mockTransformSamples(
+        policy.id,
+        tableRef,
+        colRule.column,
+        colRule.action,
+        logicalType,
+        entityType,
+        effectiveKeyName ?? 'ephemeral-preview-key',
+        inputs,
+      );
+
+      return {
+        column: colRule.column,
+        action: colRule.action,
+        classification: effectiveLabel,
+        logical_type: logicalType,
+        key_name: effectiveKeyName,
+        sample_source: sampleSource,
+        samples,
+        dropped: colRule.action === 'drop',
+        warnings,
+      };
+    });
+
+    let auditEntryId: string | null = null;
+    if (body.use_unmasked) {
+      const entry = await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'sample.preview_unmasked',
+        resource_kind: 'policy',
+        resource_id: policy.id,
+        metadata: {
+          table: tableRef,
+          columns: accessedColumns,
+          sample_count: totalUnmasked,
+          reason: body.reason?.trim() ?? '',
+        },
+      });
+      auditEntryId = entry.id;
+    }
+
+    const response: PolicyPreviewResponse = {
+      policy_id: policy.id,
+      snapshot_id: snapshotId,
+      schema_name: tableRule.schema_name,
+      table_name: tableRule.table_name,
+      columns: results,
+      audit_entry_id: auditEntryId,
+    };
+    return response;
+  }),
 
   // --- pipelines and runs ---------------------------------------------------------------------
   route('get', '/pipelines', ({ caller }) => {
@@ -3170,3 +3385,273 @@ export const handlers: HttpHandler[] = [
     return state.lineage.filter((e) => e.run_id === params.id);
   }),
 ];
+
+const LOW_POPULATION_ZIP3 = new Set([
+  '036',
+  '059',
+  '102',
+  '203',
+  '205',
+  '369',
+  '556',
+  '692',
+  '753',
+  '821',
+  '823',
+  '830',
+  '831',
+  '878',
+  '879',
+  '884',
+  '893',
+]);
+
+function mockPreviewWarnings(
+  environment: PolicyEnvironment,
+  tableRef: string,
+  tableEntityType: string | null,
+  _tableEntityKey: string | null,
+  colRule: PolicyColumnRule,
+  effectiveLabel: ClassificationLabel | null,
+  catalogLabel: ClassificationLabel | null,
+  unsupportedReason: string | null,
+): string[] {
+  const warnings: string[] = [];
+
+  if (unsupportedReason && colRule.action !== 'drop') {
+    warnings.push(
+      `Column \`${tableRef}.${colRule.column}\` has an unsupported source type (${unsupportedReason}); only \`drop\` is supported.`,
+    );
+  }
+
+  if (environment === 'lower-env') {
+    if (
+      (effectiveLabel === 'phi.direct' || effectiveLabel === 'free_text_possible_phi') &&
+      (colRule.action === 'keep' || colRule.action === 'cast' || colRule.action === 'generalize')
+    ) {
+      warnings.push(
+        `Column \`${tableRef}.${colRule.column}\` (${effectiveLabel}) cannot use action \`${colRule.action}\` in lower-env.`,
+      );
+    }
+    if (
+      effectiveLabel === 'secret' &&
+      (colRule.action === 'keep' ||
+        colRule.action === 'cast' ||
+        colRule.action === 'redact' ||
+        colRule.action === 'generalize')
+    ) {
+      warnings.push(
+        `Column \`${tableRef}.${colRule.column}\` (secret) cannot use action \`${colRule.action}\` in lower-env.`,
+      );
+    }
+    if (effectiveLabel === null && colRule.action !== 'drop') {
+      warnings.push(
+        `Column \`${tableRef}.${colRule.column}\` is unclassified; lower-env requires an explicit classification before saving.`,
+      );
+    }
+    if (
+      catalogLabel !== null &&
+      colRule.classification !== null &&
+      colRule.classification !== undefined &&
+      colRule.classification !== catalogLabel
+    ) {
+      warnings.push(
+        `lower-env classification \`${colRule.classification}\` conflicts with reviewed catalog classification \`${catalogLabel}\``,
+      );
+    }
+  }
+
+  if (
+    (colRule.action === 'tokenize' ||
+      colRule.action === 'fake' ||
+      colRule.action === 'date_shift') &&
+    !colRule.key_name?.trim()
+  ) {
+    warnings.push(
+      `Action \`${colRule.action}\` on \`${tableRef}.${colRule.column}\` has no \`key_name\`; previewing with ephemeral fallback key \`ephemeral-preview-key\``,
+    );
+  }
+
+  if (
+    colRule.action === 'date_shift' &&
+    !(colRule.entity_type?.trim() || tableEntityType?.trim())
+  ) {
+    warnings.push(
+      `Action \`date_shift\` on \`${tableRef}.${colRule.column}\` requires an entity_type binding for consistent per-entity offsets.`,
+    );
+  }
+
+  return warnings;
+}
+
+function mockSyntheticSamples(
+  columnName: string,
+  logicalType: string,
+  classification: ClassificationLabel | null,
+): string[] {
+  const col = columnName.toLowerCase();
+  const lt = logicalType.toLowerCase();
+
+  if (lt.includes('timestamp') || col.endsWith('_at') || col.includes('timestamp')) {
+    return [
+      '2026-01-15T08:30:00Z',
+      '2026-02-20T14:15:00Z',
+      '2026-03-08T19:45:00Z',
+      '2026-04-11T09:05:00Z',
+      '2026-05-22T16:50:00Z',
+    ];
+  }
+  if (lt.includes('date') || col.includes('birth') || col.includes('dob') || col.includes('date')) {
+    return ['1982-04-17', '1991-11-03', '1934-02-28', '1975-09-12', '2003-06-25'];
+  }
+  if (col.includes('zip') || col.includes('postal')) {
+    return ['02138', '10001', '94107', '03608', '60611'];
+  }
+  if (col.includes('ssn')) {
+    return ['***-**-4821', '***-**-1094', '***-**-7732', '***-**-3318', '***-**-9506'];
+  }
+  if (col.includes('email')) {
+    return [
+      'a***@example.org',
+      'b***@example.org',
+      'c***@example.org',
+      'd***@example.org',
+      'e***@example.org',
+    ];
+  }
+  if (col.includes('phone') || col.includes('tel')) {
+    return ['555-***-0101', '555-***-0102', '555-***-0103', '555-***-0104', '555-***-0105'];
+  }
+  if (lt.includes('bool')) {
+    return ['true', 'false', 'true', 'true', 'false'];
+  }
+  if (lt.includes('int') || lt.includes('uint')) {
+    return ['100421', '100422', '100423', '100424', '100425'];
+  }
+  if (lt.includes('float') || lt.includes('double') || lt.includes('decimal')) {
+    return ['124.50', '89.25', '310.00', '47.80', '205.15'];
+  }
+  if (lt.includes('uuid')) {
+    return [
+      '00000000-0000-4000-8000-000000000001',
+      '00000000-0000-4000-8000-000000000002',
+      '00000000-0000-4000-8000-000000000003',
+      '00000000-0000-4000-8000-000000000004',
+      '00000000-0000-4000-8000-000000000005',
+    ];
+  }
+  if (classification === 'phi.direct' || col.includes('name')) {
+    return ['Pat*** A.', 'Jor*** B.', 'Mor*** C.', 'Tay*** D.', 'Cas*** E.'];
+  }
+  return ['sample-001', 'sample-002', 'sample-003', 'sample-004', 'sample-005'];
+}
+
+function deterministicHex(seed: string, length: number): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < seed.length; i += 1) {
+    const ch = seed.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= ch + i;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  const combined =
+    h1.toString(16).padStart(8, '0') +
+    h2.toString(16).padStart(8, '0') +
+    ((h1 ^ h2) >>> 0).toString(16).padStart(8, '0');
+  return combined.slice(0, length);
+}
+
+function shiftIsoDate(value: string, offsetDays: number): string {
+  const dateMatch = /^(\d{4}-\d{2}-\d{2})(.*)$/.exec(value);
+  if (!dateMatch) return value;
+  const parsed = new Date(`${dateMatch[1]}T00:00:00Z`);
+  if (Number.isNaN(parsed.getTime())) return value;
+  parsed.setUTCDate(parsed.getUTCDate() + offsetDays);
+  const shiftedDate = parsed.toISOString().slice(0, 10);
+  return `${shiftedDate}${dateMatch[2] ?? ''}`;
+}
+
+function mockTransformSamples(
+  policyId: string,
+  tableRef: string,
+  column: string,
+  action: ColumnAction,
+  logicalType: string,
+  entityType: string,
+  keyName: string,
+  inputs: readonly string[],
+): PreviewSamplePair[] {
+  const lt = logicalType.toLowerCase();
+  const col = column.toLowerCase();
+  const fakeNames = ['Avery Chen', 'Jordan Patel', 'Morgan Ellis', 'Casey Brooks', 'Riley Shaw'];
+
+  return inputs.map((input, idx) => {
+    switch (action) {
+      case 'keep':
+        return { input, output: input };
+      case 'drop':
+      case 'null':
+        return { input, output: null };
+      case 'redact': {
+        const chars = Array.from(input);
+        const keep = chars.length <= 4 ? 0 : 4;
+        const maskEnd = chars.length - keep;
+        const masked = chars
+          .map((ch, i) => (i < maskEnd && /[a-zA-Z0-9]/.test(ch) ? '*' : ch))
+          .join('');
+        return { input, output: masked };
+      }
+      case 'tokenize': {
+        const digest = deterministicHex(
+          `${policyId}|${keyName}|${tableRef}|${column}|${input}`,
+          12,
+        );
+        return { input, output: `tok_${digest}` };
+      }
+      case 'date_shift': {
+        const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${input}`, 8);
+        const raw = Number.parseInt(hex, 16) % 361;
+        const offsetDays = raw - 180 || 17;
+        return { input, output: shiftIsoDate(input, offsetDays) };
+      }
+      case 'fake': {
+        const hex = deterministicHex(`${policyId}|${keyName}|${entityType}|${column}|${input}`, 8);
+        const num = Number.parseInt(hex, 16);
+        if (lt.includes('int') || lt.includes('uint')) {
+          return { input, output: String(100000 + (num % 899999)) };
+        }
+        if (col.includes('email')) {
+          return { input, output: `user.${hex.slice(0, 6)}@synthetic.invalid` };
+        }
+        if (col.includes('name')) {
+          return { input, output: fakeNames[(num + idx) % fakeNames.length] ?? 'Avery Chen' };
+        }
+        return { input, output: `SYN-${hex.slice(0, 8).toUpperCase()}` };
+      }
+      case 'generalize': {
+        if (/^\d{5}(-\d{4})?$/.test(input) || col.includes('zip') || col.includes('postal')) {
+          const digits = input.replace(/\D/g, '').slice(0, 3);
+          return {
+            input,
+            output: digits.length < 3 || LOW_POPULATION_ZIP3.has(digits) ? '000' : digits,
+          };
+        }
+        const yearMatch = /^(\d{4})-\d{2}-\d{2}/.exec(input);
+        if (yearMatch) {
+          const year = Number.parseInt(yearMatch[1] ?? '2000', 10);
+          return { input, output: year <= 1936 ? '<=1936' : String(year) };
+        }
+        if (/^-?\d+$/.test(input)) {
+          const n = Number.parseInt(input, 10);
+          const bucket = Math.floor(n / 10) * 10;
+          return { input, output: `${bucket}..${bucket + 9}` };
+        }
+        return { input, output: input.length > 3 ? `${input.slice(0, 3)}***` : '***' };
+      }
+      case 'cast':
+        return { input, output: String(input) };
+    }
+  });
+}

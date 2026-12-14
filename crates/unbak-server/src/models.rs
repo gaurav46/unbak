@@ -1587,6 +1587,126 @@ pub struct PolicyExport {
     pub approvals: Vec<ApprovalRecord>,
 }
 
+/// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
+pub const MAX_PREVIEW_SAMPLES: usize = 10;
+
+/// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
+pub const MAX_PREVIEW_COLUMNS: usize = 64;
+
+/// Maximum byte length of `PolicyPreviewRequest.reason` to bound hash-chained audit metadata.
+pub const MAX_PREVIEW_REASON_BYTES: usize = 1024;
+
+/// Maximum byte length of identifier and key reference fields in `PolicyPreviewRequest`.
+pub const MAX_PREVIEW_IDENTIFIER_BYTES: usize = 256;
+
+/// Origin of sample inputs evaluated by `POST /api/policies/{id}/preview`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSampleSource {
+    /// Masked samples cached from classification discovery (default; zero raw PHI).
+    CatalogMasked,
+    /// Audited unmasked catalog samples (requires `samples:unmask` and a business reason).
+    CatalogUnmasked,
+    /// Deterministic type- and classification-matched synthetic samples (when no catalog samples exist).
+    Synthetic,
+}
+
+/// Request body for `POST /api/policies/{id}/preview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyPreviewRequest {
+    /// Optional snapshot ID to load catalog metadata and cached samples from.
+    /// When omitted, the server selects the latest discovered snapshot for the policy's connection.
+    #[serde(default)]
+    pub snapshot_id: Option<Uuid>,
+    /// Unsaved table rule (allow-listed columns and optional entity binding) to preview.
+    pub table_rule: PolicyTableRule,
+    /// Optional column name to restrict preview evaluation to a single column in `table_rule.columns`.
+    #[serde(default)]
+    pub column: Option<String>,
+    /// Opt in to transforming stored unmasked catalog samples (requires `samples:unmask` and `reason`).
+    #[serde(default)]
+    pub use_unmasked: bool,
+    /// Mandatory non-empty business justification when `use_unmasked` is `true`.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// A single side-by-side input/output sample pair in a column preview.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewSamplePair {
+    /// Sample input value (masked catalog sample, synthetic value, or audited unmasked sample).
+    pub input: String,
+    /// Protected output value produced by `unbak-deid`, or `None` for `NULL` / dropped columns.
+    pub output: Option<String>,
+}
+
+impl fmt::Debug for PreviewSamplePair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewSamplePair")
+            .field("input", &"<redacted>")
+            .field("output", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Side-by-side preview result for a single column rule.
+///
+/// Custom [`fmt::Debug`] redacts sample inputs and outputs so sample values never appear in logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColumnPreviewResult {
+    /// Column name.
+    pub column: String,
+    /// Configured transformation action.
+    pub action: ColumnAction,
+    /// Effective classification label evaluated by `PolicyCompiler`.
+    pub classification: Option<ClassificationLabel>,
+    /// Canonical `unbak-types` logical type string resolved from the catalog (or `"utf8"` fallback).
+    pub logical_type: String,
+    /// Effective ephemeral preview key reference name used for keyed transforms, if applicable.
+    pub key_name: Option<String>,
+    /// Origin of the input samples (`catalog_masked`, `catalog_unmasked`, or `synthetic`).
+    pub sample_source: PreviewSampleSource,
+    /// Side-by-side input and protected output values (capped at [`MAX_PREVIEW_SAMPLES`]).
+    pub samples: Vec<PreviewSamplePair>,
+    /// `true` when `action == ColumnAction::Drop` (column omitted from output).
+    pub dropped: bool,
+    /// Validation warnings emitted by `PolicyCompiler` (for example, forbidden `keep` on `phi.direct` in `lower-env`).
+    pub warnings: Vec<String>,
+}
+
+impl fmt::Debug for ColumnPreviewResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColumnPreviewResult")
+            .field("column", &self.column)
+            .field("action", &self.action)
+            .field("classification", &self.classification)
+            .field("logical_type", &self.logical_type)
+            .field("key_name", &self.key_name)
+            .field("sample_source", &self.sample_source)
+            .field("sample_count", &self.samples.len())
+            .field("dropped", &self.dropped)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
+}
+
+/// Response returned by `POST /api/policies/{id}/preview`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyPreviewResponse {
+    /// Target policy ID.
+    pub policy_id: Uuid,
+    /// Resolved snapshot ID used for catalog metadata and cached samples, if any.
+    pub snapshot_id: Option<Uuid>,
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Preview results for each evaluated column.
+    pub columns: Vec<ColumnPreviewResult>,
+    /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
+    pub audit_entry_id: Option<Uuid>,
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Pipeline {

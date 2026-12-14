@@ -32,6 +32,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'pipelines',
   'keys',
   'users',
+  'security',
 ]);
 
 const SCREEN_LABELS: Record<ScreenId, string> = {
@@ -43,6 +44,7 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   pipelines: 'Pipelines & Runs',
   keys: 'Keys & Secrets',
   users: 'Users & Access',
+  security: 'Security & Audit',
 };
 
 function toScreenId(raw: string): ScreenId | null {

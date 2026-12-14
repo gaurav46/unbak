@@ -388,11 +388,12 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       const rolesTabAudit = await auditScreenContrast(page, `${theme} / Users & Access (Roles)`);
       expect(rolesTabAudit.checkedControls).toBeGreaterThanOrEqual(4);
 
-      await page.getByRole('tab', { name: /post-quantum/i }).click();
+      await page.getByRole('link', { name: /security & audit/i }).click();
+      await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
       await expect(page.getByLabel(/rotation justification/i)).toBeVisible();
-      const pqcTabAudit = await auditScreenContrast(page, `${theme} / Users & Access (PQC)`);
-      expect(pqcTabAudit.checkedControls).toBeGreaterThanOrEqual(3);
-      expect(pqcTabAudit.checkedButtons).toBeGreaterThanOrEqual(1);
+      const securityAudit = await auditScreenContrast(page, `${theme} / Security & Audit`);
+      expect(securityAudit.checkedControls).toBeGreaterThanOrEqual(3);
+      expect(securityAudit.checkedButtons).toBeGreaterThanOrEqual(1);
 
       // 8. Sign in as Approver to verify enabled Approvals textarea
       await signOut(page);

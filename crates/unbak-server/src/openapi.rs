@@ -520,6 +520,28 @@ fn build_paths() -> Value {
             )
         }),
     );
+    let mut preview_op = op(
+        "previewPolicyColumns",
+        "policies",
+        "Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked or audited unmasked samples (samples:view_masked + policies:author|policies:approve; samples:unmask when use_unmasked)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("PolicyPreviewRequest")),
+        "200",
+        ref_schema("PolicyPreviewResponse"),
+    );
+    if let Some(responses) = preview_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (preview request body exceeds 128 KiB limit; empty body)"
+            }),
+        );
+    }
+    add("/api/policies/{id}/preview", json!({ "post": preview_op }));
     add(
         "/api/pipelines",
         json!({
@@ -1752,6 +1774,88 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PreviewSampleSource",
+        json!({
+            "type": "string",
+            "enum": ["catalog_masked", "catalog_unmasked", "synthetic"]
+        }),
+    );
+    add(
+        "PolicyPreviewRequest",
+        json!({
+            "type": "object",
+            "required": ["table_rule"],
+            "properties": {
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "table_rule": ref_schema("PolicyTableRule"),
+                "column": { "type": ["string", "null"] },
+                "use_unmasked": { "type": "boolean" },
+                "reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PreviewSamplePair",
+        json!({
+            "type": "object",
+            "required": ["input", "output"],
+            "properties": {
+                "input": { "type": "string" },
+                "output": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ColumnPreviewResult",
+        json!({
+            "type": "object",
+            "required": [
+                "column",
+                "action",
+                "classification",
+                "logical_type",
+                "key_name",
+                "sample_source",
+                "samples",
+                "dropped",
+                "warnings"
+            ],
+            "properties": {
+                "column": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "logical_type": { "type": "string" },
+                "key_name": { "type": ["string", "null"] },
+                "sample_source": ref_schema("PreviewSampleSource"),
+                "samples": { "type": "array", "items": ref_schema("PreviewSamplePair") },
+                "dropped": { "type": "boolean" },
+                "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "PolicyPreviewResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "snapshot_id",
+                "schema_name",
+                "table_name",
+                "columns",
+                "audit_entry_id"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
+                "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -2505,6 +2609,20 @@ mod tests {
                 .as_str()
                 .is_some_and(|s| s.contains("samples:view_masked")),
             "listClassifications summary must reference samples:view_masked"
+        );
+        let preview_op = &paths["/api/policies/{id}/preview"]["post"];
+        assert!(
+            preview_op["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("samples:view_masked")
+                    && s.contains("policies:author")
+                    && s.contains("samples:unmask")),
+            "previewPolicyColumns summary must reference canonical permissions"
+        );
+        let preview_413 = &preview_op["responses"]["413"];
+        assert!(
+            preview_413.is_object() && preview_413.get("content").is_none(),
+            "POST /api/policies/{{id}}/preview must document empty-body 413 Payload Too Large"
         );
 
         // Recursively verify every $ref resolves to a defined component schema.

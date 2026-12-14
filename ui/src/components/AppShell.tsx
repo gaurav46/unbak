@@ -11,6 +11,7 @@ import {
   LogOut,
   PlayCircle,
   Shield,
+  ShieldCheck,
   SlidersHorizontal,
   UserCog,
 } from 'lucide-react';
@@ -36,7 +37,8 @@ export type ScreenId =
   | 'approvals'
   | 'pipelines'
   | 'keys'
-  | 'users';
+  | 'users'
+  | 'security';
 
 export interface NavItem {
   id: ScreenId;
@@ -101,8 +103,15 @@ export const NAV_ITEMS: readonly NavItem[] = [
     id: 'users',
     label: 'Users & Access',
     shortLabel: 'Access',
-    description: 'Users, custom roles, granular permissions, and post-quantum security',
+    description: 'Users, custom roles, and granular permissions',
     icon: UserCog,
+  },
+  {
+    id: 'security',
+    label: 'Security & Audit',
+    shortLabel: 'Security',
+    description: 'Post-quantum cryptography posture, key rotation, and ML-DSA-65 audit verifier',
+    icon: ShieldCheck,
   },
 ] as const;
 
