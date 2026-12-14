@@ -42,7 +42,7 @@ import type {
 } from '../api/types';
 import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
@@ -600,54 +600,54 @@ function PolicyVersionEditor({
           Table allow-list (deny-by-default): only the tables and columns listed in a version are
           read. The server validates every version when it is saved.
         </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!editable || !dirty || createVersion.isPending}
-            onClick={saveVersion}
-            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            Save as v{policy.latest_version + 1} (draft)
-          </button>
-          {dirty && (
-            <OutlinedButton
-              disabled={!editable || createVersion.isPending}
-              onClick={discardDraft}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!editable || !dirty || createVersion.isPending}
+              onClick={saveVersion}
+              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
             >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              Discard draft
-            </OutlinedButton>
-          )}
-          {latest && (
-            <OutlinedButton
-              disabled={!editable || dirty || latest?.state !== 'draft' || submitVersion.isPending}
-              onClick={submitForApproval}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-            >
-              <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              Submit v{policy.latest_version} for Approval
-            </OutlinedButton>
-          )}
-          {!canAuthor && (
-            <span className="text-xs text-slate-500">
-              Editing requires the Data Steward or Admin role.
-            </span>
-          )}
-        </div>
-        {message && (
-          <div
-            role={message.tone === 'error' ? 'alert' : 'status'}
-            className={`rounded-md px-3 py-2 text-sm ${
-              message.tone === 'error'
-                ? 'border border-rose-200 bg-rose-50 text-rose-800'
-                : 'border border-emerald-200 bg-emerald-50 text-emerald-800'
-            }`}
-          >
-            {message.text}
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              Save as v{policy.latest_version + 1} (draft)
+            </button>
+            {dirty && (
+              <OutlinedButton
+                disabled={!editable || createVersion.isPending}
+                onClick={discardDraft}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                Discard draft
+              </OutlinedButton>
+            )}
+            {latest && (
+              <OutlinedButton
+                disabled={
+                  !editable || dirty || latest?.state !== 'draft' || submitVersion.isPending
+                }
+                onClick={submitForApproval}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                Submit v{policy.latest_version} for Approval
+              </OutlinedButton>
+            )}
+            {!canAuthor && (
+              <span className="text-xs text-slate-500">
+                Editing requires the Data Steward or Admin role.
+              </span>
+            )}
           </div>
-        )}
+          <LiveStatusRegion
+            message={message?.text ?? null}
+            tone={message?.tone === 'error' ? 'error' : 'success'}
+            testId="policy-status-region"
+            alertTestId="policy-status-alert"
+            className="mt-3"
+            onDismiss={() => setMessage(null)}
+          />
+        </div>
         {versionQuery.error && (
           <QueryErrorBanner
             error={versionQuery.error}
@@ -666,7 +666,7 @@ function PolicyVersionEditor({
         >
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
-            <div className="min-w-0 flex-1 space-y-1 text-xs">
+            <div role="alert" className="min-w-0 flex-1 space-y-1 text-xs">
               <p className="font-semibold text-sm text-amber-900">
                 Newer version v{latest.version} is available
               </p>

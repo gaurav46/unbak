@@ -12,6 +12,7 @@ import { useCatalog } from '../api/hooks';
 import type { CatalogColumn, CatalogTable } from '../api/types';
 import { DetailPopover } from '../components/DetailPopover';
 import { Checkbox, TextInput } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SnapshotPicker, type SnapshotSelection } from '../components/SnapshotPicker';
@@ -247,7 +248,9 @@ export function CatalogExplorerScreen({
 
           <div className="p-3 space-y-3">
             {catalogQuery.isLoading && (
-              <div className="text-xs text-slate-500 px-2 py-4">Loading catalog tree…</div>
+              <LoadingStatus className="text-xs text-slate-500 px-2 py-4">
+                Loading catalog tree…
+              </LoadingStatus>
             )}
             {catalogQuery.error && (
               <QueryErrorBanner
@@ -442,7 +445,7 @@ export function CatalogExplorerScreen({
                       aria-colspan={tableColumns.length}
                       className="px-5 py-8 text-sm text-slate-500"
                     >
-                      Loading columns…
+                      <LoadingStatus>Loading columns…</LoadingStatus>
                     </div>
                   </div>
                 </div>

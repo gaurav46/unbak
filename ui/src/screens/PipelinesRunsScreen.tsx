@@ -38,6 +38,7 @@ import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { RunStatusBadge } from '../components/StatusBadge';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import {
   formatComplianceReportCsv,
@@ -85,6 +86,7 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
 function useCopyFeedback() {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const announce = useLiveAnnounce();
 
   useEffect(() => {
     return () => {
@@ -97,6 +99,7 @@ function useCopyFeedback() {
       // Clipboard API may be unavailable in restricted contexts.
     });
     setCopiedId(value);
+    announce(`Copied run ID ${value} to clipboard.`);
     if (timerRef.current !== null) clearTimeout(timerRef.current);
     timerRef.current = setTimeout(() => {
       setCopiedId((current) => (current === value ? null : current));

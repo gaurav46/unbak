@@ -495,19 +495,28 @@ describe('PolicyEditorScreen', () => {
     });
 
     // Conflict banner appears, local edits stay intact, and Compare / Save / Reload work.
+    const statusRegion = screen.getByTestId('policy-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
     const banner = await screen.findByTestId('policy-conflict-banner');
-    expect(banner).toHaveTextContent(/newer version v4 is available/i);
+    const conflictAlert = within(banner).getByRole('alert');
+    expect(conflictAlert).toHaveTextContent(/newer version v4 is available/i);
+    expect(within(conflictAlert).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
 
     await user.click(within(banner).getByRole('button', { name: /compare changes/i }));
     const diff = screen.getByTestId('policy-conflict-diff');
     expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
 
-    // Save my edits as v5 resolves conflict and clears unsaved badge.
+    // Save my edits as v5 resolves conflict, reuses the persistent status node, and clears unsaved badge.
     await user.click(within(banner).getByRole('button', { name: /save my edits as v5/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v5/i,
-    );
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/saved as draft v5/i);
+    });
+    expect(screen.getByTestId('policy-status-region')).toBe(statusRegion);
     expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
   });
