@@ -59,6 +59,29 @@ pub const MIGRATION_0007_UP: &str =
 pub const MIGRATION_0007_DOWN: &str =
     include_str!("../../../migrations/0007_runs_list_indexes.down.sql");
 
+/// Embedded SQL for `migrations/0008_pipeline_delete_run_history.up.sql`.
+pub const MIGRATION_0008_UP: &str =
+    include_str!("../../../migrations/0008_pipeline_delete_run_history.up.sql");
+
+/// Embedded SQL for `migrations/0008_pipeline_delete_run_history.down.sql`.
+pub const MIGRATION_0008_DOWN: &str =
+    include_str!("../../../migrations/0008_pipeline_delete_run_history.down.sql");
+
+/// Embedded SQL for `migrations/0009_pipeline_schedule_state.up.sql`.
+pub const MIGRATION_0009_UP: &str =
+    include_str!("../../../migrations/0009_pipeline_schedule_state.up.sql");
+
+/// Embedded SQL for `migrations/0009_pipeline_schedule_state.down.sql`.
+pub const MIGRATION_0009_DOWN: &str =
+    include_str!("../../../migrations/0009_pipeline_schedule_state.down.sql");
+
+/// Embedded SQL for `migrations/0010_schema_changes.up.sql`.
+pub const MIGRATION_0010_UP: &str = include_str!("../../../migrations/0010_schema_changes.up.sql");
+
+/// Embedded SQL for `migrations/0010_schema_changes.down.sql`.
+pub const MIGRATION_0010_DOWN: &str =
+    include_str!("../../../migrations/0010_schema_changes.down.sql");
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -68,7 +91,7 @@ pub const MIGRATION_0007_DOWN: &str =
 /// - `$3`: `limit` (`BIGINT`)
 /// - `$4`: `offset` (`BIGINT`)
 pub const LIST_RUNS_SQL: &str = r#"
-SELECT id, pipeline_id, snapshot_id, policy_version_id, status, read_mode,
+SELECT id, pipeline_id, pipeline_name, snapshot_id, policy_version_id, status, read_mode,
        stage_id, commit_id, key_versions, rows_in, rows_out, bytes_written,
        triggered_by, started_at, finished_at
 FROM runs
@@ -445,6 +468,68 @@ WHERE id = $1
 RETURNING *;
 "#;
 
+/// Idempotently insert a detected schema-change ledger row during snapshot discovery completion.
+pub const INSERT_SCHEMA_CHANGE_SQL: &str = r#"
+INSERT INTO schema_changes (
+    id, connection_id, previous_snapshot_id, snapshot_id,
+    schema_name, table_name, column_name, change_kind, severity, status,
+    previous_native_type, new_native_type, previous_logical_type, new_logical_type,
+    previous_nullable, new_nullable, previous_is_primary_key, new_is_primary_key,
+    details, affected_policy_ids, detected_at
+) VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7, $8, $9, 'unresolved',
+    $10, $11, $12, $13,
+    $14, $15, $16, $17,
+    $18, $19, $20
+)
+ON CONFLICT (snapshot_id, schema_name, table_name, COALESCE(column_name, ''), change_kind)
+DO NOTHING
+RETURNING *;
+"#;
+
+/// List persisted schema changes with optional connection, snapshot, status, and severity filters.
+///
+/// Parameters:
+/// - `$1`: optional `connection_id` (`UUID`, nullable)
+/// - `$2`: optional `snapshot_id` (`UUID`, nullable)
+/// - `$3`: optional `status` (`TEXT`, nullable)
+/// - `$4`: optional `severity` (`TEXT`, nullable)
+pub const LIST_SCHEMA_CHANGES_SQL: &str = r#"
+SELECT id, connection_id, previous_snapshot_id, snapshot_id,
+       schema_name, table_name, column_name, change_kind, severity, status,
+       previous_native_type, new_native_type, previous_logical_type, new_logical_type,
+       previous_nullable, new_nullable, previous_is_primary_key, new_is_primary_key,
+       details, affected_policy_ids, detected_at, resolved_by, resolved_at, resolution_note
+FROM schema_changes
+WHERE ($1::uuid IS NULL OR connection_id = $1)
+  AND ($2::uuid IS NULL OR snapshot_id = $2)
+  AND ($3::text IS NULL OR status = $3)
+  AND ($4::text IS NULL OR severity = $4)
+ORDER BY detected_at DESC,
+         CASE severity WHEN 'breaking' THEN 0 ELSE 1 END ASC,
+         schema_name ASC,
+         table_name ASC,
+         COALESCE(column_name, '') ASC;
+"#;
+
+/// Update resolution status (`acknowledged` or `resolved`) for a schema change record.
+///
+/// Parameters:
+/// - `$1`: `id` (`UUID`)
+/// - `$2`: `status` (`TEXT`, `'acknowledged'` or `'resolved'`)
+/// - `$3`: `resolved_by` (`UUID`)
+/// - `$4`: optional `resolution_note` (`TEXT`, nullable)
+pub const RESOLVE_SCHEMA_CHANGE_SQL: &str = r#"
+UPDATE schema_changes
+SET status = $2,
+    resolved_by = $3,
+    resolved_at = now(),
+    resolution_note = $4
+WHERE id = $1
+RETURNING *;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,6 +702,34 @@ mod tests {
         assert!(
             MIGRATION_0007_DOWN.contains("DROP INDEX IF EXISTS idx_runs_status_started_at_id;")
         );
+
+        // Migration 0008: preserve run history across pipeline deletion.
+        assert!(MIGRATION_0008_UP.contains("ADD COLUMN pipeline_name TEXT"));
+        assert!(MIGRATION_0008_UP.contains("ALTER COLUMN pipeline_id DROP NOT NULL"));
+        assert!(MIGRATION_0008_UP.contains("ON DELETE SET NULL"));
+        assert!(MIGRATION_0008_DOWN.contains("DELETE FROM compliance_reports"));
+        assert!(MIGRATION_0008_DOWN.contains("ALTER COLUMN pipeline_id SET NOT NULL"));
+        assert!(MIGRATION_0008_DOWN.contains("DROP COLUMN IF EXISTS pipeline_name"));
+        assert!(LIST_RUNS_SQL.contains("pipeline_name"));
+
+        // Migration 0009: pipeline schedule execution state columns and due-schedule partial index.
+        assert!(MIGRATION_0009_UP.contains("ADD COLUMN schedule_enabled"));
+        assert!(MIGRATION_0009_UP.contains("ADD COLUMN next_run_at"));
+        assert!(MIGRATION_0009_UP.contains("ADD COLUMN last_scheduled_at"));
+        assert!(MIGRATION_0009_UP.contains("CREATE INDEX idx_pipelines_schedule_due"));
+        assert!(MIGRATION_0009_DOWN.contains("DROP INDEX IF EXISTS idx_pipelines_schedule_due;"));
+        assert!(MIGRATION_0009_DOWN.contains("DROP COLUMN IF EXISTS schedule_enabled;"));
+
+        // Migration 0010: persisted schema drift ledger and pipeline drift gates.
+        assert!(MIGRATION_0010_UP.contains("CREATE TABLE schema_changes "));
+        assert!(MIGRATION_0010_UP.contains("ADD COLUMN drift_policy"));
+        assert!(MIGRATION_0010_UP.contains("ux_schema_changes_snapshot_target_kind"));
+        assert!(MIGRATION_0010_DOWN.contains("DROP TABLE IF EXISTS schema_changes;"));
+        assert!(MIGRATION_0010_DOWN.contains("DROP COLUMN IF EXISTS drift_policy;"));
+        assert!(INSERT_SCHEMA_CHANGE_SQL.contains("INSERT INTO schema_changes"));
+        assert!(INSERT_SCHEMA_CHANGE_SQL.contains("DO NOTHING"));
+        assert!(LIST_SCHEMA_CHANGES_SQL.contains("FROM schema_changes"));
+        assert!(RESOLVE_SCHEMA_CHANGE_SQL.contains("UPDATE schema_changes"));
     }
 
     #[test]

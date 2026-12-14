@@ -37,25 +37,26 @@ use crate::models::{
     ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse,
-    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
-    FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    CreateUserRequest, DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
+    FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
     LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
     PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
     PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
     TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
-    validate_password_strength,
+    SchemaChangeListParams, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -412,6 +413,11 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_discovery_jobs),
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
+        .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/{id}/resolve",
+            post(resolve_schema_change),
+        )
         .route("/api/catalog/docs", put(upsert_doc))
         .route(
             "/api/snapshots/{id}/classifications",
@@ -441,6 +447,14 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/policies/{id}/export", get(export_policy))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/api/pipelines/{id}",
+            patch(update_pipeline).delete(delete_pipeline),
+        )
+        .route(
+            "/api/pipelines/{id}/schedule",
+            patch(update_pipeline_schedule),
+        )
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
@@ -782,7 +796,10 @@ async fn logout(
         "user",
         user.id().to_string(),
         None,
-        format!("{} signed out of their current session", user.profile.username),
+        format!(
+            "{} signed out of their current session",
+            user.profile.username
+        ),
         Some(vec![user.id()]),
         EventSeverity::Info,
     );
@@ -1373,6 +1390,47 @@ async fn get_catalog(
     Ok(Json(state.store.get_catalog(snapshot_id).await?))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SchemaChangesQuery {
+    connection_id: Option<Uuid>,
+    snapshot_id: Option<Uuid>,
+    status: Option<SchemaChangeStatus>,
+    severity: Option<SchemaChangeSeverity>,
+}
+
+async fn list_schema_changes(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<SchemaChangesQuery>,
+) -> Result<Json<Vec<SchemaChange>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: query.connection_id,
+                snapshot_id: query.snapshot_id,
+                status: query.status,
+                severity: query.severity,
+            })
+            .await?,
+    ))
+}
+
+async fn resolve_schema_change(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(change_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ResolveSchemaChangeRequest>,
+) -> Result<Json<SchemaChange>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state
+        .store
+        .resolve_schema_change(&user, change_id, req)
+        .await?;
+    Ok(Json(updated))
+}
+
 async fn upsert_doc(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1710,6 +1768,91 @@ async fn create_pipeline(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn update_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineRequest>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state.store.update_pipeline(&user, pipeline_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<DeletePipelineResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let deleted = state.store.delete_pipeline(&user, pipeline_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineDeleted,
+        "pipeline",
+        pipeline_id.to_string(),
+        None,
+        format!("{} deleted a pipeline", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn update_pipeline_schedule(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineScheduleRequest>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state
+        .store
+        .update_pipeline_schedule(&user, pipeline_id, req)
+        .await?;
+    let summary = match (&updated.schedule_cron, updated.schedule_enabled) {
+        (Some(cron), true) => format!(
+            "{} enabled schedule ({cron} UTC) on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        (Some(cron), false) => format!(
+            "{} paused schedule ({cron} UTC) on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        (None, _) => format!(
+            "{} cleared schedule on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+    };
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline",
+        updated.id.to_string(),
+        None,
+        summary,
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
 async fn dry_run_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1796,7 +1939,7 @@ async fn commit_run(
         RealtimeEventKind::RunCommitted,
         "run",
         run.id.to_string(),
-        Some(run.pipeline_id.to_string()),
+        run.pipeline_id.map(|id| id.to_string()),
         format!(
             "{} committed run {} ({} rows)",
             user.profile.username,
@@ -1823,7 +1966,7 @@ async fn abort_run(
         RealtimeEventKind::RunAborted,
         "run",
         run.id.to_string(),
-        Some(run.pipeline_id.to_string()),
+        run.pipeline_id.map(|id| id.to_string()),
         format!(
             "{} aborted run {}",
             user.profile.username,
@@ -2009,22 +2152,47 @@ async fn complete_discovery_job(
         .store
         .complete_discovery_job(&user, job_id, req)
         .await?;
-    emit_event(
-        &state,
-        &user,
-        RealtimeEventKind::SnapshotDiscovered,
-        "snapshot",
-        completed.snapshot.id.to_string(),
-        Some(completed.snapshot.connection_id.to_string()),
-        format!(
-            "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
-            completed.snapshot.snapshot_key,
-            completed.job.tables_discovered,
-            completed.job.suggestions_registered,
-        ),
-        None,
-        EventSeverity::Success,
-    );
+    if !completed.idempotent_retry {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SnapshotDiscovered,
+            "snapshot",
+            completed.snapshot.id.to_string(),
+            Some(completed.snapshot.connection_id.to_string()),
+            format!(
+                "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
+                completed.snapshot.snapshot_key,
+                completed.job.tables_discovered,
+                completed.job.suggestions_registered,
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        if completed.schema_changes_detected > 0 {
+            let severity = if completed.breaking_changes_detected > 0 {
+                EventSeverity::Warning
+            } else {
+                EventSeverity::Info
+            };
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::SchemaDriftDetected,
+                "snapshot",
+                completed.snapshot.id.to_string(),
+                Some(completed.snapshot.connection_id.to_string()),
+                format!(
+                    "Detected {} schema change(s) ({} breaking) in snapshot \"{}\"",
+                    completed.schema_changes_detected,
+                    completed.breaking_changes_detected,
+                    completed.snapshot.snapshot_key,
+                ),
+                None,
+                severity,
+            );
+        }
+    }
     Ok(Json(completed))
 }
 

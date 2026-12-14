@@ -64,10 +64,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
-    (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
-    to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
-    initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
+    (`tokio::sync::broadcast`) filters all 28 event kinds per subscriber's effective permissions
+    (including `pipeline_updated`, routing `key_created` and `key_rotated` to the `"keys"` console
+    screen and `pqc_keys_rotated` to `"users"`), never emits sample values or secrets, performs full
+    `ML-DSA-65` verification on initial auth and in-band `Auth` rotations, and re-validates
+    steady-state sessions in O(1) via
     the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
     scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
     `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks (resetting the recheck timer after each
@@ -75,6 +76,16 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     pushes immediate `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on
     transient store errors), and observes a `CancellationToken` to close active sockets with
     `1001 Going Away` during graceful shutdown.
+- **In-process UTC cron scheduler (`cron`, `scheduler`, `PATCH /api/pipelines/{id}/schedule`):**
+  - `POST /api/pipelines` and `PATCH /api/pipelines/{id}/schedule` (`pipelines:manage`) validate
+    standard 5-field UTC cron expressions (`minute hour day-of-month month day-of-week`), rejecting
+    malformed or unreachable schedules with HTTP `400 Bad Request` and computing `next_run_at`.
+  - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`)
+    that evaluates due pipelines via `MetadataStore::evaluate_scheduled_pipelines`, enforces
+    approved-policy governance and single-active-run overlap protection (`planned`, `running`,
+    `committing`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
+    overlaps, broadcasts `run_started` and `pipeline_updated` events, and stops cleanly when
+    `shutdown_token` cancels.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly

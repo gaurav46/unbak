@@ -103,6 +103,8 @@ pub enum RealtimeEventKind {
     SnapshotDiscovered,
     /// A snapshot discovery job was queued, leased, or failed.
     DiscoveryJobUpdated,
+    /// Schema drift was detected when comparing a newly discovered snapshot against its predecessor.
+    SchemaDriftDetected,
     /// Catalog documentation was created or updated.
     CatalogDocUpdated,
     /// A classification suggestion was accepted, rejected, or overridden.
@@ -121,6 +123,10 @@ pub enum RealtimeEventKind {
     PolicyVersionRejected,
     /// A new extraction pipeline was created.
     PipelineCreated,
+    /// An extraction pipeline's schedule or configuration was updated.
+    PipelineUpdated,
+    /// An existing extraction pipeline was deleted.
+    PipelineDeleted,
     /// A pipeline run was started.
     RunStarted,
     /// A pipeline run or partition state progressed.
@@ -165,13 +171,15 @@ impl RealtimeEventKind {
             | Self::SinkDeleted
             | Self::SnapshotDiscovered
             | Self::DiscoveryJobUpdated => "connections",
-            Self::CatalogDocUpdated => "catalog",
+            Self::CatalogDocUpdated | Self::SchemaDriftDetected => "catalog",
             Self::ClassificationReviewed | Self::SampleUnmasked => "classifications",
             Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
             Self::PolicyVersionSubmitted
             | Self::PolicyVersionApproved
             | Self::PolicyVersionRejected => "approvals",
             Self::PipelineCreated
+            | Self::PipelineUpdated
+            | Self::PipelineDeleted
             | Self::RunStarted
             | Self::RunUpdated
             | Self::RunCommitted
@@ -723,6 +731,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
         | RealtimeEventKind::DiscoveryJobUpdated
+        | RealtimeEventKind::SchemaDriftDetected
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
         | RealtimeEventKind::PolicyCreated
@@ -731,6 +740,8 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::PolicyVersionApproved
         | RealtimeEventKind::PolicyVersionRejected
         | RealtimeEventKind::PipelineCreated
+        | RealtimeEventKind::PipelineUpdated
+        | RealtimeEventKind::PipelineDeleted
         | RealtimeEventKind::RunStarted
         | RealtimeEventKind::RunUpdated
         | RealtimeEventKind::RunCommitted

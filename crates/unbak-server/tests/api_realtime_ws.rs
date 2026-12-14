@@ -1574,7 +1574,10 @@ async fn self_service_logout_immediately_disconnects_logged_out_ws_and_keeps_sib
     ws_b.send(Message::Text(ping_json.into()))
         .await
         .expect("ping ws_b");
-    assert!(matches!(read_ws_frame(&mut ws_b).await, WsServerFrame::Pong));
+    assert!(matches!(
+        read_ws_frame(&mut ws_b).await,
+        WsServerFrame::Pong
+    ));
 
     srv.events.shutdown_token().cancel();
     let _ = srv.serve_handle.await;

@@ -37,6 +37,7 @@ use crate::auth::{
     hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions, secret_string,
     token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
+use crate::cron::CronSchedule;
 use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
@@ -46,30 +47,34 @@ use crate::models::{
     CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse, CreateConnectionRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
     PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
+    PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateConnectionRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
-    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, RunListParams, has_full_admin_permissions,
-    hash_policy_definition, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_error_detail, validate_api_token_request, validate_connection_config,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_lookup, validate_role_slug, validate_username,
+    ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
+    DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
+    MetadataStore, NewClassificationSuggestion, NewUser, RunListParams, SchemaChangeListParams,
+    compute_schema_drift, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, policy_definition_references_change, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
+    validate_connection_config, validate_object_store_url, validate_password_strength,
+    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -898,6 +903,7 @@ struct StoreInner {
     terminal_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
     discovery_jobs_by_connection: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
+    schema_changes: BTreeMap<Uuid, SchemaChange>,
     column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
     latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
     doc_entries: BTreeMap<String, DocEntry>,
@@ -977,6 +983,7 @@ impl StoreInner {
             terminal_discovery_jobs: BTreeSet::new(),
             discovery_jobs_by_connection: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
+            schema_changes: BTreeMap::new(),
             column_locations: BTreeMap::new(),
             latest_classifications_by_connection: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
@@ -1329,19 +1336,46 @@ impl StoreInner {
             let prev_key = (prev.started_at, prev.id);
             if prev_key != key || prev.pipeline_id != pipeline_id {
                 self.runs_by_started_at.remove(&prev_key);
-                if let Some(by_pipe) = self.runs_by_pipeline.get_mut(&prev.pipeline_id) {
+                if let Some(prev_pid) = prev.pipeline_id
+                    && let Some(by_pipe) = self.runs_by_pipeline.get_mut(&prev_pid)
+                {
                     by_pipe.remove(&prev_key);
                     if by_pipe.is_empty() {
-                        self.runs_by_pipeline.remove(&prev.pipeline_id);
+                        self.runs_by_pipeline.remove(&prev_pid);
                     }
                 }
             }
         }
         self.runs_by_started_at.insert(key);
-        self.runs_by_pipeline
-            .entry(pipeline_id)
-            .or_default()
-            .insert(key);
+        if let Some(pid) = pipeline_id {
+            self.runs_by_pipeline.entry(pid).or_default().insert(key);
+        }
+    }
+
+    fn blocking_schema_change_ids(&self, pipeline: &Pipeline, pv: &PolicyVersion) -> Vec<Uuid> {
+        if pipeline.drift_policy == DriftPolicy::Warn {
+            return Vec::new();
+        }
+        let mut blocking: Vec<Uuid> = self
+            .schema_changes
+            .values()
+            .filter(|c| {
+                c.connection_id == pipeline.connection_id
+                    && c.status == SchemaChangeStatus::Unresolved
+                    && match pipeline.drift_policy {
+                        DriftPolicy::Warn => false,
+                        DriftPolicy::BlockBreaking => {
+                            c.severity == SchemaChangeSeverity::Breaking
+                                && (policy_definition_references_change(&pv.definition, c)
+                                    || c.affected_policy_ids.contains(&pipeline.policy_id))
+                        }
+                        DriftPolicy::BlockAll => true,
+                    }
+            })
+            .map(|c| c.id)
+            .collect();
+        blocking.sort();
+        blocking
     }
 
     fn is_run_active(&self, run_id: Uuid) -> bool {
@@ -2482,6 +2516,9 @@ impl MetadataStore for InMemoryStore {
                 }
                 guard.connections.remove(&connection_id);
                 guard.remove_discovery_jobs_for_connection(connection_id);
+                guard
+                    .schema_changes
+                    .retain(|_, c| c.connection_id != connection_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3266,9 +3303,22 @@ impl MetadataStore for InMemoryStore {
                     && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
                     && existing_snap.snapshot_key == req.snapshot_key
                 {
+                    let mut existing_total = 0u32;
+                    let mut existing_breaking = 0u32;
+                    for change in guard.schema_changes.values() {
+                        if change.snapshot_id == existing_snap_id {
+                            existing_total = existing_total.saturating_add(1);
+                            if change.severity == SchemaChangeSeverity::Breaking {
+                                existing_breaking = existing_breaking.saturating_add(1);
+                            }
+                        }
+                    }
                     return Ok(CompleteDiscoveryJobResponse {
                         job: job.clone(),
                         snapshot: existing_snap.clone(),
+                        schema_changes_detected: existing_total,
+                        breaking_changes_detected: existing_breaking,
+                        idempotent_retry: true,
                     });
                 }
 
@@ -3311,6 +3361,19 @@ impl MetadataStore for InMemoryStore {
             let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
 
             let now = Timestamp::now();
+            // Identify the connection's immediately preceding snapshot before inserting the new one.
+            // First snapshot for a connection cleanly produces zero drift records.
+            let previous_snapshot_id = guard
+                .snapshots
+                .values()
+                .filter(|s| s.connection_id == connection_id)
+                .max_by(|a, b| {
+                    a.discovered_at
+                        .cmp(&b.discovered_at)
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|s| s.id);
+
             let mut snap_hasher = Sha256::new();
             snap_hasher.update(connection_id.as_bytes());
             snap_hasher.update(req.snapshot_key.as_bytes());
@@ -3328,6 +3391,54 @@ impl MetadataStore for InMemoryStore {
             guard.snapshots.insert(snapshot.id, snapshot.clone());
             guard.index_snapshot_catalog(&snapshot, &req.tables);
             guard.catalog_tables.insert(snapshot.id, req.tables);
+
+            // Compute and persist schema drift against the immediately preceding snapshot.
+            let mut schema_changes_detected = 0u32;
+            let mut breaking_changes_detected = 0u32;
+            if let Some(prev_snap_id) = previous_snapshot_id {
+                let prev_tables = guard
+                    .catalog_tables
+                    .get(&prev_snap_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let new_tables = guard
+                    .catalog_tables
+                    .get(&snapshot.id)
+                    .cloned()
+                    .unwrap_or_default();
+                let active_policies: Vec<ActivePolicyContext<'_>> = guard
+                    .policies
+                    .values()
+                    .filter(|p| p.connection_id == connection_id)
+                    .filter_map(|p| {
+                        guard
+                            .policy_versions
+                            .range((p.id, 0)..=(p.id, u32::MAX))
+                            .rev()
+                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                            .map(|(_, pv)| ActivePolicyContext {
+                                policy: p,
+                                version: pv,
+                            })
+                    })
+                    .collect();
+                let detected = compute_schema_drift(
+                    connection_id,
+                    prev_snap_id,
+                    snapshot.id,
+                    &prev_tables,
+                    &new_tables,
+                    &active_policies,
+                    now,
+                );
+                for change in detected {
+                    schema_changes_detected = schema_changes_detected.saturating_add(1);
+                    if change.severity == SchemaChangeSeverity::Breaking {
+                        breaking_changes_detected = breaking_changes_detected.saturating_add(1);
+                    }
+                    guard.schema_changes.insert(change.id, change);
+                }
+            }
 
             let mut suggestions_registered = 0u32;
             for reported in req.suggestions {
@@ -3400,10 +3511,21 @@ impl MetadataStore for InMemoryStore {
                     "worker_id": req.worker_id,
                     "tables_discovered": tables_discovered,
                     "suggestions_registered": suggestions_registered,
+                    "schema_changes_detected": schema_changes_detected,
+                    "breaking_changes_detected": breaking_changes_detected,
                 }),
             });
 
-            (CompleteDiscoveryJobResponse { job, snapshot }, audit_rx)
+            (
+                CompleteDiscoveryJobResponse {
+                    job,
+                    snapshot,
+                    schema_changes_detected,
+                    breaking_changes_detected,
+                    idempotent_retry: false,
+                },
+                audit_rx,
+            )
         };
         await_audit_entry(audit_rx).await?;
         Ok(response)
@@ -3501,6 +3623,114 @@ impl MetadataStore for InMemoryStore {
         }
 
         Ok(CatalogResponse { snapshot, tables })
+    }
+
+    async fn list_schema_changes(
+        &self,
+        params: SchemaChangeListParams,
+    ) -> Result<Vec<SchemaChange>> {
+        let guard = self.read()?;
+        let mut results: Vec<SchemaChange> = guard
+            .schema_changes
+            .values()
+            .filter(|c| {
+                params
+                    .connection_id
+                    .is_none_or(|cid| c.connection_id == cid)
+                    && params.snapshot_id.is_none_or(|sid| c.snapshot_id == sid)
+                    && params.status.is_none_or(|st| c.status == st)
+                    && params.severity.is_none_or(|sev| c.severity == sev)
+            })
+            .cloned()
+            .collect();
+        results.sort_by(|a, b| {
+            b.detected_at
+                .cmp(&a.detected_at)
+                .then_with(|| {
+                    let rank = |s: SchemaChangeSeverity| match s {
+                        SchemaChangeSeverity::Breaking => 0u8,
+                        SchemaChangeSeverity::NonBreaking => 1u8,
+                    };
+                    rank(a.severity).cmp(&rank(b.severity))
+                })
+                .then_with(|| a.schema_name.cmp(&b.schema_name))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(results)
+    }
+
+    async fn resolve_schema_change(
+        &self,
+        actor: &AuthUser,
+        change_id: Uuid,
+        req: ResolveSchemaChangeRequest,
+    ) -> Result<SchemaChange> {
+        let action = match req.status {
+            SchemaChangeStatus::Acknowledged => "schema_change.acknowledge",
+            SchemaChangeStatus::Resolved => "schema_change.resolve",
+            SchemaChangeStatus::Unresolved => {
+                return Err(ServerError::Validation(
+                    "schema change resolution status must be `acknowledged` or `resolved`"
+                        .to_owned(),
+                ));
+            }
+        };
+        let clean_note = req
+            .note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ref note) = clean_note
+            && note.len() > 1024
+        {
+            return Err(ServerError::Validation(
+                "resolution note must not exceed 1024 bytes".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (updated, audit_rx) = {
+            let mut guard = self.write()?;
+            let change = guard
+                .schema_changes
+                .get_mut(&change_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "schema_change",
+                    id: change_id.to_string(),
+                })?;
+
+            let now = Timestamp::now();
+            change.status = req.status;
+            change.resolved_by = Some(actor.id());
+            change.resolved_at = Some(now);
+            change.resolution_note = clean_note.clone();
+            let updated = change.clone();
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: action.to_owned(),
+                resource_kind: "schema_change".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "connection_id": updated.connection_id,
+                    "snapshot_id": updated.snapshot_id,
+                    "schema_name": updated.schema_name,
+                    "table_name": updated.table_name,
+                    "column_name": updated.column_name,
+                    "change_kind": updated.change_kind.as_str(),
+                    "severity": updated.severity.as_str(),
+                    "status": updated.status.as_str(),
+                    "note": clean_note,
+                }),
+            });
+            (updated, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(updated)
     }
 
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry> {
@@ -4107,6 +4337,47 @@ impl MetadataStore for InMemoryStore {
                     .push(approval.clone());
                 let enriched_version = guard.enrich_policy_version(&updated);
                 let enriched_approval = guard.enrich_approval_record(&approval);
+
+                // Automatically resolve unresolved schema drift records addressed by this newly
+                // approved policy version.
+                let auto_resolve_now = Timestamp::now();
+                let mut auto_resolved_drift_ids: Vec<Uuid> = Vec::new();
+                for change in guard.schema_changes.values_mut() {
+                    if change.connection_id != connection_id
+                        || change.status != SchemaChangeStatus::Unresolved
+                    {
+                        continue;
+                    }
+                    let only_this_or_no_other_policy = change
+                        .affected_policy_ids
+                        .iter()
+                        .all(|pid| *pid == policy_id);
+                    if !only_this_or_no_other_policy {
+                        continue;
+                    }
+                    let addressed = match change.change_kind {
+                        SchemaChangeKind::TableRemoved | SchemaChangeKind::ColumnRemoved => {
+                            change.affected_policy_ids.contains(&policy_id)
+                                && !policy_definition_references_change(&updated.definition, change)
+                        }
+                        SchemaChangeKind::TypeChanged
+                        | SchemaChangeKind::NullabilityChanged
+                        | SchemaChangeKind::PrimaryKeyChanged => {
+                            change.affected_policy_ids.contains(&policy_id)
+                        }
+                        SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
+                            policy_definition_references_change(&updated.definition, change)
+                        }
+                    };
+                    if addressed {
+                        change.status = SchemaChangeStatus::Resolved;
+                        change.resolved_by = Some(actor.id());
+                        change.resolved_at = Some(auto_resolve_now);
+                        change.resolution_note =
+                            Some(format!("Auto-resolved by approving policy v{version}"));
+                        auto_resolved_drift_ids.push(change.id);
+                    }
+                }
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -4117,7 +4388,8 @@ impl MetadataStore for InMemoryStore {
                         "policy_id": policy_id,
                         "version": version,
                         "author_id": author_id,
-                        "approval_id": approval.id
+                        "approval_id": approval.id,
+                        "auto_resolved_schema_changes": auto_resolved_drift_ids,
                     }),
                 };
                 (
@@ -4533,6 +4805,23 @@ impl MetadataStore for InMemoryStore {
                 "pipeline name must be non-empty".to_owned(),
             ));
         }
+        let now = Timestamp::now();
+        let (schedule_cron, schedule_enabled, next_run_at) = match req
+            .schedule_cron
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw_cron) => {
+                let parsed = CronSchedule::parse(raw_cron)
+                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                let next = parsed
+                    .next_run_after(now)
+                    .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                (Some(parsed.expression().to_owned()), true, Some(next))
+            }
+            None => (None, false, None),
+        };
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
             let mut guard = self.write()?;
@@ -4577,6 +4866,14 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
+                let drift_policy = req.drift_policy.unwrap_or_else(|| {
+                    if policy.environment == PolicyEnvironment::LowerEnv {
+                        DriftPolicy::BlockBreaking
+                    } else {
+                        DriftPolicy::Warn
+                    }
+                });
+
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
                     name: req.name,
@@ -4585,9 +4882,13 @@ impl MetadataStore for InMemoryStore {
                     policy_id: req.policy_id,
                     policy_version: req.policy_version,
                     target_mode: req.target_mode,
-                    schedule_cron: req.schedule_cron,
+                    drift_policy,
+                    schedule_cron,
+                    schedule_enabled,
+                    next_run_at,
+                    last_scheduled_at: None,
                     created_by: actor.id(),
-                    created_at: Timestamp::now(),
+                    created_at: now,
                 };
                 guard.pipelines.insert(pipeline.id, pipeline.clone());
                 let audit_event = AuditEvent {
@@ -4596,7 +4897,15 @@ impl MetadataStore for InMemoryStore {
                     action: "pipeline.create".to_owned(),
                     resource_kind: "pipeline".to_owned(),
                     resource_id: pipeline.id.to_string(),
-                    metadata: json!({"name": pipeline.name, "policy_id": pipeline.policy_id, "policy_version": pipeline.policy_version}),
+                    metadata: json!({
+                        "name": pipeline.name,
+                        "policy_id": pipeline.policy_id,
+                        "policy_version": pipeline.policy_version,
+                        "drift_policy": pipeline.drift_policy.as_str(),
+                        "schedule_cron": pipeline.schedule_cron,
+                        "schedule_enabled": pipeline.schedule_enabled,
+                        "next_run_at": pipeline.next_run_at,
+                    }),
                 };
                 (pipeline, audit_event)
             };
@@ -4605,6 +4914,715 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn update_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineRequest,
+    ) -> Result<Pipeline> {
+        let parsed_incoming_cron = match req.schedule_cron {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    let parsed = CronSchedule::parse(trimmed)
+                        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                    Some(Some(parsed))
+                }
+            }
+        };
+
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    }
+                })?;
+
+                if let Some(active_run) = guard
+                    .runs_by_pipeline
+                    .get(&pipeline_id)
+                    .into_iter()
+                    .flat_map(|set| set.iter())
+                    .filter_map(|(_, run_id)| guard.runs.get(run_id))
+                    .find(|run| {
+                        matches!(
+                            run.status,
+                            RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                        )
+                    })
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` cannot be updated while run `{}` is {}",
+                        existing.name,
+                        active_run.id,
+                        run_status_label(active_run.status)
+                    )));
+                }
+
+                let next_name = match req.name {
+                    Some(name) => {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            return Err(ServerError::Validation(
+                                "pipeline name must be non-empty".to_owned(),
+                            ));
+                        }
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| p.id != pipeline_id && p.name == trimmed)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{trimmed}` already exists"
+                            )));
+                        }
+                        trimmed.to_owned()
+                    }
+                    None => existing.name.clone(),
+                };
+                let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
+                let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
+                let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
+                let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
+                let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+                let (next_schedule_cron, next_schedule_enabled, next_run_at) =
+                    match parsed_incoming_cron {
+                        Some(None) => (None, false, None),
+                        Some(Some(parsed)) => {
+                            let was_manual = existing.schedule_cron.is_none();
+                            let enabled = if was_manual {
+                                true
+                            } else {
+                                existing.schedule_enabled
+                            };
+                            let next = if enabled {
+                                Some(
+                                    parsed
+                                        .next_run_after(now)
+                                        .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                                )
+                            } else {
+                                None
+                            };
+                            (Some(parsed.expression().to_owned()), enabled, next)
+                        }
+                        None => (
+                            existing.schedule_cron.clone(),
+                            existing.schedule_enabled,
+                            existing.next_run_at,
+                        ),
+                    };
+
+                if !guard.connections.contains_key(&next_connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: next_connection_id.to_string(),
+                    });
+                }
+                if !guard.sinks.contains_key(&next_sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: next_sink_id.to_string(),
+                    });
+                }
+                let policy =
+                    guard
+                        .policies
+                        .get(&next_policy_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "policy",
+                            id: next_policy_id.to_string(),
+                        })?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(next_policy_id, next_policy_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{next_policy_id}:v{next_policy_version}"),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline requires an approved policy version (v{next_policy_version} is {:?})",
+                        pv.state
+                    )));
+                }
+                validate_policy_bindings(
+                    policy,
+                    next_connection_id,
+                    next_sink_id,
+                    next_target_mode,
+                )?;
+
+                let updated = Pipeline {
+                    id: existing.id,
+                    name: next_name,
+                    connection_id: next_connection_id,
+                    sink_id: next_sink_id,
+                    policy_id: next_policy_id,
+                    policy_version: next_policy_version,
+                    target_mode: next_target_mode,
+                    drift_policy: existing.drift_policy,
+                    schedule_cron: next_schedule_cron,
+                    schedule_enabled: next_schedule_enabled,
+                    next_run_at,
+                    last_scheduled_at: existing.last_scheduled_at,
+                    created_by: existing.created_by,
+                    created_at: existing.created_at,
+                };
+                guard.pipelines.insert(updated.id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "policy_id": updated.policy_id,
+                        "policy_version": updated.policy_version,
+                        "connection_id": updated.connection_id,
+                        "sink_id": updated.sink_id,
+                        "target_mode": target_mode_label(updated.target_mode),
+                        "schedule_cron": updated.schedule_cron,
+                        "schedule_enabled": updated.schedule_enabled,
+                        "next_run_at": updated.next_run_at,
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn delete_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+    ) -> Result<DeletePipelineResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    }
+                })?;
+
+                if let Some(active_run) = guard
+                    .runs_by_pipeline
+                    .get(&pipeline_id)
+                    .into_iter()
+                    .flat_map(|set| set.iter())
+                    .filter_map(|(_, run_id)| guard.runs.get(run_id))
+                    .find(|run| {
+                        matches!(
+                            run.status,
+                            RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                        )
+                    })
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` cannot be deleted while run `{}` is {}",
+                        existing.name,
+                        active_run.id,
+                        run_status_label(active_run.status)
+                    )));
+                }
+
+                guard.pipelines.remove(&pipeline_id);
+                // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
+                // drop the pipeline's secondary-index bucket while preserving the snapshotted
+                // `pipeline_name`, compliance reports, and lineage.
+                if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
+                    for (_, run_id) in run_keys {
+                        if let Some(run) = guard.runs.get_mut(&run_id) {
+                            if run.pipeline_name.is_none() {
+                                run.pipeline_name = Some(existing.name.clone());
+                            }
+                            run.pipeline_id = None;
+                        }
+                    }
+                }
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.delete".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline_id.to_string(),
+                    metadata: json!({"name": existing.name}),
+                };
+                (
+                    DeletePipelineResponse {
+                        pipeline_id,
+                        deleted: true,
+                    },
+                    audit_event,
+                )
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn update_pipeline_schedule(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineScheduleRequest,
+    ) -> Result<Pipeline> {
+        // Parse any newly supplied cron expression before acquiring store locks so invalid
+        // syntax fails fast with HTTP 400.
+        let parsed_incoming = match req.schedule_cron {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(raw)) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    Some(None)
+                } else {
+                    let parsed = CronSchedule::parse(trimmed)
+                        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                    Some(Some(parsed))
+                }
+            }
+        };
+
+        let now = Timestamp::now();
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (updated, audit_event) = {
+                let pipeline =
+                    guard
+                        .pipelines
+                        .get_mut(&pipeline_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        })?;
+
+                match parsed_incoming {
+                    Some(None) => {
+                        if req.schedule_enabled == Some(true) {
+                            return Err(ServerError::BadRequest(
+                                "cannot enable schedule without a cron expression".to_owned(),
+                            ));
+                        }
+                        pipeline.schedule_cron = None;
+                        pipeline.schedule_enabled = false;
+                        pipeline.next_run_at = None;
+                    }
+                    Some(Some(parsed)) => {
+                        let was_manual = pipeline.schedule_cron.is_none();
+                        let enabled = req.schedule_enabled.unwrap_or(if was_manual {
+                            true
+                        } else {
+                            pipeline.schedule_enabled
+                        });
+                        let next_run_at = if enabled {
+                            Some(
+                                parsed
+                                    .next_run_after(now)
+                                    .map_err(|err| ServerError::BadRequest(err.to_string()))?,
+                            )
+                        } else {
+                            None
+                        };
+                        pipeline.schedule_cron = Some(parsed.expression().to_owned());
+                        pipeline.schedule_enabled = enabled;
+                        pipeline.next_run_at = next_run_at;
+                    }
+                    None => {
+                        let enabled = req.schedule_enabled.unwrap_or(pipeline.schedule_enabled);
+                        if enabled {
+                            let existing = pipeline.schedule_cron.as_deref().ok_or_else(|| {
+                                ServerError::BadRequest(
+                                    "cannot enable schedule without a cron expression".to_owned(),
+                                )
+                            })?;
+                            let parsed = CronSchedule::parse(existing)
+                                .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                            let next_run_at = parsed
+                                .next_run_after(now)
+                                .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+                            pipeline.schedule_enabled = true;
+                            pipeline.next_run_at = Some(next_run_at);
+                        } else {
+                            pipeline.schedule_enabled = false;
+                            pipeline.next_run_at = None;
+                        }
+                    }
+                }
+
+                let updated = pipeline.clone();
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.schedule.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "schedule_cron": updated.schedule_cron,
+                        "schedule_enabled": updated.schedule_enabled,
+                        "next_run_at": updated.next_run_at,
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (updated, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn evaluate_scheduled_pipelines(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>> {
+        let due_ids: Vec<Uuid> = {
+            let guard = self.read()?;
+            let mut due: Vec<(Timestamp, Uuid)> = guard
+                .pipelines
+                .values()
+                .filter_map(|p| {
+                    if p.schedule_enabled
+                        && p.schedule_cron.is_some()
+                        && let Some(next_run_at) = p.next_run_at
+                        && next_run_at <= now
+                    {
+                        Some((next_run_at, p.id))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            due.sort();
+            due.into_iter().map(|(_, id)| id).collect()
+        };
+
+        let mut outcomes = Vec::with_capacity(due_ids.len());
+
+        for pipeline_id in due_ids {
+            let audit_permit = self.reserve_audit_slot().await?;
+            let maybe_outcome = {
+                let mut guard = self.write()?;
+                let Some(pipeline_snapshot) = guard.pipelines.get(&pipeline_id).cloned() else {
+                    continue;
+                };
+                if !pipeline_snapshot.schedule_enabled {
+                    continue;
+                }
+                let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
+                    continue;
+                };
+                if scheduled_for > now {
+                    continue;
+                }
+                let Some(ref cron_expr) = pipeline_snapshot.schedule_cron else {
+                    continue;
+                };
+                let parsed = match CronSchedule::parse(cron_expr) {
+                    Ok(schedule) => schedule,
+                    Err(err) => {
+                        tracing::warn!(
+                            pipeline_id = %pipeline_id,
+                            error = %err,
+                            "disabling pipeline with unparseable cron schedule"
+                        );
+                        if let Some(p) = guard.pipelines.get_mut(&pipeline_id) {
+                            p.schedule_enabled = false;
+                            p.next_run_at = None;
+                        }
+                        continue;
+                    }
+                };
+                let next_slot = parsed
+                    .next_run_after(now)
+                    .map_err(|err| ServerError::Internal(err.to_string()))?;
+
+                // Governance check: bound policy version must still exist and remain Approved.
+                let policy_approved = guard
+                    .policies
+                    .get(&pipeline_snapshot.policy_id)
+                    .and_then(|policy| {
+                        validate_policy_bindings(
+                            policy,
+                            pipeline_snapshot.connection_id,
+                            pipeline_snapshot.sink_id,
+                            pipeline_snapshot.target_mode,
+                        )
+                        .ok()?;
+                        guard.policy_versions.get(&(
+                            pipeline_snapshot.policy_id,
+                            pipeline_snapshot.policy_version,
+                        ))
+                    })
+                    .filter(|pv| pv.state == PolicyVersionState::Approved)
+                    .cloned();
+
+                if let Some(pv) = policy_approved {
+                    // Overlap protection: skip if any run for this pipeline is planned/running/committing.
+                    let active_run_id = guard
+                        .runs_by_pipeline
+                        .get(&pipeline_id)
+                        .into_iter()
+                        .flat_map(|set| set.iter())
+                        .filter_map(|(_, run_id)| guard.runs.get(run_id))
+                        .find_map(|r| {
+                            if matches!(
+                                r.status,
+                                RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                            ) {
+                                Some(r.id)
+                            } else {
+                                None
+                            }
+                        });
+
+                    if let Some(active_id) = active_run_id {
+                        let updated_pipeline = {
+                            let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                continue;
+                            };
+                            p.next_run_at = Some(next_slot);
+                            p.clone()
+                        };
+                        let audit_event = AuditEvent {
+                            actor_id: None,
+                            actor_role: "system:scheduler".to_owned(),
+                            action: "pipeline.schedule.skipped".to_owned(),
+                            resource_kind: "pipeline".to_owned(),
+                            resource_id: pipeline_id.to_string(),
+                            metadata: json!({
+                                "pipeline_id": pipeline_id,
+                                "reason": "active_run_overlap",
+                                "active_run_id": active_id,
+                                "scheduled_for": scheduled_for,
+                                "next_run_at": next_slot,
+                            }),
+                        };
+                        let audit_rx = audit_permit.enqueue(audit_event);
+                        Some((
+                            ScheduledTickOutcome::Skipped {
+                                pipeline: updated_pipeline,
+                                reason: "active_run_overlap",
+                                active_run_id: Some(active_id),
+                            },
+                            audit_rx,
+                        ))
+                    } else {
+                        let blocking_drift_ids =
+                            guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+                        if !blocking_drift_ids.is_empty() {
+                            let updated_pipeline = {
+                                let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                    continue;
+                                };
+                                p.next_run_at = Some(next_slot);
+                                p.clone()
+                            };
+                            let audit_event = AuditEvent {
+                                actor_id: None,
+                                actor_role: "system:scheduler".to_owned(),
+                                action: "pipeline.schedule.skipped".to_owned(),
+                                resource_kind: "pipeline".to_owned(),
+                                resource_id: pipeline_id.to_string(),
+                                metadata: json!({
+                                    "pipeline_id": pipeline_id,
+                                    "reason": "schema_drift_blocked",
+                                    "drift_policy": pipeline_snapshot.drift_policy.as_str(),
+                                    "blocking_schema_change_ids": blocking_drift_ids,
+                                    "scheduled_for": scheduled_for,
+                                    "next_run_at": next_slot,
+                                }),
+                            };
+                            let audit_rx = audit_permit.enqueue(audit_event);
+                            Some((
+                                ScheduledTickOutcome::Skipped {
+                                    pipeline: updated_pipeline,
+                                    reason: "schema_drift_blocked",
+                                    active_run_id: None,
+                                },
+                                audit_rx,
+                            ))
+                        } else {
+                            let Some(conn) = guard
+                                .connections
+                                .get(&pipeline_snapshot.connection_id)
+                                .cloned()
+                            else {
+                                continue;
+                            };
+                            let (read_mode, planned) =
+                                plan_deterministic_partitions(&conn.kind, &pv, 4)?;
+                            let mut key_versions = BTreeMap::new();
+                            for table in &pv.definition.tables {
+                                for col in &table.columns {
+                                    if let Some(key_name) = &col.key_name {
+                                        let version = guard
+                                            .secrets
+                                            .values()
+                                            .find(|s| s.meta.name == *key_name)
+                                            .map(|s| s.meta.version)
+                                            .unwrap_or(1);
+                                        key_versions.insert(key_name.clone(), version);
+                                    }
+                                }
+                            }
+
+                            let run_id = Uuid::new_v4();
+                            let stage_id = format!("stage_{}", run_id.simple());
+                            let mut created_partitions = Vec::with_capacity(planned.len());
+                            for planned_part in planned {
+                                let part = RunPartition {
+                                    id: Uuid::new_v4(),
+                                    run_id,
+                                    partition_id: planned_part.partition_id,
+                                    table_schema: planned_part.schema_name,
+                                    table_name: planned_part.table_name,
+                                    spec: planned_part.spec,
+                                    status: PartitionStatus::Pending,
+                                    lease_owner: None,
+                                    lease_expires_at: None,
+                                    attempts: 0,
+                                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                                    checkpoint: None,
+                                    write_manifest: None,
+                                    error_kind: None,
+                                    error_detail: None,
+                                };
+                                guard.partitions.insert(part.id, part.clone());
+                                guard
+                                    .partitions_by_run
+                                    .entry(run_id)
+                                    .or_default()
+                                    .insert((part.partition_id.clone(), part.id));
+                                if part.attempts < part.max_attempts {
+                                    guard.index_pending_partition(
+                                        run_id,
+                                        part.partition_id.clone(),
+                                        part.id,
+                                    );
+                                }
+                                created_partitions.push(part);
+                            }
+
+                            let run = Run {
+                                id: run_id,
+                                pipeline_id: Some(pipeline_id),
+                                pipeline_name: Some(pipeline_snapshot.name.clone()),
+                                snapshot_id: None,
+                                policy_version_id: pv.id,
+                                status: RunStatus::Planned,
+                                read_mode,
+                                stage_id: Some(stage_id),
+                                commit_id: None,
+                                key_versions,
+                                rows_in: 0,
+                                rows_out: 0,
+                                bytes_written: 0,
+                                triggered_by: pipeline_snapshot.created_by,
+                                started_at: now,
+                                finished_at: None,
+                                partitions: created_partitions,
+                            };
+                            guard.insert_run(run.clone());
+
+                            let updated_pipeline = {
+                                let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                    continue;
+                                };
+                                p.last_scheduled_at = Some(now);
+                                p.next_run_at = Some(next_slot);
+                                p.clone()
+                            };
+
+                            let audit_event = AuditEvent {
+                                actor_id: None,
+                                actor_role: "system:scheduler".to_owned(),
+                                action: "run.start".to_owned(),
+                                resource_kind: "run".to_owned(),
+                                resource_id: run_id.to_string(),
+                                metadata: json!({
+                                    "trigger": "schedule",
+                                    "pipeline_id": pipeline_id,
+                                    "policy_version_id": pv.id,
+                                    "partition_count": run.partitions.len(),
+                                    "scheduled_for": scheduled_for,
+                                    "next_run_at": next_slot,
+                                }),
+                            };
+                            let audit_rx = audit_permit.enqueue(audit_event);
+                            Some((
+                                ScheduledTickOutcome::Started {
+                                    pipeline: updated_pipeline,
+                                    run: Box::new(run),
+                                },
+                                audit_rx,
+                            ))
+                        }
+                    }
+                } else {
+                    let updated_pipeline = {
+                        let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                            continue;
+                        };
+                        p.next_run_at = Some(next_slot);
+                        p.clone()
+                    };
+                    let audit_event = AuditEvent {
+                        actor_id: None,
+                        actor_role: "system:scheduler".to_owned(),
+                        action: "pipeline.schedule.skipped".to_owned(),
+                        resource_kind: "pipeline".to_owned(),
+                        resource_id: pipeline_id.to_string(),
+                        metadata: json!({
+                            "pipeline_id": pipeline_id,
+                            "reason": "policy_not_approved",
+                            "scheduled_for": scheduled_for,
+                            "next_run_at": next_slot,
+                        }),
+                    };
+                    let audit_rx = audit_permit.enqueue(audit_event);
+                    Some((
+                        ScheduledTickOutcome::Skipped {
+                            pipeline: updated_pipeline,
+                            reason: "policy_not_approved",
+                            active_run_id: None,
+                        },
+                        audit_rx,
+                    ))
+                }
+            };
+
+            if let Some((outcome, audit_rx)) = maybe_outcome {
+                await_audit_entry(audit_rx).await?;
+                outcomes.push(outcome);
+            }
+        }
+
+        Ok(outcomes)
     }
 
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse> {
@@ -4651,6 +5669,34 @@ impl MetadataStore for InMemoryStore {
             .saturating_mul(1000);
         let estimated_bytes = estimated_rows.saturating_mul(256);
 
+        let mut drift_changes: Vec<&SchemaChange> = guard
+            .schema_changes
+            .values()
+            .filter(|c| {
+                c.connection_id == pipeline.connection_id
+                    && c.status == SchemaChangeStatus::Unresolved
+                    && (pipeline.drift_policy == DriftPolicy::BlockAll
+                        || policy_definition_references_change(&pv.definition, c)
+                        || c.affected_policy_ids.contains(&pipeline.policy_id))
+            })
+            .collect();
+        drift_changes.sort_by(|a, b| {
+            let rank = |s: SchemaChangeSeverity| match s {
+                SchemaChangeSeverity::Breaking => 0u8,
+                SchemaChangeSeverity::NonBreaking => 1u8,
+            };
+            rank(a.severity)
+                .cmp(&rank(b.severity))
+                .then_with(|| a.schema_name.cmp(&b.schema_name))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+                .then_with(|| a.column_name.cmp(&b.column_name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let warnings: Vec<String> = drift_changes
+            .into_iter()
+            .map(format_schema_drift_warning)
+            .collect();
+
         Ok(DryRunResponse {
             pipeline_id,
             read_mode: mode,
@@ -4658,7 +5704,7 @@ impl MetadataStore for InMemoryStore {
             estimated_bytes,
             estimated_rows,
             partition_ids,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
@@ -4718,6 +5764,18 @@ impl MetadataStore for InMemoryStore {
                     ));
                 }
 
+                // Enforce configurable pipeline schema-drift gate before planning or leasing partitions.
+                let blocking_ids = guard.blocking_schema_change_ids(&pipeline, &pv);
+                if !blocking_ids.is_empty() {
+                    let ids: Vec<String> = blocking_ids.iter().map(Uuid::to_string).collect();
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline run blocked by drift_policy={} due to {} unresolved schema change(s): {}",
+                        pipeline.drift_policy.as_str(),
+                        ids.len(),
+                        ids.join(", ")
+                    )));
+                }
+
                 let (read_mode, planned) = plan_deterministic_partitions(
                     &conn.kind,
                     &pv,
@@ -4775,7 +5833,8 @@ impl MetadataStore for InMemoryStore {
 
                 let mut run = Run {
                     id: run_id,
-                    pipeline_id,
+                    pipeline_id: Some(pipeline_id),
+                    pipeline_name: Some(pipeline.name.clone()),
                     snapshot_id: req.snapshot_id,
                     policy_version_id: pv.id,
                     status: RunStatus::Planned,
@@ -5956,21 +7015,22 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (response, audit_rx) = {
             let mut guard = self.write()?;
-            let (owner_id, existing_revoked, name, token_hash, expires_at) = {
-                let rec = guard.personal_tokens.get(&token_id).ok_or_else(|| {
-                    ServerError::NotFound {
-                        resource: "api_token",
-                        id: token_id.to_string(),
-                    }
-                })?;
-                (
-                    rec.user_id,
-                    rec.revoked_at,
-                    rec.name.clone(),
-                    rec.token_hash,
-                    rec.expires_at,
-                )
-            };
+            let (owner_id, existing_revoked, name, token_hash, expires_at) =
+                {
+                    let rec = guard.personal_tokens.get(&token_id).ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "api_token",
+                            id: token_id.to_string(),
+                        }
+                    })?;
+                    (
+                        rec.user_id,
+                        rec.revoked_at,
+                        rec.name.clone(),
+                        rec.token_hash,
+                        rec.expires_at,
+                    )
+                };
 
             if owner_id != user_id {
                 return Err(ServerError::NotFound {
@@ -7150,6 +8210,17 @@ fn target_mode_label(mode: TargetMode) -> &'static str {
     }
 }
 
+fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Planned => "planned",
+        RunStatus::Running => "running",
+        RunStatus::Committing => "committing",
+        RunStatus::Committed => "committed",
+        RunStatus::Failed => "failed",
+        RunStatus::Aborted => "aborted",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7283,6 +8354,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -8384,6 +9456,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -8448,6 +9521,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -9567,6 +10641,7 @@ mod tests {
                     policy_id: policy.id,
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
+                    drift_policy: None,
                     schedule_cron: None,
                 },
             )
@@ -10635,7 +11710,8 @@ mod tests {
                 guard.partitions_by_run.insert(hist_run_id, by_run);
                 guard.insert_run(Run {
                     id: hist_run_id,
-                    pipeline_id: pipeline.id,
+                    pipeline_id: Some(pipeline.id),
+                    pipeline_name: Some(pipeline.name.clone()),
                     snapshot_id: None,
                     policy_version_id: committed_sample.policy_version_id,
                     status: RunStatus::Committed,
@@ -11531,7 +12607,8 @@ mod tests {
                 };
                 guard.insert_run(Run {
                     id: hist_run_id,
-                    pipeline_id: pipe_id,
+                    pipeline_id: Some(pipe_id),
+                    pipeline_name: Some(pipeline.name.clone()),
                     snapshot_id: None,
                     policy_version_id: sample_run.policy_version_id,
                     status: RunStatus::Committed,
@@ -11797,7 +12874,8 @@ mod tests {
                 // Deliberately pass non-empty partitions into insert_run to confirm stripping.
                 guard.insert_run(Run {
                     id: run_id,
-                    pipeline_id: pipe_id,
+                    pipeline_id: Some(pipe_id),
+                    pipeline_name: Some(pipeline_a.name.clone()),
                     snapshot_id: None,
                     policy_version_id: committed.policy_version_id,
                     status,
@@ -11830,7 +12908,7 @@ mod tests {
             let mut matching: Vec<&Run> = guard
                 .runs
                 .values()
-                .filter(|r| pipeline_id.is_none_or(|pid| r.pipeline_id == pid))
+                .filter(|r| pipeline_id.is_none_or(|pid| r.pipeline_id == Some(pid)))
                 .filter(|r| status.is_none_or(|st| r.status == st))
                 .collect();
             matching.sort_by(|a, b| {
@@ -11974,7 +13052,8 @@ mod tests {
                 let ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
                 guard.insert_run(Run {
                     id: hist_run_id,
-                    pipeline_id: pipeline.id,
+                    pipeline_id: Some(pipeline.id),
+                    pipeline_name: Some(pipeline.name.clone()),
                     snapshot_id: None,
                     policy_version_id: live_run.policy_version_id,
                     status: RunStatus::Committed,

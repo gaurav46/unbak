@@ -667,7 +667,11 @@ async fn personal_token_enforces_privilege_subset_four_eyes_and_logout_sync() {
         })),
     )
     .await;
-    assert_eq!(st_dual, StatusCode::CREATED, "create dual user: {dual_user}");
+    assert_eq!(
+        st_dual,
+        StatusCode::CREATED,
+        "create dual user: {dual_user}"
+    );
 
     let gov_session = login(&fx.app, "dual.governor", "DualGovernorPass!1234").await;
     let (st_tok, gov_tok_val) = send_json(
