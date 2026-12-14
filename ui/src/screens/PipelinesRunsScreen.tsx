@@ -756,8 +756,7 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           className="mt-1 w-full rounded-md px-2 py-1"
         >
           <option value="">
-            environment default (
-            {policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
+            environment default ({policy?.environment === 'lower-env' ? 'block_breaking' : 'warn'})
           </option>
           <option value="warn">warn (allow run with warnings)</option>
           <option value="block_breaking">block_breaking (block unresolved breaking drift)</option>

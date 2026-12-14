@@ -17,9 +17,7 @@ describe('Schema drift ledger UI', () => {
     const changesTab = await screen.findByRole('tab', { name: /schema changes/i });
     await user.click(changesTab);
 
-    expect(
-      await screen.findByRole('heading', { name: /schema changes/i }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /schema changes/i })).toBeInTheDocument();
     expect(await screen.findByTestId('baseline-snapshot-label')).toHaveTextContent(/compared to/i);
 
     // All 4 seeded changes appear in the triage table.
@@ -59,9 +57,7 @@ describe('Schema drift ledger UI', () => {
     expect(await screen.findByTestId('policy-table-drift-banner')).toHaveTextContent(
       /unresolved schema change/i,
     );
-    expect(await screen.findByTestId('drift-badge-type_changed')).toHaveTextContent(
-      'Type changed',
-    );
+    expect(await screen.findByTestId('drift-badge-type_changed')).toHaveTextContent('Type changed');
   });
 
   it('hides Acknowledge action for read-only viewer without policies:author permission', async () => {
@@ -96,7 +92,9 @@ describe('Schema drift ledger UI', () => {
     const heading = await screen.findByRole('heading', { name: 'gated-clinical-pipeline' });
     const card = heading.closest('div.rounded-xl');
     expect(card).not.toBeNull();
-    expect(within(card as HTMLElement).getByText(/drift gate: block breaking/i)).toBeInTheDocument();
+    expect(
+      within(card as HTMLElement).getByText(/drift gate: block breaking/i),
+    ).toBeInTheDocument();
 
     // Attempting to start a run on the gated pipeline is blocked with a 409 conflict alert.
     await user.click(

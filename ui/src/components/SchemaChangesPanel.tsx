@@ -278,10 +278,7 @@ export function SchemaChangesPanel({
           </Select>
 
           <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
-            <Checkbox
-              checked={breakingOnly}
-              onChange={(e) => setBreakingOnly(e.target.checked)}
-            />
+            <Checkbox checked={breakingOnly} onChange={(e) => setBreakingOnly(e.target.checked)} />
             Breaking only
           </label>
         </div>
@@ -466,9 +463,7 @@ export function SchemaChangesPanel({
                                 {primaryPolicy && onOpenPolicy && (
                                   <OutlinedButton
                                     tone="primary"
-                                    onClick={() =>
-                                      onOpenPolicy(primaryPolicy.policy_id, tableKey)
-                                    }
+                                    onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
                                     className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
                                   >
                                     <ExternalLink className="h-3 w-3" aria-hidden="true" />
@@ -542,7 +537,11 @@ function ChangeDetails({ change }: { change: SchemaChange }) {
       <div className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
         <span className="rounded bg-rose-50 px-1.5 py-0.5 text-rose-800 line-through">
           {prevType}
-          {change.previous_nullable === true ? ' NULL' : change.previous_nullable === false ? ' NOT NULL' : ''}
+          {change.previous_nullable === true
+            ? ' NULL'
+            : change.previous_nullable === false
+              ? ' NOT NULL'
+              : ''}
         </span>
         <ArrowRight className="h-3 w-3 text-slate-400 shrink-0" aria-hidden="true" />
         <span className="font-sans font-semibold text-rose-700">Removed</span>
@@ -555,7 +554,11 @@ function ChangeDetails({ change }: { change: SchemaChange }) {
         <span className="font-sans font-medium text-emerald-800">Added:</span>
         <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-900">
           {nextType}
-          {change.new_nullable === true ? ' NULL' : change.new_nullable === false ? ' NOT NULL' : ''}
+          {change.new_nullable === true
+            ? ' NULL'
+            : change.new_nullable === false
+              ? ' NOT NULL'
+              : ''}
         </span>
       </div>
     );

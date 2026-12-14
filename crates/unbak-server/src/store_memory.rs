@@ -68,8 +68,8 @@ use crate::store::{
     compute_schema_drift, format_schema_drift_warning, has_full_admin_permissions,
     hash_policy_definition, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_error_detail, validate_connection_config,
-    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
-    validate_username,
+    validate_object_store_url, validate_policy_definition, validate_policy_definition_with_lookup,
+    validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -259,18 +259,19 @@ impl KekProvider for RequestedKekProvider {
     }
 }
 
-fn default_kek_provider() -> Arc<dyn KekProvider> {
-    match FileKekProvider::from_env() {
-        Ok(provider) => Arc::new(provider),
-        Err(KeyError::MissingEnvVar { .. }) => Arc::new(EphemeralKekProvider::new()),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "failed to load UNBAK_KEK_FILE; falling back to ephemeral in-memory KEK provider"
-            );
-            Arc::new(EphemeralKekProvider::new())
-        }
+fn resolve_kek_provider_with<F>(loader: F) -> unbak_keys::Result<Arc<dyn KekProvider>>
+where
+    F: FnOnce() -> unbak_keys::Result<FileKekProvider>,
+{
+    match loader() {
+        Ok(provider) => Ok(Arc::new(provider)),
+        Err(KeyError::MissingEnvVar { .. }) => Ok(Arc::new(EphemeralKekProvider::new())),
+        Err(err) => Err(err),
     }
+}
+
+fn try_default_kek_provider() -> unbak_keys::Result<Arc<dyn KekProvider>> {
+    resolve_kek_provider_with(FileKekProvider::from_env)
 }
 
 fn map_key_error(err: KeyError) -> ServerError {
@@ -828,6 +829,20 @@ fn insert_lineage_edge_if_absent(
     }
 }
 
+type SnapshotOrderKey = (Timestamp, Uuid);
+
+#[derive(Debug, Clone)]
+struct ColumnCatalogLocation {
+    connection_id: Uuid,
+    order_key: SnapshotOrderKey,
+    schema_name: String,
+    table_name: String,
+    column_name: String,
+}
+
+type LatestConnectionClassifications =
+    BTreeMap<String, BTreeMap<String, BTreeMap<String, (SnapshotOrderKey, ClassificationLabel)>>>;
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -839,8 +854,15 @@ struct StoreInner {
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
     discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
+    pending_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
+    discovery_lease_expiries: BTreeSet<(Timestamp, Uuid)>,
+    active_discovery_by_connection: HashMap<Uuid, Uuid>,
+    terminal_discovery_jobs: BTreeSet<(Timestamp, Uuid)>,
+    discovery_jobs_by_connection: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
     schema_changes: BTreeMap<Uuid, SchemaChange>,
+    column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
+    latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
@@ -908,8 +930,15 @@ impl StoreInner {
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             discovery_jobs: BTreeMap::new(),
+            pending_discovery_jobs: BTreeSet::new(),
+            discovery_lease_expiries: BTreeSet::new(),
+            active_discovery_by_connection: HashMap::new(),
+            terminal_discovery_jobs: BTreeSet::new(),
+            discovery_jobs_by_connection: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
             schema_changes: BTreeMap::new(),
+            column_locations: BTreeMap::new(),
+            latest_classifications_by_connection: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
@@ -1180,6 +1209,108 @@ impl StoreInner {
         }
     }
 
+    fn has_leaseable_discovery_job(&self, now: Timestamp) -> bool {
+        !self.pending_discovery_jobs.is_empty()
+            || self
+                .discovery_lease_expiries
+                .first()
+                .is_some_and(|&(exp, _)| exp <= now)
+    }
+
+    fn insert_pending_discovery_job(&mut self, job: DiscoveryJob) {
+        let key = (job.created_at, job.id);
+        let connection_id = job.connection_id;
+        let job_id = job.id;
+        self.discovery_jobs.insert(job_id, job);
+        self.pending_discovery_jobs.insert(key);
+        self.active_discovery_by_connection
+            .insert(connection_id, job_id);
+        self.discovery_jobs_by_connection
+            .entry(connection_id)
+            .or_default()
+            .insert(key);
+    }
+
+    fn mark_discovery_job_leased(
+        &mut self,
+        job_id: Uuid,
+        old_status: DiscoveryJobStatus,
+        old_exp: Option<Timestamp>,
+        created_at: Timestamp,
+        new_exp: Timestamp,
+    ) {
+        if old_status == DiscoveryJobStatus::Pending {
+            self.pending_discovery_jobs.remove(&(created_at, job_id));
+        }
+        if let Some(exp) = old_exp {
+            self.discovery_lease_expiries.remove(&(exp, job_id));
+        }
+        self.discovery_lease_expiries.insert((new_exp, job_id));
+    }
+
+    fn update_discovery_job_lease_expiry(
+        &mut self,
+        job_id: Uuid,
+        old_exp: Option<Timestamp>,
+        new_exp: Timestamp,
+    ) {
+        if let Some(exp) = old_exp {
+            self.discovery_lease_expiries.remove(&(exp, job_id));
+        }
+        self.discovery_lease_expiries.insert((new_exp, job_id));
+    }
+
+    fn mark_discovery_job_terminal(
+        &mut self,
+        job_id: Uuid,
+        connection_id: Uuid,
+        created_at: Timestamp,
+        old_exp: Option<Timestamp>,
+    ) {
+        if let Some(exp) = old_exp {
+            self.discovery_lease_expiries.remove(&(exp, job_id));
+        }
+        self.pending_discovery_jobs.remove(&(created_at, job_id));
+        if self.active_discovery_by_connection.get(&connection_id) == Some(&job_id) {
+            self.active_discovery_by_connection.remove(&connection_id);
+        }
+        self.terminal_discovery_jobs.insert((created_at, job_id));
+    }
+
+    fn evict_oldest_terminal_discovery_job(&mut self) -> bool {
+        while let Some((_, evict_id)) = self.terminal_discovery_jobs.pop_first() {
+            if let Some(evicted) = self.discovery_jobs.remove(&evict_id) {
+                if let Some(conn_jobs) = self
+                    .discovery_jobs_by_connection
+                    .get_mut(&evicted.connection_id)
+                {
+                    conn_jobs.remove(&(evicted.created_at, evicted.id));
+                    if conn_jobs.is_empty() {
+                        self.discovery_jobs_by_connection
+                            .remove(&evicted.connection_id);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn remove_discovery_jobs_for_connection(&mut self, connection_id: Uuid) {
+        if let Some(entries) = self.discovery_jobs_by_connection.remove(&connection_id) {
+            for (created_at, job_id) in entries {
+                self.pending_discovery_jobs.remove(&(created_at, job_id));
+                self.terminal_discovery_jobs.remove(&(created_at, job_id));
+                if let Some(job) = self.discovery_jobs.remove(&job_id)
+                    && let Some(exp) = job.lease_expires_at
+                {
+                    self.discovery_lease_expiries.remove(&(exp, job_id));
+                }
+            }
+        }
+        self.active_discovery_by_connection.remove(&connection_id);
+    }
+
     fn run_partitions_for(&self, run_id: Uuid) -> Vec<RunPartition> {
         let Some(entries) = self.partitions_by_run.get(&run_id) else {
             return Vec::new();
@@ -1200,49 +1331,102 @@ impl StoreInner {
             .cloned()
     }
 
-    fn latest_reviewed_classifications_for_connection(
-        &self,
+    fn upsert_latest_classification(
+        &mut self,
         connection_id: Uuid,
-    ) -> BTreeMap<(String, String, String), ClassificationLabel> {
-        let mut map = BTreeMap::new();
-        let mut snapshots: Vec<&SourceSnapshot> = self
-            .snapshots
-            .values()
-            .filter(|s| s.connection_id == connection_id)
-            .collect();
-        snapshots.sort_by(|a, b| {
-            a.discovered_at
-                .cmp(&b.discovered_at)
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        for snapshot in snapshots {
-            let Some(tables) = self.catalog_tables.get(&snapshot.id) else {
-                continue;
-            };
-            for table in tables {
-                for col in &table.columns {
-                    let label = self
-                        .latest_classification_for_column(col.id)
-                        .map(|rec| rec.label)
-                        .or_else(|| {
-                            col.classification_label
-                                .as_deref()
-                                .and_then(ClassificationLabel::from_wire_str)
-                        });
-                    if let Some(label) = label {
-                        map.insert(
-                            (
-                                table.schema_name.clone(),
-                                table.table_name.clone(),
-                                col.name.clone(),
-                            ),
-                            label,
-                        );
-                    }
+        order_key: SnapshotOrderKey,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+        label: ClassificationLabel,
+    ) {
+        let schemas = self
+            .latest_classifications_by_connection
+            .entry(connection_id)
+            .or_default();
+        let tables = if let Some(tables) = schemas.get_mut(schema_name) {
+            tables
+        } else {
+            schemas.entry(schema_name.to_owned()).or_default()
+        };
+        let columns = if let Some(columns) = tables.get_mut(table_name) {
+            columns
+        } else {
+            tables.entry(table_name.to_owned()).or_default()
+        };
+        if let Some((stored_order, stored_label)) = columns.get_mut(column_name) {
+            if order_key >= *stored_order {
+                *stored_order = order_key;
+                *stored_label = label;
+            }
+        } else {
+            columns.insert(column_name.to_owned(), (order_key, label));
+        }
+    }
+
+    fn index_snapshot_catalog(&mut self, snapshot: &SourceSnapshot, tables: &[CatalogTableDto]) {
+        let order_key = (snapshot.discovered_at, snapshot.id);
+        for table in tables {
+            for col in &table.columns {
+                self.column_locations.insert(
+                    col.id,
+                    ColumnCatalogLocation {
+                        connection_id: snapshot.connection_id,
+                        order_key,
+                        schema_name: table.schema_name.clone(),
+                        table_name: table.table_name.clone(),
+                        column_name: col.name.clone(),
+                    },
+                );
+                let label = self
+                    .latest_classification_for_column(col.id)
+                    .map(|rec| rec.label)
+                    .or_else(|| {
+                        col.classification_label
+                            .as_deref()
+                            .and_then(ClassificationLabel::from_wire_str)
+                    });
+                if let Some(label) = label {
+                    self.upsert_latest_classification(
+                        snapshot.connection_id,
+                        order_key,
+                        &table.schema_name,
+                        &table.table_name,
+                        &col.name,
+                        label,
+                    );
                 }
             }
         }
-        map
+    }
+
+    fn index_reviewed_classification(&mut self, column_id: Uuid, label: ClassificationLabel) {
+        let Some(location) = self.column_locations.get(&column_id).cloned() else {
+            return;
+        };
+        self.upsert_latest_classification(
+            location.connection_id,
+            location.order_key,
+            &location.schema_name,
+            &location.table_name,
+            &location.column_name,
+            label,
+        );
+    }
+
+    fn latest_classification_for_column_name(
+        &self,
+        connection_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+    ) -> Option<ClassificationLabel> {
+        self.latest_classifications_by_connection
+            .get(&connection_id)
+            .and_then(|schemas| schemas.get(schema_name))
+            .and_then(|tables| tables.get(table_name))
+            .and_then(|columns| columns.get(column_name))
+            .map(|(_, label)| *label)
     }
 }
 
@@ -1388,24 +1572,52 @@ impl Default for InMemoryStore {
 
 impl InMemoryStore {
     /// Create a fresh empty store seeded with built-in roles, permissions, entity types, and
-    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs.
+    /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs using an ephemeral in-memory
+    /// KEK provider.
+    ///
+    /// For deployments configured with `UNBAK_KEK_FILE`, use [`InMemoryStore::try_from_env`] (or
+    /// attach an explicit provider via [`InMemoryStore::with_kek_provider`]) so invalid KEK files
+    /// fail closed on startup.
     pub fn new() -> Self {
         Self::with_argon2_limiter(Argon2Limiter::default())
     }
 
-    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`].
+    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
+    ///
+    /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
+    /// empty/whitespace-only. Any other error (such as insecure Unix file permissions, missing
+    /// file, or malformed key material) fails closed.
+    ///
+    /// # Errors
+    /// Returns any non-[`KeyError::MissingEnvVar`] error from [`FileKekProvider::from_env`],
+    /// including [`KeyError::InsecurePermissions`], [`KeyError::InvalidKeyFile`],
+    /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
+    pub fn try_from_env() -> unbak_keys::Result<Self> {
+        let kek_provider = try_default_kek_provider()?;
+        Ok(Self::with_limits_and_kek(
+            Argon2Limiter::default(),
+            MAX_CONCURRENT_AUDIT_VERIFICATIONS,
+            AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            kek_provider,
+        ))
+    }
+
+    /// Create a fresh empty store using an explicit per-instance [`Argon2Limiter`] and an
+    /// ephemeral in-memory KEK provider.
     pub fn with_argon2_limiter(argon2_limiter: Argon2Limiter) -> Self {
-        Self::with_limits(
+        Self::with_limits_and_kek(
             argon2_limiter,
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
             AUDIT_VERIFY_ACQUIRE_TIMEOUT,
+            Arc::new(EphemeralKekProvider::new()),
         )
     }
 
-    fn with_limits(
+    fn with_limits_and_kek(
         argon2_limiter: Argon2Limiter,
         max_concurrent: usize,
         timeout: Duration,
+        kek_provider: Arc<dyn KekProvider>,
     ) -> Self {
         let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let store = Self {
@@ -1413,7 +1625,7 @@ impl InMemoryStore {
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
-            kek_provider: default_kek_provider(),
+            kek_provider,
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
@@ -1475,7 +1687,12 @@ impl InMemoryStore {
         max_concurrent: usize,
         timeout: Duration,
     ) -> Self {
-        Self::with_limits(Argon2Limiter::default(), max_concurrent, timeout)
+        Self::with_limits_and_kek(
+            Argon2Limiter::default(),
+            max_concurrent,
+            timeout,
+            Arc::new(EphemeralKekProvider::new()),
+        )
     }
 
     /// Test helper: install `(entered, release)` barriers executed inside the
@@ -2034,27 +2251,17 @@ impl MetadataStore for InMemoryStore {
                         existing.name, policy_refs
                     )));
                 }
-                let active_discovery_refs = guard
-                    .discovery_jobs
-                    .values()
-                    .filter(|j| {
-                        j.connection_id == connection_id
-                            && matches!(
-                                j.status,
-                                DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                            )
-                    })
-                    .count();
-                if active_discovery_refs > 0 {
+                if guard
+                    .active_discovery_by_connection
+                    .contains_key(&connection_id)
+                {
                     return Err(ServerError::Conflict(format!(
-                        "connection `{}` has {} active discovery job(s) and cannot be deleted",
-                        existing.name, active_discovery_refs
+                        "connection `{}` has 1 active discovery job(s) and cannot be deleted",
+                        existing.name
                     )));
                 }
                 guard.connections.remove(&connection_id);
-                guard
-                    .discovery_jobs
-                    .retain(|_, j| j.connection_id != connection_id);
+                guard.remove_discovery_jobs_for_connection(connection_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -2563,6 +2770,7 @@ impl MetadataStore for InMemoryStore {
             discovered_at: Timestamp::now(),
         };
         guard.snapshots.insert(snapshot.id, snapshot.clone());
+        guard.index_snapshot_catalog(&snapshot, &tables);
         guard.catalog_tables.insert(snapshot.id, tables);
         Ok(snapshot)
     }
@@ -2601,14 +2809,10 @@ impl MetadataStore for InMemoryStore {
                 })?;
 
             // Deduplicate active scans per connection (matches `ux_discovery_jobs_active_connection`).
-            let has_active_for_conn = guard.discovery_jobs.values().any(|j| {
-                j.connection_id == connection_id
-                    && matches!(
-                        j.status,
-                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                    )
-            });
-            if has_active_for_conn {
+            if guard
+                .active_discovery_by_connection
+                .contains_key(&connection_id)
+            {
                 return Err(ServerError::Conflict(
                     "a discovery scan is already pending or in progress for this connection"
                         .to_owned(),
@@ -2616,17 +2820,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             // Enforce documented active-queue cap (`docs/CODING_GUIDELINES.md` §2).
-            let active_count = guard
-                .discovery_jobs
-                .values()
-                .filter(|j| {
-                    matches!(
-                        j.status,
-                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                    )
-                })
-                .count();
-            if active_count >= MAX_ACTIVE_DISCOVERY_JOBS {
+            if guard.active_discovery_by_connection.len() >= MAX_ACTIVE_DISCOVERY_JOBS {
                 return Err(ServerError::TooManyRequests(
                     "discovery job queue capacity reached; try again later".to_owned(),
                 ));
@@ -2634,27 +2828,11 @@ impl MetadataStore for InMemoryStore {
 
             // Enforce documented retained-job cap by evicting the oldest terminal jobs first.
             while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
-                let oldest_terminal_id = guard
-                    .discovery_jobs
-                    .values()
-                    .filter(|j| {
-                        matches!(
-                            j.status,
-                            DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed
-                        )
-                    })
-                    .min_by(|a, b| {
-                        a.created_at
-                            .cmp(&b.created_at)
-                            .then_with(|| a.id.cmp(&b.id))
-                    })
-                    .map(|j| j.id);
-                let Some(evict_id) = oldest_terminal_id else {
+                if !guard.evict_oldest_terminal_discovery_job() {
                     return Err(ServerError::TooManyRequests(
                         "discovery job queue capacity reached; try again later".to_owned(),
                     ));
-                };
-                guard.discovery_jobs.remove(&evict_id);
+                }
             }
 
             let job = DiscoveryJob {
@@ -2672,7 +2850,7 @@ impl MetadataStore for InMemoryStore {
                 started_at: None,
                 finished_at: None,
             };
-            guard.discovery_jobs.insert(job.id, job.clone());
+            guard.insert_pending_discovery_job(job.clone());
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -2698,17 +2876,17 @@ impl MetadataStore for InMemoryStore {
                 id: connection_id.to_string(),
             });
         }
-        let mut jobs: Vec<DiscoveryJob> = guard
-            .discovery_jobs
-            .values()
-            .filter(|j| j.connection_id == connection_id)
-            .cloned()
-            .collect();
-        jobs.sort_by(|a, b| {
-            b.created_at
-                .cmp(&a.created_at)
-                .then_with(|| b.id.cmp(&a.id))
-        });
+        let jobs = guard
+            .discovery_jobs_by_connection
+            .get(&connection_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .rev()
+                    .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(jobs)
     }
 
@@ -2723,41 +2901,46 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+
+        // Shared read-lock fast path for idle worker polls: avoid write-lock acquisition
+        // when no pending jobs exist and no active lease has expired.
+        {
+            let guard = self.read()?;
+            if !guard.has_leaseable_discovery_job(now) {
+                return Ok(None);
+            }
+        }
+
         let mut guard = self.write()?;
 
-        let mut candidates: Vec<(Timestamp, Uuid)> = guard
-            .discovery_jobs
-            .values()
-            .filter(|j| {
-                j.status == DiscoveryJobStatus::Pending
-                    || (j.status == DiscoveryJobStatus::Leased
-                        && j.lease_expires_at.is_some_and(|exp| exp <= now))
-            })
-            .map(|j| (j.created_at, j.id))
-            .collect();
-        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut best: Option<(Timestamp, Uuid)> = guard.pending_discovery_jobs.first().copied();
+        for &(_, candidate_id) in guard.discovery_lease_expiries.range(..=(now, Uuid::max())) {
+            let Some(job) = guard.discovery_jobs.get(&candidate_id) else {
+                continue;
+            };
+            if job.status != DiscoveryJobStatus::Leased
+                || !job.lease_expires_at.is_some_and(|exp| exp <= now)
+            {
+                continue;
+            }
+            let candidate_key = (job.created_at, job.id);
+            if best.is_none_or(|best_key| candidate_key < best_key) {
+                best = Some(candidate_key);
+            }
+        }
 
-        let Some((_, job_id)) = candidates.first().copied() else {
+        let Some((_, job_id)) = best else {
             return Ok(None);
         };
 
-        let (connection_id, job) = {
-            let job = guard
-                .discovery_jobs
-                .get_mut(&job_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "discovery_job",
-                    id: job_id.to_string(),
-                })?;
-            job.status = DiscoveryJobStatus::Leased;
-            job.lease_owner = Some(req.worker_id);
-            job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
-            if job.started_at.is_none() {
-                job.started_at = Some(now);
-            }
-            (job.connection_id, job.clone())
-        };
-
+        let connection_id = guard
+            .discovery_jobs
+            .get(&job_id)
+            .map(|j| j.connection_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
         let connection =
             guard
                 .connections
@@ -2767,6 +2950,27 @@ impl MetadataStore for InMemoryStore {
                     resource: "connection",
                     id: connection_id.to_string(),
                 })?;
+
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
+        let (old_status, old_exp, created_at, job) = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            let old_status = job.status;
+            let old_exp = job.lease_expires_at;
+            job.status = DiscoveryJobStatus::Leased;
+            job.lease_owner = Some(req.worker_id);
+            job.lease_expires_at = Some(new_exp);
+            if job.started_at.is_none() {
+                job.started_at = Some(now);
+            }
+            (old_status, old_exp, job.created_at, job.clone())
+        };
+        guard.mark_discovery_job_leased(job_id, old_status, old_exp, created_at, new_exp);
 
         Ok(Some(LeasedDiscoveryJob { job, connection }))
     }
@@ -2783,23 +2987,29 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let new_exp = now + SignedDuration::from_secs(ttl_secs);
         let mut guard = self.write()?;
-        let job = guard
-            .discovery_jobs
-            .get_mut(&job_id)
-            .ok_or(ServerError::NotFound {
-                resource: "discovery_job",
-                id: job_id.to_string(),
-            })?;
-        if job.status != DiscoveryJobStatus::Leased
-            || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
-        {
-            return Err(ServerError::Conflict(
-                "discovery job lease is no longer owned by this worker".to_owned(),
-            ));
-        }
-        job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
-        Ok(job.clone())
+        let (old_exp, updated) = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            if job.status != DiscoveryJobStatus::Leased
+                || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "discovery job lease is no longer owned by this worker".to_owned(),
+                ));
+            }
+            let old_exp = job.lease_expires_at;
+            job.lease_expires_at = Some(new_exp);
+            (old_exp, job.clone())
+        };
+        guard.update_discovery_job_lease_expiry(job_id, old_exp, new_exp);
+        Ok(updated)
     }
 
     async fn complete_discovery_job(
@@ -2922,6 +3132,7 @@ impl MetadataStore for InMemoryStore {
                 discovered_at: now,
             };
             guard.snapshots.insert(snapshot.id, snapshot.clone());
+            guard.index_snapshot_catalog(&snapshot, &req.tables);
             guard.catalog_tables.insert(snapshot.id, req.tables);
 
             // Compute and persist schema drift against the immediately preceding snapshot.
@@ -3009,7 +3220,7 @@ impl MetadataStore for InMemoryStore {
                 suggestions_registered = suggestions_registered.saturating_add(1);
             }
 
-            let job = {
+            let (old_exp, created_at, job) = {
                 let job = guard
                     .discovery_jobs
                     .get_mut(&job_id)
@@ -3017,6 +3228,8 @@ impl MetadataStore for InMemoryStore {
                         resource: "discovery_job",
                         id: job_id.to_string(),
                     })?;
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
                 job.status = DiscoveryJobStatus::Completed;
                 job.lease_expires_at = None;
                 job.snapshot_id = Some(snapshot.id);
@@ -3024,8 +3237,9 @@ impl MetadataStore for InMemoryStore {
                 job.suggestions_registered = suggestions_registered;
                 job.error_detail = None;
                 job.finished_at = Some(now);
-                job.clone()
+                (old_exp, created_at, job.clone())
             };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
 
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
@@ -3075,7 +3289,7 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let (job, audit_rx) = {
             let mut guard = self.write()?;
-            let (connection_id, job) = {
+            let (connection_id, old_exp, created_at, job) = {
                 let job = guard
                     .discovery_jobs
                     .get_mut(&job_id)
@@ -3090,12 +3304,15 @@ impl MetadataStore for InMemoryStore {
                         "discovery job lease is not owned by this worker".to_owned(),
                     ));
                 }
+                let old_exp = job.lease_expires_at;
+                let created_at = job.created_at;
                 job.status = DiscoveryJobStatus::Failed;
                 job.lease_expires_at = None;
                 job.error_detail = Some(sanitized.clone());
                 job.finished_at = Some(Timestamp::now());
-                (job.connection_id, job.clone())
+                (job.connection_id, old_exp, created_at, job.clone())
             };
+            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
 
             let audit_rx = audit_permit.enqueue(AuditEvent {
                 actor_id: Some(actor.id()),
@@ -3452,6 +3669,7 @@ impl MetadataStore for InMemoryStore {
                     .entry(column_id)
                     .or_default()
                     .push(record.clone());
+                guard.index_reviewed_classification(column_id, resolved_label);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3634,13 +3852,25 @@ impl MetadataStore for InMemoryStore {
                     (policy.connection_id, policy.environment)
                 };
 
-                let catalog_classifications =
-                    guard.latest_reviewed_classifications_for_connection(connection_id);
-                validate_policy_definition_with_catalog(
-                    environment,
-                    &req.definition,
-                    &catalog_classifications,
-                )?;
+                match environment {
+                    PolicyEnvironment::ProdAnalytics => {
+                        validate_policy_definition(environment, &req.definition)?;
+                    }
+                    PolicyEnvironment::LowerEnv => {
+                        validate_policy_definition_with_lookup(
+                            environment,
+                            &req.definition,
+                            |schema, table, column| {
+                                guard.latest_classification_for_column_name(
+                                    connection_id,
+                                    schema,
+                                    table,
+                                    column,
+                                )
+                            },
+                        )?;
+                    }
+                }
                 let definition_hash = hash_policy_definition(&req.definition)?;
 
                 let policy = guard
@@ -3758,33 +3988,47 @@ impl MetadataStore for InMemoryStore {
                     (policy.connection_id, policy.environment)
                 };
 
-                let (author_id, pv_state, pv_def) = {
+                let author_id = {
                     let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
                         ServerError::NotFound {
                             resource: "policy_version",
                             id: format!("{policy_id}:v{version}"),
                         },
                     )?;
-                    (pv.author_id, pv.state, pv.definition.clone())
+
+                    // Four-eyes rule: author cannot approve their own policy version!
+                    enforce_four_eyes(pv.author_id, actor.id())?;
+
+                    if pv.state != PolicyVersionState::InReview {
+                        return Err(ServerError::Conflict(format!(
+                            "policy version v{version} must be in_review before approval (current: {:?})",
+                            pv.state
+                        )));
+                    }
+
+                    // Re-validate governance rules right before approval against latest catalog classifications.
+                    match environment {
+                        PolicyEnvironment::ProdAnalytics => {
+                            validate_policy_definition(environment, &pv.definition)?;
+                        }
+                        PolicyEnvironment::LowerEnv => {
+                            validate_policy_definition_with_lookup(
+                                environment,
+                                &pv.definition,
+                                |schema, table, column| {
+                                    guard.latest_classification_for_column_name(
+                                        connection_id,
+                                        schema,
+                                        table,
+                                        column,
+                                    )
+                                },
+                            )?;
+                        }
+                    }
+
+                    pv.author_id
                 };
-
-                // Four-eyes rule: author cannot approve their own policy version!
-                enforce_four_eyes(author_id, actor.id())?;
-
-                if pv_state != PolicyVersionState::InReview {
-                    return Err(ServerError::Conflict(format!(
-                        "policy version v{version} must be in_review before approval (current: {pv_state:?})"
-                    )));
-                }
-
-                // Re-validate governance rules right before approval against latest catalog classifications.
-                let catalog_classifications =
-                    guard.latest_reviewed_classifications_for_connection(connection_id);
-                validate_policy_definition_with_catalog(
-                    environment,
-                    &pv_def,
-                    &catalog_classifications,
-                )?;
 
                 // Retire any previously approved version of the same policy.
                 for ((pid, ver), existing) in &mut guard.policy_versions {
@@ -3849,7 +4093,7 @@ impl MetadataStore for InMemoryStore {
                     let addressed = match change.change_kind {
                         SchemaChangeKind::TableRemoved | SchemaChangeKind::ColumnRemoved => {
                             change.affected_policy_ids.contains(&policy_id)
-                                && !policy_definition_references_change(&pv_def, change)
+                                && !policy_definition_references_change(&updated.definition, change)
                         }
                         SchemaChangeKind::TypeChanged
                         | SchemaChangeKind::NullabilityChanged
@@ -3857,7 +4101,7 @@ impl MetadataStore for InMemoryStore {
                             change.affected_policy_ids.contains(&policy_id)
                         }
                         SchemaChangeKind::TableAdded | SchemaChangeKind::ColumnAdded => {
-                            policy_definition_references_change(&pv_def, change)
+                            policy_definition_references_change(&updated.definition, change)
                         }
                     };
                     if addressed {
@@ -10190,5 +10434,1418 @@ mod tests {
             assert!(guard.pending_by_run.is_empty());
             assert!(guard.lease_expiries.is_empty());
         }
+    }
+
+    fn mk_catalog_table(
+        schema_name: &str,
+        table_name: &str,
+        columns: Vec<(Uuid, &str, Option<&str>)>,
+    ) -> CatalogTableDto {
+        use crate::models::CatalogColumnDto;
+
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            primary_key: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: Some(4096),
+            description: None,
+            columns: columns
+                .into_iter()
+                .enumerate()
+                .map(|(idx, (id, name, label))| CatalogColumnDto {
+                    id,
+                    ordinal: u32::try_from(idx).unwrap_or(u32::MAX),
+                    name: name.to_owned(),
+                    native_type: "nvarchar(64)".to_owned(),
+                    logical_type: "string".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: label.map(str::to_owned),
+                    description: None,
+                })
+                .collect(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn classification_index_respects_snapshot_precedence_unclassified_newer_and_older_reviews()
+     {
+        use crate::models::{CompleteDiscoveryJobRequest, ReportedClassificationSuggestion};
+
+        let store = InMemoryStore::new();
+        let reviewer =
+            mk_fast_user(&store, "reviewer", vec![Role::DataSteward, Role::Operator]).await;
+        let conn = store
+            .create_connection(
+                &reviewer,
+                CreateConnectionRequest {
+                    name: "conn-precedence".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let t0 = Timestamp::from_second(1_700_000_000).expect("t0");
+        let t1 = Timestamp::from_second(1_700_000_100).expect("t1");
+        let t2 = Timestamp::from_second(1_700_000_200).expect("t2");
+
+        let col_snap0 = Uuid::new_v4();
+        let col_snap1 = Uuid::new_v4();
+        let col_snap2 = Uuid::new_v4();
+
+        let snap0 = SourceSnapshot {
+            id: Uuid::from_u128(10),
+            connection_id: conn.id,
+            snapshot_key: "snap-0.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            content_hash: None,
+            discovered_at: t0,
+        };
+        let snap1 = SourceSnapshot {
+            id: Uuid::from_u128(20),
+            connection_id: conn.id,
+            snapshot_key: "snap-1.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            content_hash: None,
+            discovered_at: t1,
+        };
+        let snap2 = SourceSnapshot {
+            id: Uuid::from_u128(30),
+            connection_id: conn.id,
+            snapshot_key: "snap-2.bak".to_owned(),
+            database_name: Some("clinical_synth".to_owned()),
+            backup_lsn: None,
+            content_hash: None,
+            discovered_at: t2,
+        };
+
+        // Insert snap0 (Public) -> snap1 (PhiDirect) -> snap2 (unclassified).
+        {
+            let mut guard = store.write().expect("write");
+            let tables0 = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(col_snap0, "ssn", Some("public"))],
+            )];
+            guard.snapshots.insert(snap0.id, snap0.clone());
+            guard.index_snapshot_catalog(&snap0, &tables0);
+            guard.catalog_tables.insert(snap0.id, tables0);
+
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::Public)
+            );
+
+            let tables1 = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(col_snap1, "ssn", Some("phi.direct"))],
+            )];
+            guard.snapshots.insert(snap1.id, snap1.clone());
+            guard.index_snapshot_catalog(&snap1, &tables1);
+            guard.catalog_tables.insert(snap1.id, tables1);
+
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+
+            // Newer snapshot leaves `ssn` unclassified: must retain snap1's PhiDirect label.
+            let tables2 = vec![mk_catalog_table(
+                "dbo",
+                "patients",
+                vec![(col_snap2, "ssn", None)],
+            )];
+            guard.snapshots.insert(snap2.id, snap2.clone());
+            guard.index_snapshot_catalog(&snap2, &tables2);
+            guard.catalog_tables.insert(snap2.id, tables2);
+
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+        }
+
+        // Reviewing an older snapshot (snap0) must NOT overwrite newer snap1's label.
+        let older_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap0.id,
+                column_id: col_snap0,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "ssn".to_owned(),
+                suggested_label: ClassificationLabel::Confidential,
+                detector: "heuristic".to_owned(),
+                score: 0.9,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register older suggestion");
+        store
+            .review_classification(
+                &reviewer,
+                older_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("older snapshot review".to_owned()),
+                },
+            )
+            .await
+            .expect("review older snapshot");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+        }
+
+        // Reviewing the newest snapshot (snap2) DOES update the latest label, and a second review
+        // on the same snapshot overwrites it via `>=`.
+        let newest_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap2.id,
+                column_id: col_snap2,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "ssn".to_owned(),
+                suggested_label: ClassificationLabel::Secret,
+                detector: "heuristic".to_owned(),
+                score: 0.99,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register newest suggestion");
+        store
+            .review_classification(
+                &reviewer,
+                newest_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: Some("promote to secret".to_owned()),
+                },
+            )
+            .await
+            .expect("accept newest");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::Secret)
+            );
+        }
+        store
+            .review_classification(
+                &reviewer,
+                newest_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Pii),
+                    rationale: Some("override on same snapshot".to_owned()),
+                },
+            )
+            .await
+            .expect("override newest");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "ssn"),
+                Some(ClassificationLabel::Pii)
+            );
+        }
+
+        // A suggestion whose column_id is absent from catalog_tables must be ignored by the index.
+        let orphan_col = Uuid::new_v4();
+        let orphan_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap2.id,
+                column_id: orphan_col,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "ghost_col".to_owned(),
+                suggested_label: ClassificationLabel::Secret,
+                detector: "heuristic".to_owned(),
+                score: 0.5,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register orphan suggestion");
+        store
+            .review_classification(
+                &reviewer,
+                orphan_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: None,
+                },
+            )
+            .await
+            .expect("review orphan suggestion");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(
+                    conn.id,
+                    "dbo",
+                    "patients",
+                    "ghost_col"
+                ),
+                None
+            );
+        }
+
+        // complete_discovery_job must also index the newly discovered snapshot's tables & columns.
+        let job = store
+            .enqueue_discovery_job(&reviewer, conn.id)
+            .await
+            .expect("enqueue discovery");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-disc".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+
+        let col_disc = Uuid::new_v4();
+        store
+            .complete_discovery_job(
+                &reviewer,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "worker-disc".to_owned(),
+                    snapshot_key: "snap-discovery.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(col_disc, "notes", Some("free_text_possible_phi"))],
+                    )],
+                    suggestions: vec![ReportedClassificationSuggestion {
+                        table_ref: "dbo.patients".to_owned(),
+                        column_name: "notes".to_owned(),
+                        suggested_label: ClassificationLabel::FreeTextPossiblePhi,
+                        detector: "name".to_owned(),
+                        score: 0.85,
+                        match_rate: None,
+                        masked_samples: Vec::new(),
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "notes"),
+                Some(ClassificationLabel::FreeTextPossiblePhi)
+            );
+        }
+    }
+
+    fn mk_single_col_policy_def(
+        schema_name: &str,
+        table_name: &str,
+        column: &str,
+        classification: Option<ClassificationLabel>,
+        action: ColumnAction,
+    ) -> crate::models::PolicyDefinition {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: schema_name.to_owned(),
+                table_name: table_name.to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: column.to_owned(),
+                    classification,
+                    action,
+                    entity_type: None,
+                    key_name: None,
+                }],
+                rows: Vec::new(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_version_create_and_approve_bypass_prod_and_enforce_lower_env_conflicts() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(&store, "author", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "conn-policy-val".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "sink-policy-val".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let ssn_col = Uuid::new_v4();
+        let city_col = Uuid::new_v4();
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-v1.bak".to_owned(),
+                Some("clinical_synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![
+                        (ssn_col, "ssn", Some("phi.direct")),
+                        (city_col, "city", Some("public")),
+                    ],
+                )],
+            )
+            .await
+            .expect("register snapshot");
+
+        // ProdAnalytics policy allows unclassified Keep even when catalog has phi.direct.
+        let prod_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "prod-analytics-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create prod policy");
+        let prod_def = mk_single_col_policy_def("dbo", "patients", "ssn", None, ColumnAction::Keep);
+        let prod_v1 = store
+            .create_policy_version(
+                &author,
+                prod_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: prod_def,
+                },
+            )
+            .await
+            .expect("create prod v1");
+        store
+            .submit_policy_version(&author, prod_policy.id, prod_v1.version)
+            .await
+            .expect("submit prod v1");
+        let prod_approved = store
+            .approve_policy_version(
+                &approver,
+                prod_policy.id,
+                prod_v1.version,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect("approve prod v1");
+        assert_eq!(
+            prod_approved.policy_version.state,
+            PolicyVersionState::Approved
+        );
+
+        // LowerEnv policy rejects conflicting classification on create_policy_version.
+        let lower_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "lower-env-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create lower policy");
+        let conflicting_def = mk_single_col_policy_def(
+            "dbo",
+            "patients",
+            "ssn",
+            Some(ClassificationLabel::Public),
+            ColumnAction::Keep,
+        );
+        let err = store
+            .create_policy_version(
+                &author,
+                lower_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: conflicting_def,
+                },
+            )
+            .await
+            .expect_err("lower-env conflict must be rejected");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // LowerEnv policy valid at draft creation is re-validated on approve_policy_version:
+        // if `city` is reclassified to `phi.direct` before approval, approval must fail.
+        let city_keep_def =
+            mk_single_col_policy_def("dbo", "patients", "city", None, ColumnAction::Keep);
+        let lower_v1 = store
+            .create_policy_version(
+                &author,
+                lower_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: city_keep_def,
+                },
+            )
+            .await
+            .expect("create lower v1 while city is public");
+        store
+            .submit_policy_version(&author, lower_policy.id, lower_v1.version)
+            .await
+            .expect("submit lower v1");
+
+        let city_sug = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap.id,
+                column_id: city_col,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "city".to_owned(),
+                suggested_label: ClassificationLabel::PhiDirect,
+                detector: "review".to_owned(),
+                score: 1.0,
+                match_rate: None,
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register city suggestion");
+        store
+            .review_classification(
+                &author,
+                city_sug.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Accept,
+                    label: None,
+                    rationale: Some("city reclassified as phi.direct".to_owned()),
+                },
+            )
+            .await
+            .expect("reclassify city");
+
+        let approve_err = store
+            .approve_policy_version(
+                &approver,
+                lower_policy.id,
+                lower_v1.version,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect_err("approval must reject keep after phi.direct reclassification");
+        assert!(matches!(approve_err, ServerError::Validation(_)));
+
+        // LowerEnv policy with compliant Tokenize action succeeds on create and approve.
+        let safe_def =
+            mk_single_col_policy_def("dbo", "patients", "ssn", None, ColumnAction::Tokenize);
+        let lower_v2 = store
+            .create_policy_version(
+                &author,
+                lower_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: safe_def,
+                },
+            )
+            .await
+            .expect("create compliant lower v2");
+        store
+            .submit_policy_version(&author, lower_policy.id, lower_v2.version)
+            .await
+            .expect("submit lower v2");
+        let lower_approved = store
+            .approve_policy_version(
+                &approver,
+                lower_policy.id,
+                lower_v2.version,
+                ApprovalDecisionRequest {
+                    comment: String::new(),
+                },
+            )
+            .await
+            .expect("approve compliant lower v2");
+        assert_eq!(
+            lower_approved.policy_version.state,
+            PolicyVersionState::Approved
+        );
+    }
+
+    #[tokio::test]
+    async fn classification_index_scales_across_large_snapshot_history() {
+        let store = InMemoryStore::new();
+        let author = mk_fast_user(
+            &store,
+            "scale-author",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "scale-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &author,
+                CreateConnectionRequest {
+                    name: "conn-large-history".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"bucket": "synthetic-bucket"}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &author,
+                CreateSinkRequest {
+                    name: "sink-large-history".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    object_store_url: Some("s3://synthetic-lake/warehouse".to_owned()),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        const SNAPSHOT_COUNT: usize = 500;
+        const COLS_PER_SNAPSHOT: usize = 20;
+        let base_ts = 1_700_000_000i64;
+        {
+            let mut guard = store.write().expect("write");
+            for snap_idx in 0..SNAPSHOT_COUNT {
+                let snap = SourceSnapshot {
+                    id: Uuid::from_u128(1_000 + snap_idx as u128),
+                    connection_id: conn.id,
+                    snapshot_key: format!("hist-{snap_idx:04}.bak"),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    content_hash: None,
+                    discovered_at: Timestamp::from_second(base_ts + snap_idx as i64)
+                        .expect("timestamp"),
+                };
+                let label = if snap_idx + 1 == SNAPSHOT_COUNT {
+                    Some("phi.direct")
+                } else {
+                    Some("public")
+                };
+                let cols: Vec<(Uuid, String, Option<&str>)> = (0..COLS_PER_SNAPSHOT)
+                    .map(|col_idx| {
+                        let col_label = if col_idx == 0 { label } else { Some("public") };
+                        (Uuid::new_v4(), format!("col_{col_idx:02}"), col_label)
+                    })
+                    .collect();
+                let table = mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    cols.iter()
+                        .map(|(id, name, lbl)| (*id, name.as_str(), *lbl))
+                        .collect(),
+                );
+                let tables = vec![table];
+                guard.snapshots.insert(snap.id, snap.clone());
+                guard.index_snapshot_catalog(&snap, &tables);
+                guard.catalog_tables.insert(snap.id, tables);
+            }
+
+            assert_eq!(guard.snapshots.len(), SNAPSHOT_COUNT);
+            assert_eq!(
+                guard.column_locations.len(),
+                SNAPSHOT_COUNT * COLS_PER_SNAPSHOT
+            );
+            // Index cardinality is bounded by unique column names, not historical snapshot count.
+            let indexed_cols = guard
+                .latest_classifications_by_connection
+                .get(&conn.id)
+                .and_then(|schemas| schemas.get("dbo"))
+                .and_then(|tables| tables.get("patients"))
+                .map(BTreeMap::len);
+            assert_eq!(indexed_cols, Some(COLS_PER_SNAPSHOT));
+            assert_eq!(
+                guard.latest_classification_for_column_name(conn.id, "dbo", "patients", "col_00"),
+                Some(ClassificationLabel::PhiDirect)
+            );
+        }
+
+        let lower_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "scale-lower-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create lower policy");
+        let prod_policy = store
+            .create_policy(
+                &author,
+                CreatePolicyRequest {
+                    name: "scale-prod-policy".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create prod policy");
+
+        let safe_lower_def =
+            mk_single_col_policy_def("dbo", "patients", "col_00", None, ColumnAction::Tokenize);
+        let prod_def =
+            mk_single_col_policy_def("dbo", "patients", "col_00", None, ColumnAction::Keep);
+
+        for _ in 0..25 {
+            let lv = store
+                .create_policy_version(
+                    &author,
+                    lower_policy.id,
+                    CreatePolicyVersionRequest {
+                        definition: safe_lower_def.clone(),
+                    },
+                )
+                .await
+                .expect("create lower version");
+            store
+                .submit_policy_version(&author, lower_policy.id, lv.version)
+                .await
+                .expect("submit lower version");
+            store
+                .approve_policy_version(
+                    &approver,
+                    lower_policy.id,
+                    lv.version,
+                    ApprovalDecisionRequest {
+                        comment: String::new(),
+                    },
+                )
+                .await
+                .expect("approve lower version");
+
+            let pv = store
+                .create_policy_version(
+                    &author,
+                    prod_policy.id,
+                    CreatePolicyVersionRequest {
+                        definition: prod_def.clone(),
+                    },
+                )
+                .await
+                .expect("create prod version");
+            store
+                .submit_policy_version(&author, prod_policy.id, pv.version)
+                .await
+                .expect("submit prod version");
+            store
+                .approve_policy_version(
+                    &approver,
+                    prod_policy.id,
+                    pv.version,
+                    ApprovalDecisionRequest {
+                        comment: String::new(),
+                    },
+                )
+                .await
+                .expect("approve prod version");
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_kek_provider_fails_closed_on_invalid_file_and_falls_back_only_when_unset() {
+        let tmp = std::env::temp_dir().join(format!("unbak-store-kek-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // 1. MissingEnvVar falls back to EphemeralKekProvider.
+        let ephemeral = resolve_kek_provider_with(|| {
+            Err(KeyError::MissingEnvVar {
+                var: unbak_keys::UNBAK_KEK_FILE_ENV,
+            })
+        })
+        .expect("MissingEnvVar must fall back to ephemeral KEK provider");
+        assert_eq!(
+            ephemeral.active_kek_id().await.expect("active id"),
+            "default"
+        );
+        assert!(
+            ephemeral.get_kek("any-ephemeral-id").await.is_ok(),
+            "ephemeral provider should synthesize KEKs on demand"
+        );
+
+        // 2. Missing file fails closed with KeyError::Io.
+        let missing_path = tmp.join("missing.kek");
+        let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&missing_path, true))
+            .err()
+            .expect("missing KEK file must fail closed");
+        assert!(
+            matches!(err, KeyError::Io { .. }),
+            "expected KeyError::Io for missing KEK file, got: {err:?}"
+        );
+
+        // 3. Malformed file (even with 0600 permissions) fails closed with KeyError::InvalidKeyFile.
+        let malformed_path = tmp.join("malformed.kek");
+        std::fs::write(&malformed_path, "{not-valid-json").expect("write malformed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&malformed_path, true))
+            .err()
+            .expect("malformed KEK file must fail closed");
+        assert!(
+            matches!(err, KeyError::InvalidKeyFile { .. }),
+            "expected KeyError::InvalidKeyFile, got: {err:?}"
+        );
+
+        // 4. Mode 0644 KEK file fails closed with KeyError::InsecurePermissions on Unix, while
+        //    0600 succeeds and enforces the configured keyring.
+        let valid_path = tmp.join("valid.kek");
+        let synthetic_key_hex = "42".repeat(KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"kek-v1\",\"keys\":{{\"kek-v1\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            let err = resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+                .err()
+                .expect("0644 KEK file must fail closed");
+            assert!(
+                matches!(err, KeyError::InsecurePermissions { mode: 0o644, .. }),
+                "expected KeyError::InsecurePermissions(0644), got: {err:?}"
+            );
+            assert!(
+                !err.to_string().contains(&synthetic_key_hex),
+                "error message must never leak key material"
+            );
+
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+
+        let loaded = resolve_kek_provider_with(|| FileKekProvider::from_path(&valid_path, true))
+            .expect("0600 KEK file must load");
+        assert_eq!(loaded.active_kek_id().await.expect("active id"), "kek-v1");
+        assert!(
+            matches!(
+                loaded.get_kek("unconfigured-kek-marker").await,
+                Err(KeyError::KekNotFound { .. })
+            ),
+            "loaded FileKekProvider must reject unconfigured kek_id"
+        );
+
+        // 5. InMemoryStore::try_from_env succeeds with ephemeral provider when UNBAK_KEK_FILE is unset.
+        if std::env::var_os(unbak_keys::UNBAK_KEK_FILE_ENV).is_none() {
+            let store = InMemoryStore::try_from_env()
+                .expect("try_from_env should succeed when UNBAK_KEK_FILE is unset");
+            assert_eq!(
+                store
+                    .kek_provider
+                    .active_kek_id()
+                    .await
+                    .expect("ephemeral active_kek_id"),
+                "default"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    async fn mk_discovery_connection(
+        store: &InMemoryStore,
+        actor: &AuthUser,
+        name: &str,
+    ) -> Connection {
+        store
+            .create_connection(
+                actor,
+                CreateConnectionRequest {
+                    name: name.to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                },
+            )
+            .await
+            .expect("create discovery test connection")
+    }
+
+    fn assert_discovery_indexes_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read store for invariant check");
+        let mut expected_pending = BTreeSet::new();
+        let mut expected_expiries = BTreeSet::new();
+        let mut expected_active = HashMap::new();
+        let mut expected_terminal = BTreeSet::new();
+        let mut expected_by_conn: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> = BTreeMap::new();
+
+        for job in guard.discovery_jobs.values() {
+            let key = (job.created_at, job.id);
+            expected_by_conn
+                .entry(job.connection_id)
+                .or_default()
+                .insert(key);
+            match job.status {
+                DiscoveryJobStatus::Pending => {
+                    expected_pending.insert(key);
+                    assert_eq!(expected_active.insert(job.connection_id, job.id), None);
+                }
+                DiscoveryJobStatus::Leased => {
+                    let exp = job
+                        .lease_expires_at
+                        .expect("leased discovery job must have lease_expires_at");
+                    expected_expiries.insert((exp, job.id));
+                    assert_eq!(expected_active.insert(job.connection_id, job.id), None);
+                }
+                DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed => {
+                    expected_terminal.insert(key);
+                }
+            }
+        }
+
+        assert_eq!(guard.pending_discovery_jobs, expected_pending);
+        assert_eq!(guard.discovery_lease_expiries, expected_expiries);
+        assert_eq!(guard.active_discovery_by_connection, expected_active);
+        assert_eq!(guard.terminal_discovery_jobs, expected_terminal);
+        assert_eq!(guard.discovery_jobs_by_connection, expected_by_conn);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_indexes_preserve_deterministic_tie_breaking_and_listing_order() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn_a = mk_discovery_connection(&store, &op, "disc-conn-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "disc-conn-b").await;
+        let conn_c = mk_discovery_connection(&store, &op, "disc-conn-c").await;
+
+        let t0 = Timestamp::now();
+        let id_low = Uuid::from_u128(1);
+        let id_high = Uuid::from_u128(2);
+        let id_later = Uuid::from_u128(3);
+        let id_conn_a_term = Uuid::from_u128(4);
+        {
+            let mut guard = store.write().expect("write");
+            // Insert higher UUID first at the same timestamp to verify deterministic (created_at, id) ordering.
+            for (id, connection_id, created_at) in [
+                (id_high, conn_b.id, t0),
+                (id_low, conn_a.id, t0),
+                (id_later, conn_c.id, t0 + SignedDuration::from_secs(1)),
+            ] {
+                guard.insert_pending_discovery_job(DiscoveryJob {
+                    id,
+                    connection_id,
+                    status: DiscoveryJobStatus::Pending,
+                    requested_by: Some(op.id()),
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at,
+                    started_at: None,
+                    finished_at: None,
+                });
+            }
+            // Add an older terminal job on conn_a to verify list_discovery_jobs descending order.
+            let old_ts = t0 - SignedDuration::from_secs(5);
+            guard.discovery_jobs.insert(
+                id_conn_a_term,
+                DiscoveryJob {
+                    id: id_conn_a_term,
+                    connection_id: conn_a.id,
+                    status: DiscoveryJobStatus::Failed,
+                    requested_by: Some(op.id()),
+                    lease_owner: Some("w0".to_owned()),
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: Some("prior failure".to_owned()),
+                    created_at: old_ts,
+                    started_at: Some(old_ts),
+                    finished_at: Some(old_ts),
+                },
+            );
+            guard
+                .terminal_discovery_jobs
+                .insert((old_ts, id_conn_a_term));
+            guard
+                .discovery_jobs_by_connection
+                .entry(conn_a.id)
+                .or_default()
+                .insert((old_ts, id_conn_a_term));
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        let mut leased_ids = Vec::new();
+        for idx in 0..3 {
+            let leased = store
+                .lease_next_discovery_job(
+                    LeaseDiscoveryJobRequest {
+                        worker_id: format!("worker-{idx}"),
+                        lease_ttl_secs: Some(60),
+                    },
+                    t0 + SignedDuration::from_secs(2),
+                )
+                .await
+                .expect("lease")
+                .expect("job");
+            leased_ids.push(leased.job.id);
+        }
+        assert_eq!(leased_ids, vec![id_low, id_high, id_later]);
+        assert_discovery_indexes_consistent(&store);
+
+        let listed_a = store
+            .list_discovery_jobs(conn_a.id)
+            .await
+            .expect("list conn_a");
+        let listed_a_ids: Vec<Uuid> = listed_a.into_iter().map(|j| j.id).collect();
+        assert_eq!(listed_a_ids, vec![id_low, id_conn_a_term]);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_indexes_handle_expired_reclamation_heartbeat_and_idempotent_complete() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn1 = mk_discovery_connection(&store, &op, "disc-reclaim-1").await;
+        let conn2 = mk_discovery_connection(&store, &op, "disc-reclaim-2").await;
+
+        let j1 = store
+            .enqueue_discovery_job(&op, conn1.id)
+            .await
+            .expect("enqueue j1");
+        // Duplicate active enqueue on same connection must fail with Conflict without mutating indexes.
+        let dup_err = store
+            .enqueue_discovery_job(&op, conn1.id)
+            .await
+            .expect_err("duplicate active discovery job");
+        assert!(matches!(dup_err, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        let t0 = j1.created_at + SignedDuration::from_secs(1);
+        let leased_j1 = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-1".to_owned(),
+                    lease_ttl_secs: Some(10),
+                },
+                t0,
+            )
+            .await
+            .expect("lease j1")
+            .expect("j1 leased");
+        assert_eq!(leased_j1.job.id, j1.id);
+
+        // Enqueue a newer pending job j2 on conn2 after j1.
+        let j2 = store
+            .enqueue_discovery_job(&op, conn2.id)
+            .await
+            .expect("enqueue j2");
+        assert!(j1.created_at <= j2.created_at);
+
+        // Advance past j1's lease expiry: expired j1 has earlier (created_at, id) than pending j2,
+        // so j1 must win the lease over j2.
+        let t1 = t0 + SignedDuration::from_secs(15);
+        let reclaimed_j1 = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(10),
+                },
+                t1,
+            )
+            .await
+            .expect("reclaim j1")
+            .expect("j1 reclaimed");
+        assert_eq!(reclaimed_j1.job.id, j1.id);
+        assert_eq!(reclaimed_j1.job.lease_owner.as_deref(), Some("worker-2"));
+        assert_discovery_indexes_consistent(&store);
+
+        // Heartbeat from stale worker-1 must fail with Conflict and leave indexes intact.
+        let stale_hb = store
+            .heartbeat_discovery_job(
+                j1.id,
+                HeartbeatDiscoveryJobRequest {
+                    worker_id: "worker-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t1 + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect_err("stale worker heartbeat");
+        assert!(matches!(stale_hb, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        // Heartbeat from worker-2 extends j1's expiry and removes the old expiry entry.
+        let hb_j1 = store
+            .heartbeat_discovery_job(
+                j1.id,
+                HeartbeatDiscoveryJobRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t1 + SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("heartbeat j1");
+        assert_eq!(
+            hb_j1.lease_expires_at,
+            Some(t1 + SignedDuration::from_secs(65))
+        );
+        assert_discovery_indexes_consistent(&store);
+
+        // At t1 + 15s (past j1's pre-heartbeat expiry), j1 must NOT be reclaimed; pending j2 is leased instead.
+        let leased_j2 = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-3".to_owned(),
+                    lease_ttl_secs: Some(30),
+                },
+                t1 + SignedDuration::from_secs(15),
+            )
+            .await
+            .expect("lease j2")
+            .expect("j2 leased");
+        assert_eq!(leased_j2.job.id, j2.id);
+        assert_discovery_indexes_consistent(&store);
+
+        // Complete j1 and verify idempotent retry leaves indexes untouched.
+        let complete_req = CompleteDiscoveryJobRequest {
+            worker_id: "worker-2".to_owned(),
+            snapshot_key: "snap-disc-1".to_owned(),
+            database_name: Some("appdb".to_owned()),
+            backup_lsn: None,
+            tables: vec![],
+            suggestions: vec![],
+        };
+        let completed_first = store
+            .complete_discovery_job(&op, j1.id, complete_req.clone())
+            .await
+            .expect("complete j1");
+        assert_eq!(completed_first.job.status, DiscoveryJobStatus::Completed);
+        assert_discovery_indexes_consistent(&store);
+
+        let completed_retry = store
+            .complete_discovery_job(&op, j1.id, complete_req)
+            .await
+            .expect("idempotent complete retry");
+        assert_eq!(completed_retry.snapshot.id, completed_first.snapshot.id);
+        assert_discovery_indexes_consistent(&store);
+
+        // Fail j2 and verify terminal transition clears active and lease expiry indexes.
+        let failed_j2 = store
+            .fail_discovery_job(
+                &op,
+                j2.id,
+                FailDiscoveryJobRequest {
+                    worker_id: "worker-3".to_owned(),
+                    error_detail: "source unreachable".to_owned(),
+                },
+            )
+            .await
+            .expect("fail j2");
+        assert_eq!(failed_j2.status, DiscoveryJobStatus::Failed);
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_indexes_enforce_capacity_caps_eviction_and_connection_deletion() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let extra_conn = mk_discovery_connection(&store, &op, "disc-cap-extra").await;
+        let t0 = Timestamp::now();
+
+        // 1. Active queue cap (`MAX_ACTIVE_DISCOVERY_JOBS`).
+        {
+            let mut guard = store.write().expect("write");
+            for idx in 0..MAX_ACTIVE_DISCOVERY_JOBS {
+                let job_id = Uuid::from_u128(10_000 + idx as u128);
+                let conn_id = Uuid::from_u128(20_000 + idx as u128);
+                guard.insert_pending_discovery_job(DiscoveryJob {
+                    id: job_id,
+                    connection_id: conn_id,
+                    status: DiscoveryJobStatus::Pending,
+                    requested_by: Some(op.id()),
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: t0 + SignedDuration::from_secs(idx as i64),
+                    started_at: None,
+                    finished_at: None,
+                });
+            }
+        }
+        assert_discovery_indexes_consistent(&store);
+        let cap_err = store
+            .enqueue_discovery_job(&op, extra_conn.id)
+            .await
+            .expect_err("active cap must reject with 429");
+        assert!(matches!(cap_err, ServerError::TooManyRequests(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        // 2. Retained cap (`MAX_DISCOVERY_JOBS`) evicts oldest terminal job and prunes empty per-connection sets.
+        let oldest_conn_id = Uuid::from_u128(30_000);
+        let oldest_job_id = Uuid::from_u128(40_000);
+        let shared_term_conn_id = Uuid::from_u128(30_001);
+        {
+            let mut guard = store.write().expect("write");
+            guard.discovery_jobs.clear();
+            guard.pending_discovery_jobs.clear();
+            guard.discovery_lease_expiries.clear();
+            guard.active_discovery_by_connection.clear();
+            guard.terminal_discovery_jobs.clear();
+            guard.discovery_jobs_by_connection.clear();
+
+            for idx in 0..MAX_DISCOVERY_JOBS {
+                let job_id = if idx == 0 {
+                    oldest_job_id
+                } else {
+                    Uuid::from_u128(40_000 + idx as u128)
+                };
+                let conn_id = if idx == 0 {
+                    oldest_conn_id
+                } else {
+                    shared_term_conn_id
+                };
+                let created_at = t0 + SignedDuration::from_secs(idx as i64);
+                guard.discovery_jobs.insert(
+                    job_id,
+                    DiscoveryJob {
+                        id: job_id,
+                        connection_id: conn_id,
+                        status: DiscoveryJobStatus::Completed,
+                        requested_by: Some(op.id()),
+                        lease_owner: Some("w-seed".to_owned()),
+                        lease_expires_at: None,
+                        snapshot_id: None,
+                        tables_discovered: 0,
+                        suggestions_registered: 0,
+                        error_detail: None,
+                        created_at,
+                        started_at: Some(created_at),
+                        finished_at: Some(created_at),
+                    },
+                );
+                guard.terminal_discovery_jobs.insert((created_at, job_id));
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(conn_id)
+                    .or_default()
+                    .insert((created_at, job_id));
+            }
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        let newly_enqueued = store
+            .enqueue_discovery_job(&op, extra_conn.id)
+            .await
+            .expect("enqueue evicting oldest terminal job");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(guard.discovery_jobs.len(), MAX_DISCOVERY_JOBS);
+            assert!(!guard.discovery_jobs.contains_key(&oldest_job_id));
+            assert!(
+                !guard
+                    .discovery_jobs_by_connection
+                    .contains_key(&oldest_conn_id),
+                "empty per-connection set must be pruned after eviction"
+            );
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        // 3. Connection deletion rejects while active discovery job exists, then cleans up indexes once terminal.
+        let del_active_err = store
+            .delete_connection(&op, extra_conn.id)
+            .await
+            .expect_err("delete connection with active discovery job");
+        assert!(matches!(del_active_err, ServerError::Conflict(_)));
+        assert_discovery_indexes_consistent(&store);
+
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-clean".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                newly_enqueued.created_at + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("lease")
+            .expect("job");
+        assert_eq!(leased.job.id, newly_enqueued.id);
+        store
+            .fail_discovery_job(
+                &op,
+                newly_enqueued.id,
+                FailDiscoveryJobRequest {
+                    worker_id: "w-clean".to_owned(),
+                    error_detail: "cancelled".to_owned(),
+                },
+            )
+            .await
+            .expect("fail job");
+
+        let deleted = store
+            .delete_connection(&op, extra_conn.id)
+            .await
+            .expect("delete connection after terminal discovery job");
+        assert!(deleted.deleted);
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.discovery_jobs.contains_key(&newly_enqueued.id));
+            assert!(
+                !guard
+                    .discovery_jobs_by_connection
+                    .contains_key(&extra_conn.id)
+            );
+        }
+        assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn discovery_job_idle_lease_poll_uses_shared_read_lock_fast_path() {
+        let store = std::sync::Arc::new(InMemoryStore::new());
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn = mk_discovery_connection(&store, &op, "disc-read-lock").await;
+        let t0 = Timestamp::now();
+
+        // Helper that holds a shared `store.read()` lock on a separate OS thread while
+        // `lease_next_discovery_job` runs. If the idle poll attempted `self.write()`, it would
+        // block on the reader thread waiting for `release_tx`.
+        async fn assert_idle_poll_succeeds_under_shared_read_lock(
+            store: &std::sync::Arc<InMemoryStore>,
+            now: Timestamp,
+        ) {
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let reader_store = std::sync::Arc::clone(store);
+            let handle = std::thread::spawn(move || {
+                let _guard = reader_store.read().expect("acquire shared read lock");
+                ready_tx.send(()).expect("signal reader ready");
+                release_rx.recv().expect("wait for release signal");
+            });
+            ready_rx.recv().expect("reader lock acquired");
+
+            let polled = store
+                .lease_next_discovery_job(
+                    LeaseDiscoveryJobRequest {
+                        worker_id: "idle-worker".to_owned(),
+                        lease_ttl_secs: Some(60),
+                    },
+                    now,
+                )
+                .await
+                .expect("idle poll must succeed under shared read lock");
+            assert!(polled.is_none());
+
+            release_tx.send(()).expect("release reader lock");
+            handle.join().expect("join reader thread");
+        }
+
+        // Case 1: Completely empty discovery queue.
+        assert_idle_poll_succeeds_under_shared_read_lock(&store, t0).await;
+
+        // Case 2: Active leased job whose lease has not yet expired.
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease")
+            .expect("job");
+        assert_eq!(leased.job.id, job.id);
+
+        assert_idle_poll_succeeds_under_shared_read_lock(
+            &store,
+            t0 + SignedDuration::from_secs(30),
+        )
+        .await;
+
+        // Once the lease expires, polling without the reader lock reclaims the job.
+        let reclaimed = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                t0 + SignedDuration::from_secs(60),
+            )
+            .await
+            .expect("reclaim")
+            .expect("reclaimed job");
+        assert_eq!(reclaimed.job.id, job.id);
+        assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
+        assert_discovery_indexes_consistent(&store);
     }
 }

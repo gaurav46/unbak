@@ -10,7 +10,7 @@ use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FakeKind};
 
 use crate::entity::{
-    DOMAIN_FAKE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, FramedHmacPrefix,
+    DOMAIN_FAKE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, FramedHmacPrefix,
     hmac_sha256_framed,
 };
 use crate::error::{DeidError, Result};
@@ -312,12 +312,28 @@ pub fn fake_array(
     entity_keys: &[Option<Sensitive<String>>],
     key: &SecretBytes,
 ) -> Result<ArrayRef> {
+    let keys = EntityKeyColumn::from_slice(entity_keys);
+    fake_array_with_keys(column, array, kind, entity_type, &keys, None, key)
+}
+
+/// Apply entity-consistent fake generation using a borrowed [`EntityKeyColumn`] view and optional
+/// sparse `row_indices` mapping each element of `array` to its original row in `entity_keys`.
+pub(crate) fn fake_array_with_keys(
+    column: &str,
+    array: &dyn Array,
+    kind: FakeKind,
+    entity_type: &EntityType,
+    entity_keys: &EntityKeyColumn<'_>,
+    row_indices: Option<&[usize]>,
+    key: &SecretBytes,
+) -> Result<ArrayRef> {
     let n = array.len();
-    if entity_keys.len() != n {
+    let actual_key_len = row_indices.map_or_else(|| entity_keys.len(), <[usize]>::len);
+    if actual_key_len != n {
         return Err(DeidError::LengthMismatch {
             column: column.to_owned(),
             expected: n,
-            actual: entity_keys.len(),
+            actual: actual_key_len,
         });
     }
     if !matches!(array.data_type(), DataType::Utf8 | DataType::LargeUtf8) {
@@ -342,17 +358,21 @@ pub fn fake_array(
         DataType::Utf8 => {
             let typed = downcast::<StringArray>(array, column)?;
             let mut builder = StringBuilder::with_capacity(n, n.saturating_mul(24));
-            for (i, entity_opt) in entity_keys.iter().enumerate() {
+            for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
-                } else if let Some(entity) = entity_opt {
-                    let seed = present_prefix
-                        .finalize_with(&[entity.expose_secret().as_bytes(), col_bytes]);
-                    let val =
-                        format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
-                    builder.append_value(val);
                 } else {
-                    builder.append_value(absent_val);
+                    let key_row = row_indices
+                        .and_then(|rows| rows.get(i).copied())
+                        .unwrap_or(i);
+                    if let Some(ekey) = entity_keys.get(key_row) {
+                        let seed = present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]);
+                        let val =
+                            format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
+                        builder.append_value(val);
+                    } else {
+                        builder.append_value(absent_val);
+                    }
                 }
             }
             Ok(Arc::new(builder.finish()))
@@ -360,17 +380,21 @@ pub fn fake_array(
         DataType::LargeUtf8 => {
             let typed = downcast::<LargeStringArray>(array, column)?;
             let mut builder = LargeStringBuilder::with_capacity(n, n.saturating_mul(24));
-            for (i, entity_opt) in entity_keys.iter().enumerate() {
+            for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
-                } else if let Some(entity) = entity_opt {
-                    let seed = present_prefix
-                        .finalize_with(&[entity.expose_secret().as_bytes(), col_bytes]);
-                    let val =
-                        format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
-                    builder.append_value(val);
                 } else {
-                    builder.append_value(absent_val);
+                    let key_row = row_indices
+                        .and_then(|rows| rows.get(i).copied())
+                        .unwrap_or(i);
+                    if let Some(ekey) = entity_keys.get(key_row) {
+                        let seed = present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]);
+                        let val =
+                            format_fake_into(kind, &seed, &mut row_buf).unwrap_or(row_buf.as_str());
+                        builder.append_value(val);
+                    } else {
+                        builder.append_value(absent_val);
+                    }
                 }
             }
             Ok(Arc::new(builder.finish()))
