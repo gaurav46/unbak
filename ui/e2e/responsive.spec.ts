@@ -73,6 +73,7 @@ const SCREENS: readonly { navLabel: RegExp; heading: string }[] = [
   { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
   { navLabel: /keys & secrets/i, heading: 'Keys & Secrets' },
   { navLabel: /users & access/i, heading: 'Users & Access' },
+  { navLabel: /security & audit/i, heading: 'Security & Audit' },
 ];
 
 async function assertNoHorizontalOverflow(page: Page, context: string) {

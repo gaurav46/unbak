@@ -38,6 +38,26 @@ describe('AppShell', () => {
     expect(navs[0]).toHaveAccessibleName('Primary navigation');
     expect(screen.queryAllByRole('complementary')).toHaveLength(0);
   });
+
+  it('includes Security & Audit in the navigation rail and removes post-quantum copy from Users & Access header', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    expect(await screen.findByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
+    expect(screen.getByText('Users, custom roles, and granular permissions')).toBeInTheDocument();
+    expect(screen.queryByText(/post-quantum security/i)).not.toBeInTheDocument();
+
+    const securityLink = screen.getByRole('link', { name: /security & audit/i });
+    expect(securityLink).toHaveAttribute('href', '/security');
+
+    await user.click(securityLink);
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(
+      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+    ).toBeInTheDocument();
+  });
 });
 
 describe('AppShell sticky header offset', () => {

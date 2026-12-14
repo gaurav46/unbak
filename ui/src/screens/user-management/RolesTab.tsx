@@ -1,0 +1,509 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent, type RefObject } from 'react';
+import { Plus, Trash2, Users } from 'lucide-react';
+import { errorMessage } from '../../api/client';
+import { useCreateRole, useDeleteRole, useRoles, useUpdateRole } from '../../api/hooks';
+import type { Permission, PermissionInfo, RoleRecord } from '../../api/types';
+import { OutlinedButton, TextInput } from '../../components/FormControls';
+import { InlineConfirmAction } from '../../components/InlineConfirmAction';
+import { InlineDisclosure } from '../../components/InlineDisclosure';
+import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { formatTimestamp } from '../../lib/format';
+import {
+  HIGH_RISK_PERMISSIONS,
+  HighRiskConfirmationBanner,
+  InlineErrorAlert,
+  PermissionMatrixGrid,
+  TabFeedbackBanner,
+  groupPermissions,
+  type FeedbackMessage,
+} from './shared';
+
+export interface RolesTabProps {
+  permissions: readonly PermissionInfo[];
+}
+
+export function RolesTab({ permissions }: RolesTabProps) {
+  const rolesQuery = useRoles(true);
+  const createRole = useCreateRole();
+  const updateRole = useUpdateRole();
+  const deleteRole = useDeleteRole();
+
+  const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
+  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  const [showCreate, setShowCreate] = useState(false);
+  const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
+  const shouldFocusFeedbackRef = useRef(false);
+
+  useEffect(() => {
+    if (shouldFocusFeedbackRef.current && feedback && feedbackRef.current) {
+      shouldFocusFeedbackRef.current = false;
+      feedbackRef.current.focus();
+    }
+  }, [feedback]);
+
+  const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
+
+  if (rolesQuery.isLoading) {
+    return <p className="text-sm text-slate-600">Loading role definitions…</p>;
+  }
+  if (rolesQuery.error) {
+    return (
+      <QueryErrorBanner
+        error={rolesQuery.error}
+        title="Unable to load roles."
+        fallback="Could not load roles."
+        onRetry={() => void rolesQuery.refetch()}
+        isRetrying={rolesQuery.isFetching}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <InlineDisclosure open={showCreate} onOpenChange={setShowCreate}>
+        {({ open, triggerProps, panelProps, toggle }) => (
+          <>
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+              <div>
+                <h2 className="text-base font-semibold text-slate-900">
+                  Role Definitions &amp; Permission Matrix
+                </h2>
+                <p className="text-xs text-slate-500">
+                  Customize built-in roles or create custom roles. Shrinking permissions immediately
+                  revokes active sessions for affected users.
+                </p>
+              </div>
+              <button
+                {...triggerProps}
+                type="button"
+                onClick={() => {
+                  toggle();
+                  setFeedback(null);
+                }}
+                className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                {open ? 'Close role form' : 'New custom role'}
+              </button>
+            </div>
+
+            <TabFeedbackBanner feedback={feedback} bannerRef={feedbackRef} />
+
+            {open && (
+              <div {...panelProps}>
+                <CreateRoleForm
+                  permissions={permissions}
+                  pending={createRole.isPending}
+                  onSubmit={async (body) => {
+                    const created = await createRole.mutateAsync(body);
+                    setSelectedRoleId(created.id);
+                    setShowCreate(false);
+                    setFeedback({
+                      kind: 'ok',
+                      text: `Created custom role "${created.display_name}" (${created.name}) with ${created.permissions.length} permission(s).`,
+                    });
+                  }}
+                  onCancel={() => setShowCreate(false)}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </InlineDisclosure>
+
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+        <div role="group" className="lg:col-span-4 space-y-2" aria-label="Role list">
+          {roles.map((role) => {
+            const active = selectedRole?.id === role.id;
+            return (
+              <button
+                key={role.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  setSelectedRoleId(role.id);
+                  setFeedback(null);
+                }}
+                className={`w-full text-left rounded-2xl border p-3.5 transition-colors ${
+                  active
+                    ? 'border-indigo-500 bg-indigo-50/70'
+                    : 'border-slate-200 bg-white hover:bg-slate-50'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-sm text-slate-900">{role.display_name}</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                      role.built_in
+                        ? 'bg-slate-100 text-slate-700'
+                        : 'bg-indigo-100 text-indigo-800'
+                    }`}
+                  >
+                    {role.built_in ? 'Built-in' : 'Custom'}
+                  </span>
+                </div>
+                <div className="mt-1 flex items-center justify-between text-xs text-slate-500">
+                  <span className="font-mono">{role.name}</span>
+                  <span className="inline-flex items-center gap-1">
+                    <Users className="h-3 w-3" aria-hidden="true" />
+                    {role.user_count} · {role.permissions.length} perms
+                  </span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="lg:col-span-8">
+          {selectedRole && (
+            <RolePermissionEditor
+              key={selectedRole.id}
+              role={selectedRole}
+              permissions={permissions}
+              saving={updateRole.isPending}
+              deleting={deleteRole.isPending}
+              onSave={async (body) => {
+                const updated = await updateRole.mutateAsync({ roleId: selectedRole.id, body });
+                setFeedback({
+                  kind: 'ok',
+                  text: `Saved permission matrix for "${updated.display_name}" (${updated.permissions.length} permissions).`,
+                });
+              }}
+              onDelete={async () => {
+                await deleteRole.mutateAsync(selectedRole.id);
+                setSelectedRoleId(null);
+                shouldFocusFeedbackRef.current = true;
+                setFeedback({
+                  kind: 'ok',
+                  text: `Deleted custom role "${selectedRole.display_name}".`,
+                });
+              }}
+              deleteFallbackFocusRef={feedbackRef}
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface CreateRoleFormProps {
+  permissions: readonly PermissionInfo[];
+  pending: boolean;
+  onSubmit: (body: {
+    name: string;
+    display_name: string;
+    description: string;
+    permissions: Permission[];
+  }) => Promise<void>;
+  onCancel: () => void;
+}
+
+function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRoleFormProps) {
+  const [name, setName] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [description, setDescription] = useState('');
+  const [selected, setSelected] = useState<Permission[]>(['catalog:read']);
+  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
+  const selectedHighRisk = selected.filter((p) => HIGH_RISK_PERMISSIONS.has(p));
+
+  const togglePerm = (perm: Permission) => {
+    setSelected((prev) =>
+      prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
+    );
+  };
+
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (selected.length === 0) {
+      setError('Select at least one permission.');
+      return;
+    }
+    if (selectedHighRisk.length > 0 && !highRiskConfirmed) {
+      setError('Confirm including high-risk permissions in this custom role.');
+      return;
+    }
+    try {
+      await onSubmit({
+        name: name.trim(),
+        display_name: displayName.trim(),
+        description: description.trim(),
+        permissions: selected,
+      });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to create role.'));
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      aria-label="Create custom role"
+      className="rounded-2xl border border-indigo-200 bg-white p-5 space-y-4"
+    >
+      <h3 className="text-base font-semibold text-slate-900">New custom role</h3>
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label htmlFor="new-role-slug" className="block text-xs font-medium text-slate-700">
+            Role slug (lowercase_snake)
+          </label>
+          <TextInput
+            id="new-role-slug"
+            type="text"
+            required
+            placeholder="compliance_auditor"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm font-mono"
+          />
+        </div>
+        <div>
+          <label
+            htmlFor="new-role-display-name"
+            className="block text-xs font-medium text-slate-700"
+          >
+            Display name
+          </label>
+          <TextInput
+            id="new-role-display-name"
+            type="text"
+            required
+            placeholder="Compliance Auditor"
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+          />
+        </div>
+        <div>
+          <label
+            htmlFor="new-role-description"
+            className="block text-xs font-medium text-slate-700"
+          >
+            Description
+          </label>
+          <TextInput
+            id="new-role-description"
+            type="text"
+            placeholder="Inspects catalog, key metadata, and PQC audit logs"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+          />
+        </div>
+      </div>
+
+      <PermissionMatrixGrid
+        grouped={grouped}
+        selected={selected}
+        lockedPermissions={[]}
+        onToggle={togglePerm}
+      />
+
+      <HighRiskConfirmationBanner
+        permissions={selectedHighRisk}
+        headingPrefix="High-risk permissions selected"
+        confirmationLabel="I confirm creating a custom role with elevated high-risk permissions."
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
+
+      <InlineErrorAlert error={error} />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="submit"
+          disabled={pending}
+          className="min-h-10 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+        >
+          {pending ? 'Creating role…' : 'Create role'}
+        </button>
+        <OutlinedButton onClick={onCancel} className="min-h-10 rounded-full px-4 py-2 text-sm">
+          Cancel
+        </OutlinedButton>
+      </div>
+    </form>
+  );
+}
+
+interface RolePermissionEditorProps {
+  role: RoleRecord;
+  permissions: readonly PermissionInfo[];
+  saving: boolean;
+  deleting: boolean;
+  onSave: (body: {
+    display_name: string;
+    description: string;
+    permissions: Permission[];
+  }) => Promise<void>;
+  onDelete: () => Promise<void>;
+  deleteFallbackFocusRef?: RefObject<HTMLElement | null>;
+}
+
+function RolePermissionEditor({
+  role,
+  permissions,
+  saving,
+  deleting,
+  onSave,
+  onDelete,
+  deleteFallbackFocusRef,
+}: RolePermissionEditorProps) {
+  const [displayName, setDisplayName] = useState(role.display_name);
+  const [description, setDescription] = useState(role.description);
+  const [selected, setSelected] = useState<Permission[]>([...role.permissions]);
+  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
+  const lockedPermissions: Permission[] =
+    role.name === 'admin' ? ['users:manage', 'roles:manage'] : [];
+
+  const newlyGrantedHighRisk = selected.filter(
+    (p) => HIGH_RISK_PERMISSIONS.has(p) && !role.permissions.includes(p),
+  );
+  const shrunk = role.permissions.some((p) => !selected.includes(p));
+
+  const togglePerm = (perm: Permission) => {
+    if (lockedPermissions.includes(perm)) return;
+    setSelected((prev) =>
+      prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
+    );
+  };
+
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (selected.length === 0) {
+      setError('Role must retain at least one permission.');
+      return;
+    }
+    if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+      setError('Confirm adding new high-risk permissions before saving.');
+      return;
+    }
+    try {
+      await onSave({
+        display_name: displayName.trim(),
+        description: description.trim(),
+        permissions: selected,
+      });
+      setHighRiskConfirmed(false);
+    } catch (err) {
+      setError(errorMessage(err, 'Could not update role.'));
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      aria-label={`Edit role ${role.name}`}
+      className="rounded-2xl border border-slate-200 bg-white p-5 space-y-4"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <h3 className="text-base font-semibold text-slate-900">{role.display_name}</h3>
+            <span className="font-mono text-xs text-slate-500">{role.name}</span>
+          </div>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Assigned to {role.user_count} user(s) · Updated {formatTimestamp(role.updated_at)}
+          </p>
+        </div>
+
+        {!role.built_in && (
+          <div>
+            <InlineConfirmAction
+              confirming={confirmDelete}
+              onConfirmingChange={setConfirmDelete}
+              triggerLabel="Delete role"
+              triggerIcon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerDisabled={role.user_count > 0}
+              triggerTitle={
+                role.user_count > 0
+                  ? 'Reassign users from this role before deleting'
+                  : 'Delete custom role'
+              }
+              confirmGroupLabel={`Confirm delete role ${role.name}`}
+              pending={deleting}
+              onConfirm={async () => {
+                try {
+                  await onDelete();
+                } catch (err) {
+                  setError(errorMessage(err));
+                  throw err;
+                }
+              }}
+              fallbackFocusRef={deleteFallbackFocusRef}
+            />
+          </div>
+        )}
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label htmlFor="edit-role-display" className="block text-xs font-medium text-slate-700">
+            Display name
+          </label>
+          <TextInput
+            id="edit-role-display"
+            type="text"
+            required
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+          />
+        </div>
+        <div>
+          <label htmlFor="edit-role-desc" className="block text-xs font-medium text-slate-700">
+            Description
+          </label>
+          <TextInput
+            id="edit-role-desc"
+            type="text"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+          />
+        </div>
+      </div>
+
+      <PermissionMatrixGrid
+        grouped={grouped}
+        selected={selected}
+        lockedPermissions={lockedPermissions}
+        onToggle={togglePerm}
+      />
+
+      {shrunk && role.user_count > 0 && (
+        <div className="rounded-xl border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-900">
+          Removing permissions from this role will immediately revoke active sessions for{' '}
+          {role.user_count} assigned user(s).
+        </div>
+      )}
+
+      <HighRiskConfirmationBanner
+        permissions={newlyGrantedHighRisk}
+        headingPrefix="Adding high-risk permissions"
+        confirmationLabel={`I confirm adding elevated high-risk permissions to ${role.display_name}.`}
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
+
+      <InlineErrorAlert error={error} />
+
+      <button
+        type="submit"
+        disabled={saving}
+        className="min-h-10 rounded-full bg-indigo-600 px-5 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+      >
+        {saving ? 'Saving permissions…' : 'Save role permissions'}
+      </button>
+    </form>
+  );
+}

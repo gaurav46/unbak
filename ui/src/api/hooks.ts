@@ -520,10 +520,11 @@ export function useRunLineage(runId: string | null, enabled: boolean) {
 // Post-Quantum Cryptography, Users, Roles, Permissions & Audit Log
 // ---------------------------------------------------------------------------------------------
 
-export function usePqcKeys() {
+export function usePqcKeys(enabled = true) {
   return useQuery({
     queryKey: ['crypto', 'pqc-keys'],
     queryFn: ({ signal }) => apiCall('get', '/crypto/pqc-keys', { signal }),
+    enabled,
     staleTime: 60_000,
   });
 }

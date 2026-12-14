@@ -1,0 +1,1368 @@
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react';
+import { ChevronUp, KeyRound, MoreVertical, UserPlus } from 'lucide-react';
+import { apiCall, errorMessage } from '../../api/client';
+import {
+  useCreateUser,
+  useDeleteUser,
+  usePqcKeys,
+  useResetUserPassword,
+  useRevokeUserSessions,
+  useRoles,
+  useUpdateUser,
+  useUsers,
+} from '../../api/hooks';
+import type {
+  PermissionInfo,
+  PermissionOverride,
+  PqcEncryptedEnvelope,
+  PqcPublicKeysResponse,
+  RoleRecord,
+  UserProfile,
+} from '../../api/types';
+import { Checkbox, OutlinedButton, Select, TextInput } from '../../components/FormControls';
+import { InlineDisclosure } from '../../components/InlineDisclosure';
+import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { formatRoleLabel } from '../../context/SessionContext';
+import { formatTimestamp } from '../../lib/format';
+import {
+  HIGH_RISK_PERMISSIONS,
+  HighRiskConfirmationBanner,
+  InlineErrorAlert,
+  KpiCard,
+  PermissionOverridesEditor,
+  TabFeedbackBanner,
+  computeLocalEffectivePermissions,
+  groupPermissions,
+  type FeedbackMessage,
+} from './shared';
+
+type PendingUserActionKind = 'revoke_sessions' | 'deactivate' | 'delete';
+
+interface PendingUserAction {
+  userId: string;
+  kind: PendingUserActionKind;
+}
+
+export interface UsersTabProps {
+  currentUserId: string;
+  permissions: readonly PermissionInfo[];
+}
+
+export function UsersTab({ currentUserId, permissions }: UsersTabProps) {
+  const usersHeadingId = useId();
+  const usersQuery = useUsers(true);
+  const rolesQuery = useRoles(true);
+  const createUser = useCreateUser();
+  const updateUser = useUpdateUser();
+  const resetPassword = useResetUserPassword();
+  const revokeSessions = useRevokeUserSessions();
+  const deleteUser = useDeleteUser();
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
+  const [roleFilter, setRoleFilter] = useState<string>('all');
+  const [showCreateForm, setShowCreateForm] = useState(false);
+  const [editingUserId, setEditingUserId] = useState<string | null>(null);
+  const [resetUserId, setResetUserId] = useState<string | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingUserAction | null>(null);
+  const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
+  const feedbackRef = useRef<HTMLDivElement | null>(null);
+  const shouldFocusFeedbackRef = useRef(false);
+  const moreTriggerRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const restoreMoreFocusUserIdRef = useRef<string | null>(null);
+
+  // Only fetch PQC public keys when creating a user or resetting a password so client-side
+  // ML-KEM-768 credential encapsulation works without surfacing raw key telemetry in the directory.
+  const pqcKeysQuery = usePqcKeys(showCreateForm || resetUserId !== null);
+  const pqcKeys = pqcKeysQuery.data;
+
+  useEffect(() => {
+    if (shouldFocusFeedbackRef.current && feedback && feedbackRef.current) {
+      shouldFocusFeedbackRef.current = false;
+      feedbackRef.current.focus();
+    }
+  }, [feedback]);
+
+  useEffect(() => {
+    const userId = restoreMoreFocusUserIdRef.current;
+    if (userId && pendingAction?.userId !== userId && resetUserId !== userId) {
+      restoreMoreFocusUserIdRef.current = null;
+      moreTriggerRefs.current.get(userId)?.focus();
+    }
+  }, [pendingAction, resetUserId]);
+
+  const users = useMemo(() => usersQuery.data ?? [], [usersQuery.data]);
+  const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
+
+  const filteredUsers = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return users.filter((u) => {
+      if (statusFilter === 'active' && !u.active) return false;
+      if (statusFilter === 'inactive' && u.active) return false;
+      if (roleFilter !== 'all' && !u.roles.includes(roleFilter)) return false;
+      if (!q) return true;
+      return (
+        u.username.toLowerCase().includes(q) ||
+        u.display_name.toLowerCase().includes(q) ||
+        u.roles.some((r) => r.toLowerCase().includes(q))
+      );
+    });
+  }, [users, search, statusFilter, roleFilter]);
+
+  const activeCount = users.filter((u) => u.active).length;
+  const totalSessions = users.reduce((sum, u) => sum + u.active_sessions, 0);
+
+  const handleToggleActive = async (target: UserProfile) => {
+    setFeedback(null);
+    try {
+      const updated = await updateUser.mutateAsync({
+        userId: target.id,
+        body: { active: !target.active },
+      });
+      setPendingAction((prev) => (prev?.userId === target.id ? null : prev));
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({
+        kind: 'ok',
+        text: updated.active
+          ? `Reactivated ${updated.username}.`
+          : `Deactivated ${updated.username} and revoked active sessions.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to update account status.') });
+    }
+  };
+
+  const handleRevokeSessions = async (target: UserProfile) => {
+    setFeedback(null);
+    try {
+      const res = await revokeSessions.mutateAsync(target.id);
+      setPendingAction((prev) => (prev?.userId === target.id ? null : prev));
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({
+        kind: 'ok',
+        text: `Revoked ${res.revoked_count} active session(s) for ${target.username}.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to revoke sessions.') });
+    }
+  };
+
+  const handleDeleteUser = async (target: UserProfile) => {
+    setFeedback(null);
+    try {
+      await deleteUser.mutateAsync(target.id);
+      setPendingAction((prev) => (prev?.userId === target.id ? null : prev));
+      if (editingUserId === target.id) setEditingUserId(null);
+      if (resetUserId === target.id) setResetUserId(null);
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({ kind: 'ok', text: `Deleted user ${target.username}.` });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to delete user.') });
+    }
+  };
+
+  const handleConfirmPendingAction = async (target: UserProfile, kind: PendingUserActionKind) => {
+    if (kind === 'revoke_sessions') {
+      await handleRevokeSessions(target);
+      return;
+    }
+    if (kind === 'deactivate') {
+      await handleToggleActive(target);
+      return;
+    }
+    await handleDeleteUser(target);
+  };
+
+  const cancelPendingAction = (userId: string) => {
+    restoreMoreFocusUserIdRef.current = userId;
+    setPendingAction(null);
+  };
+
+  const closeResetPanel = (userId: string) => {
+    restoreMoreFocusUserIdRef.current = userId;
+    setResetUserId(null);
+  };
+
+  if (usersQuery.isLoading) {
+    return <p className="text-sm text-slate-600">Loading user directory…</p>;
+  }
+  if (usersQuery.error) {
+    return (
+      <QueryErrorBanner
+        error={usersQuery.error}
+        title="Unable to load users."
+        fallback="Could not load users."
+        onRetry={() => void usersQuery.refetch()}
+        isRetrying={usersQuery.isFetching}
+      />
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      <h2 id={usersHeadingId} className="sr-only">
+        User accounts
+      </h2>
+
+      {/* KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <KpiCard label="Total users" value={String(users.length)} />
+        <KpiCard label="Active accounts" value={String(activeCount)} />
+        <KpiCard label="Active sessions" value={String(totalSessions)} />
+        <KpiCard label="Available roles" value={String(roles.length)} />
+      </div>
+
+      <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
+        {({ open, triggerProps, panelProps, toggle }) => (
+          <>
+            {/* Filter & Actions Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white p-4">
+              <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                <TextInput
+                  type="search"
+                  aria-label="Search users"
+                  placeholder="Search username, name, or role…"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
+                />
+                <Select
+                  aria-label="Filter by status"
+                  value={statusFilter}
+                  onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'inactive')}
+                  className="rounded-lg px-3 py-2 text-sm"
+                >
+                  <option value="all">All statuses</option>
+                  <option value="active">Active only</option>
+                  <option value="inactive">Inactive only</option>
+                </Select>
+                <Select
+                  aria-label="Filter by role"
+                  value={roleFilter}
+                  onChange={(e) => setRoleFilter(e.target.value)}
+                  className="rounded-lg px-3 py-2 text-sm"
+                >
+                  <option value="all">All roles</option>
+                  {roles.map((r) => (
+                    <option key={r.id} value={r.name}>
+                      {r.display_name}
+                    </option>
+                  ))}
+                </Select>
+              </div>
+
+              <button
+                {...triggerProps}
+                type="button"
+                onClick={() => {
+                  toggle();
+                  setFeedback(null);
+                }}
+                className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700"
+              >
+                <UserPlus className="h-4 w-4" aria-hidden="true" />
+                {open ? 'Close form' : 'New user'}
+              </button>
+            </div>
+
+            <TabFeedbackBanner feedback={feedback} bannerRef={feedbackRef} />
+
+            {open && (
+              <div {...panelProps}>
+                <CreateUserForm
+                  roles={roles}
+                  permissions={permissions}
+                  pqcKeys={pqcKeys}
+                  pending={createUser.isPending}
+                  onSubmit={async (payload) => {
+                    const created = await createUser.mutateAsync(payload);
+                    setShowCreateForm(false);
+                    setFeedback({
+                      kind: 'ok',
+                      text: `Created user ${created.username} with ML-KEM-768 protected credentials.`,
+                    });
+                  }}
+                  onCancel={() => setShowCreateForm(false)}
+                />
+              </div>
+            )}
+          </>
+        )}
+      </InlineDisclosure>
+
+      {/* Users List */}
+      <section className="space-y-3" aria-labelledby={usersHeadingId}>
+        {filteredUsers.length === 0 ? (
+          <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-600">
+            No user accounts match the current filters.
+          </div>
+        ) : (
+          filteredUsers.map((u) => {
+            const isSelf = u.id === currentUserId;
+            const isEditing = editingUserId === u.id;
+            const isResetting = resetUserId === u.id;
+            const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
+            const actionPending =
+              (rowPendingAction?.kind === 'revoke_sessions' && revokeSessions.isPending) ||
+              (rowPendingAction?.kind === 'deactivate' && updateUser.isPending) ||
+              (rowPendingAction?.kind === 'delete' && deleteUser.isPending);
+
+            return (
+              <InlineDisclosure
+                key={u.id}
+                open={isEditing}
+                onOpenChange={(next) => {
+                  setEditingUserId(next ? u.id : null);
+                  if (next) {
+                    setResetUserId(null);
+                    setPendingAction(null);
+                  }
+                }}
+              >
+                {(editDisclosure) => (
+                  <article
+                    aria-label={`User ${u.username}`}
+                    className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h3 className="text-base font-semibold text-slate-900">
+                            {u.display_name}
+                          </h3>
+                          <span className="font-mono text-xs text-slate-500">@{u.username}</span>
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
+                              u.active
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-600 border border-slate-200'
+                            }`}
+                          >
+                            {u.active ? 'Active' : 'Inactive'}
+                          </span>
+                          {isSelf && (
+                            <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
+                              You
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          {u.roles.map((r) => (
+                            <span
+                              key={r}
+                              className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
+                            >
+                              {formatRoleLabel(r)}
+                            </span>
+                          ))}
+                          {u.permission_overrides.map((ov) => (
+                            <span
+                              key={ov.permission}
+                              title={ov.reason || `${ov.effect} ${ov.permission}`}
+                              className={`rounded-lg px-2 py-0.5 font-mono text-[11px] font-medium border ${
+                                ov.effect === 'grant'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : 'bg-rose-50 text-rose-800 border-rose-200'
+                              }`}
+                            >
+                              {ov.effect === 'grant' ? '+' : '−'}
+                              {ov.permission}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div className="text-xs text-slate-500">
+                          {u.permissions.length} effective permissions · {u.active_sessions} active
+                          session(s) · Created {formatTimestamp(u.created_at)}
+                        </div>
+                      </div>
+
+                      {rowPendingAction ? (
+                        <UserActionConfirmationBar
+                          user={u}
+                          kind={rowPendingAction.kind}
+                          pending={actionPending}
+                          onConfirm={() =>
+                            void handleConfirmPendingAction(u, rowPendingAction.kind)
+                          }
+                          onCancel={() => cancelPendingAction(u.id)}
+                        />
+                      ) : (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <OutlinedButton
+                            {...editDisclosure.triggerProps}
+                            tone={isEditing ? 'primary' : 'neutral'}
+                            onClick={editDisclosure.toggle}
+                            className={`inline-flex min-h-9 items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-semibold ${
+                              isEditing ? 'bg-indigo-50! text-indigo-900' : ''
+                            }`}
+                          >
+                            {isEditing && <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />}
+                            {isEditing ? 'Close editor' : 'Edit access'}
+                          </OutlinedButton>
+
+                          <UserRowActionMenu
+                            user={u}
+                            isSelf={isSelf}
+                            activatePending={updateUser.isPending}
+                            triggerRef={(el) => {
+                              if (el) moreTriggerRefs.current.set(u.id, el);
+                              else moreTriggerRefs.current.delete(u.id);
+                            }}
+                            onResetPassword={() => {
+                              setEditingUserId(null);
+                              setPendingAction(null);
+                              setResetUserId(u.id);
+                            }}
+                            onRevokeSessions={() => {
+                              setEditingUserId(null);
+                              setResetUserId(null);
+                              setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                            }}
+                            onDeactivate={() => {
+                              setEditingUserId(null);
+                              setResetUserId(null);
+                              setPendingAction({ userId: u.id, kind: 'deactivate' });
+                            }}
+                            onActivate={() => {
+                              setEditingUserId(null);
+                              setResetUserId(null);
+                              setPendingAction(null);
+                              void handleToggleActive(u);
+                            }}
+                            onDelete={() => {
+                              setEditingUserId(null);
+                              setResetUserId(null);
+                              setPendingAction({ userId: u.id, kind: 'delete' });
+                            }}
+                          />
+                        </div>
+                      )}
+                    </div>
+
+                    {editDisclosure.open && (
+                      <div {...editDisclosure.panelProps}>
+                        <EditUserAccessPanel
+                          user={u}
+                          roles={roles}
+                          permissions={permissions}
+                          pending={updateUser.isPending}
+                          onSave={async (body) => {
+                            const updated = await updateUser.mutateAsync({
+                              userId: u.id,
+                              body,
+                            });
+                            setEditingUserId(null);
+                            setFeedback({
+                              kind: 'ok',
+                              text: `Updated access for ${updated.username} (${updated.permissions.length} effective permissions).`,
+                            });
+                          }}
+                          onCancel={() => setEditingUserId(null)}
+                        />
+                      </div>
+                    )}
+
+                    {isResetting && (
+                      <ResetPasswordPanel
+                        user={u}
+                        pqcKeys={pqcKeys}
+                        pending={resetPassword.isPending}
+                        onSubmit={async (newPassword) => {
+                          if (!pqcKeys) throw new Error('PQC keys are still loading.');
+                          const [initialChallengeRes, { encapsulateChallengedPassword }] =
+                            await Promise.all([
+                              apiCall('post', '/crypto/pqc-challenge'),
+                              import('../../lib/pqcKem'),
+                            ]);
+                          let challengeRes = initialChallengeRes;
+                          const activeKeys =
+                            pqcKeys.credential_kem.key_id === challengeRes.key_id
+                              ? pqcKeys
+                              : await apiCall('get', '/crypto/pqc-keys');
+                          if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+                            challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                          }
+                          const env = await encapsulateChallengedPassword(
+                            activeKeys.credential_kem,
+                            `users.reset-password:${u.id}`,
+                            challengeRes.challenge,
+                            newPassword,
+                          );
+                          const res = await resetPassword.mutateAsync({
+                            userId: u.id,
+                            body: { pqc_encrypted_password: env },
+                          });
+                          setResetUserId(null);
+                          shouldFocusFeedbackRef.current = true;
+                          setFeedback({
+                            kind: 'ok',
+                            text: `Reset password for ${u.username} via ML-KEM-768 and revoked ${res.revoked_count} active session(s).`,
+                          });
+                        }}
+                        onCancel={() => closeResetPanel(u.id)}
+                      />
+                    )}
+                  </article>
+                )}
+              </InlineDisclosure>
+            );
+          })
+        )}
+      </section>
+    </div>
+  );
+}
+
+interface UserRowActionMenuProps {
+  user: UserProfile;
+  isSelf: boolean;
+  activatePending: boolean;
+  triggerRef: (el: HTMLButtonElement | null) => void;
+  onResetPassword: () => void;
+  onRevokeSessions: () => void;
+  onDeactivate: () => void;
+  onActivate: () => void;
+  onDelete: () => void;
+}
+
+function UserRowActionMenu({
+  user,
+  isSelf,
+  activatePending,
+  triggerRef,
+  onResetPassword,
+  onRevokeSessions,
+  onDeactivate,
+  onActivate,
+  onDelete,
+}: UserRowActionMenuProps) {
+  const menuId = useId();
+  const [open, setOpen] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const localTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const focusTargetOnOpenRef = useRef<'first' | 'last'>('first');
+
+  const setTriggerRefs = useCallback(
+    (el: HTMLButtonElement | null) => {
+      localTriggerRef.current = el;
+      triggerRef(el);
+    },
+    [triggerRef],
+  );
+
+  const getEnabledItems = useCallback((): HTMLButtonElement[] => {
+    const menu = menuRef.current;
+    if (!menu) return [];
+    return Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const items = getEnabledItems();
+    if (items.length > 0) {
+      const target = focusTargetOnOpenRef.current === 'last' ? items[items.length - 1] : items[0];
+      target?.focus();
+    }
+
+    const handlePointerDown = (event: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+
+    document.addEventListener('mousedown', handlePointerDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+    };
+  }, [open, getEnabledItems]);
+
+  const handleTriggerKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      focusTargetOnOpenRef.current = 'first';
+      setOpen(true);
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      focusTargetOnOpenRef.current = 'last';
+      setOpen(true);
+    } else if (event.key === 'Escape' && open) {
+      event.preventDefault();
+      setOpen(false);
+    }
+  };
+
+  const handleMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+      localTriggerRef.current?.focus();
+      return;
+    }
+    if (event.key === 'Tab') {
+      setOpen(false);
+      return;
+    }
+
+    const items = getEnabledItems();
+    if (items.length === 0) return;
+    const currentIndex = items.findIndex((item) => item === document.activeElement);
+
+    if (event.key === 'ArrowDown') {
+      event.preventDefault();
+      const next = items[(currentIndex + 1 + items.length) % items.length];
+      next?.focus();
+    } else if (event.key === 'ArrowUp') {
+      event.preventDefault();
+      const prev = items[(currentIndex - 1 + items.length) % items.length];
+      prev?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  };
+
+  const runItem = (action: () => void) => {
+    setOpen(false);
+    action();
+  };
+
+  return (
+    <div ref={containerRef} className="relative">
+      <OutlinedButton
+        ref={setTriggerRefs}
+        aria-label={`More actions for ${user.username}`}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        onClick={() => {
+          focusTargetOnOpenRef.current = 'first';
+          setOpen((prev) => !prev);
+        }}
+        onKeyDown={handleTriggerKeyDown}
+        className={`inline-flex min-h-9 items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+          open ? 'bg-slate-100!' : ''
+        }`}
+      >
+        <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+        More
+      </OutlinedButton>
+
+      {open && (
+        <div
+          ref={menuRef}
+          id={menuId}
+          role="menu"
+          tabIndex={-1}
+          aria-label={`More actions for ${user.username}`}
+          onKeyDown={handleMenuKeyDown}
+          className="absolute right-0 top-full z-20 mt-1.5 w-48 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => runItem(onResetPassword)}
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none"
+          >
+            Reset password
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => runItem(onRevokeSessions)}
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none"
+          >
+            Revoke sessions
+          </button>
+          <div role="separator" className="my-1 border-t border-slate-200" />
+          {user.active ? (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isSelf}
+              title={isSelf ? 'Self-lockout protection prevents deactivating yourself' : undefined}
+              onClick={() => runItem(onDeactivate)}
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              Deactivate
+            </button>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              disabled={isSelf || activatePending}
+              title={isSelf ? 'Self-lockout protection prevents deactivating yourself' : undefined}
+              onClick={() => runItem(onActivate)}
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-slate-50 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              Activate
+            </button>
+          )}
+          <button
+            type="button"
+            role="menuitem"
+            disabled={isSelf}
+            title={isSelf ? 'Self-lockout protection prevents deleting yourself' : undefined}
+            onClick={() => runItem(onDelete)}
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 focus:bg-rose-50 focus:outline-none disabled:cursor-not-allowed disabled:opacity-45"
+          >
+            Delete
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface UserActionConfirmationBarProps {
+  user: UserProfile;
+  kind: PendingUserActionKind;
+  pending: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}
+
+function UserActionConfirmationBar({
+  user,
+  kind,
+  pending,
+  onConfirm,
+  onCancel,
+}: UserActionConfirmationBarProps) {
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    cancelRef.current?.focus();
+  }, [kind, user.id]);
+
+  const config: Record<
+    PendingUserActionKind,
+    {
+      groupLabel: string;
+      message: string;
+      confirmLabel: string;
+      confirmClassName: string;
+    }
+  > = {
+    revoke_sessions: {
+      groupLabel: `Confirm revoke sessions for ${user.username}`,
+      message: `Revoke ${user.active_sessions} active session(s) for ${user.display_name}?`,
+      confirmLabel: 'Confirm revoke',
+      confirmClassName:
+        'min-h-9 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50',
+    },
+    deactivate: {
+      groupLabel: `Confirm deactivate ${user.username}`,
+      message: `Deactivate ${user.display_name} and revoke active sessions?`,
+      confirmLabel: 'Confirm deactivate',
+      confirmClassName:
+        'min-h-9 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
+    },
+    delete: {
+      groupLabel: `Confirm delete ${user.username}`,
+      message: `Delete ${user.display_name} permanently?`,
+      confirmLabel: 'Confirm delete',
+      confirmClassName:
+        'min-h-9 rounded-full bg-rose-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50',
+    },
+  };
+
+  const current = config[kind];
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      onCancel();
+    }
+  };
+
+  return (
+    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <div
+      role="group"
+      aria-label={current.groupLabel}
+      onKeyDown={handleKeyDown}
+      className="flex flex-wrap items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2"
+    >
+      <span className="text-xs font-medium text-slate-700">{current.message}</span>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={pending}
+          onClick={onConfirm}
+          className={current.confirmClassName}
+        >
+          {current.confirmLabel}
+        </button>
+        <OutlinedButton
+          ref={cancelRef}
+          onClick={onCancel}
+          className="min-h-9 rounded-full px-3 py-1.5 text-xs font-medium"
+        >
+          Cancel
+        </OutlinedButton>
+      </div>
+    </div>
+  );
+}
+
+interface CreateUserFormProps {
+  roles: readonly RoleRecord[];
+  permissions: readonly PermissionInfo[];
+  pqcKeys: PqcPublicKeysResponse | undefined;
+  pending: boolean;
+  onSubmit: (body: {
+    username: string;
+    display_name: string;
+    pqc_encrypted_password: PqcEncryptedEnvelope;
+    roles: string[];
+    permission_overrides: PermissionOverride[];
+  }) => Promise<void>;
+  onCancel: () => void;
+}
+
+function CreateUserForm({
+  roles,
+  permissions,
+  pqcKeys,
+  pending,
+  onSubmit,
+  onCancel,
+}: CreateUserFormProps) {
+  const [username, setUsername] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [password, setPassword] = useState('');
+  const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
+  const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
+  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const effectiveMap = useMemo(
+    () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
+    [selectedRoles, overrides, roles],
+  );
+  const grantedHighRisk = useMemo(
+    () =>
+      [...effectiveMap.entries()]
+        .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
+        .map(([perm]) => perm),
+    [effectiveMap],
+  );
+
+  const toggleRole = (roleName: string) => {
+    setSelectedRoles((prev) =>
+      prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
+    );
+  };
+
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (!pqcKeys) {
+      setError('Waiting for server ML-KEM-768 public key.');
+      return;
+    }
+    if (selectedRoles.length === 0) {
+      setError('Select at least one role.');
+      return;
+    }
+    if (grantedHighRisk.length > 0 && !highRiskConfirmed) {
+      setError('Confirm granting high-risk permissions before creating this user.');
+      return;
+    }
+    try {
+      const trimmedUser = username.trim();
+      const [initialChallengeRes, { encapsulateChallengedPassword }] = await Promise.all([
+        apiCall('post', '/crypto/pqc-challenge'),
+        import('../../lib/pqcKem'),
+      ]);
+      let challengeRes = initialChallengeRes;
+      const activeKeys =
+        pqcKeys.credential_kem.key_id === challengeRes.key_id
+          ? pqcKeys
+          : await apiCall('get', '/crypto/pqc-keys');
+      if (activeKeys.credential_kem.key_id !== challengeRes.key_id) {
+        challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      }
+      const envelope = await encapsulateChallengedPassword(
+        activeKeys.credential_kem,
+        `users.create:${trimmedUser}`,
+        challengeRes.challenge,
+        password,
+      );
+      await onSubmit({
+        username: trimmedUser,
+        display_name: displayName.trim(),
+        pqc_encrypted_password: envelope,
+        roles: selectedRoles,
+        permission_overrides: overrides,
+      });
+    } catch (err) {
+      setError(errorMessage(err, 'Failed to create user.'));
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      aria-label="Create user"
+      className="rounded-2xl border border-indigo-200 bg-white p-5 space-y-4"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
+          <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+          ML-KEM-768 encrypted transport
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label htmlFor="new-user-username" className="block text-xs font-medium text-slate-700">
+            Username
+          </label>
+          <TextInput
+            id="new-user-username"
+            type="text"
+            required
+            placeholder="taylor.auditor"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+          />
+        </div>
+        <div>
+          <label
+            htmlFor="new-user-display-name"
+            className="block text-xs font-medium text-slate-700"
+          >
+            Display name
+          </label>
+          <TextInput
+            id="new-user-display-name"
+            type="text"
+            required
+            placeholder="Taylor Auditor"
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+          />
+        </div>
+        <div>
+          <label htmlFor="new-user-password" className="block text-xs font-medium text-slate-700">
+            Initial password (min 8 chars)
+          </label>
+          <TextInput
+            id="new-user-password"
+            type="password"
+            required
+            minLength={8}
+            autoComplete="new-password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+          />
+        </div>
+      </div>
+
+      <fieldset className="rounded-xl border border-slate-200 bg-white px-3.5 pb-3 pt-2">
+        <legend className="px-1.5 text-xs font-medium text-slate-700">Assign roles</legend>
+        <div className="flex flex-wrap gap-2 pt-1">
+          {roles.map((r) => {
+            const checked = selectedRoles.includes(r.name);
+            return (
+              <label
+                key={r.id}
+                className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
+                  checked
+                    ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
+                    : 'border-slate-200 bg-slate-50 text-slate-700'
+                }`}
+              >
+                <Checkbox checked={checked} onChange={() => toggleRole(r.name)} />
+                <span>{r.display_name}</span>
+                {!r.built_in && (
+                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                    Custom
+                  </span>
+                )}
+              </label>
+            );
+          })}
+        </div>
+      </fieldset>
+
+      <PermissionOverridesEditor
+        overrides={overrides}
+        permissions={permissions}
+        defaultEffect="grant"
+        onChange={setOverrides}
+        heading="Optional per-user permission overrides (deny always overrides grant)"
+        permissionAriaLabel="Override permission"
+        effectAriaLabel="Override effect"
+        reasonAriaLabel="Override reason"
+        reasonPlaceholder="Audit justification…"
+        actionLabel="Add override"
+        removeAriaLabel={(permission) => `Remove override ${permission}`}
+      />
+
+      <HighRiskConfirmationBanner
+        permissions={grantedHighRisk}
+        headingPrefix="High-risk permissions selected"
+        confirmationLabel="I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit log)."
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
+
+      <InlineErrorAlert error={error} />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="submit"
+          disabled={pending}
+          className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+        >
+          <UserPlus className="h-4 w-4" aria-hidden="true" />
+          {pending ? 'Encapsulating & creating…' : 'Create user (ML-KEM-768)'}
+        </button>
+        <OutlinedButton
+          onClick={onCancel}
+          className="min-h-10 rounded-full px-4 py-2 text-sm font-medium"
+        >
+          Cancel
+        </OutlinedButton>
+      </div>
+    </form>
+  );
+}
+
+interface EditUserAccessPanelProps {
+  user: UserProfile;
+  roles: readonly RoleRecord[];
+  permissions: readonly PermissionInfo[];
+  pending: boolean;
+  onSave: (body: {
+    display_name: string;
+    roles: string[];
+    permission_overrides: PermissionOverride[];
+  }) => Promise<void>;
+  onCancel: () => void;
+}
+
+function EditUserAccessPanel({
+  user,
+  roles,
+  permissions,
+  pending,
+  onSave,
+  onCancel,
+}: EditUserAccessPanelProps) {
+  const [displayName, setDisplayName] = useState(user.display_name);
+  const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
+  const [overrides, setOverrides] = useState<PermissionOverride[]>(
+    user.permission_overrides.map((ov) => ({ ...ov })),
+  );
+  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const effectiveMap = useMemo(
+    () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
+    [selectedRoles, overrides, roles],
+  );
+
+  const newlyGrantedHighRisk = useMemo(
+    () =>
+      [...effectiveMap.entries()]
+        .filter(
+          ([perm, src]) =>
+            src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm) && !user.permissions.includes(perm),
+        )
+        .map(([perm]) => perm),
+    [effectiveMap, user.permissions],
+  );
+
+  const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
+
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (selectedRoles.length === 0) {
+      setError('User must retain at least one role.');
+      return;
+    }
+    if (newlyGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+      setError('Confirm granting new high-risk permissions before saving.');
+      return;
+    }
+    try {
+      await onSave({
+        display_name: displayName.trim(),
+        roles: selectedRoles,
+        permission_overrides: overrides,
+      });
+    } catch (err) {
+      setError(errorMessage(err, 'Could not save user changes.'));
+    }
+  };
+
+  return (
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      aria-label={`Edit access for ${user.username}`}
+      className="border-t border-slate-200 pt-4 space-y-4"
+    >
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div>
+          <label
+            htmlFor={`edit-display-${user.id}`}
+            className="block text-xs font-medium text-slate-700"
+          >
+            Display name
+          </label>
+          <TextInput
+            id={`edit-display-${user.id}`}
+            type="text"
+            required
+            value={displayName}
+            onChange={(e) => setDisplayName(e.target.value)}
+            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+          />
+        </div>
+        <fieldset className="rounded-xl border border-slate-200 bg-white px-3.5 pb-3 pt-2">
+          <legend className="px-1.5 text-xs font-medium text-slate-700">Assigned roles</legend>
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {roles.map((r) => {
+              const checked = selectedRoles.includes(r.name);
+              return (
+                <label
+                  key={r.id}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
+                    checked
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium'
+                      : 'border-slate-200 bg-slate-50 text-slate-700'
+                  }`}
+                >
+                  <Checkbox
+                    checked={checked}
+                    onChange={() =>
+                      setSelectedRoles((prev) =>
+                        prev.includes(r.name)
+                          ? prev.filter((item) => item !== r.name)
+                          : [...prev, r.name],
+                      )
+                    }
+                  />
+                  {r.display_name}
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+      </div>
+
+      <PermissionOverridesEditor
+        overrides={overrides}
+        permissions={permissions}
+        defaultEffect="deny"
+        onChange={setOverrides}
+        heading="Per-user permission overrides (deny overrides role & grant)"
+        permissionAriaLabel="Edit override permission"
+        effectAriaLabel="Edit override effect"
+        reasonAriaLabel="Edit override reason"
+        reasonPlaceholder="Reason…"
+        actionLabel="Apply override"
+        removeAriaLabel={(permission) => `Remove ${permission} override`}
+      />
+
+      {/* Live Effective Permissions Inspector */}
+      <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+        <div className="text-xs font-semibold text-slate-700">
+          Effective permissions preview (
+          {[...effectiveMap.values()].filter((s) => s !== 'deny').length} granted)
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+          {grouped.map(([category, items]) => (
+            <div key={category} className="rounded-lg border border-slate-100 bg-slate-50/70 p-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                {category}
+              </div>
+              <ul className="space-y-1">
+                {items.map((item) => {
+                  const source = effectiveMap.get(item.permission);
+                  return (
+                    <li
+                      key={item.permission}
+                      className="flex items-center justify-between gap-2 text-xs"
+                    >
+                      <span
+                        className={`font-mono truncate ${
+                          source && source !== 'deny'
+                            ? 'text-slate-900 font-medium'
+                            : 'text-slate-500'
+                        }`}
+                      >
+                        {item.permission}
+                      </span>
+                      {source === 'role' && (
+                        <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700">
+                          Role
+                        </span>
+                      )}
+                      {source === 'grant' && (
+                        <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                          +Grant
+                        </span>
+                      )}
+                      {source === 'deny' && (
+                        <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                          −Deny
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <HighRiskConfirmationBanner
+        permissions={newlyGrantedHighRisk}
+        headingPrefix="New high-risk permissions"
+        confirmationLabel={`I confirm granting elevated high-risk permissions to ${user.username}.`}
+        confirmed={highRiskConfirmed}
+        onConfirmedChange={setHighRiskConfirmed}
+      />
+
+      <InlineErrorAlert error={error} />
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="submit"
+          disabled={pending}
+          className="min-h-9 rounded-full bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+        >
+          {pending ? 'Saving…' : 'Save user access'}
+        </button>
+        <OutlinedButton
+          onClick={onCancel}
+          className="min-h-9 rounded-full px-4 py-1.5 text-xs font-medium"
+        >
+          Cancel
+        </OutlinedButton>
+      </div>
+    </form>
+  );
+}
+
+interface ResetPasswordPanelProps {
+  user: UserProfile;
+  pqcKeys: PqcPublicKeysResponse | undefined;
+  pending: boolean;
+  onSubmit: (newPassword: string) => Promise<void>;
+  onCancel: () => void;
+}
+
+function ResetPasswordPanel({
+  user,
+  pqcKeys,
+  pending,
+  onSubmit,
+  onCancel,
+}: ResetPasswordPanelProps) {
+  const [newPassword, setNewPassword] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, [user.id]);
+
+  const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    setError(null);
+    if (newPassword.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
+    try {
+      await onSubmit(newPassword);
+    } catch (err) {
+      setError(errorMessage(err, 'Password reset failed.'));
+    }
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      onCancel();
+    }
+  };
+
+  return (
+    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+    <form
+      onSubmit={(e) => void handleSubmit(e)}
+      onKeyDown={handleKeyDown}
+      aria-label={`Reset password for ${user.username}`}
+      className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
+    >
+      <div className="flex-1 min-w-[200px]">
+        <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
+          New password for {user.username} (encrypted via ML-KEM-768 · revokes sessions)
+        </label>
+        <TextInput
+          ref={inputRef}
+          id={`reset-pw-${user.id}`}
+          type="password"
+          required
+          minLength={8}
+          autoComplete="new-password"
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+          className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+        />
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="submit"
+          disabled={pending || !pqcKeys}
+          className="min-h-9 rounded-full bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+        >
+          {pending ? 'Encapsulating…' : 'Set password (ML-KEM-768)'}
+        </button>
+        <OutlinedButton onClick={onCancel} className="min-h-9 rounded-full px-3 py-1.5 text-xs">
+          Cancel
+        </OutlinedButton>
+      </div>
+      {error && (
+        <div
+          role="alert"
+          className="w-full rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800"
+        >
+          {error}
+        </div>
+      )}
+    </form>
+  );
+}

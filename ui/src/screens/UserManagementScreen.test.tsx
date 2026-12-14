@@ -4,59 +4,78 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { App } from '../App';
-import { formatTimestamp } from '../lib/format';
-import * as pqcVerifyClient from '../lib/pqcVerifyClient';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
-describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum Security)', () => {
-  it('blocks non-admin Viewer with clear notice while displaying own effective permissions', async () => {
+async function openMoreMenu(user: ReturnType<typeof userEvent.setup>, card: HTMLElement) {
+  await user.click(within(card).getByRole('button', { name: /more actions/i }));
+  return within(card).getByRole('menu');
+}
+
+describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
+  it('blocks non-admin Viewer with clear notice and no cryptography banner while displaying own effective permissions', async () => {
     renderAppAs('pat.viewer', 'users');
 
     expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
+    ).not.toBeInTheDocument();
+
     const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
     expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /^users$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /roles & permissions/i })).not.toBeInTheDocument();
   });
 
-  it('gives Approver read-only access to the Post-Quantum Security & Audit tab without key rotation', async () => {
-    const user = userEvent.setup();
+  it('blocks Approver on Users & Access with no cryptography banner (audit lives in Security & Audit)', async () => {
     renderAppAs('morgan.approver', 'users');
 
+    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
     expect(
-      await screen.findByRole('tab', { name: /post-quantum security & audit/i }),
-    ).toHaveAttribute('aria-selected', 'true');
-    expect(
-      screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
-
-    // Wait for seeded ML-DSA-65 audit entries to load, then verify locally in browser!
-    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
-    await user.click(
-      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
-    );
     expect(
-      await screen.findByText(/audit signatures verified locally in browser/i),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /server verify/i }));
-    expect(await screen.findByText(/server cryptographic audit verification/i)).toBeInTheDocument();
+      screen.queryByRole('tab', { name: /post-quantum security & audit/i }),
+    ).not.toBeInTheDocument();
   });
 
-  it('lets Admin filter, create (ML-KEM-768), edit access with overrides, reset password, revoke sessions, deactivate, and delete users', async () => {
+  it('lets Admin filter, create (ML-KEM-768), edit access, reset password, and confirm revoke/deactivate/delete via More actions menu', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+    // No cryptography banner on Users & Access.
     expect(
-      screen.getByText(/end-to-end nist post-quantum cryptography active/i),
-    ).toBeInTheDocument();
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('tab', { name: /post-quantum security & audit/i }),
+    ).not.toBeInTheDocument();
 
-    // Self-lockout UI protection on Casey's own card.
+    // Each user card renders Edit access + More trigger instead of 5 peer buttons.
     const selfCard = screen.getByRole('article', { name: /user casey\.admin/i });
-    expect(within(selfCard).getByRole('button', { name: /deactivate/i })).toBeDisabled();
-    expect(within(selfCard).getByRole('button', { name: /delete/i })).toBeDisabled();
+    expect(within(selfCard).getByRole('button', { name: /edit access/i })).toBeInTheDocument();
+    expect(within(selfCard).getByRole('button', { name: /more actions/i })).toBeInTheDocument();
+    expect(
+      within(selfCard).queryByRole('button', { name: /reset password/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(selfCard).queryByRole('button', { name: /revoke sessions/i }),
+    ).not.toBeInTheDocument();
+    expect(within(selfCard).queryByRole('button', { name: /deactivate/i })).not.toBeInTheDocument();
+    expect(within(selfCard).queryByRole('button', { name: /^delete$/i })).not.toBeInTheDocument();
+
+    // Self-lockout protection preserved inside More actions menu on Casey's own card.
+    const selfMenu = await openMoreMenu(user, selfCard);
+    expect(within(selfMenu).getByRole('menuitem', { name: /^deactivate$/i })).toBeDisabled();
+    expect(within(selfMenu).getByRole('menuitem', { name: /^delete$/i })).toBeDisabled();
+    await user.keyboard('{Escape}');
 
     // Search & filter controls.
     await user.type(screen.getByLabelText(/search users/i), 'morgan');
@@ -71,7 +90,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     await user.type(within(createForm).getByLabelText(/display name/i), 'Taylor Auditor');
     await user.type(within(createForm).getByLabelText(/initial password/i), 'synthetic-pqc-pass-9');
 
-    // Add explicit grant override for audit:read.
     await user.selectOptions(
       within(createForm).getByLabelText(/override permission/i),
       'audit:read',
@@ -80,7 +98,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     await user.type(within(createForm).getByLabelText(/override reason/i), 'Q4 audit');
     await user.click(within(createForm).getByRole('button', { name: /add override/i }));
 
-    // Selecting Approver triggers high-risk warning & requires explicit checkbox.
     await user.click(within(createForm).getByLabelText(/^approver$/i));
     await user.click(
       within(createForm).getByRole('button', { name: /create user \(ml-kem-768\)/i }),
@@ -100,7 +117,7 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
       ),
     ).toBeInTheDocument();
 
-    // Edit taylor.auditor's access: add a deny override on samples:unmask & inspect preview.
+    // Edit taylor.auditor's access: add a deny override on samples:unmask.
     const taylorCard = screen.getByRole('article', { name: /user taylor\.auditor/i });
     await user.click(within(taylorCard).getByRole('button', { name: /edit access/i }));
     const editForm = within(taylorCard).getByRole('form', {
@@ -116,8 +133,9 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     await user.click(within(editForm).getByRole('button', { name: /save user access/i }));
     expect(await screen.findByText(/updated access for taylor\.auditor/i)).toBeInTheDocument();
 
-    // Reset password via ML-KEM-768.
-    await user.click(within(taylorCard).getByRole('button', { name: /reset password/i }));
+    // Reset password via More actions menu + ML-KEM-768.
+    let taylorMenu = await openMoreMenu(user, taylorCard);
+    await user.click(within(taylorMenu).getByRole('menuitem', { name: /reset password/i }));
     const resetForm = within(taylorCard).getByRole('form', {
       name: /reset password for taylor\.auditor/i,
     });
@@ -132,19 +150,37 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
       await screen.findByText(/reset password for taylor\.auditor via ml-kem-768/i),
     ).toBeInTheDocument();
 
-    // Revoke sessions, deactivate, reactivate, and delete.
-    await user.click(within(taylorCard).getByRole('button', { name: /revoke sessions/i }));
+    // Revoke sessions requires explicit confirmation.
+    taylorMenu = await openMoreMenu(user, taylorCard);
+    await user.click(within(taylorMenu).getByRole('menuitem', { name: /revoke sessions/i }));
+    expect(
+      within(taylorCard).getByText(/revoke 0 active session\(s\) for taylor auditor\?/i),
+    ).toBeInTheDocument();
+    await user.click(within(taylorCard).getByRole('button', { name: /confirm revoke/i }));
     expect(
       await screen.findByText(/revoked 0 active session\(s\) for taylor\.auditor/i),
     ).toBeInTheDocument();
 
-    await user.click(within(taylorCard).getByRole('button', { name: /deactivate/i }));
+    // Deactivate requires explicit confirmation.
+    taylorMenu = await openMoreMenu(user, taylorCard);
+    await user.click(within(taylorMenu).getByRole('menuitem', { name: /^deactivate$/i }));
+    expect(
+      within(taylorCard).getByText(/deactivate taylor auditor and revoke active sessions\?/i),
+    ).toBeInTheDocument();
+    await user.click(within(taylorCard).getByRole('button', { name: /confirm deactivate/i }));
     expect(await screen.findByText(/deactivated taylor\.auditor/i)).toBeInTheDocument();
 
-    await user.click(within(taylorCard).getByRole('button', { name: /activate/i }));
+    // Activate runs directly from More actions menu for inactive accounts.
+    taylorMenu = await openMoreMenu(user, taylorCard);
+    await user.click(within(taylorMenu).getByRole('menuitem', { name: /^activate$/i }));
     expect(await screen.findByText(/reactivated taylor\.auditor/i)).toBeInTheDocument();
 
-    await user.click(within(taylorCard).getByRole('button', { name: /^delete$/i }));
+    // Delete requires explicit confirmation.
+    taylorMenu = await openMoreMenu(user, taylorCard);
+    await user.click(within(taylorMenu).getByRole('menuitem', { name: /^delete$/i }));
+    expect(
+      within(taylorCard).getByText(/delete taylor auditor permanently\?/i),
+    ).toBeInTheDocument();
     await user.click(within(taylorCard).getByRole('button', { name: /confirm delete/i }));
     await waitFor(() => {
       expect(
@@ -153,12 +189,65 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     });
   });
 
+  it('does not trigger revoke, deactivate, or delete API mutations until explicitly confirmed', async () => {
+    const user = userEvent.setup();
+    const revokeSpy = vi.fn();
+    const updateSpy = vi.fn();
+    const deleteSpy = vi.fn();
+
+    server.use(
+      http.post(`${API_BASE}/users/:userId/revoke-sessions`, () => {
+        revokeSpy();
+        return HttpResponse.json({ revoked_count: 1 });
+      }),
+      http.patch(`${API_BASE}/users/:userId`, () => {
+        updateSpy();
+        return HttpResponse.json({}, { status: 500 });
+      }),
+      http.delete(`${API_BASE}/users/:userId`, () => {
+        deleteSpy();
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+
+    // Revoke sessions -> Cancel -> zero API calls.
+    let menu = await openMoreMenu(user, alexCard);
+    await user.click(within(menu).getByRole('menuitem', { name: /revoke sessions/i }));
+    expect(revokeSpy).not.toHaveBeenCalled();
+    expect(within(alexCard).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+    await user.click(within(alexCard).getByRole('button', { name: /^cancel$/i }));
+    expect(revokeSpy).not.toHaveBeenCalled();
+    expect(within(alexCard).getByRole('button', { name: /more actions/i })).toHaveFocus();
+
+    // Deactivate -> Escape -> zero API calls.
+    menu = await openMoreMenu(user, alexCard);
+    await user.click(within(menu).getByRole('menuitem', { name: /^deactivate$/i }));
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(within(alexCard).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(updateSpy).not.toHaveBeenCalled();
+    expect(within(alexCard).getByRole('button', { name: /more actions/i })).toHaveFocus();
+
+    // Delete -> Cancel -> zero API calls.
+    menu = await openMoreMenu(user, alexCard);
+    await user.click(within(menu).getByRole('menuitem', { name: /^delete$/i }));
+    expect(deleteSpy).not.toHaveBeenCalled();
+    await user.click(within(alexCard).getByRole('button', { name: /^cancel$/i }));
+    expect(deleteSpy).not.toHaveBeenCalled();
+  });
+
   it('lets Admin create custom roles, customize granular permissions with guardrails, and delete unassigned custom roles', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
     await user.click(await screen.findByRole('tab', { name: /roles & permissions/i }));
     expect(await screen.findByText(/role definitions & permission matrix/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /post-quantum security posture/i }),
+    ).not.toBeInTheDocument();
 
     // Built-in admin role locks users:manage and roles:manage checkboxes.
     const adminEditor = screen.getByRole('form', { name: /edit role admin/i });
@@ -182,7 +271,7 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
       await screen.findByText(/created custom role "compliance auditor"/i),
     ).toBeInTheDocument();
 
-    // Edit newly created custom role: add high-risk permission `keys:manage` with confirmation!
+    // Edit newly created custom role: add high-risk permission `keys:manage` with confirmation.
     const customEditor = screen.getByRole('form', { name: /edit role compliance_auditor/i });
     await user.click(within(customEditor).getByLabelText(/manage & rotate keys/i));
     await user.click(within(customEditor).getByRole('button', { name: /save role permissions/i }));
@@ -203,44 +292,7 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     ).toBeInTheDocument();
   });
 
-  it('lets Admin rotate ML-KEM-768 & ML-DSA-65 keys and verify all pre- and post-rotation audit signatures locally', async () => {
-    const user = userEvent.setup();
-    renderAppAs('casey.admin', 'users');
-
-    await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
-    const activeKeysRegion = await screen.findByRole('region', {
-      name: /active post-quantum keys/i,
-    });
-    expect(within(activeKeysRegion).getByText('pqc-kem-v1')).toBeInTheDocument();
-    expect(within(activeKeysRegion).getByText('pqc-audit-v1')).toBeInTheDocument();
-
-    const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
-    await user.type(
-      within(rotateForm).getByLabelText(/rotation justification/i),
-      'Scheduled Q4 NIST PQC rotation',
-    );
-    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
-
-    expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
-    expect(within(activeKeysRegion).getByText('pqc-kem-v2')).toBeInTheDocument();
-    expect(within(activeKeysRegion).getByText('pqc-audit-v2')).toBeInTheDocument();
-    expect(screen.getByText(/retired ml-dsa-65 verifying keys/i)).toBeInTheDocument();
-
-    // Verify all entries (both v1-signed and v2-signed) client-side via @noble/post-quantum!
-    await user.click(
-      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
-    );
-    expect(
-      await screen.findByText(/audit signatures verified locally in browser/i),
-    ).toBeInTheDocument();
-    expect(screen.getAllByText('ML-DSA-65 valid').length).toBeGreaterThanOrEqual(3);
-
-    // Format timestamp fallback edge case coverage.
-    expect(formatTimestamp('not-a-date')).toBe('not-a-date');
-    expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
-  });
-
-  it('maintains keyboard focus, disclosure ARIA state, role aria-pressed, and role fieldsets across Users & Roles tabs', async () => {
+  it('maintains keyboard focus, menu navigation, disclosure ARIA state, role aria-pressed, and role fieldsets across Users & Roles tabs', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
@@ -290,31 +342,45 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(editBtn).toHaveAttribute('aria-expanded', 'false');
     expect(editBtn).toHaveFocus();
 
-    // Reset password disclosure on Alex Chen's card.
-    const resetBtn = within(alexCard).getByRole('button', { name: /reset password/i });
-    expect(resetBtn).toHaveAttribute('aria-expanded', 'false');
-    await user.click(resetBtn);
-    expect(resetBtn).toHaveAttribute('aria-expanded', 'true');
+    // More actions menu keyboard navigation + Escape dismissal.
+    const moreBtn = within(alexCard).getByRole('button', { name: /more actions/i });
+    expect(moreBtn).toHaveAttribute('aria-haspopup', 'menu');
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+    moreBtn.focus();
+    await user.keyboard('{ArrowDown}');
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'true');
+    const alexMenu = within(alexCard).getByRole('menu');
+    expect(within(alexMenu).getByRole('menuitem', { name: /reset password/i })).toHaveFocus();
+
+    await user.keyboard('{ArrowDown}');
+    expect(within(alexMenu).getByRole('menuitem', { name: /revoke sessions/i })).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(moreBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(moreBtn).toHaveFocus();
+
+    // Reset password via More actions menu: Escape closes and returns focus to More trigger.
+    const menuForReset = await openMoreMenu(user, alexCard);
+    await user.click(within(menuForReset).getByRole('menuitem', { name: /reset password/i }));
     expect(within(alexCard).getByLabelText(/new password for alex\.steward/i)).toHaveFocus();
 
     await user.keyboard('{Escape}');
-    expect(resetBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(resetBtn).toHaveFocus();
+    expect(
+      within(alexCard).queryByRole('form', { name: /reset password for alex\.steward/i }),
+    ).not.toBeInTheDocument();
+    expect(within(alexCard).getByRole('button', { name: /more actions/i })).toHaveFocus();
 
-    // Inline delete confirmation on Alex Chen's card: focus moves to Cancel, returns to Delete on Cancel/Escape,
+    // Inline delete confirmation via More actions menu: focus moves to Cancel, returns to More on Escape,
     // and moves to visible status banner on Confirm delete.
-    const deleteBtn = within(alexCard).getByRole('button', { name: /^delete$/i });
-    await user.click(deleteBtn);
+    const menuForDelete = await openMoreMenu(user, alexCard);
+    await user.click(within(menuForDelete).getByRole('menuitem', { name: /^delete$/i }));
     expect(within(alexCard).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
 
-    await user.click(within(alexCard).getByRole('button', { name: /^cancel$/i }));
-    expect(within(alexCard).getByRole('button', { name: /^delete$/i })).toHaveFocus();
-
-    await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
     await user.keyboard('{Escape}');
-    expect(within(alexCard).getByRole('button', { name: /^delete$/i })).toHaveFocus();
+    expect(within(alexCard).getByRole('button', { name: /more actions/i })).toHaveFocus();
 
-    await user.click(within(alexCard).getByRole('button', { name: /^delete$/i }));
+    const menuForDeleteConfirm = await openMoreMenu(user, alexCard);
+    await user.click(within(menuForDeleteConfirm).getByRole('menuitem', { name: /^delete$/i }));
     await user.click(within(alexCard).getByRole('button', { name: /confirm delete/i }));
     const userDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
     expect(userDeletedStatus).toHaveTextContent(/deleted user alex\.steward/i);
@@ -373,320 +439,18 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(document.activeElement).not.toBe(document.body);
   });
 
-  it('paginates the audit log and warns when client-side verification checks only a partial page', async () => {
-    const user = userEvent.setup();
-    const seenQueries: { limit: string | null; offset: string | null }[] = [];
-
-    server.use(
-      http.get(`${API_BASE}/audit`, ({ request }) => {
-        const url = new URL(request.url);
-        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
-        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
-        seenQueries.push({
-          limit: url.searchParams.get('limit'),
-          offset: url.searchParams.get('offset'),
-        });
-        const total = 150;
-        const pageEntries =
-          offset === 0
-            ? [
-                {
-                  id: 'audit-page-1-entry',
-                  seq: 1,
-                  actor_id: null,
-                  actor_role: 'admin',
-                  action: 'audit.page1.event',
-                  resource_kind: 'doc',
-                  resource_id: 'dbo.page1_doc',
-                  metadata: {},
-                  prev_hash: '0'.repeat(64),
-                  entry_hash: 'a'.repeat(64),
-                  pqc_key_id: null,
-                  pqc_algorithm: null,
-                  pqc_signature_b64: null,
-                  occurred_at: '2026-12-07T09:00:00Z',
-                },
-              ]
-            : [
-                {
-                  id: 'audit-page-2-entry',
-                  seq: 101,
-                  actor_id: null,
-                  actor_role: 'admin',
-                  action: 'audit.page2.event',
-                  resource_kind: 'doc',
-                  resource_id: 'dbo.page2_doc',
-                  metadata: {},
-                  prev_hash: 'a'.repeat(64),
-                  entry_hash: 'b'.repeat(64),
-                  pqc_key_id: null,
-                  pqc_algorithm: null,
-                  pqc_signature_b64: null,
-                  occurred_at: '2026-12-07T10:00:00Z',
-                },
-              ];
-
-        return HttpResponse.json({
-          chain_valid: true,
-          pqc_verified: true,
-          entries: pageEntries,
-          total,
-          limit,
-          offset,
-          has_more: offset + limit < total,
-        });
-      }),
-    );
-
-    renderAppAs('morgan.approver', 'users');
-
-    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
-    expect(
-      screen.getByText(/client-side verification checks only the currently loaded page/i),
-    ).toBeInTheDocument();
-
-    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
-    expect(within(paginationNav).getByRole('button', { name: /^previous$/i })).toBeDisabled();
-    expect(within(paginationNav).getByRole('button', { name: /^next$/i })).toBeEnabled();
-
-    await user.click(
-      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
-    );
-    expect(
-      await screen.findByText(
-        /audit signatures on this page verified locally in browser \(150 total entries/i,
-      ),
-    ).toBeInTheDocument();
-
-    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
-    expect(await screen.findByText('audit.page2.event')).toBeInTheDocument();
-    expect(
-      screen.queryByText(/audit signatures on this page verified locally in browser/i),
-    ).not.toBeInTheDocument();
-    const page2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
-    expect(within(page2Nav).getByRole('button', { name: /^previous$/i })).toBeEnabled();
-    expect(within(page2Nav).getByRole('button', { name: /^next$/i })).toBeDisabled();
-    expect(seenQueries).toContainEqual({ limit: '100', offset: '0' });
-    expect(seenQueries).toContainEqual({ limit: '100', offset: '100' });
-  });
-
-  it('hides partial-page range and banner while page 2 is loading or fails with 429', async () => {
-    const user = userEvent.setup();
-    let resolvePage2: (() => void) | null = null;
-    const page2Pending = new Promise<void>((resolve) => {
-      resolvePage2 = resolve;
-    });
-
-    server.use(
-      http.get(`${API_BASE}/audit`, async ({ request }) => {
-        const url = new URL(request.url);
-        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
-        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
-        if (offset === 0) {
-          return HttpResponse.json({
-            chain_valid: true,
-            pqc_verified: true,
-            entries: [
-              {
-                id: 'audit-page-1-entry',
-                seq: 1,
-                actor_id: null,
-                actor_role: 'admin',
-                action: 'audit.page1.event',
-                resource_kind: 'doc',
-                resource_id: 'dbo.page1_doc',
-                metadata: {},
-                prev_hash: '0'.repeat(64),
-                entry_hash: 'a'.repeat(64),
-                pqc_key_id: null,
-                pqc_algorithm: null,
-                pqc_signature_b64: null,
-                occurred_at: '2026-12-07T09:00:00Z',
-              },
-            ],
-            total: 150,
-            limit,
-            offset: 0,
-            has_more: true,
-          });
-        }
-
-        await page2Pending;
-        return HttpResponse.json(
-          {
-            error: {
-              code: 'too_many_requests',
-              message: 'Audit verification busy; please retry shortly.',
-            },
-          },
-          { status: 429 },
-        );
-      }),
-    );
-
-    renderAppAs('morgan.approver', 'users');
-
-    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
-    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
-
-    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
-
-    // While page 2 is loading, partial-page header range and note must not render bogus 0–100 of 0 values.
-    expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
-    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
-
-    // When page 2 fails with 429, show error alert and still suppress the partial-page banner/range.
-    resolvePage2!();
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/audit verification busy/i);
-    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
-  });
-
-  it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {
-    const user = userEvent.setup();
-    const signals: Array<AbortSignal | undefined> = [];
-    let resolvePending: ((value: pqcVerifyClient.ClientAuditVerifyResult) => void) | null = null;
-
-    const spy = vi
-      .spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker')
-      .mockImplementation((_entries, _keysById, signal) => {
-        signals.push(signal);
-        return new Promise((resolve, reject) => {
-          resolvePending = resolve;
-          signal?.addEventListener(
-            'abort',
-            () => {
-              const err = new Error('aborted');
-              err.name = 'AbortError';
-              reject(err);
-            },
-            { once: true },
-          );
-        });
-      });
-
-    try {
-      const rendered = renderAppAs('casey.admin', 'users');
-      await user.click(await screen.findByRole('tab', { name: /post-quantum security & audit/i }));
-      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
-
-      const verifyBtn = screen.getByRole('button', {
-        name: /verify ml-dsa-65 signatures \(client-side\)/i,
-      });
-      await user.click(verifyBtn);
-
-      expect(verifyBtn).toBeDisabled();
-      expect(verifyBtn).toHaveAttribute('aria-busy', 'true');
-      expect(signals).toHaveLength(1);
-      expect(signals[0]?.aborted).toBe(false);
-
-      // Rotate PQC keys while verification is in flight -> aborts first run and keeps banner absent.
-      const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
-      await user.type(
-        within(rotateForm).getByLabelText(/rotation justification/i),
-        'Rotate mid-verify',
-      );
-      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
-
-      expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
-      expect(signals[0]?.aborted).toBe(true);
-      expect(verifyBtn).toBeEnabled();
-      expect(
-        screen.queryByText(/audit signatures verified locally in browser/i),
-      ).not.toBeInTheDocument();
-
-      // Start a second verification and resolve it cleanly.
-      await user.click(verifyBtn);
-      expect(verifyBtn).toBeDisabled();
-      expect(signals).toHaveLength(2);
-      resolvePending!({
-        checked: 2,
-        validCount: 2,
-        allValid: true,
-        bySeq: new Map([
-          [1, true],
-          [2, true],
-        ]),
-      });
-
-      expect(
-        await screen.findByText(/audit signatures verified locally in browser/i),
-      ).toBeInTheDocument();
-      expect(verifyBtn).toBeEnabled();
-
-      // Start a third verification and unmount -> aborts cleanly.
-      await user.click(verifyBtn);
-      expect(signals).toHaveLength(3);
-      expect(signals[2]?.aborted).toBe(false);
-      rendered.unmount();
-      expect(signals[2]?.aborted).toBe(true);
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it('clears stale verified banner and surfaces an accessible alert on non-abort verification failure', async () => {
-    const user = userEvent.setup();
-    let shouldFail = false;
-
-    const spy = vi.spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker').mockImplementation(() => {
-      if (shouldFail) {
-        return Promise.reject(new Error('Worker verification crashed'));
-      }
-      return Promise.resolve({
-        checked: 2,
-        validCount: 2,
-        allValid: true,
-        bySeq: new Map([
-          [1, true],
-          [2, true],
-        ]),
-      });
-    });
-
-    try {
-      renderAppAs('morgan.approver', 'users');
-      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
-
-      const verifyBtn = screen.getByRole('button', {
-        name: /verify ml-dsa-65 signatures \(client-side\)/i,
-      });
-
-      // First run succeeds -> green status banner appears.
-      await user.click(verifyBtn);
-      expect(
-        await screen.findByText(/audit signatures verified locally in browser/i),
-      ).toBeInTheDocument();
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-
-      // Second run rejects with a non-abort error -> stale verified banner is cleared and alert is shown.
-      shouldFail = true;
-      await user.click(verifyBtn);
-      const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent(/worker verification crashed/i);
-      expect(
-        screen.queryByText(/audit signatures verified locally in browser/i),
-      ).not.toBeInTheDocument();
-      expect(verifyBtn).toBeEnabled();
-    } finally {
-      spy.mockRestore();
-    }
-  });
-
-  it('supports keyboard tab switching, valid heading order, and semantic container roles for Admin', async () => {
+  it('supports keyboard tab switching, valid heading order, and semantic container roles for Admin across Users and Roles tabs', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'users');
 
-    const usersTab = await screen.findByRole('tab', { name: /^users$/i });
+    const tabs = await screen.findAllByRole('tab');
+    expect(tabs).toHaveLength(2);
+    const usersTab = screen.getByRole('tab', { name: /^users$/i });
     const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });
-    const pqcTab = screen.getByRole('tab', { name: /post-quantum security & audit/i });
 
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
     expect(usersTab).toHaveAttribute('tabindex', '0');
     expect(rolesTab).toHaveAttribute('tabindex', '-1');
-    expect(pqcTab).toHaveAttribute('tabindex', '-1');
 
     // UsersTab: sr-only h2 precedes card h3 and CreateUserForm h3, and User accounts is a region.
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
@@ -719,54 +483,18 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
       within(rolesPanel).getByRole('group', { name: /permission matrix/i }),
     ).toBeInTheDocument();
 
-    // ArrowRight switches to Post-Quantum Security & Audit, where section headings are h2.
-    await user.keyboard('{ArrowRight}');
-    expect(pqcTab).toHaveFocus();
-    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
-
-    const pqcPanel = await screen.findByRole('tabpanel', {
-      name: /post-quantum security & audit/i,
-    });
-    expect(
-      await within(pqcPanel).findByRole('heading', { level: 2, name: /rotate post-quantum keys/i }),
-    ).toBeInTheDocument();
-    expect(
-      within(pqcPanel).getByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
-    ).toBeInTheDocument();
-
-    // ArrowRight wraps around to Users; End jumps to last tab; Home jumps back to first tab.
+    // ArrowRight wraps back to Users; End jumps to last tab (Roles); Home jumps to first tab (Users).
     await user.keyboard('{ArrowRight}');
     expect(usersTab).toHaveFocus();
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
 
     await user.keyboard('{End}');
-    expect(pqcTab).toHaveFocus();
-    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
+    expect(rolesTab).toHaveFocus();
+    expect(rolesTab).toHaveAttribute('aria-selected', 'true');
 
     await user.keyboard('{Home}');
     expect(usersTab).toHaveFocus();
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
-  });
-
-  it('keeps focus on the single tab for Approver on arrow, Home, and End keys', async () => {
-    const user = userEvent.setup();
-    renderAppAs('morgan.approver', 'users');
-
-    const pqcTab = await screen.findByRole('tab', { name: /post-quantum security & audit/i });
-    expect(pqcTab).toHaveAttribute('aria-selected', 'true');
-    expect(pqcTab).toHaveAttribute('tabindex', '0');
-
-    pqcTab.focus();
-    for (const key of ['{ArrowRight}', '{ArrowLeft}', '{Home}', '{End}']) {
-      await user.keyboard(key);
-      expect(pqcTab).toHaveFocus();
-      expect(pqcTab).toHaveAttribute('aria-selected', 'true');
-    }
-
-    const pqcPanel = screen.getByRole('tabpanel', { name: /post-quantum security & audit/i });
-    expect(
-      await within(pqcPanel).findByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
-    ).toBeInTheDocument();
   });
 
   it('adds, overwrites, and removes permission overrides in create and edit user forms', async () => {
@@ -775,7 +503,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
 
     expect(await screen.findByText('Alex Chen')).toBeInTheDocument();
 
-    // CreateUserForm: defaults to grant, supports add, overwrite (replacing previous entry & clearing reason), and remove.
     await user.click(screen.getByRole('button', { name: /new user/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const createPermSelect = within(createForm).getByLabelText(/override permission/i);
@@ -795,7 +522,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(createRemoveBtn).toHaveClass('hover:opacity-75');
     expect(createRemoveBtn.parentElement).toHaveTextContent('+audit:read');
 
-    // Overwrite same permission with deny effect -> single chip updated, reason cleared.
     await user.selectOptions(createEffectSelect, 'deny');
     await user.type(createReasonInput, 'Revoke audit grant');
     await user.click(addOverrideBtn);
@@ -807,7 +533,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(overwrittenCreateRemoveBtns).toHaveLength(1);
     expect(overwrittenCreateRemoveBtns[0]?.parentElement).toHaveTextContent('−audit:read');
 
-    // Remove the override chip.
     await user.click(overwrittenCreateRemoveBtns[0]!);
     expect(
       within(createForm).queryByRole('button', { name: /remove override audit:read/i }),
@@ -815,7 +540,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
 
     await user.click(within(createForm).getByRole('button', { name: /^cancel$/i }));
 
-    // EditUserAccessPanel: defaults to deny, supports add, overwrite, remove, and cancel discards unsaved edits.
     const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
     const editForm = within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i });
@@ -836,7 +560,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(editRemoveBtn).toHaveClass('hover:opacity-75');
     expect(editRemoveBtn.parentElement).toHaveTextContent('−samples:unmask');
 
-    // Overwrite same permission with grant effect -> single chip updated, reason cleared.
     await user.selectOptions(editEffectSelect, 'grant');
     await user.type(editReasonInput, 'Temporary unmask approval');
     await user.click(applyOverrideBtn);
@@ -848,7 +571,6 @@ describe('UserManagementScreen (Users, Custom Roles, Permissions & Post-Quantum 
     expect(overwrittenEditRemoveBtns).toHaveLength(1);
     expect(overwrittenEditRemoveBtns[0]?.parentElement).toHaveTextContent('+samples:unmask');
 
-    // Remove the override chip, then add another and cancel to ensure unsaved edits are discarded.
     await user.click(overwrittenEditRemoveBtns[0]!);
     expect(
       within(editForm).queryByRole('button', { name: /remove samples:unmask override/i }),

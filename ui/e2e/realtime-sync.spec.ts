@@ -120,12 +120,12 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await signIn(viewerPage, 'pat.viewer');
 
     await adminPage.getByRole('link', { name: /users & access/i }).click();
-    await viewerPage.getByRole('link', { name: /users & access/i }).click();
+    await viewerPage.getByRole('link', { name: /security & audit/i }).click();
 
     // Viewer starts without audit:read.
-    await expect(viewerPage.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(viewerPage.getByText(/security & audit permissions required/i)).toBeVisible();
     await expect(
-      viewerPage.getByRole('tab', { name: /post-quantum security & audit/i }),
+      viewerPage.getByRole('region', { name: /post-quantum signed audit log/i }),
     ).toHaveCount(0);
 
     // Admin grants explicit `audit:read` override to `pat.viewer`.
@@ -139,9 +139,9 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await editForm.getByRole('button', { name: /save user access/i }).click();
     await expect(adminPage.getByText(/updated access for pat\.viewer/i)).toBeVisible();
 
-    // Viewer's Tab 2 live-unlocks the Post-Quantum Security & Audit tab WITHOUT logout!
+    // Viewer's Tab 2 live-unlocks the tamper-evident audit log WITHOUT logout!
     await expect(
-      viewerPage.getByRole('tab', { name: /post-quantum security & audit/i }),
+      viewerPage.getByRole('region', { name: /post-quantum signed audit log/i }),
     ).toBeVisible();
     await expect(
       viewerPage.getByRole('region', {
@@ -149,8 +149,10 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       }),
     ).toBeVisible();
 
-    // Admin revokes `pat.viewer`'s sessions -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
-    await patCard.getByRole('button', { name: /revoke sessions/i }).click();
+    // Admin revokes `pat.viewer`'s sessions via More actions menu + confirmation -> Tab 2 is IMMEDIATELY returned to Sign-in screen!
+    await patCard.getByRole('button', { name: /more actions/i }).click();
+    await patCard.getByRole('menuitem', { name: /revoke sessions/i }).click();
+    await patCard.getByRole('button', { name: /confirm revoke/i }).click();
     await expect(viewerPage.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
     await expect(viewerPage.getByRole('main').getByRole('status')).toContainText(
       /session expired or was revoked/i,

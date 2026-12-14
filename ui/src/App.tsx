@@ -48,6 +48,9 @@ const PipelinesRunsScreen = lazy(() =>
 const PolicyEditorScreen = lazy(() =>
   import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
 );
+const SecurityAuditScreen = lazy(() =>
+  import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+);
 const UserManagementScreen = lazy(() =>
   import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
 );
@@ -431,6 +434,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onSelectTab={handleSelectAccessTab}
             />
           )}
+          {activeScreen === 'security' && <SecurityAuditScreen />}
         </Suspense>
       </ErrorBoundary>
 
