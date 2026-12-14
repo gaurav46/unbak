@@ -180,6 +180,7 @@ impl RealtimeEventKind {
             | Self::RunUpdated
             | Self::RunCommitted
             | Self::RunAborted => "pipelines",
+            Self::KeyCreated | Self::KeyRotated => "keys",
             Self::UserCreated
             | Self::UserUpdated
             | Self::UserDeleted
@@ -188,8 +189,6 @@ impl RealtimeEventKind {
             | Self::RoleCreated
             | Self::RoleUpdated
             | Self::RoleDeleted
-            | Self::KeyCreated
-            | Self::KeyRotated
             | Self::PqcKeysRotated => "users",
         }
     }
@@ -232,7 +231,7 @@ pub struct RealtimeEvent {
     /// Strongly typed mutation event kind.
     pub kind: RealtimeEventKind,
     /// Primary Governance Console screen affected (`connections`, `catalog`, `classifications`,
-    /// `policies`, `approvals`, `pipelines`, `users`).
+    /// `policies`, `approvals`, `pipelines`, `keys`, `users`).
     pub screen: String,
     /// Acting user ID (if user-initiated).
     pub actor_id: Option<Uuid>,

@@ -114,11 +114,16 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return [opTarget(['pipelines']), auditTarget()];
     case 'run_started':
     case 'run_updated':
-      return [opTarget(['runs', event.resource_id], { exact: true }), auditTarget()];
+      return [
+        opTarget(['runs', event.resource_id], { exact: true }),
+        opTarget(['runs', 'list']),
+        auditTarget(),
+      ];
     case 'run_committed':
     case 'run_aborted':
       return [
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
+        opTarget(['runs', 'list'], { immediate: true }),
         auditTarget(true),
       ];
     case 'user_created':
@@ -133,7 +138,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return [opTarget(['roles']), opTarget(['users']), auditTarget()];
     case 'key_created':
     case 'key_rotated':
-      return [auditTarget()];
+      return [opTarget(['keys']), auditTarget()];
     case 'pqc_keys_rotated':
       return [opTarget(['crypto', 'pqc-keys']), auditTarget()];
   }

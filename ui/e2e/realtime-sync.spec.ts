@@ -106,9 +106,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
       .getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i })
       .click();
 
-    await expect(
-      viewerPage.getByRole('group', { name: /runs started this session/i }),
-    ).toBeVisible();
+    await expect(viewerPage.getByRole('table', { name: /run history/i })).toBeVisible();
     await expect(viewerPage.locator('article[aria-label^="Run "]')).toBeVisible();
   });
 

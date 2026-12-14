@@ -39,6 +39,9 @@ const ConnectionsSnapshotsScreen = lazy(() =>
     default: m.ConnectionsSnapshotsScreen,
   })),
 );
+const KeysSecretsScreen = lazy(() =>
+  import('./screens/KeysSecretsScreen').then((m) => ({ default: m.KeysSecretsScreen })),
+);
 const PipelinesRunsScreen = lazy(() =>
   import('./screens/PipelinesRunsScreen').then((m) => ({ default: m.PipelinesRunsScreen })),
 );
@@ -406,6 +409,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onSelectTable={handleSelectPolicyTable}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
+              onOpenKeys={() => handleSelectScreen('keys')}
             />
           )}
           {activeScreen === 'approvals' && (
@@ -420,6 +424,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onSelectRun={handleSelectRun}
             />
           )}
+          {activeScreen === 'keys' && <KeysSecretsScreen />}
           {activeScreen === 'users' && (
             <UserManagementScreen
               selectedTab={route.params.tab ?? null}

@@ -17,10 +17,11 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
-    PartitionId, PartitionSpec, Projection, Selection, Sensitive, TableId, Zeroizing,
+    PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
 };
 use unbak_keys::{
-    MlDsa65Keypair, MlDsa65VerifyingKey, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM,
+    EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
+    MlDsa65VerifyingKey, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, WrappedSecret,
     decapsulate_open,
 };
 use uuid::Uuid;
@@ -39,25 +40,28 @@ use crate::models::{
     AbortRunRequest, ApprovalDecision, ApprovalDecisionRequest, ApprovalRecord, AuditEntry,
     AuditListResponse, AuditVerifyResponse, CatalogResponse, CatalogTableDto, ClassificationLabel,
     ClassificationRecord, ClassificationSuggestion, ColumnAction, CommitRunRequest,
-    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailPartitionRequest, HeartbeatRequest,
-    LeasePartitionRequest, LineageEdge, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PlannedReadMode, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose,
-    PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge, ReviewClassificationRequest,
-    ReviewDecision, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot,
-    StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
+    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
+    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
+    PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ReportedLineageEdge,
+    ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
+    SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
-    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT, MetadataStore,
-    NewClassificationSuggestion, NewUser, has_full_admin_permissions, hash_policy_definition,
-    reject_credential_keys_in_config, render_duckdb_views_sql, validate_object_store_url,
+    AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
+    has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_error_detail, validate_object_store_url,
     validate_policy_definition_with_catalog, validate_role_slug, validate_username,
 };
 
@@ -65,6 +69,14 @@ const DEFAULT_LEASE_TTL_SECS: i64 = 60;
 const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = 3;
+
+/// Documented cap on concurrently active (`pending` or `leased`) snapshot discovery jobs.
+pub const MAX_ACTIVE_DISCOVERY_JOBS: usize = 256;
+
+/// Documented cap on total snapshot discovery jobs retained in memory (oldest terminal jobs are
+/// evicted once reached).
+pub const MAX_DISCOVERY_JOBS: usize = 1_024;
+
 const DEFAULT_PQC_CHALLENGE_TTL_SECS: i64 = 60;
 const PQC_REPLAY_CACHE_TTL_SECS: i64 = 600;
 const MAX_PENDING_PQC_CHALLENGES: usize = 4096;
@@ -77,6 +89,15 @@ const MAX_PQC_NONCE_B64_LEN: usize = 64;
 const AUDIT_QUEUE_CAPACITY: usize = 1024;
 const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
 const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn sanitize_discovery_error_detail(raw: &str) -> String {
+    let sanitized = sanitize_error_detail(raw);
+    if sanitized.is_empty() {
+        "source discovery failed".to_owned()
+    } else {
+        sanitized
+    }
+}
 
 struct StoredUser {
     id: Uuid,
@@ -122,10 +143,97 @@ struct StoredToken {
     expires_at: Timestamp,
 }
 
+enum StoredSecretMaterial {
+    /// Genuine ADR 0008 AES-256-GCM envelope produced by [`EnvelopeCipher`] (decryptable under
+    /// the configured [`KekProvider`]).
+    Envelope(Sensitive<WrappedSecret>),
+    /// Pre-wrapped ciphertext + wrapped DEK uploaded directly by a CLI or external KMS caller.
+    PreWrapped {
+        _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
+        _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
+    },
+}
+
 struct StoredSecret {
     meta: SecretRef,
-    _ciphertext: Sensitive<Zeroizing<Vec<u8>>>,
-    _wrapped_dek: Sensitive<Zeroizing<Vec<u8>>>,
+    material: StoredSecretMaterial,
+}
+
+/// Ephemeral in-memory [`KekProvider`] backed by the OS CSPRNG for local dev and tests when
+/// `UNBAK_KEK_FILE` is not configured.
+struct EphemeralKekProvider {
+    keys: StdMutex<BTreeMap<String, SecretBytes>>,
+}
+
+impl EphemeralKekProvider {
+    fn new() -> Self {
+        Self {
+            keys: StdMutex::new(BTreeMap::new()),
+        }
+    }
+}
+
+#[async_trait]
+impl KekProvider for EphemeralKekProvider {
+    async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+        Ok("default".to_owned())
+    }
+
+    async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+        let mut guard = self.keys.lock().map_err(|_| KeyError::InvalidKeyFile {
+            path: "<ephemeral>".to_owned(),
+            reason: "ephemeral KEK provider mutex poisoned".to_owned(),
+        })?;
+        if let Some(existing) = guard.get(kek_id) {
+            return KekMaterial::from_bytes(kek_id, existing.expose_secret().to_vec());
+        }
+        let mut raw = Zeroizing::new(vec![0u8; KEK_LEN]);
+        getrandom::fill(&mut raw).map_err(|_| KeyError::RngFailed)?;
+        let mat = KekMaterial::from_bytes(kek_id, raw.to_vec())?;
+        guard.insert(kek_id.to_owned(), SecretBytes::new(raw.to_vec()));
+        Ok(mat)
+    }
+}
+
+/// Adapter binding a caller-selected `kek_id` as the active KEK for [`EnvelopeCipher`].
+struct RequestedKekProvider {
+    inner: Arc<dyn KekProvider>,
+    kek_id: String,
+}
+
+#[async_trait]
+impl KekProvider for RequestedKekProvider {
+    async fn active_kek_id(&self) -> unbak_keys::Result<String> {
+        Ok(self.kek_id.clone())
+    }
+
+    async fn get_kek(&self, kek_id: &str) -> unbak_keys::Result<KekMaterial> {
+        self.inner.get_kek(kek_id).await
+    }
+}
+
+fn default_kek_provider() -> Arc<dyn KekProvider> {
+    match FileKekProvider::from_env() {
+        Ok(provider) => Arc::new(provider),
+        Err(KeyError::MissingEnvVar { .. }) => Arc::new(EphemeralKekProvider::new()),
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "failed to load UNBAK_KEK_FILE; falling back to ephemeral in-memory KEK provider"
+            );
+            Arc::new(EphemeralKekProvider::new())
+        }
+    }
+}
+
+fn map_key_error(err: KeyError) -> ServerError {
+    match err {
+        KeyError::KekNotFound { kek_id } => {
+            ServerError::Validation(format!("unknown kek_id `{kek_id}`"))
+        }
+        KeyError::InvalidMetadata { reason } => ServerError::Validation(reason.to_owned()),
+        other => ServerError::Crypto(other.to_string()),
+    }
 }
 
 struct StoredSampleAccess {
@@ -500,6 +608,7 @@ struct StoreInner {
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
+    discovery_jobs: BTreeMap<Uuid, DiscoveryJob>,
     catalog_tables: BTreeMap<Uuid, Vec<CatalogTableDto>>,
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
@@ -567,6 +676,7 @@ impl StoreInner {
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
+            discovery_jobs: BTreeMap::new(),
             catalog_tables: BTreeMap::new(),
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
@@ -1024,6 +1134,7 @@ pub struct InMemoryStore {
     pqc: Arc<RwLock<PqcKeyState>>,
     pqc_replay: Arc<StdMutex<PqcReplayState>>,
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
+    kek_provider: Arc<dyn KekProvider>,
     audit_log: Arc<RwLock<AuditLogState>>,
     audit_tx: mpsc::Sender<AuditQueueItem>,
     audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
@@ -1068,6 +1179,7 @@ impl InMemoryStore {
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
+            kek_provider: default_kek_provider(),
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             audit_tx,
             audit_worker_rx: Arc::new(StdMutex::new(Some(audit_rx))),
@@ -1082,6 +1194,36 @@ impl InMemoryStore {
             store.spawn_audit_worker_on(&handle);
         }
         store
+    }
+
+    /// Override the [`KekProvider`] used for ADR 0008 envelope encryption of secrets.
+    #[must_use]
+    pub fn with_kek_provider(mut self, kek_provider: Arc<dyn KekProvider>) -> Self {
+        self.kek_provider = kek_provider;
+        self
+    }
+
+    /// Test helper: unwrap a stored ADR 0008 envelope secret using the store's [`KekProvider`].
+    #[cfg(test)]
+    pub(crate) async fn unwrap_secret_for_test(&self, secret_id: Uuid) -> Result<SecretBytes> {
+        let wrapped = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            match &stored.material {
+                StoredSecretMaterial::Envelope(w) => w.expose_secret().clone(),
+                StoredSecretMaterial::PreWrapped { .. } => {
+                    return Err(ServerError::Validation(
+                        "secret was uploaded pre-wrapped without server-managed envelope metadata"
+                            .to_owned(),
+                    ));
+                }
+            }
+        };
+        let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+        cipher.unwrap_secret(&wrapped).await.map_err(map_key_error)
     }
 
     /// Test helper: create a store with custom audit verification concurrency limits.
@@ -1856,51 +1998,109 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn create_secret(&self, actor: &AuthUser, req: CreateSecretRequest) -> Result<SecretRef> {
-        if req.name.trim().is_empty()
-            || req.purpose.trim().is_empty()
-            || req.kek_id.trim().is_empty()
-        {
+        let name = req.name.trim().to_owned();
+        let purpose = req.purpose.trim().to_owned();
+        let kek_id = req.kek_id.trim().to_owned();
+        if name.is_empty() || purpose.is_empty() || kek_id.is_empty() {
             return Err(ServerError::Validation(
                 "secret name, purpose, and kek_id must be non-empty".to_owned(),
             ));
         }
-        let ciphertext = match req.ciphertext_hex {
-            Some(hex_str) => hex::decode(hex_str)
-                .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?,
-            None => {
-                let mut buf = vec![0u8; 32];
-                getrandom::fill(&mut buf)
-                    .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-                buf
+
+        let has_pqc = req.pqc_encrypted_secret.is_some();
+        let has_ct = req.ciphertext_hex.is_some();
+        let has_dek = req.wrapped_dek_hex.is_some();
+        if has_pqc && (has_ct || has_dek) {
+            return Err(ServerError::Validation(
+                "pqc_encrypted_secret cannot be combined with ciphertext_hex or wrapped_dek_hex"
+                    .to_owned(),
+            ));
+        }
+        if has_ct != has_dek {
+            return Err(ServerError::Validation(
+                "ciphertext_hex and wrapped_dek_hex must either both be provided or both be omitted"
+                    .to_owned(),
+            ));
+        }
+
+        let secret_id = Uuid::new_v4();
+        let secret_id_str = secret_id.to_string();
+
+        let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+            let challenge = envelope
+                .challenge
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    ServerError::Validation(
+                        "pqc_encrypted_secret requires a single-use challenge from POST /api/crypto/pqc-challenge"
+                            .to_owned(),
+                    )
+                })?;
+            let aad = format!("keys.create:{name}:{purpose}:{challenge}");
+            let decrypted = self
+                .decrypt_pqc_credential(&aad, challenge, envelope)
+                .await?;
+            if decrypted.expose_secret().is_empty() {
+                return Err(ServerError::Validation(
+                    "decrypted secret value must be non-empty".to_owned(),
+                ));
             }
-        };
-        let wrapped_dek = match req.wrapped_dek_hex {
-            Some(hex_str) => hex::decode(hex_str)
-                .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?,
-            None => {
-                let mut buf = vec![0u8; 48];
-                getrandom::fill(&mut buf)
-                    .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
-                buf
+            let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
+                inner: Arc::clone(&self.kek_provider),
+                kek_id: kek_id.clone(),
+            }));
+            let wrapped = cipher
+                .wrap_secret(
+                    &secret_id_str,
+                    &purpose,
+                    decrypted.expose_secret().as_bytes(),
+                )
+                .await
+                .map_err(map_key_error)?;
+            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
+        } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex) {
+            let ciphertext = hex::decode(ct_hex)
+                .map_err(|_| ServerError::Validation("invalid hex ciphertext".to_owned()))?;
+            let wrapped_dek = hex::decode(dek_hex)
+                .map_err(|_| ServerError::Validation("invalid hex wrapped_dek".to_owned()))?;
+            if ciphertext.is_empty() || wrapped_dek.is_empty() {
+                return Err(ServerError::Validation(
+                    "ciphertext_hex and wrapped_dek_hex must be non-empty".to_owned(),
+                ));
             }
+            StoredSecretMaterial::PreWrapped {
+                _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
+                _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
+            }
+        } else {
+            let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
+                inner: Arc::clone(&self.kek_provider),
+                kek_id: kek_id.clone(),
+            }));
+            let wrapped = cipher
+                .generate_and_wrap_key(&secret_id_str, &purpose)
+                .await
+                .map_err(map_key_error)?;
+            StoredSecretMaterial::Envelope(Sensitive::new(wrapped))
         };
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
             let mut guard = self.write()?;
             let (result, audit_event) = {
-                if guard.secrets.values().any(|s| s.meta.name == req.name) {
+                if guard.secrets.values().any(|s| s.meta.name == name) {
                     return Err(ServerError::Conflict(format!(
-                        "secret `{}` already exists",
-                        req.name
+                        "secret `{name}` already exists",
                     )));
                 }
 
                 let meta = SecretRef {
-                    id: Uuid::new_v4(),
-                    name: req.name,
-                    purpose: req.purpose,
-                    kek_id: req.kek_id,
+                    id: secret_id,
+                    name,
+                    purpose,
+                    kek_id,
                     algorithm: "AES-256-GCM".to_owned(),
                     version: 1,
                     created_by: Some(actor.id()),
@@ -1911,8 +2111,7 @@ impl MetadataStore for InMemoryStore {
                     meta.id,
                     StoredSecret {
                         meta: meta.clone(),
-                        _ciphertext: Sensitive::new(Zeroizing::new(ciphertext)),
-                        _wrapped_dek: Sensitive::new(Zeroizing::new(wrapped_dek)),
+                        material,
                     },
                 );
                 let audit_event = AuditEvent {
@@ -1938,14 +2137,41 @@ impl MetadataStore for InMemoryStore {
         secret_id: Uuid,
         req: RotateSecretRequest,
     ) -> Result<SecretRef> {
-        if req.kek_id.trim().is_empty() || req.reason.trim().is_empty() {
+        let new_kek_id = req.kek_id.trim().to_owned();
+        if new_kek_id.is_empty() || req.reason.trim().is_empty() {
             return Err(ServerError::Validation(
                 "kek_id and reason must be non-empty".to_owned(),
             ));
         }
+
+        let existing_envelope = {
+            let guard = self.read()?;
+            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
+                resource: "secret",
+                id: secret_id.to_string(),
+            })?;
+            match &stored.material {
+                StoredSecretMaterial::Envelope(w) => Some(w.expose_secret().clone()),
+                StoredSecretMaterial::PreWrapped { .. } => None,
+            }
+        };
+
+        let rotated_material = if let Some(wrapped) = existing_envelope {
+            let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
+            let rewrapped = cipher
+                .rewrap_dek(&wrapped, Some(&new_kek_id))
+                .await
+                .map_err(map_key_error)?;
+            Some(StoredSecretMaterial::Envelope(Sensitive::new(rewrapped)))
+        } else {
+            None
+        };
+
         let mut new_wrapped_dek = Zeroizing::new(vec![0u8; 48]);
-        getrandom::fill(&mut new_wrapped_dek)
-            .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        if rotated_material.is_none() {
+            getrandom::fill(&mut new_wrapped_dek)
+                .map_err(|e| ServerError::Crypto(format!("CSPRNG failed: {e}")))?;
+        }
 
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
@@ -1958,13 +2184,19 @@ impl MetadataStore for InMemoryStore {
                         resource: "secret",
                         id: secret_id.to_string(),
                     })?;
-                stored.meta.kek_id = req.kek_id;
+                stored.meta.kek_id = new_kek_id;
                 stored.meta.version =
                     stored.meta.version.checked_add(1).ok_or_else(|| {
                         ServerError::Internal("secret version overflow".to_owned())
                     })?;
                 stored.meta.rotated_at = Some(Timestamp::now());
-                stored._wrapped_dek = Sensitive::new(new_wrapped_dek);
+                if let Some(new_mat) = rotated_material {
+                    stored.material = new_mat;
+                } else if let StoredSecretMaterial::PreWrapped { _wrapped_dek, .. } =
+                    &mut stored.material
+                {
+                    *_wrapped_dek = Sensitive::new(new_wrapped_dek);
+                }
                 let updated = stored.meta.clone();
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -2031,6 +2263,453 @@ impl MetadataStore for InMemoryStore {
             .filter(|s| s.connection_id == connection_id)
             .cloned()
             .collect())
+    }
+
+    async fn enqueue_discovery_job(
+        &self,
+        actor: &AuthUser,
+        connection_id: Uuid,
+    ) -> Result<DiscoveryJob> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let connection_name = guard
+                .connections
+                .get(&connection_id)
+                .map(|c| c.name.clone())
+                .ok_or(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                })?;
+
+            // Deduplicate active scans per connection (matches `ux_discovery_jobs_active_connection`).
+            let has_active_for_conn = guard.discovery_jobs.values().any(|j| {
+                j.connection_id == connection_id
+                    && matches!(
+                        j.status,
+                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                    )
+            });
+            if has_active_for_conn {
+                return Err(ServerError::Conflict(
+                    "a discovery scan is already pending or in progress for this connection"
+                        .to_owned(),
+                ));
+            }
+
+            // Enforce documented active-queue cap (`docs/CODING_GUIDELINES.md` §2).
+            let active_count = guard
+                .discovery_jobs
+                .values()
+                .filter(|j| {
+                    matches!(
+                        j.status,
+                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                    )
+                })
+                .count();
+            if active_count >= MAX_ACTIVE_DISCOVERY_JOBS {
+                return Err(ServerError::TooManyRequests(
+                    "discovery job queue capacity reached; try again later".to_owned(),
+                ));
+            }
+
+            // Enforce documented retained-job cap by evicting the oldest terminal jobs first.
+            while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+                let oldest_terminal_id = guard
+                    .discovery_jobs
+                    .values()
+                    .filter(|j| {
+                        matches!(
+                            j.status,
+                            DiscoveryJobStatus::Completed | DiscoveryJobStatus::Failed
+                        )
+                    })
+                    .min_by(|a, b| {
+                        a.created_at
+                            .cmp(&b.created_at)
+                            .then_with(|| a.id.cmp(&b.id))
+                    })
+                    .map(|j| j.id);
+                let Some(evict_id) = oldest_terminal_id else {
+                    return Err(ServerError::TooManyRequests(
+                        "discovery job queue capacity reached; try again later".to_owned(),
+                    ));
+                };
+                guard.discovery_jobs.remove(&evict_id);
+            }
+
+            let job = DiscoveryJob {
+                id: Uuid::new_v4(),
+                connection_id,
+                status: DiscoveryJobStatus::Pending,
+                requested_by: Some(actor.id()),
+                lease_owner: None,
+                lease_expires_at: None,
+                snapshot_id: None,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: None,
+                created_at: Timestamp::now(),
+                started_at: None,
+                finished_at: None,
+            };
+            guard.discovery_jobs.insert(job.id, job.clone());
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.enqueue".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "connection_name": connection_name,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
+    }
+
+    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>> {
+        let guard = self.read()?;
+        if !guard.connections.contains_key(&connection_id) {
+            return Err(ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            });
+        }
+        let mut jobs: Vec<DiscoveryJob> = guard
+            .discovery_jobs
+            .values()
+            .filter(|j| j.connection_id == connection_id)
+            .cloned()
+            .collect();
+        jobs.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(jobs)
+    }
+
+    async fn lease_next_discovery_job(
+        &self,
+        req: LeaseDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<Option<LeasedDiscoveryJob>> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let mut guard = self.write()?;
+
+        let mut candidates: Vec<(Timestamp, Uuid)> = guard
+            .discovery_jobs
+            .values()
+            .filter(|j| {
+                j.status == DiscoveryJobStatus::Pending
+                    || (j.status == DiscoveryJobStatus::Leased
+                        && j.lease_expires_at.is_some_and(|exp| exp <= now))
+            })
+            .map(|j| (j.created_at, j.id))
+            .collect();
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let Some((_, job_id)) = candidates.first().copied() else {
+            return Ok(None);
+        };
+
+        let (connection_id, job) = {
+            let job = guard
+                .discovery_jobs
+                .get_mut(&job_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "discovery_job",
+                    id: job_id.to_string(),
+                })?;
+            job.status = DiscoveryJobStatus::Leased;
+            job.lease_owner = Some(req.worker_id);
+            job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+            if job.started_at.is_none() {
+                job.started_at = Some(now);
+            }
+            (job.connection_id, job.clone())
+        };
+
+        let connection =
+            guard
+                .connections
+                .get(&connection_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                })?;
+
+        Ok(Some(LeasedDiscoveryJob { job, connection }))
+    }
+
+    async fn heartbeat_discovery_job(
+        &self,
+        job_id: Uuid,
+        req: HeartbeatDiscoveryJobRequest,
+        now: Timestamp,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
+        let mut guard = self.write()?;
+        let job = guard
+            .discovery_jobs
+            .get_mut(&job_id)
+            .ok_or(ServerError::NotFound {
+                resource: "discovery_job",
+                id: job_id.to_string(),
+            })?;
+        if job.status != DiscoveryJobStatus::Leased
+            || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+        {
+            return Err(ServerError::Conflict(
+                "discovery job lease is no longer owned by this worker".to_owned(),
+            ));
+        }
+        job.lease_expires_at = Some(now + SignedDuration::from_secs(ttl_secs));
+        Ok(job.clone())
+    }
+
+    async fn complete_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse> {
+        if req.worker_id.trim().is_empty() || req.snapshot_key.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id and snapshot_key must be non-empty".to_owned(),
+            ));
+        }
+
+        // Perform lease verification, idempotency check, snapshot + suggestion registration, job
+        // completion, and audit enqueue atomically under a single write lock so a losing worker in
+        // a lease-expiry race can never persist orphaned snapshots or suggestions.
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (response, audit_rx) = {
+            let mut guard = self.write()?;
+            let connection_id = {
+                let job = guard
+                    .discovery_jobs
+                    .get(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+
+                // Support idempotent completion retries from the same worker for the same snapshot key.
+                if job.status == DiscoveryJobStatus::Completed
+                    && job.lease_owner.as_deref() == Some(req.worker_id.as_str())
+                    && let Some(existing_snap_id) = job.snapshot_id
+                    && let Some(existing_snap) = guard.snapshots.get(&existing_snap_id)
+                    && existing_snap.snapshot_key == req.snapshot_key
+                {
+                    return Ok(CompleteDiscoveryJobResponse {
+                        job: job.clone(),
+                        snapshot: existing_snap.clone(),
+                    });
+                }
+
+                if job.status != DiscoveryJobStatus::Leased
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.connection_id
+            };
+
+            if !guard.connections.contains_key(&connection_id) {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: connection_id.to_string(),
+                });
+            }
+
+            // Enforce PostgreSQL `UNIQUE (connection_id, snapshot_key)` before mutating any state.
+            if guard
+                .snapshots
+                .values()
+                .any(|s| s.connection_id == connection_id && s.snapshot_key == req.snapshot_key)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "snapshot `{}` is already registered for connection `{connection_id}`",
+                    req.snapshot_key
+                )));
+            }
+
+            let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
+            for table in &req.tables {
+                let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+                for col in &table.columns {
+                    column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
+                }
+            }
+            let tables_discovered = u32::try_from(req.tables.len()).unwrap_or(u32::MAX);
+
+            let now = Timestamp::now();
+            let mut snap_hasher = Sha256::new();
+            snap_hasher.update(connection_id.as_bytes());
+            snap_hasher.update(req.snapshot_key.as_bytes());
+            let content_hash = hex::encode(snap_hasher.finalize());
+
+            let snapshot = SourceSnapshot {
+                id: Uuid::new_v4(),
+                connection_id,
+                snapshot_key: req.snapshot_key,
+                database_name: req.database_name,
+                backup_lsn: req.backup_lsn,
+                content_hash: Some(content_hash),
+                discovered_at: now,
+            };
+            guard.snapshots.insert(snapshot.id, snapshot.clone());
+            guard.catalog_tables.insert(snapshot.id, req.tables);
+
+            let mut suggestions_registered = 0u32;
+            for reported in req.suggestions {
+                let Some(&column_id) =
+                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
+                else {
+                    continue;
+                };
+                let suggestion_id = Uuid::new_v4();
+                let mut hasher = Sha256::new();
+                hasher.update(snapshot.id.as_bytes());
+                hasher.update(column_id.as_bytes());
+                hasher.update(reported.detector.as_bytes());
+                hasher.update(reported.suggested_label.as_str().as_bytes());
+                let evidence_hash = hex::encode(hasher.finalize());
+
+                let record = ClassificationSuggestion {
+                    id: suggestion_id,
+                    snapshot_id: snapshot.id,
+                    column_id,
+                    table_ref: reported.table_ref,
+                    column_name: reported.column_name,
+                    suggested_label: reported.suggested_label,
+                    detector: reported.detector,
+                    score: reported.score.clamp(0.0, 1.0),
+                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
+                    evidence_hash,
+                    masked_samples: reported.masked_samples,
+                    status: SuggestionStatus::Pending,
+                    approved_classification: None,
+                };
+                guard.suggestions.insert(suggestion_id, record);
+                guard
+                    .unmasked_samples
+                    .insert(suggestion_id, Sensitive::new(Zeroizing::new(Vec::new())));
+                suggestions_registered = suggestions_registered.saturating_add(1);
+            }
+
+            let job = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                job.status = DiscoveryJobStatus::Completed;
+                job.lease_expires_at = None;
+                job.snapshot_id = Some(snapshot.id);
+                job.tables_discovered = tables_discovered;
+                job.suggestions_registered = suggestions_registered;
+                job.error_detail = None;
+                job.finished_at = Some(now);
+                job.clone()
+            };
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.complete".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "snapshot_id": snapshot.id,
+                    "snapshot_key": snapshot.snapshot_key,
+                    "worker_id": req.worker_id,
+                    "tables_discovered": tables_discovered,
+                    "suggestions_registered": suggestions_registered,
+                }),
+            });
+
+            (CompleteDiscoveryJobResponse { job, snapshot }, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(response)
+    }
+
+    async fn fail_discovery_job(
+        &self,
+        actor: &AuthUser,
+        job_id: Uuid,
+        req: FailDiscoveryJobRequest,
+    ) -> Result<DiscoveryJob> {
+        if req.worker_id.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "worker_id must be non-empty".to_owned(),
+            ));
+        }
+        let sanitized = sanitize_discovery_error_detail(&req.error_detail);
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (job, audit_rx) = {
+            let mut guard = self.write()?;
+            let (connection_id, job) = {
+                let job = guard
+                    .discovery_jobs
+                    .get_mut(&job_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "discovery_job",
+                        id: job_id.to_string(),
+                    })?;
+                if job.status != DiscoveryJobStatus::Leased
+                    || job.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "discovery job lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                job.status = DiscoveryJobStatus::Failed;
+                job.lease_expires_at = None;
+                job.error_detail = Some(sanitized.clone());
+                job.finished_at = Some(Timestamp::now());
+                (job.connection_id, job.clone())
+            };
+
+            let audit_rx = audit_permit.enqueue(AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "discovery.fail".to_owned(),
+                resource_kind: "discovery_job".to_owned(),
+                resource_id: job.id.to_string(),
+                metadata: json!({
+                    "connection_id": connection_id,
+                    "worker_id": req.worker_id,
+                    "error_detail": sanitized,
+                }),
+            });
+            (job, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(job)
     }
 
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse> {
@@ -3074,6 +3753,39 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn list_runs(&self, params: RunListParams) -> Result<Vec<Run>> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_RUNS_PAGE_LIMIT)
+            .clamp(1, MAX_RUNS_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let guard = self.read()?;
+        let mut runs: Vec<Run> = guard
+            .runs
+            .values()
+            .filter(|run| {
+                params
+                    .pipeline_id
+                    .is_none_or(|pipeline_id| run.pipeline_id == pipeline_id)
+            })
+            .filter(|run| params.status.is_none_or(|status| run.status == status))
+            .cloned()
+            .collect();
+        runs.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        let total = runs.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let mut page = runs[start..end].to_vec();
+        for run in &mut page {
+            run.partitions = guard.run_partitions_for(run.id);
+        }
+        Ok(page)
+    }
+
     async fn get_run(&self, run_id: Uuid) -> Result<Run> {
         let guard = self.read()?;
         let mut run = guard
@@ -3636,7 +4348,7 @@ impl MetadataStore for InMemoryStore {
             part.lease_owner = None;
             part.lease_expires_at = None;
             part.error_kind = Some(req.error_kind);
-            part.error_detail = Some(req.error_detail);
+            part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             (
                 part.run_id,
                 part.partition_id.clone(),
@@ -7377,6 +8089,86 @@ mod tests {
                 ("dbo.visits", "visit_date", "keep"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn pqc_uploaded_secret_is_wrapped_under_kek_and_survives_kek_rotation() {
+        use base64::Engine as _;
+        use unbak_keys::encapsulate_seal;
+
+        let store = InMemoryStore::new();
+        let admin = store
+            .create_user(NewUser {
+                username: "key.admin".to_owned(),
+                display_name: "Key Admin".to_owned(),
+                password_hash: "unused".to_owned(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("admin user");
+        let auth = AuthUser { profile: admin };
+
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+
+        let plaintext = "synthetic-db-password-roundtrip-2026!";
+        let aad = format!(
+            "keys.create:pg-cred:connection_credential:{}",
+            challenge.challenge
+        );
+        let mut env = encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            plaintext.as_bytes(),
+        )
+        .expect("seal secret");
+        env.challenge = Some(challenge.challenge);
+
+        let created = store
+            .create_secret(
+                &auth,
+                CreateSecretRequest {
+                    name: "pg-cred".to_owned(),
+                    purpose: "connection_credential".to_owned(),
+                    kek_id: "kek-2026-q1".to_owned(),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect("create_secret");
+
+        let unwrapped = store
+            .unwrap_secret_for_test(created.id)
+            .await
+            .expect("unwrap secret");
+        assert_eq!(unwrapped.expose_secret(), plaintext.as_bytes());
+
+        // Rotating the KEK re-wraps the DEK so the secret remains decryptable under the new KEK.
+        let rotated = store
+            .rotate_secret(
+                &auth,
+                created.id,
+                RotateSecretRequest {
+                    kek_id: "kek-2026-q2".to_owned(),
+                    reason: "scheduled KEK rotation".to_owned(),
+                },
+            )
+            .await
+            .expect("rotate_secret");
+        assert_eq!(rotated.version, 2);
+        assert_eq!(rotated.kek_id, "kek-2026-q2");
+
+        let unwrapped_after_rotate = store
+            .unwrap_secret_for_test(created.id)
+            .await
+            .expect("unwrap secret after rotation");
+        assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
     }
 
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {

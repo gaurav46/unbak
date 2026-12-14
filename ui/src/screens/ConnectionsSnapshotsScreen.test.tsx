@@ -8,7 +8,7 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('ConnectionsSnapshotsScreen', () => {
-  it('validates structured source & sink forms, handles UUID fallback validation, and surfaces server errors', async () => {
+  it('validates structured source & sink forms, collapsed Advanced JSON, UUID fallback, and surfaces server errors', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'connections');
     await screen.findByText('clickhouse-lower-env');
@@ -23,11 +23,27 @@ describe('ConnectionsSnapshotsScreen', () => {
       /backup uri must start with/i,
     );
 
-    // Operator lacks keys:read -> gets Secret ID text input with client-side UUID validation.
+    // Valid Backup URI + non-object Advanced JSON rejected locally.
     const backupUri = within(connForm).getByLabelText(/backup uri/i);
     await user.clear(backupUri);
     await user.type(backupUri, 'gs://synthetic-backups/clinical/');
+    await user.click(
+      within(connForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
+    );
+    const connConfig = within(connForm).getByLabelText(/advanced json \(optional, no secrets\)/i);
+    await user.click(connConfig);
+    await user.paste('[1, 2]');
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    expect(await within(connForm).findByRole('alert')).toHaveTextContent(/must be a json object/i);
+    await user.clear(connConfig);
+
+    // Operator lacks keys:read -> gets Secret ID text input with client-side UUID validation (and no + New Secret button).
     const secretInput = within(connForm).getByLabelText(/secret id \(optional uuid\)/i);
+    expect(secretInput).toBeEnabled();
+    expect(secretInput.tagName).toBe('INPUT');
+    expect(
+      within(connForm).queryByRole('button', { name: /\+ new secret/i }),
+    ).not.toBeInTheDocument();
     await user.type(secretInput, 'not-a-uuid');
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
     expect(await within(connForm).findByRole('alert')).toHaveTextContent(
@@ -53,23 +69,43 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Allow creation to succeed -> renders created connection and its secret_id.
     server.resetHandlers();
     await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
-    expect(await screen.findByText(SECRET_PG_CLAIMS)).toBeInTheDocument();
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    expect(await within(sourcesSection).findByText('bad-uri-conn')).toBeInTheDocument();
+    expect(screen.getByText(SECRET_PG_CLAIMS)).toBeInTheDocument();
 
-    // Re-open connection form and click Cancel.
+    // Re-open connection form, switch to PostgreSQL, verify typed fields, then Cancel.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const reopenedConnForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.selectOptions(within(reopenedConnForm).getByLabelText(/source kind/i), 'postgres');
+    expect(within(reopenedConnForm).getByLabelText(/^host$/i)).toBeInTheDocument();
+    expect(within(reopenedConnForm).getByLabelText(/^port$/i)).toHaveValue('5432');
+    expect(within(reopenedConnForm).getByLabelText(/^database$/i)).toBeInTheDocument();
     await user.click(within(reopenedConnForm).getByRole('button', { name: /^cancel$/i }));
     expect(
       screen.queryByRole('form', { name: /register source connection/i }),
     ).not.toBeInTheDocument();
 
-    // Sink form (clickhouse default -> switch to iceberg): bad URL scheme rejected locally, then Cancel.
+    // Sink form (clickhouse default -> switch to iceberg): malformed Advanced JSON and bad URL scheme rejected locally, then Cancel.
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     const sinkForm = screen.getByRole('form', { name: /register target sink/i });
+    const operatorSinkSecretInput = within(sinkForm).getByLabelText(/secret id \(optional uuid\)/i);
+    expect(operatorSinkSecretInput).toBeEnabled();
+    expect(operatorSinkSecretInput.tagName).toBe('INPUT');
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'bad-sink');
     await user.selectOptions(within(sinkForm).getByLabelText(/sink engine/i), 'iceberg');
     await user.type(within(sinkForm).getByLabelText(/object store url/i), 'http://invalid-scheme');
-    await user.type(within(sinkForm).getByLabelText(/namespace/i), 'qa_lake');
+    await user.type(within(sinkForm).getByLabelText(/^namespace$/i), 'lake_prod');
+    await user.click(
+      within(sinkForm).getByRole('button', { name: /advanced json \(optional, no secrets\)/i }),
+    );
+    const sinkConfig = within(sinkForm).getByLabelText(/advanced json \(optional, no secrets\)/i);
+    await user.type(sinkConfig, 'not-json');
+    await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
+    expect(await within(sinkForm).findByRole('alert')).toHaveTextContent(/not valid json/i);
+
+    await user.clear(sinkConfig);
+    await user.click(sinkConfig);
+    await user.paste('{"retries": 3}');
     await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
     expect(await within(sinkForm).findByRole('alert')).toHaveTextContent(
       /object store url must use/i,
@@ -79,28 +115,38 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(screen.queryByRole('form', { name: /register target sink/i })).not.toBeInTheDocument();
   });
 
-  it('populates Secret Key selector from GET /keys for Admin and saves selected secret_id', async () => {
+  it('populates Secret Key selector from GET /keys for Admin, submits null or selected secret_id, and clears on success', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');
     await screen.findByText('clickhouse-lower-env');
 
     const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+
+    // 1. Blank secret_id submits null.
+    await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+    const firstForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
+    await user.type(within(firstForm).getByLabelText(/sink name/i), 'unauth-sink');
+    await user.type(within(firstForm).getByLabelText(/endpoint url/i), 'https://ch.internal:8443');
+    await user.type(within(firstForm).getByLabelText(/^database$/i), 'lower_env');
+    await user.click(within(firstForm).getByRole('button', { name: /save sink/i }));
+    expect(await within(sinksSection).findByText('unauth-sink')).toBeInTheDocument();
+
+    // 2. Selected secret_id from dropdown submits its ID and displays label.
     await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
     const sinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-
+    const secretSelect = within(sinkForm).getByLabelText(/^secret key$/i);
+    expect(secretSelect).toHaveValue('');
+    await waitFor(() => {
+      expect(
+        within(secretSelect).getByRole('option', { name: /clickhouse-ingest-key \(v1\)/i }),
+      ).toBeInTheDocument();
+    });
     await user.type(within(sinkForm).getByLabelText(/sink name/i), 'auth-clickhouse-sink');
     await user.type(
       within(sinkForm).getByLabelText(/endpoint url/i),
       'http://ch-auth.synthetic.example:8123',
     );
     await user.type(within(sinkForm).getByLabelText(/^database$/i), 'analytics_auth');
-
-    const secretSelect = within(sinkForm).getByLabelText(/^secret key$/i);
-    await waitFor(() => {
-      expect(
-        within(secretSelect).getByRole('option', { name: /clickhouse-ingest-key \(v1\)/i }),
-      ).toBeInTheDocument();
-    });
     await user.selectOptions(secretSelect, SECRET_CLICKHOUSE_INGEST);
     await user.click(within(sinkForm).getByRole('button', { name: /save sink/i }));
 
@@ -159,7 +205,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(
       within(connectionsSection).getByText(/host=pg-v2\.synthetic\.example/),
     ).toBeInTheDocument();
-    expect(within(connectionsSection).getByText('pg-claims-ro-key (v2)')).toBeInTheDocument();
+    expect(
+      within(connectionsSection).getByText('pg-claims-readonly-cred (v1)'),
+    ).toBeInTheDocument();
 
     // Deleting a referenced connection (claims-postgres has snapshots) surfaces 409 Conflict inside dialog.
     await user.click(
@@ -208,6 +256,44 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
   });
 
+  it('lets admin create a secret inline via + New Secret and auto-selects it on Add Source', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    await within(sourcesSection).findByText('clinical-backups-s3');
+
+    // Open Add Source -> Secret Key dropdown populated from /keys + "+ New Secret" button.
+    await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+    const connForm = within(sourcesSection).getByRole('form', {
+      name: /register source connection/i,
+    });
+    const secretSelect = await within(connForm).findByLabelText(/^secret key$/i);
+    await within(connForm).findByRole('option', { name: /s3-clinical-backups-cred/i });
+
+    // Create a new secret inline via + New Secret -> auto-selected in dropdown.
+    await user.click(within(connForm).getByRole('button', { name: /\+ new secret/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/secret name/i), 'inline-s3-cred');
+    await user.type(within(dialog).getByLabelText(/secret value/i), 'super-secret-token-value');
+    await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(secretSelect).toHaveDisplayValue(/inline-s3-cred/i);
+
+    await user.type(within(connForm).getByLabelText(/connection name/i), 'nightly-ehr-s3');
+    await user.type(
+      within(connForm).getByLabelText(/backup uri/i),
+      's3://clinical-backups/nightly/',
+    );
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+
+    expect(await within(sourcesSection).findByText('nightly-ehr-s3')).toBeInTheDocument();
+    // Plaintext secret must never appear anywhere in the DOM.
+    expect(screen.queryByText(/super-secret-token-value/)).not.toBeInTheDocument();
+  });
+
   it('shows alerts when connections, sinks, or snapshots queries fail', async () => {
     server.use(
       http.get(`${API_BASE}/connections`, () =>
@@ -253,6 +339,123 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
       expect(screen.getAllByRole('button', { name: 'Retry' }).length).toBeGreaterThanOrEqual(1);
     });
+  });
+
+  it('enqueues a discovery scan, polls until completion, and refreshes discovered snapshots', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    // Initial seeded completed job status strip is visible for clinical-backups-s3, and does NOT
+    // carry a noisy live `role="status"` region on mount.
+    const completedStrip = await screen.findByText(/last scan completed by/i);
+    expect(completedStrip).toBeInTheDocument();
+    expect(completedStrip.closest('[role="status"]')).toBeNull();
+
+    // Trigger a new scan on claims-postgres (which has no initial discovery job).
+    const scanButton = screen.getByRole('button', {
+      name: /scan for snapshots on claims-postgres/i,
+    });
+    expect(scanButton).toBeEnabled();
+    await user.click(scanButton);
+
+    // Mock handler advances pending -> leased -> completed asynchronously and adds a new snapshot.
+    expect(await screen.findByText(/snap-.*-scan-/i, {}, { timeout: 6000 })).toBeInTheDocument();
+  });
+
+  it('disables Scan for Snapshots when the user lacks connections:manage', async () => {
+    renderAppAs('pat.viewer', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    const scanButton = screen.getByRole('button', {
+      name: /scan for snapshots on clinical-backups-s3/i,
+    });
+    expect(scanButton).toBeDisabled();
+  });
+
+  it('shows a timeout warning when a discovery job stays pending and supports Retry Scan on failure', async () => {
+    const user = userEvent.setup();
+    const staleCreatedAt = new Date(Date.now() - 30_000).toISOString();
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000099',
+            connection_id: String(params.id),
+            status: 'pending',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: staleCreatedAt,
+            started_at: null,
+            finished_at: null,
+          },
+        ]),
+      ),
+    );
+
+    const { unmount } = renderAppAs('riley.operator', 'connections');
+    const warnings = await screen.findAllByText(/no active/i);
+    expect(warnings.length).toBeGreaterThan(0);
+    unmount();
+
+    // Failed discovery job shows sanitized error detail and a Retry Scan button.
+    let retryCalled = 0;
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000100',
+            connection_id: String(params.id),
+            status: 'failed',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: 'worker-local-1',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: 'backup source path does not exist',
+            created_at: staleCreatedAt,
+            started_at: staleCreatedAt,
+            finished_at: staleCreatedAt,
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        retryCalled += 1;
+        const now = new Date().toISOString();
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8013-000000000101',
+            connection_id: String(params.id),
+            status: 'pending',
+            requested_by: '00000000-0000-4000-8001-000000000001',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: now,
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    const failureAlerts = await screen.findAllByText(/backup source path does not exist/i);
+    expect(failureAlerts.length).toBeGreaterThan(0);
+    const retryButtons = screen.getAllByRole('button', { name: /retry scan/i });
+    await user.click(retryButtons[0]!);
+    expect(retryCalled).toBe(1);
   });
 
   it('exposes aria-expanded/aria-controls and restores focus on cancel and Escape for Add Source and Add Sink', async () => {

@@ -1,8 +1,11 @@
-import { useId, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
   ArrowRight,
   Check,
+  ChevronDown,
+  ChevronRight,
   Cloud,
   Database,
   GitBranch,
@@ -10,6 +13,7 @@ import {
   Layers,
   Loader2,
   Plus,
+  RefreshCw,
   Server,
   Trash2,
   X,
@@ -22,6 +26,7 @@ import {
   useCreateSink,
   useDeleteConnection,
   useDeleteSink,
+  useDiscoveryJobs,
   useKeys,
   useSinks,
   useSnapshots,
@@ -29,12 +34,20 @@ import {
   useTestConnectionById,
   useTestSink,
   useTestSinkById,
+  useTriggerDiscovery,
   useUpdateConnection,
   useUpdateSink,
 } from '../api/hooks';
-import type { Connection, ConnectionTestResponse, SecretRef, SinkRecord } from '../api/types';
+import type {
+  Connection,
+  ConnectionTestResponse,
+  DiscoveryJob,
+  SecretRef,
+  SinkRecord,
+} from '../api/types';
+import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import { OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { OutlinedButton, Select, TextArea, TextInput } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import type { SnapshotSelection } from '../components/SnapshotPicker';
@@ -69,6 +82,7 @@ interface ConnectionFormState {
   port: string;
   database: string;
   secretId: string;
+  advancedJson: string;
   extraConfig: Record<string, unknown>;
 }
 
@@ -81,11 +95,26 @@ interface SinkFormState {
   namespace: string;
   catalogUri: string;
   secretId: string;
+  advancedJson: string;
   extraConfig: Record<string, unknown>;
 }
 
 const KNOWN_CONN_KEYS = new Set(['uri', 'endpoint_url', 'region', 'host', 'port', 'database']);
 const KNOWN_SINK_KEYS = new Set(['endpoint', 'database', 'namespace', 'catalog_uri']);
+
+/** Parse optional extra JSON fields from the Advanced JSON disclosure. Secrets never go here. */
+function parseAdvancedJson(text: string): { value?: Record<string, unknown>; error?: string } {
+  if (!text.trim()) return { value: {} };
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { error: 'Config must be a JSON object.' };
+    }
+    return { value: parsed as Record<string, unknown> };
+  } catch {
+    return { error: 'Config is not valid JSON.' };
+  }
+}
 
 function asRecord(value: unknown): Record<string, unknown> {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -109,6 +138,7 @@ function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): ConnectionFo
     port: '5432',
     database: '',
     secretId: '',
+    advancedJson: '',
     extraConfig: {},
   };
 }
@@ -129,6 +159,7 @@ function connectionToForm(conn: Connection): ConnectionFormState {
     port: typeof cfg.port === 'number' || typeof cfg.port === 'string' ? String(cfg.port) : '5432',
     database: asString(cfg.database),
     secretId: conn.secret_id ?? '',
+    advancedJson: Object.keys(extraConfig).length > 0 ? JSON.stringify(extraConfig, null, 2) : '',
     extraConfig,
   };
 }
@@ -165,7 +196,18 @@ function validateAndBuildConnectionPayload(
     };
   }
 
-  const config: Record<string, unknown> = { ...form.extraConfig };
+  const advanced = parseAdvancedJson(form.advancedJson);
+  if (advanced.error) {
+    return {
+      error: advanced.error,
+      name,
+      kind: form.kind,
+      config: {},
+      secret_id: secretId,
+    };
+  }
+
+  const config: Record<string, unknown> = { ...form.extraConfig, ...(advanced.value ?? {}) };
   if (form.kind === 'mssql-bak') {
     const uri = form.uri.trim();
     if (!uri) {
@@ -239,6 +281,7 @@ function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState {
     namespace: '',
     catalogUri: '',
     secretId: '',
+    advancedJson: '',
     extraConfig: {},
   };
 }
@@ -258,6 +301,7 @@ function sinkToForm(sink: SinkRecord): SinkFormState {
     namespace: asString(cfg.namespace),
     catalogUri: asString(cfg.catalog_uri),
     secretId: sink.secret_id ?? '',
+    advancedJson: Object.keys(extraConfig).length > 0 ? JSON.stringify(extraConfig, null, 2) : '',
     extraConfig,
   };
 }
@@ -297,7 +341,19 @@ function validateAndBuildSinkPayload(
     };
   }
 
-  const config: Record<string, unknown> = { ...form.extraConfig };
+  const advanced = parseAdvancedJson(form.advancedJson);
+  if (advanced.error) {
+    return {
+      error: advanced.error,
+      name,
+      kind: form.kind,
+      config: {},
+      object_store_url: null,
+      secret_id: secretId,
+    };
+  }
+
+  const config: Record<string, unknown> = { ...form.extraConfig, ...(advanced.value ?? {}) };
   let objectStoreUrl: string | null = null;
 
   if (form.kind === 'clickhouse') {
@@ -398,8 +454,10 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
 
 export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSnapshotsScreenProps) {
   const { hasPermission } = useSession();
+  // Mirrors the server's granular RBAC for /connections, /sinks, and /keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
+  const canManageKeys = hasPermission('keys:manage');
 
   const connectionsQuery = useConnections();
   const sinksQuery = useSinks();
@@ -468,6 +526,11 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
     | null
   >(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // Shared inline "+ New Secret" dialog target
+  const [secretDialogTarget, setSecretDialogTarget] = useState<
+    'add-connection' | 'edit-connection' | 'add-sink' | 'edit-sink' | null
+  >(null);
 
   const handleCreateConnection = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -856,7 +919,9 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           setAddConnError(null);
                         }}
                         canReadKeys={canReadKeys}
+                        canManageKeys={canManageKeys}
                         keys={keysQuery.data ?? []}
+                        onCreateSecret={() => setSecretDialogTarget('add-connection')}
                       />
                       {addConnError && (
                         <div role="alert" className="text-xs text-rose-700">
@@ -1013,7 +1078,9 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           setEditConnError(null);
                         }}
                         canReadKeys={canReadKeys}
+                        canManageKeys={canManageKeys}
                         keys={keysQuery.data ?? []}
+                        onCreateSecret={() => setSecretDialogTarget('edit-connection')}
                       />
                       {editConnError && (
                         <div role="alert" className="text-xs text-rose-700">
@@ -1119,7 +1186,9 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           setAddSinkError(null);
                         }}
                         canReadKeys={canReadKeys}
+                        canManageKeys={canManageKeys}
                         keys={keysQuery.data ?? []}
+                        onCreateSecret={() => setSecretDialogTarget('add-sink')}
                       />
                       {addSinkError && (
                         <div role="alert" className="text-xs text-rose-700">
@@ -1281,7 +1350,9 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
                           setEditSinkError(null);
                         }}
                         canReadKeys={canReadKeys}
+                        canManageKeys={canManageKeys}
                         keys={keysQuery.data ?? []}
+                        onCreateSecret={() => setSecretDialogTarget('edit-sink')}
                       />
                       {editSinkError && (
                         <div role="alert" className="text-xs text-rose-700">
@@ -1347,7 +1418,12 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
         </div>
         <div className="p-4 sm:p-5 space-y-4">
           {(connectionsQuery.data ?? []).map((conn) => (
-            <ConnectionSnapshots key={conn.id} connection={conn} onInspect={onInspectSnapshot} />
+            <ConnectionSnapshots
+              key={conn.id}
+              connection={conn}
+              canScan={canRegister}
+              onInspect={onInspectSnapshot}
+            />
           ))}
         </div>
       </section>
@@ -1365,6 +1441,25 @@ export function ConnectionsSnapshotsScreen({ onInspectSnapshot }: ConnectionsSna
         }}
         onConfirm={handleConfirmDelete}
       />
+
+      <CreateSecretDialog
+        open={secretDialogTarget !== null}
+        defaultPurpose="connection_credential"
+        title="New Credential Secret"
+        onClose={() => setSecretDialogTarget(null)}
+        onCreated={(created) => {
+          if (secretDialogTarget === 'add-connection') {
+            setAddConnForm((prev) => ({ ...prev, secretId: created.id }));
+          } else if (secretDialogTarget === 'edit-connection') {
+            setEditConnForm((prev) => ({ ...prev, secretId: created.id }));
+          } else if (secretDialogTarget === 'add-sink') {
+            setAddSinkForm((prev) => ({ ...prev, secretId: created.id }));
+          } else if (secretDialogTarget === 'edit-sink') {
+            setEditSinkForm((prev) => ({ ...prev, secretId: created.id }));
+          }
+          setSecretDialogTarget(null);
+        }}
+      />
     </div>
   );
 }
@@ -1374,13 +1469,17 @@ function SecretKeyField({
   value,
   onChange,
   canReadKeys,
+  canManageKeys,
   keys,
+  onCreateSecret,
 }: {
   id: string;
   value: string;
   onChange: (next: string) => void;
   canReadKeys: boolean;
+  canManageKeys: boolean;
   keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
 }) {
   const hasSelectedInList = value === '' || keys.some((k) => k.id === value);
 
@@ -1390,20 +1489,39 @@ function SecretKeyField({
         <label htmlFor={id} className="block text-xs font-medium text-slate-700">
           Secret Key
         </label>
-        <Select
-          id={id}
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-        >
-          <option value="">None (ambient credentials)</option>
-          {keys.map((k) => (
-            <option key={k.id} value={k.id}>
-              {k.name} (v{k.version})
-            </option>
-          ))}
-          {!hasSelectedInList && <option value={value}>{value}</option>}
-        </Select>
+        <div className="mt-1 flex items-center gap-2">
+          <Select
+            id={id}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
+          >
+            <option value="">None (ambient credentials)</option>
+            {keys.map((k) => (
+              <option key={k.id} value={k.id}>
+                {k.name} (v{k.version})
+              </option>
+            ))}
+            {!hasSelectedInList && <option value={value}>{value}</option>}
+          </Select>
+          {onCreateSecret && (
+            <OutlinedButton
+              disabled={!canManageKeys}
+              onClick={onCreateSecret}
+              title={
+                canManageKeys
+                  ? 'Create a new envelope-encrypted secret'
+                  : 'Creating secrets requires keys:manage (Admin role)'
+              }
+              className="shrink-0 rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap disabled:cursor-not-allowed"
+            >
+              + New Secret
+            </OutlinedButton>
+          )}
+        </div>
+        <p className="mt-1 text-[11px] text-slate-500">
+          Secrets are envelope-encrypted and never stored in config JSON.
+        </p>
       </div>
     );
   }
@@ -1421,6 +1539,55 @@ function SecretKeyField({
         placeholder="e.g. 00000000-0000-4000-8013-000000000001"
         className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
       />
+      <p className="mt-1 text-[11px] text-slate-500">
+        Secrets are envelope-encrypted and never stored in config JSON.
+      </p>
+    </div>
+  );
+}
+
+function AdvancedJsonDisclosure({
+  id,
+  value,
+  onChange,
+  placeholder,
+}: {
+  id: string;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 hover:text-slate-900"
+      >
+        {open ? (
+          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+        Advanced JSON (optional, no secrets)
+      </button>
+      {open && (
+        <div className="mt-2">
+          <label htmlFor={id} className="sr-only">
+            Advanced JSON (optional, no secrets)
+          </label>
+          <TextArea
+            id={id}
+            rows={2}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder={placeholder}
+            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+          />
+        </div>
+      )}
     </div>
   );
 }
@@ -1430,13 +1597,17 @@ function ConnectionStructuredFields({
   value,
   onChange,
   canReadKeys,
+  canManageKeys,
   keys,
+  onCreateSecret,
 }: {
   idPrefix: string;
   value: ConnectionFormState;
   onChange: (next: ConnectionFormState) => void;
   canReadKeys: boolean;
+  canManageKeys: boolean;
   keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
 }) {
   return (
     <div className="space-y-3">
@@ -1579,12 +1750,21 @@ function ConnectionStructuredFields({
         </div>
       )}
 
+      <AdvancedJsonDisclosure
+        id={`${idPrefix}-advanced-json`}
+        value={value.advancedJson}
+        onChange={(advancedJson) => onChange({ ...value, advancedJson })}
+        placeholder='{"sslmode": "require"}'
+      />
+
       <SecretKeyField
         id={`${idPrefix}-secret`}
         value={value.secretId}
         onChange={(secretId) => onChange({ ...value, secretId })}
         canReadKeys={canReadKeys}
+        canManageKeys={canManageKeys}
         keys={keys}
+        onCreateSecret={onCreateSecret}
       />
     </div>
   );
@@ -1595,13 +1775,17 @@ function SinkStructuredFields({
   value,
   onChange,
   canReadKeys,
+  canManageKeys,
   keys,
+  onCreateSecret,
 }: {
   idPrefix: string;
   value: SinkFormState;
   onChange: (next: SinkFormState) => void;
   canReadKeys: boolean;
+  canManageKeys: boolean;
   keys: readonly SecretRef[];
+  onCreateSecret?: () => void;
 }) {
   return (
     <div className="space-y-3">
@@ -1731,12 +1915,21 @@ function SinkStructuredFields({
         </div>
       )}
 
+      <AdvancedJsonDisclosure
+        id={`${idPrefix}-advanced-json`}
+        value={value.advancedJson}
+        onChange={(advancedJson) => onChange({ ...value, advancedJson })}
+        placeholder='{"retries": 3}'
+      />
+
       <SecretKeyField
         id={`${idPrefix}-secret`}
         value={value.secretId}
         onChange={(secretId) => onChange({ ...value, secretId })}
         canReadKeys={canReadKeys}
+        canManageKeys={canManageKeys}
         keys={keys}
+        onCreateSecret={onCreateSecret}
       />
     </div>
   );
@@ -1810,27 +2003,242 @@ function TestResultBox({
   );
 }
 
+const WORKER_PENDING_TIMEOUT_MS = 15_000;
+
+function formatRelativeTime(iso: string): string {
+  const diffMs = Date.now() - Date.parse(iso);
+  if (Number.isNaN(diffMs) || diffMs < 1_000) return 'just now';
+  const secs = Math.floor(diffMs / 1_000);
+  if (secs < 60) return `${secs}s ago`;
+  const mins = Math.floor(secs / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  return `${days}d ago`;
+}
+
+function DiscoveryStatusStrip({
+  job,
+  pendingTimedOut,
+  canScan,
+  isTriggering,
+  onRetry,
+}: {
+  job: DiscoveryJob;
+  pendingTimedOut: boolean;
+  canScan: boolean;
+  isTriggering: boolean;
+  onRetry: () => void;
+}) {
+  if (job.status === 'pending') {
+    if (pendingTimedOut) {
+      return (
+        <div
+          role="status"
+          className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+            <span>
+              No active <code className="font-mono font-semibold">unbak-worker</code> has picked up
+              this scan yet. Start <code className="font-mono font-semibold">unbak-worker</code>{' '}
+              against this server to run discovery.
+            </span>
+          </span>
+          <span className="text-amber-700 whitespace-nowrap">
+            Queued {formatRelativeTime(job.created_at)}
+          </span>
+        </div>
+      );
+    }
+    return (
+      <div
+        role="status"
+        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700"
+      >
+        <span className="inline-flex items-center gap-2">
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
+          <span>Discovery scan queued — waiting for an active unbak-worker…</span>
+        </span>
+        <span className="text-slate-500 whitespace-nowrap">
+          {formatRelativeTime(job.created_at)}
+        </span>
+      </div>
+    );
+  }
+
+  if (job.status === 'leased') {
+    return (
+      <div
+        role="status"
+        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900"
+      >
+        <span className="inline-flex items-center gap-2">
+          <Loader2
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
+          <span>
+            Scanning source via{' '}
+            <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
+          </span>
+        </span>
+        <span className="text-indigo-700 whitespace-nowrap">
+          {formatRelativeTime(job.started_at ?? job.created_at)}
+        </span>
+      </div>
+    );
+  }
+
+  if (job.status === 'failed') {
+    return (
+      <div
+        role="alert"
+        className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+      >
+        <span className="min-w-0 break-words">
+          <strong className="font-semibold">Discovery scan failed:</strong>{' '}
+          {job.error_detail ?? 'Worker reported an error while scanning this source.'}
+        </span>
+        {canScan && (
+          <OutlinedButton
+            tone="danger"
+            disabled={isTriggering}
+            onClick={onRetry}
+            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0 disabled:cursor-not-allowed"
+          >
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />
+            Retry Scan
+          </OutlinedButton>
+        )}
+      </div>
+    );
+  }
+
+  return (
+    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900">
+      <span>
+        Last scan completed by{' '}
+        <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
+        {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
+        {job.suggestions_registered} classification{' '}
+        {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
+      </span>
+      <span className="text-emerald-700 whitespace-nowrap">
+        {formatRelativeTime(job.finished_at ?? job.created_at)}
+      </span>
+    </div>
+  );
+}
+
 function ConnectionSnapshots({
   connection,
+  canScan,
   onInspect,
 }: {
   connection: Connection;
+  canScan: boolean;
   onInspect: (selection: SnapshotSelection) => void;
 }) {
+  const queryClient = useQueryClient();
   const snapshotsQuery = useSnapshots(connection.id);
-  const snapshots = [...(snapshotsQuery.data ?? [])].sort((a, b) =>
-    a.discovered_at.localeCompare(b.discovered_at),
+  const discoveryJobsQuery = useDiscoveryJobs(connection.id);
+  const triggerDiscovery = useTriggerDiscovery(connection.id);
+
+  const snapshots = useMemo(
+    () =>
+      [...(snapshotsQuery.data ?? [])].sort((a, b) =>
+        a.discovered_at.localeCompare(b.discovered_at),
+      ),
+    [snapshotsQuery.data],
   );
+  const latestJob = discoveryJobsQuery.data?.[0];
+  const isActiveJob = latestJob?.status === 'pending' || latestJob?.status === 'leased';
+
+  const lastCompletedIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!snapshotsQuery.isSuccess) return;
+    if (latestJob?.status === 'completed' && latestJob.id !== lastCompletedIdRef.current) {
+      const hadPrevious = lastCompletedIdRef.current !== null;
+      lastCompletedIdRef.current = latestJob.id;
+      if (hadPrevious || !snapshots.some((s) => s.id === latestJob.snapshot_id)) {
+        void queryClient.invalidateQueries({
+          queryKey: ['connections', connection.id, 'snapshots'],
+        });
+        void queryClient.invalidateQueries({
+          queryKey: ['snapshots'],
+        });
+      }
+    }
+  }, [
+    connection.id,
+    latestJob?.id,
+    latestJob?.snapshot_id,
+    latestJob?.status,
+    queryClient,
+    snapshots,
+    snapshotsQuery.isSuccess,
+  ]);
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (latestJob?.status !== 'pending') return;
+    const createdMs = Date.parse(latestJob.created_at);
+    const elapsed = Number.isNaN(createdMs) ? 0 : Date.now() - createdMs;
+    const remaining = Math.max(0, WORKER_PENDING_TIMEOUT_MS - elapsed);
+    const timer = window.setTimeout(() => {
+      setNowMs(Date.now());
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [latestJob?.created_at, latestJob?.id, latestJob?.status]);
+
+  const pendingTimedOut =
+    latestJob?.status === 'pending' &&
+    !Number.isNaN(Date.parse(latestJob.created_at)) &&
+    nowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
 
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
-      <div className="flex items-center gap-2 mb-3">
-        <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-        <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
-        <span className="text-xs text-slate-500">
-          ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
-        </span>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
+          <h3 className="text-sm font-semibold text-slate-900">{connection.name}</h3>
+          <span className="text-xs text-slate-500">
+            ({snapshots.length} snapshot{snapshots.length === 1 ? '' : 's'})
+          </span>
+        </div>
+        <button
+          type="button"
+          disabled={!canScan || isActiveJob || triggerDiscovery.isPending}
+          onClick={() => triggerDiscovery.mutate()}
+          title={!canScan ? 'Scanning sources requires the Operator or Admin role.' : undefined}
+          aria-label={`Scan for snapshots on ${connection.name}`}
+          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 whitespace-nowrap shrink-0 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          {(isActiveJob || triggerDiscovery.isPending) && (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+          )}
+          {isActiveJob || triggerDiscovery.isPending ? 'Scanning…' : 'Scan for Snapshots'}
+        </button>
       </div>
+      {triggerDiscovery.error && (
+        <div role="alert" className="mb-3 text-xs text-rose-700">
+          {errorMessage(triggerDiscovery.error)}
+        </div>
+      )}
+      {latestJob && (
+        <DiscoveryStatusStrip
+          job={latestJob}
+          pendingTimedOut={pendingTimedOut}
+          canScan={canScan}
+          isTriggering={triggerDiscovery.isPending}
+          onRetry={() => triggerDiscovery.mutate()}
+        />
+      )}
       {snapshotsQuery.isLoading && <div className="text-xs text-slate-500">Loading…</div>}
       {snapshotsQuery.error && (
         <QueryErrorBanner
@@ -1840,6 +2248,12 @@ function ConnectionSnapshots({
           isRetrying={snapshotsQuery.isFetching}
           className="mb-2"
         />
+      )}
+      {!snapshotsQuery.isLoading && !snapshotsQuery.error && snapshots.length === 0 && (
+        <div className="rounded-lg border border-dashed border-slate-300 bg-white/70 px-4 py-3 text-xs text-slate-500">
+          No snapshots discovered yet. Click <strong>Scan for Snapshots</strong> to inspect this
+          source with <code className="font-mono">unbak-worker</code>.
+        </div>
       )}
       <ul className="space-y-2">
         {snapshots.map((snap) => (
