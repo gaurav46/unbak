@@ -59,6 +59,7 @@ import type {
   TestSinkRequest,
   UnmaskSampleRequest,
   UpdateConnectionRequest,
+  UpdatePipelineRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -225,6 +226,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   policy_version_approved: 'approvals',
   policy_version_rejected: 'approvals',
   pipeline_created: 'pipelines',
+  pipeline_updated: 'pipelines',
+  pipeline_deleted: 'pipelines',
   run_started: 'pipelines',
   run_updated: 'pipelines',
   run_committed: 'pipelines',
@@ -323,7 +326,7 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
         kind: 'run_committed',
         resourceKind: 'run',
         resourceId: run.id,
-        parentId: run.pipeline_id,
+        parentId: run.pipeline_id ?? null,
         summary: `Run ${run.id.slice(-8)} committed (${run.rows_out.toLocaleString()} rows)`,
         severity: 'success',
       });
@@ -332,7 +335,7 @@ function scheduleMockRunProgress(runId: string, caller: UserProfile): void {
         kind: 'run_updated',
         resourceKind: 'run',
         resourceId: run.id,
-        parentId: run.pipeline_id,
+        parentId: run.pipeline_id ?? null,
         summary: `Run ${run.id.slice(-8)} progressed (${run.rows_out.toLocaleString()} rows)`,
         severity: 'info',
       });
@@ -3201,6 +3204,151 @@ export const handlers: HttpHandler[] = [
     },
     { status: 201 },
   ),
+  route('patch', '/pipelines/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const pipelineId = params.id ?? '';
+    const existing = state.pipelines.find((p) => p.id === pipelineId);
+    if (!existing) throw notFound('pipeline', pipelineId);
+
+    const activeRun = state.runs.find(
+      (r) =>
+        r.pipeline_id === pipelineId &&
+        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+    );
+    if (activeRun) {
+      throw conflict(
+        `pipeline \`${existing.name}\` cannot be updated while run \`${activeRun.id}\` is ${activeRun.status}`,
+      );
+    }
+
+    const body = await jsonBody<UpdatePipelineRequest>(request);
+    let nextName = existing.name;
+    if (body.name !== undefined) {
+      const trimmed = body.name.trim();
+      if (!trimmed) throw validation('pipeline name must be non-empty');
+      if (state.pipelines.some((p) => p.id !== pipelineId && p.name === trimmed)) {
+        throw conflict(`pipeline \`${trimmed}\` already exists`);
+      }
+      nextName = trimmed;
+    }
+
+    const nextConnectionId = body.connection_id ?? existing.connection_id;
+    const nextSinkId = body.sink_id ?? existing.sink_id;
+    const nextPolicyId = body.policy_id ?? existing.policy_id;
+    const nextPolicyVersion = body.policy_version ?? existing.policy_version;
+    const nextTargetMode = body.target_mode ?? existing.target_mode;
+    const nextScheduleCron =
+      body.schedule_cron === undefined
+        ? existing.schedule_cron
+        : body.schedule_cron && body.schedule_cron.trim()
+          ? body.schedule_cron.trim()
+          : null;
+
+    if (!state.connections.some((c) => c.id === nextConnectionId)) {
+      throw notFound('connection', nextConnectionId);
+    }
+    if (!state.sinks.some((s) => s.id === nextSinkId)) {
+      throw notFound('sink', nextSinkId);
+    }
+    const policy = findPolicy(nextPolicyId);
+    const pv = findVersion(nextPolicyId, nextPolicyVersion);
+    if (pv.state !== 'approved') {
+      throw validation(
+        `pipeline requires an approved policy version (v${pv.version} is ${pv.state})`,
+      );
+    }
+    if (nextConnectionId !== policy.connection_id) {
+      throw validation(
+        `pipeline connection_id \`${nextConnectionId}\` does not match policy \`${policy.id}\` connection_id \`${policy.connection_id}\``,
+      );
+    }
+    if (nextSinkId !== policy.sink_id) {
+      throw validation(
+        `pipeline sink_id \`${nextSinkId}\` does not match policy \`${policy.id}\` sink_id \`${policy.sink_id}\``,
+      );
+    }
+    if (nextTargetMode !== policy.target_mode) {
+      throw validation(
+        `pipeline target_mode \`${nextTargetMode}\` does not match policy \`${policy.id}\` target_mode \`${policy.target_mode}\``,
+      );
+    }
+
+    existing.name = nextName;
+    existing.connection_id = nextConnectionId;
+    existing.sink_id = nextSinkId;
+    existing.policy_id = nextPolicyId;
+    existing.policy_version = nextPolicyVersion;
+    existing.target_mode = nextTargetMode;
+    existing.schedule_cron = nextScheduleCron;
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.update',
+      resource_kind: 'pipeline',
+      resource_id: existing.id,
+      metadata: {
+        name: existing.name,
+        policy_id: existing.policy_id,
+        policy_version: existing.policy_version,
+        target_mode: existing.target_mode,
+        schedule_cron: existing.schedule_cron,
+      },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline',
+      resourceId: existing.id,
+      summary: `${caller.username} updated pipeline "${existing.name}"`,
+      severity: 'info',
+    });
+    return { ...existing };
+  }),
+  route('delete', '/pipelines/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const pipelineId = params.id ?? '';
+    const idx = state.pipelines.findIndex((p) => p.id === pipelineId);
+    if (idx === -1) throw notFound('pipeline', pipelineId);
+    const existing = state.pipelines[idx]!;
+
+    const activeRun = state.runs.find(
+      (r) =>
+        r.pipeline_id === pipelineId &&
+        (r.status === 'planned' || r.status === 'running' || r.status === 'committing'),
+    );
+    if (activeRun) {
+      throw conflict(
+        `pipeline \`${existing.name}\` cannot be deleted while run \`${activeRun.id}\` is ${activeRun.status}`,
+      );
+    }
+
+    state.pipelines.splice(idx, 1);
+    for (const run of state.runs) {
+      if (run.pipeline_id === pipelineId) {
+        if (!run.pipeline_name) {
+          run.pipeline_name = existing.name;
+        }
+        run.pipeline_id = null;
+      }
+    }
+
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.delete',
+      resource_kind: 'pipeline',
+      resource_id: pipelineId,
+      metadata: { name: existing.name },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_deleted',
+      resourceKind: 'pipeline',
+      resourceId: pipelineId,
+      summary: `${caller.username} deleted a pipeline`,
+      severity: 'warning',
+    });
+    return { pipeline_id: pipelineId, deleted: true };
+  }),
   route('post', '/pipelines/{id}/dry-run', ({ params, caller }) => {
     requirePermission(caller, 'pipelines:dry_run');
     const { pipeline, pv, specs } = partitionsFor(params.id ?? '', 4);
@@ -3250,6 +3398,7 @@ export const handlers: HttpHandler[] = [
       const run: Run = {
         id: runId,
         pipeline_id: pipeline.id,
+        pipeline_name: pipeline.name,
         policy_version_id: pv.id,
         snapshot_id: body.snapshot_id ?? null,
         status: 'planned',
@@ -3333,7 +3482,7 @@ export const handlers: HttpHandler[] = [
       kind: 'run_aborted',
       resourceKind: 'run',
       resourceId: run.id,
-      parentId: run.pipeline_id,
+      parentId: run.pipeline_id ?? null,
       summary: `${caller.username} aborted run ${run.id.slice(-8)}`,
       severity: 'warning',
     });

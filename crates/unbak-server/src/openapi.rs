@@ -550,6 +550,13 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/pipelines/{id}",
+        json!({
+            "patch": op("updatePipeline", "pipelines", "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), Some(req_body("UpdatePipelineRequest")), "200", ref_schema("Pipeline")),
+            "delete": op("deletePipeline", "pipelines", "Delete an idle pipeline while preserving historical runs, compliance reports, and lineage (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), None, "200", ref_schema("DeletePipelineResponse"))
+        }),
+    );
+    add(
         "/api/pipelines/{id}/dry-run",
         json!({ "post": op("dryRunPipeline", "pipelines", "Compute deterministic read plan and cost estimates (pipelines:dry_run)", true, json!([id_param.clone()]), None, "200", ref_schema("DryRunResponse")) }),
     );
@@ -1887,6 +1894,32 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "UpdatePipelineRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "target_mode": ref_schema("TargetMode"),
+                "schedule_cron": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "DeletePipelineResponse",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "deleted"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "PlannedReadMode",
         json!({ "type": "string", "enum": ["streaming", "selective", "columnstore"] }),
     );
@@ -1956,10 +1989,11 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "pipeline_id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
-                "pipeline_id": { "type": "string", "format": "uuid" },
+                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+                "pipeline_name": { "type": ["string", "null"] },
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("RunStatus"),
@@ -2192,6 +2226,8 @@ fn build_schemas() -> Value {
                 "policy_version_approved",
                 "policy_version_rejected",
                 "pipeline_created",
+                "pipeline_updated",
+                "pipeline_deleted",
                 "run_started",
                 "run_updated",
                 "run_committed",
@@ -2423,6 +2459,9 @@ mod tests {
         assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
         assert!(paths.contains_key("/api/roles"));
         assert!(paths.contains_key("/api/roles/{id}"));
+        assert!(paths.contains_key("/api/pipelines/{id}"));
+        assert!(paths["/api/pipelines/{id}"]["patch"].is_object());
+        assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/{id}/discover"));

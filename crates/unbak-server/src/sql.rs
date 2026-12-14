@@ -51,6 +51,14 @@ pub const MIGRATION_0006_UP: &str =
 pub const MIGRATION_0006_DOWN: &str =
     include_str!("../../../migrations/0006_audit_log_filter_indexes.down.sql");
 
+/// Embedded SQL for `migrations/0007_pipeline_delete_run_history.up.sql`.
+pub const MIGRATION_0007_UP: &str =
+    include_str!("../../../migrations/0007_pipeline_delete_run_history.up.sql");
+
+/// Embedded SQL for `migrations/0007_pipeline_delete_run_history.down.sql`.
+pub const MIGRATION_0007_DOWN: &str =
+    include_str!("../../../migrations/0007_pipeline_delete_run_history.down.sql");
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -60,7 +68,7 @@ pub const MIGRATION_0006_DOWN: &str =
 /// - `$3`: `limit` (`BIGINT`)
 /// - `$4`: `offset` (`BIGINT`)
 pub const LIST_RUNS_SQL: &str = r#"
-SELECT id, pipeline_id, snapshot_id, policy_version_id, status, read_mode,
+SELECT id, pipeline_id, pipeline_name, snapshot_id, policy_version_id, status, read_mode,
        stage_id, commit_id, key_versions, rows_in, rows_out, bytes_written,
        triggered_by, started_at, finished_at
 FROM runs
@@ -550,6 +558,14 @@ mod tests {
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
+
+        // Migration 0007: preserve run history across pipeline deletion.
+        assert!(MIGRATION_0007_UP.contains("ADD COLUMN pipeline_name TEXT"));
+        assert!(MIGRATION_0007_UP.contains("ALTER COLUMN pipeline_id DROP NOT NULL"));
+        assert!(MIGRATION_0007_UP.contains("ON DELETE SET NULL"));
+        assert!(MIGRATION_0007_DOWN.contains("ALTER COLUMN pipeline_id SET NOT NULL"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP COLUMN IF EXISTS pipeline_name"));
+        assert!(LIST_RUNS_SQL.contains("pipeline_name"));
     }
 
     #[test]

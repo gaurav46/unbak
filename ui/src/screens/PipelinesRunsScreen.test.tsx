@@ -900,4 +900,237 @@ describe('PipelinesRunsScreen', () => {
       printSpy.mockRestore();
     }
   });
+
+  it('edits a pipeline inline and updates the card immediately', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const nameInput = within(form).getByLabelText(/pipeline name/i);
+    const cronInput = within(form).getByLabelText(/schedule \(cron, optional\)/i);
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'clinical-lowerenv-v2-renamed');
+    await user.clear(cronInput);
+    await user.type(cronInput, '0 3 * * *');
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'clinical-lowerenv-v2-renamed' }),
+    ).toBeInTheDocument();
+    expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
+  });
+
+  it('shows inline 409 Conflict errors when editing or deleting a pipeline with an active run', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'conflict',
+              message:
+                'pipeline `clinical-lowerenv-to-clickhouse` cannot be updated while run `run-active-1` is running',
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+      http.delete(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'conflict',
+              message:
+                'pipeline `clinical-lowerenv-to-clickhouse` cannot be deleted while run `run-active-1` is running',
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Inline edit conflict error.
+    await user.click(
+      await screen.findByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(within(form).getByRole('button', { name: /save changes/i }));
+    expect(await within(form).findByRole('alert')).toHaveTextContent(/is running/i);
+    await user.click(within(form).getByRole('button', { name: /cancel/i }));
+
+    // Delete dialog conflict error.
+    await user.click(
+      screen.getByRole('button', { name: /delete clinical-lowerenv-to-clickhouse/i }),
+    );
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(
+      /historical runs, compliance reports, and column lineage records remain preserved/i,
+    );
+    await user.type(
+      within(dialog).getByLabelText(/type clinical-lowerenv-to-clickhouse to confirm/i),
+      'clinical-lowerenv-to-clickhouse',
+    );
+    await user.click(within(dialog).getByRole('button', { name: /delete pipeline/i }));
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(/is running/i);
+  });
+
+  it('deletes an idle pipeline and keeps historical committed runs readable with saved pipeline_name', async () => {
+    const user = userEvent.setup();
+    const deletedRunId = '00000000-0000-4000-800d-000000000999';
+    let deletedPipeline = false;
+
+    const historicalRun = () => ({
+      id: deletedRunId,
+      pipeline_id: deletedPipeline ? null : PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8009-000000000003',
+      status: 'committed',
+      read_mode: 'selective',
+      partitions: [],
+      rows_in: 500,
+      rows_out: 495,
+      bytes_written: 16384,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000004',
+      started_at: '2026-12-07T00:00:00Z',
+      finished_at: '2026-12-07T00:02:00Z',
+      commit_id: 'commit-999',
+      stage_id: 'stage-999',
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([historicalRun()])),
+      http.get(`${API_BASE}/runs/${deletedRunId}`, () => HttpResponse.json(historicalRun())),
+      http.get(`${API_BASE}/runs/${deletedRunId}/compliance-report`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-800e-000000000999',
+          run_id: deletedRunId,
+          policy_version_id: '00000000-0000-4000-8009-000000000003',
+          approver_ids: ['00000000-0000-4000-8001-000000000003'],
+          column_summary: [
+            { table: 'dbo.Claims', column: 'claim_id', rule: 'keep', classification: 'public' },
+          ],
+          row_rule_hits: {},
+          key_versions: { hmac: 3 },
+          rows_in: 500,
+          rows_out: 495,
+          leak_scan_passed: true,
+          fuzzy_pages_measured: 0,
+          snapshot_hash: 'sha256:snap999',
+          report_hash: 'sha256:rep999',
+          created_at: '2026-12-07T00:02:00Z',
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${deletedRunId}/lineage`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-800f-000000000999',
+            run_id: deletedRunId,
+            policy_version_id: '00000000-0000-4000-8009-000000000003',
+            source_table: 'dbo.Claims',
+            source_column: 'claim_id',
+            rule: 'keep',
+            dest_table: 'iceberg_lake.claims',
+            dest_column: 'claim_id',
+            created_at: '2026-12-07T00:02:00Z',
+          },
+        ]),
+      ),
+      http.delete(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}`, () => {
+        deletedPipeline = true;
+        return HttpResponse.json({ pipeline_id: PIPELINE_CLAIMS, deleted: true });
+      }),
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          deletedPipeline
+            ? [
+                {
+                  id: PIPELINE_CLINICAL,
+                  name: 'clinical-lowerenv-to-clickhouse',
+                  connection_id: '00000000-0000-4000-8002-000000000001',
+                  policy_id: '00000000-0000-4000-8008-000000000001',
+                  policy_version: 2,
+                  sink_id: '00000000-0000-4000-8004-000000000001',
+                  target_mode: 'raw',
+                  schedule_cron: null,
+                  created_by: '00000000-0000-4000-8001-000000000004',
+                  created_at: '2026-11-19T09:00:00Z',
+                },
+              ]
+            : [
+                {
+                  id: PIPELINE_CLINICAL,
+                  name: 'clinical-lowerenv-to-clickhouse',
+                  connection_id: '00000000-0000-4000-8002-000000000001',
+                  policy_id: '00000000-0000-4000-8008-000000000001',
+                  policy_version: 2,
+                  sink_id: '00000000-0000-4000-8004-000000000001',
+                  target_mode: 'raw',
+                  schedule_cron: null,
+                  created_by: '00000000-0000-4000-8001-000000000004',
+                  created_at: '2026-11-19T09:00:00Z',
+                },
+                {
+                  id: PIPELINE_CLAIMS,
+                  name: 'claims-to-iceberg-lake',
+                  connection_id: '00000000-0000-4000-8002-000000000002',
+                  policy_id: '00000000-0000-4000-8008-000000000002',
+                  policy_version: 1,
+                  sink_id: '00000000-0000-4000-8004-000000000002',
+                  target_mode: 'lake',
+                  schedule_cron: '0 2 * * *',
+                  created_by: '00000000-0000-4000-8001-000000000004',
+                  created_at: '2026-11-14T09:00:00Z',
+                },
+              ],
+        ),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(await screen.findByRole('button', { name: /delete claims-to-iceberg-lake/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(
+      within(dialog).getByLabelText(/type claims-to-iceberg-lake to confirm/i),
+      'claims-to-iceberg-lake',
+    );
+    await user.click(within(dialog).getByRole('button', { name: /delete pipeline/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('heading', { name: 'claims-to-iceberg-lake' }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Historical run still displays saved pipeline_name, compliance report, and column lineage.
+    const runsSection = screen.getByRole('heading', { name: /^runs$/i }).closest('section')!;
+    expect(within(runsSection).getByText('claims-to-iceberg-lake')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /compliance report/i })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: /column lineage/i })).toBeInTheDocument();
+  });
+
+  it('disables pipeline Edit and Delete controls for users lacking pipelines:manage', async () => {
+    renderAppAs('pat.viewer', 'pipelines');
+
+    expect(
+      await screen.findByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }),
+    ).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /delete clinical-lowerenv-to-clickhouse/i }),
+    ).toBeDisabled();
+  });
 });

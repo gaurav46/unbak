@@ -1739,6 +1739,45 @@ pub struct CreatePipelineRequest {
     pub schedule_cron: Option<String>,
 }
 
+/// Request body for `PATCH /api/pipelines/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdatePipelineRequest {
+    /// Optional updated pipeline name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated source connection ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Optional updated target sink ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Optional updated policy ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
+    /// Optional updated approved policy version number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_version: Option<u32>,
+    /// Optional updated target write mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_mode: Option<TargetMode>,
+    /// Optional updated cron schedule (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub schedule_cron: Option<Option<String>>,
+}
+
+/// Response returned by `DELETE /api/pipelines/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletePipelineResponse {
+    /// Deleted pipeline ID.
+    pub pipeline_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+}
+
 /// Planned read mode (mirrors `unbak_core::ReadMode`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1857,8 +1896,11 @@ pub struct RunPartition {
 pub struct Run {
     /// Unique run identifier.
     pub id: Uuid,
-    /// Owning pipeline ID.
-    pub pipeline_id: Uuid,
+    /// Owning pipeline ID (`None` if the parent pipeline was subsequently deleted).
+    pub pipeline_id: Option<Uuid>,
+    /// Snapshotted pipeline name captured at run start so history stays readable after deletion.
+    #[serde(default)]
+    pub pipeline_name: Option<String>,
     /// Optional source snapshot ID.
     pub snapshot_id: Option<Uuid>,
     /// Approved policy version ID used for this run.

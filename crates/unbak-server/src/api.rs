@@ -35,9 +35,9 @@ use crate::models::{
     ComplianceReport, Connection, ConnectionTestResponse, CreateConnectionRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
     LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
@@ -45,8 +45,8 @@ use crate::models::{
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
     TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdateConnectionRequest, UpdatePipelineRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -422,6 +422,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/policies/{id}/export", get(export_policy))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/api/pipelines/{id}",
+            patch(update_pipeline).delete(delete_pipeline),
+        )
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
@@ -1526,6 +1530,52 @@ async fn create_pipeline(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn update_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineRequest>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state.store.update_pipeline(&user, pipeline_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<DeletePipelineResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let deleted = state.store.delete_pipeline(&user, pipeline_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineDeleted,
+        "pipeline",
+        pipeline_id.to_string(),
+        None,
+        format!("{} deleted a pipeline", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
 async fn dry_run_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1612,7 +1662,7 @@ async fn commit_run(
         RealtimeEventKind::RunCommitted,
         "run",
         run.id.to_string(),
-        Some(run.pipeline_id.to_string()),
+        run.pipeline_id.map(|id| id.to_string()),
         format!(
             "{} committed run {} ({} rows)",
             user.profile.username,
@@ -1639,7 +1689,7 @@ async fn abort_run(
         RealtimeEventKind::RunAborted,
         "run",
         run.id.to_string(),
-        Some(run.pipeline_id.to_string()),
+        run.pipeline_id.map(|id| id.to_string()),
         format!(
             "{} aborted run {}",
             user.profile.username,

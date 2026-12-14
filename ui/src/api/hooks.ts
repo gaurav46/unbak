@@ -35,6 +35,7 @@ import type {
   TestSinkRequest,
   UnmaskSampleRequest,
   UpdateConnectionRequest,
+  UpdatePipelineRequest,
   UpdateRoleRequest,
   UpdateSinkRequest,
   UpdateUserRequest,
@@ -484,6 +485,33 @@ export function useCreatePipeline() {
   return useMutation({
     mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+  });
+}
+
+export function useUpdatePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ pipelineId, body }: { pipelineId: string; body: UpdatePipelineRequest }) =>
+      apiCall('patch', '/pipelines/{id}', { path: { id: pipelineId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+    },
+  });
+}
+
+export function useDeletePipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (pipelineId: string) =>
+      apiCall('delete', '/pipelines/{id}', { path: { id: pipelineId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['connections'] });
+      void queryClient.invalidateQueries({ queryKey: ['sinks'] });
+      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+    },
   });
 }
 

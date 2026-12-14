@@ -119,6 +119,10 @@ pub enum RealtimeEventKind {
     PolicyVersionRejected,
     /// A new extraction pipeline was created.
     PipelineCreated,
+    /// An existing extraction pipeline was updated.
+    PipelineUpdated,
+    /// An existing extraction pipeline was deleted.
+    PipelineDeleted,
     /// A pipeline run was started.
     RunStarted,
     /// A pipeline run or partition state progressed.
@@ -169,6 +173,8 @@ impl RealtimeEventKind {
             | Self::PolicyVersionApproved
             | Self::PolicyVersionRejected => "approvals",
             Self::PipelineCreated
+            | Self::PipelineUpdated
+            | Self::PipelineDeleted
             | Self::RunStarted
             | Self::RunUpdated
             | Self::RunCommitted
@@ -727,6 +733,8 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::PolicyVersionApproved
         | RealtimeEventKind::PolicyVersionRejected
         | RealtimeEventKind::PipelineCreated
+        | RealtimeEventKind::PipelineUpdated
+        | RealtimeEventKind::PipelineDeleted
         | RealtimeEventKind::RunStarted
         | RealtimeEventKind::RunUpdated
         | RealtimeEventKind::RunCommitted

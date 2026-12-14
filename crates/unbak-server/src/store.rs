@@ -20,17 +20,17 @@ use crate::models::{
     CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
     CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    DeleteConnectionResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
-    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission, PermissionOverride,
     Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope,
     PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
     SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    UpdateConnectionRequest, UpdatePipelineRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -456,6 +456,21 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         req: CreatePipelineRequest,
     ) -> Result<Pipeline>;
+
+    /// Update an existing pipeline when no active run exists and append an audit entry.
+    async fn update_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Delete an idle pipeline while preserving historical runs, compliance reports, and lineage.
+    async fn delete_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+    ) -> Result<DeletePipelineResponse>;
 
     /// Compute a deterministic dry-run plan for a pipeline without mutating state.
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse>;

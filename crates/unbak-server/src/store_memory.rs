@@ -45,10 +45,10 @@ use crate::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
     ComplianceColumnSummary, ComplianceReport, Connection, CreateConnectionRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeletePipelineResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DocEntry, DocObjectKind, DryRunResponse, EntityType, FailDiscoveryJobRequest,
+    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, PartitionStatus, Permission,
     PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
@@ -56,8 +56,8 @@ use crate::models::{
     ReviewClassificationRequest, ReviewDecision, RevokeSessionsResponse, Role, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
     SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    UnmaskSampleResponse, UpdateConnectionRequest, UpdatePipelineRequest, UpdateRoleRequest,
+    UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
@@ -4117,6 +4117,221 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn update_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: UpdatePipelineRequest,
+    ) -> Result<Pipeline> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    }
+                })?;
+
+                if let Some(active_run) = guard.runs.values().find(|run| {
+                    run.pipeline_id == Some(pipeline_id)
+                        && matches!(
+                            run.status,
+                            RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                        )
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` cannot be updated while run `{}` is {}",
+                        existing.name,
+                        active_run.id,
+                        run_status_label(active_run.status)
+                    )));
+                }
+
+                let next_name = match req.name {
+                    Some(name) => {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            return Err(ServerError::Validation(
+                                "pipeline name must be non-empty".to_owned(),
+                            ));
+                        }
+                        if guard
+                            .pipelines
+                            .values()
+                            .any(|p| p.id != pipeline_id && p.name == trimmed)
+                        {
+                            return Err(ServerError::Conflict(format!(
+                                "pipeline `{trimmed}` already exists"
+                            )));
+                        }
+                        trimmed.to_owned()
+                    }
+                    None => existing.name.clone(),
+                };
+                let next_connection_id = req.connection_id.unwrap_or(existing.connection_id);
+                let next_sink_id = req.sink_id.unwrap_or(existing.sink_id);
+                let next_policy_id = req.policy_id.unwrap_or(existing.policy_id);
+                let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
+                let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
+                let next_schedule_cron = match req.schedule_cron {
+                    Some(Some(cron)) => {
+                        let trimmed = cron.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        }
+                    }
+                    Some(None) => None,
+                    None => existing.schedule_cron.clone(),
+                };
+
+                if !guard.connections.contains_key(&next_connection_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "connection",
+                        id: next_connection_id.to_string(),
+                    });
+                }
+                if !guard.sinks.contains_key(&next_sink_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "sink",
+                        id: next_sink_id.to_string(),
+                    });
+                }
+                let policy =
+                    guard
+                        .policies
+                        .get(&next_policy_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "policy",
+                            id: next_policy_id.to_string(),
+                        })?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(next_policy_id, next_policy_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{next_policy_id}:v{next_policy_version}"),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline requires an approved policy version (v{next_policy_version} is {:?})",
+                        pv.state
+                    )));
+                }
+                validate_policy_bindings(
+                    policy,
+                    next_connection_id,
+                    next_sink_id,
+                    next_target_mode,
+                )?;
+
+                let updated = Pipeline {
+                    id: existing.id,
+                    name: next_name,
+                    connection_id: next_connection_id,
+                    sink_id: next_sink_id,
+                    policy_id: next_policy_id,
+                    policy_version: next_policy_version,
+                    target_mode: next_target_mode,
+                    schedule_cron: next_schedule_cron,
+                    created_by: existing.created_by,
+                    created_at: existing.created_at,
+                };
+                guard.pipelines.insert(updated.id, updated.clone());
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: updated.id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "policy_id": updated.policy_id,
+                        "policy_version": updated.policy_version,
+                        "connection_id": updated.connection_id,
+                        "sink_id": updated.sink_id,
+                        "target_mode": target_mode_label(updated.target_mode),
+                        "schedule_cron": updated.schedule_cron,
+                    }),
+                };
+                (updated, audit_event)
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
+    async fn delete_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+    ) -> Result<DeletePipelineResponse> {
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (result, audit_rx) = {
+            let mut guard = self.write()?;
+            let (result, audit_event) = {
+                let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    }
+                })?;
+
+                if let Some(active_run) = guard.runs.values().find(|run| {
+                    run.pipeline_id == Some(pipeline_id)
+                        && matches!(
+                            run.status,
+                            RunStatus::Planned | RunStatus::Running | RunStatus::Committing
+                        )
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "pipeline `{}` cannot be deleted while run `{}` is {}",
+                        existing.name,
+                        active_run.id,
+                        run_status_label(active_run.status)
+                    )));
+                }
+
+                guard.pipelines.remove(&pipeline_id);
+                // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs while
+                // preserving the snapshotted `pipeline_name`, compliance reports, and lineage.
+                for run in guard.runs.values_mut() {
+                    if run.pipeline_id == Some(pipeline_id) {
+                        if run.pipeline_name.is_none() {
+                            run.pipeline_name = Some(existing.name.clone());
+                        }
+                        run.pipeline_id = None;
+                    }
+                }
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "pipeline.delete".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline_id.to_string(),
+                    metadata: json!({"name": existing.name}),
+                };
+                (
+                    DeletePipelineResponse {
+                        pipeline_id,
+                        deleted: true,
+                    },
+                    audit_event,
+                )
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (result, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(result)
+    }
+
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse> {
         let guard = self.read()?;
         let pipeline = guard
@@ -4285,7 +4500,8 @@ impl MetadataStore for InMemoryStore {
 
                 let run = Run {
                     id: run_id,
-                    pipeline_id,
+                    pipeline_id: Some(pipeline_id),
+                    pipeline_name: Some(pipeline.name.clone()),
                     snapshot_id: req.snapshot_id,
                     policy_version_id: pv.id,
                     status: RunStatus::Planned,
@@ -4336,7 +4552,7 @@ impl MetadataStore for InMemoryStore {
             .filter(|run| {
                 params
                     .pipeline_id
-                    .is_none_or(|pipeline_id| run.pipeline_id == pipeline_id)
+                    .is_none_or(|pipeline_id| run.pipeline_id == Some(pipeline_id))
             })
             .filter(|run| params.status.is_none_or(|status| run.status == status))
             .cloned()
@@ -6311,6 +6527,17 @@ fn target_mode_label(mode: TargetMode) -> &'static str {
     match mode {
         TargetMode::Raw => "raw",
         TargetMode::Lake => "lake",
+    }
+}
+
+fn run_status_label(status: RunStatus) -> &'static str {
+    match status {
+        RunStatus::Planned => "planned",
+        RunStatus::Running => "running",
+        RunStatus::Committing => "committing",
+        RunStatus::Committed => "committed",
+        RunStatus::Failed => "failed",
+        RunStatus::Aborted => "aborted",
     }
 }
 
@@ -9798,7 +10025,8 @@ mod tests {
                     hist_run_id,
                     Run {
                         id: hist_run_id,
-                        pipeline_id: pipeline.id,
+                        pipeline_id: Some(pipeline.id),
+                        pipeline_name: Some(pipeline.name.clone()),
                         snapshot_id: None,
                         policy_version_id: committed_sample.policy_version_id,
                         status: RunStatus::Committed,
