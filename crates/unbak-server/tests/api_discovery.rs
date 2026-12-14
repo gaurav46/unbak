@@ -550,6 +550,7 @@ async fn create_connection_rejects_mssql_bak_traversal_and_arbitrary_host_paths(
     }
 
     // Valid relative path and valid path inside allowed_backup_dir succeed.
+    let mut created_id = None;
     for (name, config) in [
         ("ok-rel", json!({ "uri": "nightly/clinic.bak" })),
         (
@@ -557,7 +558,7 @@ async fn create_connection_rejects_mssql_bak_traversal_and_arbitrary_host_paths(
             json!({ "uri": "file:///var/backups/nightly/clinic.bak" }),
         ),
     ] {
-        let (status, _) = send_json(
+        let (status, body) = send_json(
             &app,
             Method::POST,
             "/api/connections",
@@ -575,5 +576,40 @@ async fn create_connection_rejects_mssql_bak_traversal_and_arbitrary_host_paths(
             StatusCode::CREATED,
             "expected HTTP 201 for `{name}`"
         );
+        if created_id.is_none() {
+            created_id = body["id"].as_str().map(str::to_owned);
+        }
     }
+
+    // Updating an existing connection via PATCH must enforce the same path confinement.
+    let conn_id = created_id.expect("created connection id");
+    let patch_path = format!("/api/connections/{conn_id}");
+    for (label, bad_config) in [
+        ("patch-traversal", json!({ "uri": "../outside/canary.txt" })),
+        ("patch-outside-abs", json!({ "uri": "/outside/canary.bak" })),
+    ] {
+        let (status, _) = send_json(
+            &app,
+            Method::PATCH,
+            &patch_path,
+            Some(&operator_tok),
+            Some(json!({ "config": bad_config })),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected HTTP 422 for `{label}`"
+        );
+    }
+
+    let (status, _) = send_json(
+        &app,
+        Method::PATCH,
+        &patch_path,
+        Some(&operator_tok),
+        Some(json!({ "config": { "uri": "file:///var/backups/nightly/clinic-v2.bak" } })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
 }
