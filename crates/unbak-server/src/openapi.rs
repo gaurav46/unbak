@@ -603,36 +603,160 @@ fn build_paths() -> Value {
             }
         }),
     );
-    add(
-        "/api/audit",
+    let audit_filter_params = json!([
+        {
+            "name": "actor_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by exact actor user UUID",
+            "schema": { "type": "string", "format": "uuid" }
+        },
+        {
+            "name": "actor_role",
+            "in": "query",
+            "required": false,
+            "description": "Filter by actor role (case-insensitive, e.g. admin, approver)",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "action",
+            "in": "query",
+            "required": false,
+            "description": "Filter by action prefix or exact action name (e.g. policy.version.approve or policy.)",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "resource_kind",
+            "in": "query",
+            "required": false,
+            "description": "Filter by target resource kind (case-insensitive, e.g. policy, run)",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive lower bound UTC timestamp (RFC 3339)",
+            "schema": { "type": "string", "format": "date-time" }
+        },
+        {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "description": "Inclusive upper bound UTC timestamp (RFC 3339)",
+            "schema": { "type": "string", "format": "date-time" }
+        }
+    ]);
+
+    let mut list_audit_params = vec![
         json!({
-            "get": with_rate_limit_response(op(
-                "listAudit",
-                "audit",
-                "List hash-chained and ML-DSA-65 signed audit entries (audit:read)",
-                true,
-                json!([
-                    {
-                        "name": "limit",
-                        "in": "query",
-                        "required": false,
-                        "description": "Maximum number of entries to return (default 100, max 500)",
-                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
-                    },
-                    {
-                        "name": "offset",
-                        "in": "query",
-                        "required": false,
-                        "description": "Zero-based starting offset into the ordered audit log (default 0)",
-                        "schema": { "type": "integer", "minimum": 0 }
-                    }
-                ]),
-                None,
-                "200",
-                ref_schema("AuditListResponse")
-            ))
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of entries to return (default 100, max 500)",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
         }),
-    );
+        json!({
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "description": "Zero-based starting offset into the ordered audit log (default 0)",
+            "schema": { "type": "integer", "minimum": 0 }
+        }),
+    ];
+    if let Some(filters) = audit_filter_params.as_array() {
+        list_audit_params.extend(filters.iter().cloned());
+    }
+
+    let mut list_audit_op = with_rate_limit_response(op(
+        "listAudit",
+        "audit",
+        "List hash-chained and ML-DSA-65 signed audit entries with optional filters (audit:read)",
+        true,
+        Value::Array(list_audit_params),
+        None,
+        "200",
+        ref_schema("AuditListResponse"),
+    ));
+    if let Some(responses) = list_audit_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid query parameter or date range (from > to)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add("/api/audit", json!({ "get": list_audit_op }));
+
+    let mut export_audit_params = vec![
+        json!({
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "description": "Export file format (csv or json, default csv)",
+            "schema": { "type": "string", "enum": ["csv", "json"], "default": "csv" }
+        }),
+        json!({
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Maximum number of matching entries to export (default 10000, max 10000; responses are also capped at 16 MiB)",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 10000 }
+        }),
+    ];
+    if let Some(filters) = audit_filter_params.as_array() {
+        export_audit_params.extend(filters.iter().cloned());
+    }
+    let export_audit_op = with_rate_limit_response(json!({
+        "operationId": "exportAudit",
+        "tags": ["audit"],
+        "summary": "Download filtered audit entries as CSV or compact JSON (max 10,000 rows / 16 MiB) and record an audit.export event (audit:read)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": export_audit_params,
+        "responses": {
+            "200": {
+                "description": "Downloadable CSV or compact JSON audit export attachment (capped at 10,000 rows or 16 MiB)",
+                "headers": {
+                    "X-Audit-Export-Truncated": {
+                        "description": "Set to `true` when additional matching entries were omitted due to row or byte bounds",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
+                    }
+                },
+                "content": {
+                    "text/csv": { "schema": { "type": "string" } },
+                    "application/json": { "schema": { "type": "array", "items": ref_schema("AuditEntry") } }
+                }
+            },
+            "400": {
+                "description": "Invalid format or date range (from > to)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "401": {
+                "description": "Authentication required",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "403": {
+                "description": "Insufficient permissions (requires audit:read)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "422": {
+                "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }
+        }
+    }));
+    add("/api/audit/export", json!({ "get": export_audit_op }));
     add(
         "/api/audit/verify",
         json!({
@@ -2149,10 +2273,23 @@ mod tests {
         );
         assert!(paths.contains_key("/api/worker/lease"));
         assert!(paths.contains_key("/api/audit"));
+        assert!(paths.contains_key("/api/audit/export"));
         assert!(paths.contains_key("/api/audit/verify"));
+        assert!(
+            paths["/api/audit"]["get"]["responses"]["422"].is_object(),
+            "/api/audit must document 422 Unprocessable Entity"
+        );
         assert!(
             paths["/api/audit"]["get"]["responses"]["429"].is_object(),
             "/api/audit must document 429 Too Many Requests"
+        );
+        assert!(
+            paths["/api/audit/export"]["get"]["responses"]["422"].is_object(),
+            "/api/audit/export must document 422 Unprocessable Entity"
+        );
+        assert!(
+            paths["/api/audit/export"]["get"]["responses"]["429"].is_object(),
+            "/api/audit/export must document 429 Too Many Requests"
         );
         assert!(
             paths["/api/audit/verify"]["get"]["responses"]["429"].is_object(),

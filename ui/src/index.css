@@ -292,3 +292,64 @@
     font-size: 18px;
   }
 }
+
+/* Dedicated print layout for RunDetail compliance reports (Print PDF). */
+@media print {
+  @page {
+    margin: 14mm;
+  }
+
+  :root,
+  :root[data-theme='dark'] {
+    color-scheme: light;
+    --md-surface: #ffffff;
+    --md-surface-container-lowest: #ffffff;
+    --md-surface-container-low: #f8fafb;
+    --md-surface-container: #f1f5f9;
+    --md-on-surface: #0f172a;
+    --md-on-surface-variant: #334155;
+    --md-muted: #475569;
+    --md-divider: #cbd5e1;
+    --md-outline-variant: #94a3b8;
+  }
+
+  body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    padding: 0 !important;
+  }
+
+  #main-content {
+    padding: 0 !important;
+    margin: 0 !important;
+    max-width: none !important;
+  }
+
+  .print-compliance-section,
+  .print-lineage-section {
+    border: 1px solid #cbd5e1 !important;
+    box-shadow: none !important;
+  }
+
+  .print-compliance-section .overflow-x-auto,
+  .print-lineage-section .overflow-x-auto {
+    overflow: visible !important;
+  }
+
+  .print-compliance-section table,
+  .print-lineage-section table {
+    width: 100%;
+    border-collapse: collapse;
+  }
+
+  .print-compliance-section thead,
+  .print-lineage-section thead {
+    display: table-header-group;
+  }
+
+  .print-compliance-section tr,
+  .print-lineage-section tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+}
