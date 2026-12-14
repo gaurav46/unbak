@@ -1684,6 +1684,8 @@ fn build_schemas() -> Value {
                 "version": { "type": "integer", "minimum": 1 },
                 "state": ref_schema("PolicyVersionState"),
                 "author_id": { "type": "string", "format": "uuid" },
+                "author_display_name": { "type": ["string", "null"] },
+                "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -1717,6 +1719,8 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "approver_id": { "type": "string", "format": "uuid" },
+                "approver_display_name": { "type": ["string", "null"] },
+                "approver_username": { "type": ["string", "null"] },
                 "decision": ref_schema("ApprovalDecision"),
                 "comment": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" }

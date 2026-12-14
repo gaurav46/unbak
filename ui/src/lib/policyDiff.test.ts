@@ -43,9 +43,8 @@ describe('diffPolicyDefinitions', () => {
         { schema_name: 'dbo', table_name: 'Visits', columns: [{ column: 'id', action: 'keep' }] },
       ],
     };
-    const diff = diffPolicyDefinitions(base, next).map(
-      (d) => `${d.changeType} ${d.table} ${d.target}`,
-    );
+    const diffEntries = diffPolicyDefinitions(base, next);
+    const diff = diffEntries.map((d) => `${d.changeType} ${d.table} ${d.target}`);
     expect(diff).toEqual([
       'removed dbo.Patients column patient_id',
       'changed dbo.Patients column zip_code',
@@ -55,6 +54,19 @@ describe('diffPolicyDefinitions', () => {
       'added dbo.Visits table',
       'added dbo.Visits column id',
     ]);
+    expect(diffEntries[1]).toMatchObject({
+      target: 'column zip_code',
+      before: 'Generalize · Quasi-Identifier',
+      after: 'Null · Quasi-Identifier',
+    });
+    expect(diffEntries[2]).toMatchObject({
+      target: 'column mrn',
+      after: 'Tokenize · Direct PHI',
+    });
+    expect(diffEntries[6]).toMatchObject({
+      target: 'column id',
+      after: 'Keep · Unclassified',
+    });
   });
 
   it('reports removed tables and nothing for identical definitions', () => {

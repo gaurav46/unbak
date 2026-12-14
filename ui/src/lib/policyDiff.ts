@@ -4,6 +4,7 @@ import type {
   PolicyRowRule,
   PolicyTableRule,
 } from '../api/types';
+import { formatClassificationLabel, formatColumnAction } from './presentation';
 
 export type ChangeType = 'added' | 'removed' | 'changed';
 
@@ -19,7 +20,7 @@ export interface PolicyDiffEntry {
 const key = (t: PolicyTableRule) => `${t.schema_name}.${t.table_name}`;
 
 function describeColumn(c: PolicyColumnRule): string {
-  const parts = [c.action, c.classification ?? 'unclassified'];
+  const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   return parts.join(' · ');

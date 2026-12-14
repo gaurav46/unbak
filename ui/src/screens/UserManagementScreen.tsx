@@ -199,39 +199,6 @@ export function UserManagementScreen({
 
   return (
     <div className="space-y-5">
-      {/* Post-Quantum Security Posture Banner */}
-      <section
-        aria-label="Post-quantum security posture"
-        className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800">
-            <ShieldCheck className="h-5 w-5" aria-hidden="true" />
-          </div>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-emerald-900">
-              End-to-End NIST Post-Quantum Cryptography Active
-            </div>
-            <div className="text-xs text-emerald-800 break-words">
-              FIPS 203 <span className="font-mono font-medium">ML-KEM-768</span> credential
-              encapsulation · FIPS 204 <span className="font-mono font-medium">ML-DSA-65</span>{' '}
-              signed bearer tokens &amp; tamper-evident audit log
-            </div>
-          </div>
-        </div>
-        {pqcKeys && (
-          <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-emerald-900">
-            <span className="rounded-lg bg-white/80 border border-emerald-200 px-2 py-1">
-              KEM: {pqcKeys.credential_kem.key_id} (
-              {shortFingerprint(pqcKeys.credential_kem.fingerprint_sha256)})
-            </span>
-            <span className="rounded-lg bg-white/80 border border-emerald-200 px-2 py-1">
-              DSA: {pqcKeys.audit_signing.key_id}
-            </span>
-          </div>
-        )}
-      </section>
-
       {availableTabs.length === 0 ? (
         <section className="rounded-2xl border border-slate-200 bg-white p-6 space-y-4">
           <div className="flex items-start gap-3">
@@ -513,7 +480,7 @@ function UsersTab({ currentUserId, callerPermissions, permissions, pqcKeys }: Us
                     setShowCreateForm(false);
                     setFeedback({
                       kind: 'ok',
-                      text: `Created user ${created.username} with ML-KEM-768 protected credentials.`,
+                      text: `Created user ${created.username}.`,
                     });
                   }}
                   onCancel={() => setShowCreateForm(false)}
@@ -750,7 +717,7 @@ function UsersTab({ currentUserId, callerPermissions, permissions, pqcKeys }: Us
                                 setResetUserId(null);
                                 setFeedback({
                                   kind: 'ok',
-                                  text: `Reset password for ${u.username} via ML-KEM-768 and revoked ${res.revoked_count} active session(s).`,
+                                  text: `Reset password for ${u.username} and revoked ${res.revoked_count} active session(s).`,
                                 });
                               }}
                               onCancel={() => setResetUserId(null)}
@@ -835,7 +802,7 @@ function CreateUserForm({
     e.preventDefault();
     setError(null);
     if (!pqcKeys) {
-      setError('Waiting for server ML-KEM-768 public key.');
+      setError('Waiting for encryption key from server.');
       return;
     }
     if (selectedRoles.length === 0) {
@@ -888,7 +855,7 @@ function CreateUserForm({
         <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
         <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
           <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-          ML-KEM-768 encrypted transport
+          Encrypted transport
         </span>
       </div>
 
@@ -1007,7 +974,7 @@ function CreateUserForm({
       <HighRiskConfirmationBanner
         permissions={grantedHighRisk}
         headingPrefix="High-risk permissions selected"
-        confirmationLabel="I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit log)."
+        confirmationLabel="I confirm granting these high-risk permissions (recorded in the signed audit log)."
         note={
           includesDelegatedApprover
             ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
@@ -1026,7 +993,7 @@ function CreateUserForm({
           className="inline-flex min-h-10 items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
         >
           <UserPlus className="h-4 w-4" aria-hidden="true" />
-          {pending ? 'Encapsulating & creating…' : 'Create user (ML-KEM-768)'}
+          {pending ? 'Creating user…' : 'Create user'}
         </button>
         <OutlinedButton
           onClick={onCancel}
@@ -1343,7 +1310,7 @@ function ResetPasswordPanel({
     >
       <div className="flex-1 min-w-[200px]">
         <label htmlFor={`reset-pw-${user.id}`} className="block text-xs font-medium text-slate-700">
-          New password for {user.username} (encrypted via ML-KEM-768 · revokes sessions)
+          New password for {user.username} (encrypted · revokes sessions)
         </label>
         <TextInput
           id={`reset-pw-${user.id}`}
@@ -1362,7 +1329,7 @@ function ResetPasswordPanel({
           disabled={pending || !pqcKeys}
           className="min-h-9 rounded-full bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
         >
-          {pending ? 'Encapsulating…' : 'Set password (ML-KEM-768)'}
+          {pending ? 'Setting password…' : 'Set password'}
         </button>
         <OutlinedButton onClick={onCancel} className="min-h-9 rounded-full px-3 py-1.5 text-xs">
           Cancel
@@ -2453,6 +2420,39 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit, canReadRoles }: Pqc
 
   return (
     <div className="space-y-5">
+      {/* Post-Quantum Security Posture Banner */}
+      <section
+        aria-label="Post-quantum security posture"
+        className="rounded-2xl border border-emerald-200 bg-emerald-50/70 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-100 text-emerald-800">
+            <ShieldCheck className="h-5 w-5" aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <div className="text-sm font-semibold text-emerald-900">
+              End-to-End NIST Post-Quantum Cryptography Active
+            </div>
+            <div className="text-xs text-emerald-800 break-words">
+              FIPS 203 <span className="font-mono font-medium">ML-KEM-768</span> credential
+              encapsulation · FIPS 204 <span className="font-mono font-medium">ML-DSA-65</span>{' '}
+              signed bearer tokens &amp; tamper-evident audit log
+            </div>
+          </div>
+        </div>
+        {pqcKeys && (
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono text-emerald-900">
+            <span className="rounded-lg bg-white/80 border border-emerald-200 px-2 py-1">
+              KEM: {pqcKeys.credential_kem.key_id} (
+              {shortFingerprint(pqcKeys.credential_kem.fingerprint_sha256)})
+            </span>
+            <span className="rounded-lg bg-white/80 border border-emerald-200 px-2 py-1">
+              DSA: {pqcKeys.audit_signing.key_id}
+            </span>
+          </div>
+        )}
+      </section>
+
       {/* Active PQC Key Cards */}
       {pqcKeys && (
         <section

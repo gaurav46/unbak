@@ -1003,6 +1003,29 @@ impl StoreInner {
         }
     }
 
+    fn resolve_actor(&self, user_id: Uuid) -> (Option<String>, Option<String>) {
+        self.users
+            .get(&user_id)
+            .map(|u| (Some(u.display_name.clone()), Some(u.username.clone())))
+            .unwrap_or((None, None))
+    }
+
+    fn enrich_policy_version(&self, pv: &PolicyVersion) -> PolicyVersion {
+        let (author_display_name, author_username) = self.resolve_actor(pv.author_id);
+        let mut enriched = pv.clone();
+        enriched.author_display_name = author_display_name;
+        enriched.author_username = author_username;
+        enriched
+    }
+
+    fn enrich_approval_record(&self, approval: &ApprovalRecord) -> ApprovalRecord {
+        let (approver_display_name, approver_username) = self.resolve_actor(approval.approver_id);
+        let mut enriched = approval.clone();
+        enriched.approver_display_name = approver_display_name;
+        enriched.approver_username = approver_username;
+        enriched
+    }
+
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
         let user_count = u32::try_from(
             self.users
@@ -3464,6 +3487,8 @@ impl MetadataStore for InMemoryStore {
                     version: next_ver,
                     state: PolicyVersionState::Draft,
                     author_id: actor.id(),
+                    author_display_name: None,
+                    author_username: None,
                     definition: req.definition,
                     definition_hash,
                     created_at: Timestamp::now(),
@@ -3473,6 +3498,7 @@ impl MetadataStore for InMemoryStore {
                 guard
                     .policy_versions
                     .insert((policy_id, next_ver), pv.clone());
+                let enriched_pv = guard.enrich_policy_version(&pv);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3481,7 +3507,7 @@ impl MetadataStore for InMemoryStore {
                     resource_id: pv.id.to_string(),
                     metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv.definition_hash}),
                 };
-                (pv, audit_event)
+                (enriched_pv, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -3520,6 +3546,7 @@ impl MetadataStore for InMemoryStore {
                 {
                     policy.latest_version_state = Some(PolicyVersionState::InReview);
                 }
+                let enriched_updated = guard.enrich_policy_version(&updated);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3528,7 +3555,7 @@ impl MetadataStore for InMemoryStore {
                     resource_id: updated.id.to_string(),
                     metadata: json!({"policy_id": policy_id, "version": version}),
                 };
-                (updated, audit_event)
+                (enriched_updated, audit_event)
             };
             let audit_rx = audit_permit.enqueue(audit_event);
             (result, audit_rx)
@@ -3620,6 +3647,8 @@ impl MetadataStore for InMemoryStore {
                     id: Uuid::new_v4(),
                     policy_version_id: updated.id,
                     approver_id: actor.id(),
+                    approver_display_name: None,
+                    approver_username: None,
                     decision: ApprovalDecision::Approved,
                     comment: req.comment,
                     created_at: Timestamp::now(),
@@ -3629,6 +3658,8 @@ impl MetadataStore for InMemoryStore {
                     .entry(updated.id)
                     .or_default()
                     .push(approval.clone());
+                let enriched_version = guard.enrich_policy_version(&updated);
+                let enriched_approval = guard.enrich_approval_record(&approval);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3644,8 +3675,8 @@ impl MetadataStore for InMemoryStore {
                 };
                 (
                     PolicyDecisionResponse {
-                        policy_version: updated,
-                        approval,
+                        policy_version: enriched_version,
+                        approval: enriched_approval,
                     },
                     audit_event,
                 )
@@ -3695,6 +3726,8 @@ impl MetadataStore for InMemoryStore {
                     id: Uuid::new_v4(),
                     policy_version_id: updated.id,
                     approver_id: actor.id(),
+                    approver_display_name: None,
+                    approver_username: None,
                     decision: ApprovalDecision::Rejected,
                     comment: req.comment,
                     created_at: Timestamp::now(),
@@ -3704,6 +3737,8 @@ impl MetadataStore for InMemoryStore {
                     .entry(updated.id)
                     .or_default()
                     .push(approval.clone());
+                let enriched_version = guard.enrich_policy_version(&updated);
+                let enriched_approval = guard.enrich_approval_record(&approval);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -3718,8 +3753,8 @@ impl MetadataStore for InMemoryStore {
                 };
                 (
                     PolicyDecisionResponse {
-                        policy_version: updated,
-                        approval,
+                        policy_version: enriched_version,
+                        approval: enriched_approval,
                     },
                     audit_event,
                 )
@@ -3748,7 +3783,7 @@ impl MetadataStore for InMemoryStore {
             .range((policy_id, 0)..=(policy_id, u32::MAX))
             .rev()
             .filter(|(_, pv)| state.is_none_or(|s| pv.state == s))
-            .map(|(_, pv)| pv.clone())
+            .map(|(_, pv)| guard.enrich_policy_version(pv))
             .collect();
         Ok(versions)
     }
@@ -3778,12 +3813,20 @@ impl MetadataStore for InMemoryStore {
         let pv = guard
             .policy_versions
             .get(&(policy_id, target_ver))
-            .cloned()
+            .map(|pv| guard.enrich_policy_version(pv))
             .ok_or(ServerError::NotFound {
                 resource: "policy_version",
                 id: format!("{policy_id}:v{target_ver}"),
             })?;
-        let approvals = guard.approvals.get(&pv.id).cloned().unwrap_or_default();
+        let approvals = guard
+            .approvals
+            .get(&pv.id)
+            .map(|list| {
+                list.iter()
+                    .map(|a| guard.enrich_approval_record(a))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(PolicyExport {
             export_version: "1".to_owned(),
             policy,

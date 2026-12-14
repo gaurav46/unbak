@@ -59,7 +59,7 @@ export const NAV_ITEMS: readonly NavItem[] = [
     id: 'catalog',
     label: 'Catalog Explorer',
     shortLabel: 'Catalog',
-    description: 'Schema/table tree and virtualized wide column grid',
+    description: 'Browse schemas, tables, and column classifications',
     icon: FolderTree,
   },
   {

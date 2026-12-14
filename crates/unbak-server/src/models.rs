@@ -1499,6 +1499,12 @@ pub struct PolicyVersion {
     pub state: PolicyVersionState,
     /// Author user ID (enforced `author_id != approver_id` during approval).
     pub author_id: Uuid,
+    /// Server-resolved author display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_display_name: Option<String>,
+    /// Server-resolved author username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author_username: Option<String>,
     /// Policy table/column/row definition.
     pub definition: PolicyDefinition,
     /// SHA-256 hex digest of canonical serialized `definition`.
@@ -1545,6 +1551,12 @@ pub struct ApprovalRecord {
     pub policy_version_id: Uuid,
     /// Approver user ID.
     pub approver_id: Uuid,
+    /// Server-resolved approver display name (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_display_name: Option<String>,
+    /// Server-resolved approver username (`None` if the user account was deleted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approver_username: Option<String>,
     /// Decision (`approved` or `rejected`).
     pub decision: ApprovalDecision,
     /// Review comment.

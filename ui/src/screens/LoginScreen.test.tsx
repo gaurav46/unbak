@@ -42,21 +42,26 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
     expect(statusRegion).toHaveClass('bg-slate-50');
     expect(within(statusRegion).getByRole('status')).toHaveTextContent(
       /connecting to unbak-server/i,
     );
-    expect(statusRegion).toHaveTextContent(/fetching nist fips 203 public key/i);
-    expect(statusRegion).not.toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+    expect(statusRegion).toHaveTextContent(/preparing encrypted sign-in/i);
+    expect(statusRegion).not.toHaveTextContent(/encrypted sign-in active/i);
     expect(screen.getByRole('button', { name: /sign in/i })).toBeDisabled();
 
     releaseKeys();
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
     expect(statusRegion).toHaveClass('bg-emerald-50');
+    expect(statusRegion).not.toHaveTextContent(/kem-2026-01/);
+    const detailsToggle = within(statusRegion).getByRole('button', { name: /security details/i });
+    expect(detailsToggle).toHaveAttribute('aria-expanded', 'false');
+    await userEvent.setup().click(detailsToggle);
+    expect(detailsToggle).toHaveAttribute('aria-expanded', 'true');
     expect(statusRegion).toHaveTextContent(/kem-2026-01/);
     expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
   });
@@ -99,7 +104,7 @@ describe('LoginScreen', () => {
     render(<App />);
 
     const statusRegion = await screen.findByRole('region', {
-      name: /post-quantum transport status/i,
+      name: /sign-in security status/i,
     });
     await waitFor(() => {
       expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
@@ -122,9 +127,10 @@ describe('LoginScreen', () => {
     releaseRetry!();
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
     expect(statusRegion).toHaveClass('bg-emerald-50');
+    await user.click(within(statusRegion).getByRole('button', { name: /security details/i }));
     expect(statusRegion).toHaveTextContent(/kem-recovered/);
     expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
   });
@@ -156,7 +162,7 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
       expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
     });
@@ -166,8 +172,11 @@ describe('LoginScreen', () => {
     focusManager.setFocused(true);
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
+    await userEvent
+      .setup()
+      .click(within(statusRegion).getByRole('button', { name: /security details/i }));
     expect(statusRegion).toHaveTextContent(/kem-focus-recovered/);
     expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
   });
@@ -177,9 +186,9 @@ describe('LoginScreen', () => {
 
     render(<App />);
 
-    const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
+    const statusRegion = screen.getByRole('region', { name: /sign-in security status/i });
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
 
     await user.type(screen.getByLabelText(/username/i), 'casey.admin');
@@ -214,7 +223,7 @@ describe('LoginScreen', () => {
     await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
 
     await waitFor(() => {
-      expect(statusRegion).toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
     });
     expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
   });

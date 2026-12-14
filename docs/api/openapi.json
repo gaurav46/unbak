@@ -29,9 +29,21 @@
       },
       "ApprovalRecord": {
         "properties": {
+          "approver_display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "approver_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "approver_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "comment": {
             "type": "string"
@@ -2034,9 +2046,21 @@
       },
       "PolicyVersion": {
         "properties": {
+          "author_display_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "author_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "author_username": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "created_at": {
             "format": "date-time",

@@ -374,4 +374,53 @@ describe('ApprovalsScreen', () => {
       await screen.findByText(/no policy versions are waiting for review/i),
     ).toBeInTheDocument();
   });
+
+  it('shows resolved author/approver names without calling /api/users, formats timestamps, and hides hash inside Audit details', async () => {
+    const user = userEvent.setup();
+    const userGets: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      if (new URL(request.url).pathname === `${API_BASE}/users`) {
+        userGets.push(request.url);
+      }
+    };
+
+    server.events.on('request:start', onRequest);
+    try {
+      renderAppAs('morgan.approver', 'approvals');
+
+      const peer = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      // Resolved author display name instead of opaque `user <suffix>`, plus formatted UTC timestamp.
+      expect(within(peer).getByText('Alex Chen')).toBeInTheDocument();
+      expect(within(peer).getByText(/submitted 2026-12-03 14:00:00 utc/i)).toBeInTheDocument();
+      expect(peer.textContent).not.toMatch(/user 0000/i);
+
+      // Plain-language classification labels appear in the diff table.
+      expect(within(peer).getByText(/Redact · Direct PHI/)).toBeInTheDocument();
+      expect(within(peer).getAllByText(/Quasi-Identifier/).length).toBeGreaterThan(0);
+
+      // Verification hash is hidden by default inside the collapsible Audit details disclosure.
+      const auditToggle = within(peer).getByRole('button', { name: /audit details/i });
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'false');
+      expect(within(peer).queryByText(/fnv1a:/i)).not.toBeInTheDocument();
+
+      await user.click(auditToggle);
+      expect(auditToggle).toHaveAttribute('aria-expanded', 'true');
+      expect(within(peer).getByText(/fnv1a:/i)).toBeInTheDocument();
+      expect(within(peer).getByRole('button', { name: /copy hash/i })).toBeInTheDocument();
+
+      // Approve and verify recorded decision shows formatted timestamp and zero /api/users calls.
+      await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+      expect(await within(peer).findByText('Approved')).toBeInTheDocument();
+      expect(within(peer).getByText(/recorded decisions/i)).toBeInTheDocument();
+      expect(
+        within(peer).getAllByText(/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/).length,
+      ).toBeGreaterThanOrEqual(2);
+      expect(userGets).toHaveLength(0);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
 });

@@ -1049,8 +1049,10 @@ export interface components {
             comment?: string;
         };
         ApprovalRecord: {
+            approver_display_name?: string | null;
             /** Format: uuid */
             approver_id: string;
+            approver_username?: string | null;
             comment: string;
             /** Format: date-time */
             created_at: string;
@@ -1556,8 +1558,10 @@ export interface components {
             table_name: string;
         };
         PolicyVersion: {
+            author_display_name?: string | null;
             /** Format: uuid */
             author_id: string;
+            author_username?: string | null;
             /** Format: date-time */
             created_at: string;
             definition: components["schemas"]["PolicyDefinition"];
