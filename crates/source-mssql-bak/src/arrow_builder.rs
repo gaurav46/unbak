@@ -19,7 +19,7 @@ use unbak_types::LogicalType;
 
 use crate::catalog::PhysicalColumn;
 use crate::error::{BakError, BakResult};
-use crate::lob::{DEFAULT_MAX_LOB_BYTES, LobPageStore};
+use crate::lob::{DEFAULT_MAX_LOB_BYTES, LobPageStore, LobStoreRef};
 use crate::page_compression::{PageCompressionInfo, ResolvedPageColumn, resolve_page_cd_column};
 use crate::record::ParsedRecord;
 use crate::record_cd::{
@@ -172,13 +172,19 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
-        self.append_record_with_lob_reserve(record, lob_store, max_lob_bytes, budget, 0)
+        self.append_record_with_lob_reserve(
+            record,
+            lob_store.map(LobStoreRef::Borrowed),
+            max_lob_bytes,
+            budget,
+            0,
+        )
     }
 
     pub(crate) fn append_record_with_lob_reserve(
         &mut self,
         record: &ParsedRecord<'_>,
-        lob_store: Option<&LobPageStore<'_>>,
+        lob_store: Option<LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
@@ -287,13 +293,19 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
-        self.append_cd_record_with_lob_reserve(record, lob_store, max_lob_bytes, budget, 0)
+        self.append_cd_record_with_lob_reserve(
+            record,
+            lob_store.map(LobStoreRef::Borrowed),
+            max_lob_bytes,
+            budget,
+            0,
+        )
     }
 
     pub(crate) fn append_cd_record_with_lob_reserve(
         &mut self,
         record: &ParsedCdRecord<'_>,
-        lob_store: Option<&LobPageStore<'_>>,
+        lob_store: Option<LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
@@ -416,14 +428,21 @@ impl ProjectedBatchBuilder {
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
     ) -> BakResult<()> {
-        self.append_page_cd_record_with_lob_reserve(record, ci, lob_store, max_lob_bytes, budget, 0)
+        self.append_page_cd_record_with_lob_reserve(
+            record,
+            ci,
+            lob_store.map(LobStoreRef::Borrowed),
+            max_lob_bytes,
+            budget,
+            0,
+        )
     }
 
     pub(crate) fn append_page_cd_record_with_lob_reserve(
         &mut self,
         record: &ParsedCdRecord<'_>,
         ci: &PageCompressionInfo<'_>,
-        lob_store: Option<&LobPageStore<'_>>,
+        lob_store: Option<LobStoreRef<'_>>,
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         lob_reserved_bytes: usize,
