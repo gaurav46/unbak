@@ -7,7 +7,7 @@
 //! affected tables via their allocation unit IDs so P1 compliance reports can report fuzzy-backup
 //! consistency (`docs/plan/04-phases.md` W1.1 & `docs/plan/06-testing.md` §6.1).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use unbak_core::TableId;
 
@@ -150,6 +150,128 @@ impl FuzzyLsnTracker {
     }
 }
 
+/// Streaming page-LSN accumulator for single-pass backup metadata scans where pages may appear
+/// before boot page `(1:9)` or before system catalog discovery completes.
+///
+/// Never retains raw 8 KiB page bytes:
+/// - Before `checkpoint_lsn` is discovered on boot page `(1:9)`, records lightweight
+///   `(PageLsn, Option<au_id>)` summaries for non-zero LSN pages.
+/// - As soon as [`Self::set_checkpoint_lsn`] is called, drains and frees the pre-boot summary
+///   buffer and tracks `pages_modified_during_backup` and `modified_aus` in O(1) per page.
+/// - At [`Self::finish`], attributes `modified_aus` to user tables from [`DiscoveredBackup`].
+#[derive(Debug, Default, Clone)]
+pub struct StreamingFuzzyLsnAccumulator {
+    checkpoint_lsn: Option<PageLsn>,
+    total_pages: u64,
+    pages_modified_during_backup: u64,
+    min_lsn: Option<PageLsn>,
+    max_lsn: Option<PageLsn>,
+    pre_boot_pages: Vec<(PageLsn, Option<u64>)>,
+    modified_aus: HashSet<u64>,
+}
+
+impl StreamingFuzzyLsnAccumulator {
+    /// Construct an empty [`StreamingFuzzyLsnAccumulator`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a single parsed [`PageHeader`] without requiring `checkpoint_lsn` or catalog
+    /// allocation units upfront.
+    pub fn observe_page(&mut self, header: &PageHeader) {
+        self.total_pages = self.total_pages.saturating_add(1);
+
+        if header.lsn.is_zero() {
+            return;
+        }
+
+        self.min_lsn = Some(match self.min_lsn {
+            Some(cur) => cur.min(header.lsn),
+            None => header.lsn,
+        });
+        self.max_lsn = Some(match self.max_lsn {
+            Some(cur) => cur.max(header.lsn),
+            None => header.lsn,
+        });
+
+        let data_or_lob_au = matches!(
+            header.page_type,
+            PageType::Data | PageType::TextMix | PageType::TextTree
+        )
+        .then(|| header.allocation_unit_id());
+
+        if let Some(cp) = self.checkpoint_lsn {
+            if header.lsn > cp {
+                self.pages_modified_during_backup =
+                    self.pages_modified_during_backup.saturating_add(1);
+                if let Some(au_id) = data_or_lob_au {
+                    self.modified_aus.insert(au_id);
+                }
+            }
+        } else {
+            self.pre_boot_pages.push((header.lsn, data_or_lob_au));
+        }
+    }
+
+    /// Supply the backup checkpoint LSN as soon as boot page `(1:9)` is observed, immediately
+    /// draining and freeing any pre-boot page summaries.
+    pub fn set_checkpoint_lsn(&mut self, checkpoint_lsn: PageLsn) {
+        if self.checkpoint_lsn.is_some() {
+            return;
+        }
+        self.checkpoint_lsn = Some(checkpoint_lsn);
+        for (lsn, data_or_lob_au) in std::mem::take(&mut self.pre_boot_pages) {
+            if lsn > checkpoint_lsn {
+                self.pages_modified_during_backup =
+                    self.pages_modified_during_backup.saturating_add(1);
+                if let Some(au_id) = data_or_lob_au {
+                    self.modified_aus.insert(au_id);
+                }
+            }
+        }
+    }
+
+    /// Consume this accumulator and resolve `affected_tables` against the completed
+    /// [`DiscoveredBackup`] catalog.
+    #[must_use]
+    pub fn finish(
+        mut self,
+        discovered: &DiscoveredBackup,
+        override_checkpoint_lsn: Option<PageLsn>,
+    ) -> FuzzyBackupReport {
+        if let Some(cp) = override_checkpoint_lsn.or(discovered.checkpoint_lsn) {
+            self.set_checkpoint_lsn(cp);
+        }
+
+        let mut au_to_table = HashMap::new();
+        for (table_id, layout) in &discovered.layouts {
+            for &auid in &layout.allocation_unit_ids {
+                au_to_table.insert(auid, table_id.clone());
+            }
+            for &auid in &layout.lob_allocation_unit_ids {
+                au_to_table.insert(auid, table_id.clone());
+            }
+        }
+
+        let mut affected_tables = BTreeSet::new();
+        for au_id in self.modified_aus {
+            if let Some(table_id) = au_to_table.get(&au_id) {
+                affected_tables.insert(table_id.clone());
+            }
+        }
+
+        FuzzyBackupReport {
+            total_pages: self.total_pages,
+            pages_modified_during_backup: self.pages_modified_during_backup,
+            checkpoint_lsn: self.checkpoint_lsn,
+            min_lsn: self.min_lsn,
+            max_lsn: self.max_lsn,
+            affected_tables: affected_tables.into_iter().collect(),
+        }
+    }
+}
+
 /// Measure fuzzy-backup LSN consistency across an extracted slice of 8 KiB SQL Server pages.
 ///
 /// # Errors
@@ -267,5 +389,80 @@ mod tests {
         assert!(!report.is_fuzzy());
         assert_eq!(report.pages_modified_during_backup, 0);
         assert_eq!(report.affected_tables, Vec::<TableId>::new());
+    }
+
+    #[test]
+    fn streaming_accumulator_handles_pages_before_boot_page_identically() {
+        let cp = PageLsn {
+            vlf_seq: 42,
+            block_offset: 500,
+            slot_number: 1,
+        };
+        let lsn_before = PageLsn {
+            vlf_seq: 42,
+            block_offset: 400,
+            slot_number: 1,
+        };
+        let lsn_during_1 = PageLsn {
+            vlf_seq: 42,
+            block_offset: 501,
+            slot_number: 2,
+        };
+        let lsn_during_2 = PageLsn {
+            vlf_seq: 43,
+            block_offset: 10,
+            slot_number: 1,
+        };
+
+        let p1 = craft_page_with_lsn(1, 100, 256, 10, lsn_before);
+        let p2 = craft_page_with_lsn(1, 101, 256, 10, lsn_during_1);
+        let p3 = craft_page_with_lsn(3, 102, 256, 10, lsn_during_2);
+
+        let h1 = parse_page_header(&p1).expect("h1");
+        let h2 = parse_page_header(&p2).expect("h2");
+        let h3 = parse_page_header(&p3).expect("h3");
+
+        let table_id = TableId::new("dbo", "pre_boot_tbl");
+        let mut au_map = HashMap::new();
+        au_map.insert(h1.allocation_unit_id(), table_id.clone());
+
+        let mut layouts = std::collections::BTreeMap::new();
+        layouts.insert(
+            table_id.clone(),
+            crate::catalog::TablePhysicalLayout {
+                table_id,
+                object_id: 100,
+                allocation_unit_ids: vec![h1.allocation_unit_id()],
+                lob_allocation_unit_ids: Vec::new(),
+                columns: Vec::new(),
+            },
+        );
+        let discovered = DiscoveredBackup {
+            catalog: unbak_core::Catalog {
+                source_kind: "mssql-bak".to_owned(),
+                database_name: None,
+                snapshot_id: None,
+                tables: Vec::new(),
+            },
+            layouts,
+            checkpoint_lsn: Some(cp),
+        };
+
+        // Reference tracker knows checkpoint LSN upfront.
+        let mut expected_tracker = FuzzyLsnTracker::with_allocation_units(Some(cp), au_map);
+        expected_tracker.observe_page(&h1);
+        expected_tracker.observe_page(&h2);
+        expected_tracker.observe_page(&h3);
+        let expected = expected_tracker.finish();
+
+        // Streaming accumulator sees p1 and p2 BEFORE boot page (checkpoint LSN), and p3 AFTER.
+        let mut acc = StreamingFuzzyLsnAccumulator::new();
+        acc.observe_page(&h1);
+        acc.observe_page(&h2);
+        acc.set_checkpoint_lsn(cp);
+        acc.observe_page(&h3);
+        let actual = acc.finish(&discovered, None);
+
+        assert_eq!(actual, expected);
     }
 }

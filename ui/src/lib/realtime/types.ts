@@ -1,6 +1,4 @@
-import type { EventSeverity, RealtimeEvent, RealtimeEventKind, UserProfile } from '../../api/types';
-
-export type { EventSeverity, RealtimeEvent, RealtimeEventKind };
+import type { RealtimeEvent, UserProfile } from '../../api/types';
 
 /** Terminal WebSocket close code emitted by `unbak-server` on auth failure or revocation. */
 export const WS_CLOSE_UNAUTHORIZED = 4401;

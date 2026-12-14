@@ -64,6 +64,7 @@ import type {
   UpdateUserRequest,
   UserProfile,
 } from '../api/types';
+import { toCsv } from '../lib/export';
 import {
   base64ToBytes,
   bytesToBase64,
@@ -377,8 +378,52 @@ const forbidden = (detail: string) =>
 const notFound = (resource: string, id: string) =>
   new MockHttpError(404, 'not_found', `${resource} \`${id}\` not found`);
 const conflict = (detail: string) => new MockHttpError(409, 'conflict', `conflict: ${detail}`);
+const badRequest = (detail: string) =>
+  new MockHttpError(400, 'bad_request', `bad request: ${detail}`);
 const validation = (detail: string) =>
   new MockHttpError(422, 'validation_error', `validation error: ${detail}`);
+
+function filterMockAuditEntries(url: URL) {
+  const actorId = url.searchParams.get('actor_id')?.trim() || null;
+  const actorRole = url.searchParams.get('actor_role')?.trim().toLowerCase() || null;
+  const action = url.searchParams.get('action')?.trim() || null;
+  const resourceKind = url.searchParams.get('resource_kind')?.trim().toLowerCase() || null;
+  const rawFrom = url.searchParams.get('from')?.trim() || null;
+  const rawTo = url.searchParams.get('to')?.trim() || null;
+
+  let fromMs: number | null = null;
+  let toMs: number | null = null;
+  if (rawFrom) {
+    const parsed = Date.parse(rawFrom);
+    if (!Number.isFinite(parsed)) {
+      throw validation('invalid `from` timestamp');
+    }
+    fromMs = parsed;
+  }
+  if (rawTo) {
+    const parsed = Date.parse(rawTo);
+    if (!Number.isFinite(parsed)) {
+      throw validation('invalid `to` timestamp');
+    }
+    toMs = parsed;
+  }
+  if (fromMs !== null && toMs !== null && fromMs > toMs) {
+    throw badRequest('`from` timestamp must be less than or equal to `to` timestamp');
+  }
+
+  return state.auditEntries.filter((entry) => {
+    if (actorId && entry.actor_id !== actorId) return false;
+    if (actorRole && entry.actor_role.toLowerCase() !== actorRole) return false;
+    if (action && !entry.action.startsWith(action)) return false;
+    if (resourceKind && entry.resource_kind.toLowerCase() !== resourceKind) return false;
+    if (fromMs !== null || toMs !== null) {
+      const occurredMs = Date.parse(entry.occurred_at);
+      if (fromMs !== null && occurredMs < fromMs) return false;
+      if (toMs !== null && occurredMs > toMs) return false;
+    }
+    return true;
+  });
+}
 
 function requirePermission(caller: UserProfile, perm: Permission): void {
   if (!caller.permissions.includes(perm)) {
@@ -1888,6 +1933,7 @@ export const handlers: HttpHandler[] = [
   route('get', '/audit', async ({ url, caller }) => {
     requirePermission(caller, 'audit:read');
     const report = await verifyMockAuditEntries();
+    const filtered = filterMockAuditEntries(url);
     const rawLimit = url.searchParams.get('limit');
     const rawOffset = url.searchParams.get('offset');
     const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 100;
@@ -1896,10 +1942,10 @@ export const handlers: HttpHandler[] = [
       : 100;
     const parsedOffset = rawOffset !== null ? Number.parseInt(rawOffset, 10) : 0;
     const effectiveOffset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
-    const total = state.auditEntries.length;
+    const total = filtered.length;
     const start = Math.min(effectiveOffset, total);
     const end = Math.min(start + effectiveLimit, total);
-    const entries = state.auditEntries.slice(start, end).map((e) => ({ ...e }));
+    const entries = filtered.slice(start, end).map((e) => ({ ...e }));
     return {
       chain_valid: report.chain_valid,
       pqc_verified: report.pqc_signatures_valid,
@@ -1909,6 +1955,103 @@ export const handlers: HttpHandler[] = [
       offset: effectiveOffset,
       has_more: effectiveOffset + entries.length < total,
     };
+  }),
+  http.get(`${API_BASE}/audit/export`, async ({ request }) => {
+    try {
+      const caller = authenticate(request);
+      requirePermission(caller, 'audit:read');
+      const url = new URL(request.url);
+      const rawFormat = (url.searchParams.get('format') ?? 'csv').trim().toLowerCase();
+      if (rawFormat !== 'csv' && rawFormat !== 'json') {
+        throw badRequest('unsupported audit export format; expected `csv` or `json`');
+      }
+      const filtered = filterMockAuditEntries(url);
+      const rawLimit = url.searchParams.get('limit');
+      const parsedLimit = rawLimit !== null ? Number.parseInt(rawLimit, 10) : 10_000;
+      const cap = Number.isFinite(parsedLimit)
+        ? Math.min(10_000, Math.max(1, parsedLimit))
+        : 10_000;
+      const entries = filtered.slice(0, cap).map((e) => ({ ...e }));
+      const truncated = filtered.length > entries.length;
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'audit.export',
+        resource_kind: 'audit_log',
+        resource_id: rawFormat,
+        metadata: {
+          format: rawFormat,
+          exported_count: entries.length,
+          total_matching: filtered.length,
+          truncated,
+        },
+      });
+
+      if (rawFormat === 'json') {
+        return new HttpResponse(JSON.stringify(entries), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="unbak-audit-log.json"',
+            'Cache-Control': 'no-store',
+            'X-Audit-Export-Truncated': truncated ? 'true' : 'false',
+          },
+        });
+      }
+
+      const csvBody = toCsv(
+        [
+          'seq',
+          'id',
+          'occurred_at',
+          'actor_id',
+          'actor_role',
+          'action',
+          'resource_kind',
+          'resource_id',
+          'metadata',
+          'prev_hash',
+          'entry_hash',
+          'pqc_key_id',
+          'pqc_algorithm',
+          'pqc_signature_b64',
+        ],
+        entries.map((entry) => [
+          entry.seq,
+          entry.id,
+          entry.occurred_at,
+          entry.actor_id ?? '',
+          entry.actor_role,
+          entry.action,
+          entry.resource_kind,
+          entry.resource_id,
+          JSON.stringify(entry.metadata ?? {}),
+          entry.prev_hash,
+          entry.entry_hash,
+          entry.pqc_key_id ?? '',
+          entry.pqc_algorithm ?? '',
+          entry.pqc_signature_b64 ?? '',
+        ]),
+      );
+      return new HttpResponse(csvBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="unbak-audit-log.csv"',
+          'Cache-Control': 'no-store',
+          'X-Audit-Export-Truncated': truncated ? 'true' : 'false',
+        },
+      });
+    } catch (err) {
+      if (err instanceof MockHttpError) {
+        return HttpResponse.json(
+          { error: { code: err.code, message: err.message } },
+          { status: err.status },
+        );
+      }
+      throw err;
+    }
   }),
   route('get', '/audit/verify', async ({ caller }) => {
     requirePermission(caller, 'audit:read');

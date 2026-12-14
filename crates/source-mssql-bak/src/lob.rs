@@ -23,6 +23,7 @@ use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::selective::{DecompressedChunkRun, locate_page_in_runs};
 
 /// Fixed byte length of a SQL Server 24-byte `RowOverflowPointer` (`type == 0x02`).
 pub const ROW_OVERFLOW_POINTER_SIZE: usize = 24;
@@ -458,6 +459,195 @@ impl<'a> LobPageStore<'a> {
     /// The first `reserved_bytes` of the reassembled payload are covered by the caller's held
     /// permit (avoiding non-blocking `try_acquire` contention on a shared FIFO `ByteBudget`),
     /// while any bytes beyond `reserved_bytes` are reserved from `budget` before allocation.
+    pub(crate) fn resolve_complex_column_with_reserve(
+        &self,
+        raw_pointer: &[u8],
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        reserved_bytes: usize,
+    ) -> BakResult<ReassembledLob> {
+        LobStoreRef::Borrowed(self).resolve_complex_column_with_reserve(
+            raw_pointer,
+            max_lob_bytes,
+            budget,
+            reserved_bytes,
+        )
+    }
+
+    fn fetch_page(&self, addr: LobAddress) -> BakResult<&'a [u8]> {
+        self.fetches.fetch_add(1, Ordering::Relaxed);
+        self.pages
+            .get(&(addr.file_id, addr.page_id))
+            .copied()
+            .ok_or(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            })
+    }
+}
+
+/// Persistent, lifetime-free offset index of `TextMix` (`3`) and `TextTree` (`4`) pages backed by
+/// either `Vec<DecompressedChunkRun>` or a contiguous flat `Vec<u8>`.
+///
+/// Built once when LOB runs or buffers are loaded so streaming decoders never re-parse LOB page
+/// headers on every window while preserving `#![forbid(unsafe_code)]`.
+#[derive(Debug, Default)]
+pub(crate) struct LobPageIndex {
+    pages: HashMap<(i16, i32), (usize, usize)>,
+    headers_parsed: usize,
+    fetches: AtomicU64,
+}
+
+impl LobPageIndex {
+    /// Index projected LOB pages located inside `runs` at `lob_page_offsets`, parsing each
+    /// non-zero page header once.
+    pub(crate) fn from_runs(
+        runs: &[DecompressedChunkRun],
+        lob_page_offsets: &[u64],
+    ) -> BakResult<Self> {
+        let mut index = Self::default();
+        for &mtf_off in lob_page_offsets {
+            let Some((run_idx, byte_offset)) = locate_page_in_runs(runs, mtf_off) else {
+                continue;
+            };
+            let end = byte_offset
+                .checked_add(PAGE_SIZE)
+                .ok_or(BakError::Overflow {
+                    context: "lob_index_run_page_end",
+                })?;
+            let Some(raw) = runs
+                .get(run_idx)
+                .and_then(|r| r.bytes.get(byte_offset..end))
+            else {
+                continue;
+            };
+            index.insert_indexed_page(raw, run_idx, byte_offset)?;
+        }
+        Ok(index)
+    }
+
+    /// Index projected LOB pages stored contiguously in `buf`, parsing each non-zero page header
+    /// once.
+    pub(crate) fn from_flat_buf(buf: &[u8]) -> BakResult<Self> {
+        let mut index = Self::default();
+        for (page_i, raw) in buf.as_chunks::<PAGE_SIZE>().0.iter().enumerate() {
+            let byte_offset = page_i.checked_mul(PAGE_SIZE).ok_or(BakError::Overflow {
+                context: "lob_index_flat_page_offset",
+            })?;
+            index.insert_indexed_page(raw.as_slice(), 0, byte_offset)?;
+        }
+        Ok(index)
+    }
+
+    fn insert_indexed_page(
+        &mut self,
+        raw: &[u8],
+        run_idx: usize,
+        byte_offset: usize,
+    ) -> BakResult<()> {
+        if raw.len() != PAGE_SIZE || is_zeroed_page(raw) {
+            return Ok(());
+        }
+        self.headers_parsed = self.headers_parsed.saturating_add(1);
+        let page = Page::parse(raw)?;
+        let hdr = page.header();
+        if matches!(hdr.page_type, PageType::TextMix | PageType::TextTree) {
+            self.pages
+                .insert((hdr.file_id, hdr.page_id), (run_idx, byte_offset));
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub(crate) fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    #[must_use]
+    pub(crate) fn headers_parsed(&self) -> usize {
+        self.headers_parsed
+    }
+
+    #[must_use]
+    #[cfg(test)]
+    pub(crate) fn fetch_count(&self) -> u64 {
+        self.fetches.load(Ordering::Relaxed)
+    }
+}
+
+/// Zero-allocation handle to either a stack-scoped [`LobPageStore`] or a persistent
+/// [`LobPageIndex`] paired with its backing slice(s).
+#[derive(Clone, Copy)]
+pub(crate) enum LobStoreRef<'a> {
+    Borrowed(&'a LobPageStore<'a>),
+    Runs {
+        runs: &'a [DecompressedChunkRun],
+        index: &'a LobPageIndex,
+    },
+    Flat {
+        buf: &'a [u8],
+        index: &'a LobPageIndex,
+    },
+}
+
+impl<'a> LobStoreRef<'a> {
+    fn fetch_page(&self, addr: LobAddress) -> BakResult<&'a [u8]> {
+        match self {
+            Self::Borrowed(store) => store.fetch_page(addr),
+            Self::Runs { runs, index } => {
+                index.fetches.fetch_add(1, Ordering::Relaxed);
+                let &(run_idx, byte_offset) = index
+                    .pages
+                    .get(&(addr.file_id, addr.page_id))
+                    .ok_or(BakError::InvalidLob {
+                        file_id: addr.file_id,
+                        page_id: addr.page_id,
+                        slot: addr.slot,
+                        detail: "referenced LOB/TextMix/TextTree page not found in store",
+                    })?;
+                let end = byte_offset
+                    .checked_add(PAGE_SIZE)
+                    .ok_or(BakError::Overflow {
+                        context: "lob_run_page_end",
+                    })?;
+                runs.get(run_idx)
+                    .and_then(|r| r.bytes.get(byte_offset..end))
+                    .ok_or(BakError::InvalidLob {
+                        file_id: addr.file_id,
+                        page_id: addr.page_id,
+                        slot: addr.slot,
+                        detail: "indexed LOB run page slice out of bounds",
+                    })
+            }
+            Self::Flat { buf, index } => {
+                index.fetches.fetch_add(1, Ordering::Relaxed);
+                let &(_, byte_offset) =
+                    index
+                        .pages
+                        .get(&(addr.file_id, addr.page_id))
+                        .ok_or(BakError::InvalidLob {
+                            file_id: addr.file_id,
+                            page_id: addr.page_id,
+                            slot: addr.slot,
+                            detail: "referenced LOB/TextMix/TextTree page not found in store",
+                        })?;
+                let end = byte_offset
+                    .checked_add(PAGE_SIZE)
+                    .ok_or(BakError::Overflow {
+                        context: "lob_flat_page_end",
+                    })?;
+                buf.get(byte_offset..end).ok_or(BakError::InvalidLob {
+                    file_id: addr.file_id,
+                    page_id: addr.page_id,
+                    slot: addr.slot,
+                    detail: "indexed LOB flat page slice out of bounds",
+                })
+            }
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn resolve_complex_column_with_reserve(
         &self,
@@ -716,19 +906,6 @@ impl<'a> LobPageStore<'a> {
             _permits: permits,
         })
     }
-
-    fn fetch_page(&self, addr: LobAddress) -> BakResult<&'a [u8]> {
-        self.fetches.fetch_add(1, Ordering::Relaxed);
-        self.pages
-            .get(&(addr.file_id, addr.page_id))
-            .copied()
-            .ok_or(BakError::InvalidLob {
-                file_id: addr.file_id,
-                page_id: addr.page_id,
-                slot: addr.slot,
-                detail: "referenced LOB/TextMix/TextTree page not found in store",
-            })
-    }
 }
 
 #[cfg(test)]
@@ -946,5 +1123,43 @@ mod tests {
             matches!(err, BakError::Core(CoreError::BudgetExceeded { .. })),
             "expected BudgetExceeded, got {err:?}"
         );
+    }
+
+    #[test]
+    fn lob_page_index_parses_headers_once_and_tracks_fetches() {
+        let payload = b"indexed-lob-payload";
+        let frag = craft_data_fragment(42, payload);
+        let lob_page = build_lob_page(3, 1, 800, &[frag]);
+        let mut flat = Vec::with_capacity(PAGE_SIZE * 2);
+        flat.extend_from_slice(&[0u8; PAGE_SIZE]);
+        flat.extend_from_slice(&lob_page);
+
+        let index = LobPageIndex::from_flat_buf(&flat).expect("build flat index");
+        assert_eq!(index.page_count(), 1);
+        assert_eq!(index.headers_parsed(), 1);
+        assert_eq!(index.fetch_count(), 0);
+
+        let store_ref = LobStoreRef::Flat {
+            buf: &flat,
+            index: &index,
+        };
+        let ptr = craft_row_overflow_pointer(
+            u32::try_from(payload.len()).expect("u32"),
+            LobAddress {
+                file_id: 1,
+                page_id: 800,
+                slot: 0,
+            },
+        );
+        let first = store_ref
+            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect("first resolve");
+        let second = store_ref
+            .resolve_complex_column_with_reserve(&ptr, DEFAULT_MAX_LOB_BYTES, None, 0)
+            .expect("second resolve");
+        assert_eq!(first.as_bytes(), payload);
+        assert_eq!(second.as_bytes(), payload);
+        assert_eq!(index.headers_parsed(), 1);
+        assert_eq!(index.fetch_count(), 2);
     }
 }

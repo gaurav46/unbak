@@ -36,6 +36,7 @@ services:
       - ../migrations/0003_pipeline_policy_bindings.up.sql:/docker-entrypoint-initdb.d/0003_pipeline_policy_bindings.up.sql:ro
       - ../migrations/0004_lineage_edges_unique_index.up.sql:/docker-entrypoint-initdb.d/0004_lineage_edges_unique_index.up.sql:ro
       - ../migrations/0005_discovery_jobs.up.sql:/docker-entrypoint-initdb.d/0005_discovery_jobs.up.sql:ro
+      - ../migrations/0006_audit_log_filter_indexes.up.sql:/docker-entrypoint-initdb.d/0006_audit_log_filter_indexes.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

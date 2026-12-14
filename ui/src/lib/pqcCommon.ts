@@ -54,7 +54,7 @@ export function base64ToBytes(b64: string): Uint8Array<ArrayBuffer> {
 }
 
 /** Encode bytes as lowercase hex. */
-export function bytesToHex(bytes: Uint8Array): string {
+function bytesToHex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i += 1) {
     out += bytes[i]!.toString(16).padStart(2, '0');

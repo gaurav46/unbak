@@ -12,7 +12,11 @@ import {
   X,
 } from 'lucide-react';
 import type { EventSeverity, RealtimeEvent } from '../api/types';
-import { useRealtime } from '../context/RealtimeContext';
+import {
+  useRealtimeConnection,
+  useRealtimeFeed,
+  useRealtimeToasts,
+} from '../context/RealtimeContext';
 import { formatTimestamp } from '../lib/format';
 import type { RealtimeTransportKind } from '../lib/realtime/types';
 import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
@@ -106,16 +110,9 @@ interface RealtimeHeaderControlsProps {
  * interactive Live Activity Feed bell & popover. Responsive from 375px iPhone SE to 4K Apple TV.
  */
 export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsProps) {
-  const {
-    connectionState,
-    transportKind,
-    feed,
-    unreadCount,
-    persistToasts,
-    markAllRead,
-    clearFeed,
-    setPersistToasts,
-  } = useRealtime();
+  const { connectionState, transportKind } = useRealtimeConnection();
+  const { feed, unreadCount, persistToasts, markAllRead, clearFeed, setPersistToasts } =
+    useRealtimeFeed();
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bellButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -347,7 +344,7 @@ interface RealtimeToastStackProps {
  * reliably announce the very first notification.
  */
 export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
-  const { toasts, dismissToast, pauseToast, resumeToast } = useRealtime();
+  const { toasts, dismissToast, pauseToast, resumeToast } = useRealtimeToasts();
   const toastRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const hoveredToastIdsRef = useRef<Set<string>>(new Set());
 

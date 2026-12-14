@@ -17,6 +17,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -24,21 +26,22 @@ use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float64Type, Int32Type, Int64Type};
 use arrow_schema::{DataType, Field, Schema};
+use common::{
+    MssqlBakCompression, MssqlBakTrailer, MssqlBakV2Options, build_boot_page, build_data_page,
+    make_int_record, make_sys_record, wrap_mtf_in_mssqlbak_v2, wrap_pages_in_mtf,
+};
 use futures::TryStreamExt;
-use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::columnstore::{
     ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreRowgroup, RowgroupMeta,
     RowgroupPartitionSpec, encode_bitpacked_segment, encode_rle_segment, plan_rowgroup_partitions,
 };
-use source_mssql_bak::container::{CHUNK_HEADER_SIZE, MSSQLBAK_HEADER_SIZE};
+use source_mssql_bak::container::MSSQLBAK_HEADER_SIZE;
 use source_mssql_bak::crypto::{
     AES_256_KEY_LEN, BackupCipherMode, BackupStreamDecryptor, EKM_UNSUPPORTED_DETAIL,
     EncryptionKeySource, TdePageDecryptor, encrypt_backup_stream, encrypt_tde_page,
     stamp_page_checksum,
 };
-use source_mssql_bak::differential::{
-    BOOT_CHECKPT_LSN_OFFSET, BOOT_DIFF_BASE_LSN_OFFSET, DifferentialOverlay,
-};
+use source_mssql_bak::differential::DifferentialOverlay;
 use source_mssql_bak::page_compression::{
     PAGE_FLAG_HAS_CI, PAGE_SYM_ANCHOR_PREFIX, PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL,
     PAGE_SYM_DICT_PREFIX, build_ci_bytes,
@@ -46,98 +49,13 @@ use source_mssql_bak::page_compression::{
 use source_mssql_bak::record_cd::{CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY};
 use source_mssql_bak::source::decode_projected_from_mtf;
 use source_mssql_bak::{
-    BakError, CompressionAlgorithm, ContainerFormat, MssqlBakSource, PAGE_HEADER_SIZE, PAGE_SIZE,
-    PageLsn, detect_format, discover_catalog,
+    BakError, CompressionAlgorithm, ContainerFormat, MssqlBakSource, PAGE_SIZE, PageLsn,
+    detect_format, discover_catalog,
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, RunId, SecretBytes, Selection, Source, TableId};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_types::LogicalType;
-
-fn encode_utf16le(s: &str) -> Vec<u8> {
-    s.encode_utf16().flat_map(u16::to_le_bytes).collect()
-}
-
-fn make_sys_record(fixed_payload: &[u8], var_name_utf16: Option<&str>) -> Vec<u8> {
-    let mut rec = Vec::new();
-    let has_var = var_name_utf16.is_some();
-    rec.push(if has_var { 0x30 } else { 0x10 });
-    rec.push(0x00);
-    let fixed_len = u16::try_from(4 + fixed_payload.len()).expect("fixed_len");
-    rec.extend_from_slice(&fixed_len.to_le_bytes());
-    rec.extend_from_slice(fixed_payload);
-    rec.extend_from_slice(&1u16.to_le_bytes());
-    rec.push(0x00);
-    if let Some(name) = var_name_utf16 {
-        let name_bytes = encode_utf16le(name);
-        rec.extend_from_slice(&1u16.to_le_bytes());
-        let end = u16::try_from(rec.len() + 2 + name_bytes.len()).expect("var end");
-        rec.extend_from_slice(&end.to_le_bytes());
-        rec.extend_from_slice(&name_bytes);
-    }
-    rec
-}
-
-fn build_data_page(
-    obj_id: i32,
-    index_id: u16,
-    file_id: i16,
-    page_id: i32,
-    lsn: PageLsn,
-    flag_bits: u16,
-    records: &[Vec<u8>],
-) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1;
-    page[1] = 1; // Data
-    page[3] = 0; // leaf
-    page[4..6].copy_from_slice(&flag_bits.to_le_bytes());
-    page[6..8].copy_from_slice(&index_id.to_le_bytes());
-    page[22..24].copy_from_slice(&u16::try_from(records.len()).expect("slots").to_le_bytes());
-    page[24..28].copy_from_slice(&obj_id.to_le_bytes());
-    page[32..36].copy_from_slice(&page_id.to_le_bytes());
-    page[36..38].copy_from_slice(&file_id.to_le_bytes());
-    page[40..44].copy_from_slice(&lsn.vlf_seq.to_le_bytes());
-    page[44..48].copy_from_slice(&lsn.block_offset.to_le_bytes());
-    page[48..50].copy_from_slice(&lsn.slot_number.to_le_bytes());
-
-    let mut cursor = PAGE_HEADER_SIZE;
-    for (idx, rec) in records.iter().enumerate() {
-        assert!(cursor + rec.len() <= PAGE_SIZE - 2 * records.len());
-        page[cursor..cursor + rec.len()].copy_from_slice(rec);
-        let slot_pos = PAGE_SIZE - 2 * (idx + 1);
-        page[slot_pos..slot_pos + 2]
-            .copy_from_slice(&u16::try_from(cursor).expect("off").to_le_bytes());
-        cursor += rec.len();
-    }
-    page
-}
-
-fn build_boot_page(db_name: &str, checkpt_lsn: PageLsn, diff_base_lsn: PageLsn) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1;
-    page[1] = 13; // Boot
-    page[22..24].copy_from_slice(&1u16.to_le_bytes());
-    page[32..36].copy_from_slice(&9i32.to_le_bytes());
-    page[36..38].copy_from_slice(&1i16.to_le_bytes());
-    page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-
-    let name_bytes = encode_utf16le(db_name);
-    page[96 + 52..96 + 52 + name_bytes.len()].copy_from_slice(&name_bytes);
-    page[96 + BOOT_CHECKPT_LSN_OFFSET..96 + BOOT_CHECKPT_LSN_OFFSET + 4]
-        .copy_from_slice(&checkpt_lsn.vlf_seq.to_le_bytes());
-    page[96 + BOOT_CHECKPT_LSN_OFFSET + 4..96 + BOOT_CHECKPT_LSN_OFFSET + 8]
-        .copy_from_slice(&checkpt_lsn.block_offset.to_le_bytes());
-    page[96 + BOOT_CHECKPT_LSN_OFFSET + 8..96 + BOOT_CHECKPT_LSN_OFFSET + 10]
-        .copy_from_slice(&checkpt_lsn.slot_number.to_le_bytes());
-    page[96 + BOOT_DIFF_BASE_LSN_OFFSET..96 + BOOT_DIFF_BASE_LSN_OFFSET + 4]
-        .copy_from_slice(&diff_base_lsn.vlf_seq.to_le_bytes());
-    page[96 + BOOT_DIFF_BASE_LSN_OFFSET + 4..96 + BOOT_DIFF_BASE_LSN_OFFSET + 8]
-        .copy_from_slice(&diff_base_lsn.block_offset.to_le_bytes());
-    page[96 + BOOT_DIFF_BASE_LSN_OFFSET + 8..96 + BOOT_DIFF_BASE_LSN_OFFSET + 10]
-        .copy_from_slice(&diff_base_lsn.slot_number.to_le_bytes());
-    page
-}
 
 fn build_dcm_page(file_id: i16, page_id: i32, changed_extents: &[usize]) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
@@ -178,8 +96,8 @@ fn build_catalog_for_table(
     cols: &[ColSpec<'_>],
     lsn: PageLsn,
 ) -> Vec<[u8; PAGE_SIZE]> {
-    let owner_rec = make_sys_record(&1i32.to_le_bytes(), Some("dbo"));
-    let p_owners = build_data_page(27, 1, 1, 20, lsn, 0, &[owner_rec]);
+    let owner_rec = make_sys_record(0, &1i32.to_le_bytes(), Some("dbo"));
+    let p_owners = build_data_page(27, 1, 1, 20, 0, lsn, &[owner_rec]);
 
     let mut o = vec![0u8; 15];
     o[0..4].copy_from_slice(&object_id.to_le_bytes());
@@ -192,9 +110,9 @@ fn build_catalog_for_table(
         1,
         1,
         21,
-        lsn,
         0,
-        &[make_sys_record(&o, Some(table_name))],
+        lsn,
+        &[make_sys_record(0, &o, Some(table_name))],
     );
 
     let mut rs = vec![0u8; 35];
@@ -202,7 +120,7 @@ fn build_catalog_for_table(
     rs[9..13].copy_from_slice(&object_id.to_le_bytes());
     rs[13..17].copy_from_slice(&1i32.to_le_bytes());
     rs[27..35].copy_from_slice(&row_count.to_le_bytes());
-    let p_rs = build_data_page(5, 0, 1, 22, lsn, 0, &[make_sys_record(&rs, None)]);
+    let p_rs = build_data_page(5, 0, 1, 22, 0, lsn, &[make_sys_record(0, &rs, None)]);
 
     let obj_bits = u32::from_ne_bytes(au_obj_id.to_ne_bytes());
     let auid = (u64::from(au_index_id) << 48) | (u64::from(obj_bits) << 16);
@@ -211,7 +129,7 @@ fn build_catalog_for_table(
     au[8] = 1;
     au[9..17].copy_from_slice(&hobt_id.to_le_bytes());
     au[49..57].copy_from_slice(&1i64.to_le_bytes());
-    let p_au = build_data_page(7, 0, 1, 23, lsn, 0, &[make_sys_record(&au, None)]);
+    let p_au = build_data_page(7, 0, 1, 23, 0, lsn, &[make_sys_record(0, &au, None)]);
 
     let mut col_recs = Vec::new();
     let mut rscol_recs = Vec::new();
@@ -224,7 +142,7 @@ fn build_catalog_for_table(
         cp[15..17].copy_from_slice(&c.max_length.to_le_bytes());
         let status: u32 = u32::from(!c.nullable);
         cp[23..27].copy_from_slice(&status.to_le_bytes());
-        col_recs.push(make_sys_record(&cp, Some(c.name)));
+        col_recs.push(make_sys_record(0, &cp, Some(c.name)));
 
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
@@ -232,7 +150,7 @@ fn build_catalog_for_table(
         rc[32..34].copy_from_slice(&c.ordkey.to_le_bytes());
         rc[40..42].copy_from_slice(&c.leaf_offset.to_le_bytes());
         rc[44..46].copy_from_slice(&c.leaf_null_bit.to_le_bytes());
-        rscol_recs.push(make_sys_record(&rc, None));
+        rscol_recs.push(make_sys_record(0, &rc, None));
     }
 
     vec![
@@ -240,85 +158,9 @@ fn build_catalog_for_table(
         p_objs,
         p_rs,
         p_au,
-        build_data_page(41, 1, 1, 24, lsn, 0, &col_recs),
-        build_data_page(3, 0, 1, 25, lsn, 0, &rscol_recs),
+        build_data_page(41, 1, 1, 24, 0, lsn, &col_recs),
+        build_data_page(3, 0, 1, 25, 0, lsn, &rscol_recs),
     ]
-}
-
-fn make_int_record(val: i32) -> Vec<u8> {
-    let mut rec = Vec::new();
-    rec.push(0x10);
-    rec.push(0x00);
-    rec.extend_from_slice(&8u16.to_le_bytes());
-    rec.extend_from_slice(&val.to_le_bytes());
-    rec.extend_from_slice(&1u16.to_le_bytes());
-    rec.push(0x00);
-    rec
-}
-
-fn wrap_pages_in_mtf(pages: &[[u8; PAGE_SIZE]]) -> Vec<u8> {
-    let mut mtf = Vec::new();
-    let mut tape = vec![0u8; 60];
-    tape[0..4].copy_from_slice(b"TAPE");
-    tape[8..10].copy_from_slice(&60u16.to_le_bytes());
-    mtf.extend_from_slice(&tape);
-    let mut spad = [0u8; 22];
-    spad[0..4].copy_from_slice(b"SPAD");
-    mtf.extend_from_slice(&spad);
-    mtf.extend_from_slice(&[0u8; 2]);
-
-    let mut dblk = vec![0u8; 60];
-    dblk[0..4].copy_from_slice(b"MSDA");
-    dblk[8..10].copy_from_slice(&60u16.to_le_bytes());
-    mtf.extend_from_slice(&dblk);
-
-    let mqda_len = (pages.len() * PAGE_SIZE + 2) as u64;
-    let mut mqda = [0u8; 22];
-    mqda[0..4].copy_from_slice(b"MQDA");
-    mqda[8..16].copy_from_slice(&mqda_len.to_le_bytes());
-    mtf.extend_from_slice(&mqda);
-    mtf.extend_from_slice(&[0u8; 2]);
-    for p in pages {
-        mtf.extend_from_slice(p);
-    }
-    // Terminate MSDA block with SPAD padded to an exact multiple of 32 KiB.
-    let after_spad = mtf.len() + 22;
-    let target = after_spad.div_ceil(32 * 1024) * (32 * 1024);
-    let spad_len = (target - after_spad) as u64;
-    let mut spad2 = [0u8; 22];
-    spad2[0..4].copy_from_slice(b"SPAD");
-    spad2[8..16].copy_from_slice(&spad_len.to_le_bytes());
-    mtf.extend_from_slice(&spad2);
-    mtf.resize(target, 0);
-    mtf
-}
-
-fn wrap_mtf_in_zstd_mssqlbak_v2(mtf: &[u8]) -> Vec<u8> {
-    let mut out = vec![0u8; MSSQLBAK_HEADER_SIZE];
-    out[0..8].copy_from_slice(b"MSSQLBAK");
-    out[8..12].copy_from_slice(&2u32.to_le_bytes());
-    out[12..16].copy_from_slice(&4u32.to_le_bytes()); // SQL Server 2025 ZSTD
-
-    // Chunk into 32 KiB (64-sector) ZSTD frames.
-    for chunk in mtf.chunks(32 * 1024) {
-        let mut padded = chunk.to_vec();
-        if padded.len() % 512 != 0 {
-            padded.resize(padded.len() + (512 - padded.len() % 512), 0);
-        }
-        let sectors = u32::try_from(padded.len() / 512).expect("sectors");
-        let comp = compress_to_vec(padded.as_slice(), CompressionLevel::Fastest);
-        let comp_len = u32::try_from(comp.len()).expect("comp len fits u16");
-        let w0: u32 = 0x21u32 | (sectors << 8) | (comp_len << 16);
-        out.extend_from_slice(&w0.to_le_bytes());
-        out.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
-        out.extend_from_slice(&comp);
-    }
-    out.extend_from_slice(&0x24u32.to_le_bytes());
-    let align_rem = out.len() % 4096;
-    if align_rem != 0 {
-        out.resize(out.len() + (4096 - align_rem), 0);
-    }
-    out
 }
 
 fn pack_nibbles(nibbles: &[u8]) -> Vec<u8> {
@@ -389,7 +231,7 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
         block_offset: 100,
         slot_number: 1,
     };
-    let mut pages = vec![build_boot_page("zstd_db", lsn, lsn)];
+    let mut pages = vec![build_boot_page("zstd_db", lsn, Some(lsn))];
     pages.extend(build_catalog_for_table(
         2001,
         9001,
@@ -414,8 +256,8 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
         1,
         1,
         104,
-        lsn,
         0,
+        lsn,
         &[
             make_int_record(11),
             make_int_record(22),
@@ -423,8 +265,16 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
         ],
     ));
 
-    let mtf = wrap_pages_in_mtf(&pages);
-    let zstd_bak = wrap_mtf_in_zstd_mssqlbak_v2(&mtf);
+    let mtf = wrap_pages_in_mtf(&pages, 32 * 1024);
+    let zstd_bak = wrap_mtf_in_mssqlbak_v2(
+        &mtf,
+        MssqlBakV2Options {
+            header_size: MSSQLBAK_HEADER_SIZE,
+            chunk_size: 32 * 1024,
+            compression: MssqlBakCompression::Zstd,
+            trailer: MssqlBakTrailer::EndMarker,
+        },
+    );
 
     assert_eq!(
         detect_format(&zstd_bak).expect("detect zstd"),
@@ -496,7 +346,7 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
     }];
 
     // Full base backup: page 96 (extent 12) has [1, 2], page 104 (extent 13) has [3, 4].
-    let mut full_pages = vec![build_boot_page("diff_db", lsn_full, lsn_full)];
+    let mut full_pages = vec![build_boot_page("diff_db", lsn_full, Some(lsn_full))];
     full_pages.extend(build_catalog_for_table(
         3001, 9101, 3001, 1, "orders", 4, &cols, lsn_full,
     ));
@@ -505,8 +355,8 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
         1,
         1,
         96,
-        lsn_full,
         0,
+        lsn_full,
         &[make_int_record(1), make_int_record(2)],
     ));
     full_pages.push(build_data_page(
@@ -514,24 +364,24 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
         1,
         1,
         104,
-        lsn_full,
         0,
+        lsn_full,
         &[make_int_record(3), make_int_record(4)],
     ));
-    let full_mtf = wrap_pages_in_mtf(&full_pages);
+    let full_mtf = wrap_pages_in_mtf(&full_pages, 32 * 1024);
 
     // Differential backup: matching diff_base_lsn = lsn_full, DCM marks extent 13 (page 104)
     // changed -> page 104 updated to [30, 40, 50]; page 96 remains untouched from full base!
     let diff_pages = vec![
-        build_boot_page("diff_db", lsn_diff, lsn_full),
+        build_boot_page("diff_db", lsn_diff, Some(lsn_full)),
         build_dcm_page(1, 6, &[13]),
         build_data_page(
             3001,
             1,
             1,
             104,
-            lsn_diff,
             0,
+            lsn_diff,
             &[
                 make_int_record(30),
                 make_int_record(40),
@@ -539,7 +389,7 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
             ],
         ),
     ];
-    let diff_mtf = wrap_pages_in_mtf(&diff_pages);
+    let diff_mtf = wrap_pages_in_mtf(&diff_pages, 32 * 1024);
 
     let overlay =
         DifferentialOverlay::from_mtf_streams(&full_mtf, &diff_mtf).expect("valid overlay");
@@ -557,6 +407,7 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
                 arr
             })
             .collect::<Vec<_>>(),
+        32 * 1024,
     );
     let batches = decode_projected_from_mtf(
         &merged_mtf,
@@ -587,15 +438,15 @@ fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_
         build_boot_page(
             "diff_db",
             lsn_diff,
-            PageLsn {
+            Some(PageLsn {
                 vlf_seq: 99,
                 block_offset: 1,
                 slot_number: 1,
-            },
+            }),
         ),
         build_dcm_page(1, 6, &[13]),
     ];
-    let bad_diff_mtf = wrap_pages_in_mtf(&bad_diff_pages);
+    let bad_diff_mtf = wrap_pages_in_mtf(&bad_diff_pages, 32 * 1024);
     assert!(matches!(
         DifferentialOverlay::from_mtf_streams(&full_mtf, &bad_diff_mtf),
         Err(BakError::LsnChainMismatch { .. })
@@ -643,7 +494,7 @@ async fn aes256_backup_and_tde_decryption_via_envelope_key_provider_and_ekm_refu
         block_offset: 16,
         slot_number: 1,
     };
-    let mut data_page = build_data_page(4001, 1, 1, 120, lsn, 0, &[make_int_record(777)]);
+    let mut data_page = build_data_page(4001, 1, 1, 120, 0, lsn, &[make_int_record(777)]);
     let _ = stamp_page_checksum(&mut data_page).expect("stamp");
 
     let enc_page = encrypt_tde_page(
@@ -784,7 +635,7 @@ async fn page_compressed_table_decodes_end_to_end_via_mssql_bak_source_with_proj
         &[&code_sym2, &dept_sym2, &bad_unselected_sym],
     );
 
-    let mut pages = vec![build_boot_page("page_comp_db", lsn, lsn)];
+    let mut pages = vec![build_boot_page("page_comp_db", lsn, Some(lsn))];
     pages.extend(build_catalog_for_table(
         5001, 9501, 5001, 1, "clinics", 2, &cols, lsn,
     ));
@@ -793,12 +644,12 @@ async fn page_compressed_table_decodes_end_to_end_via_mssql_bak_source_with_proj
         1,
         1,
         128,
-        lsn,
         PAGE_FLAG_HAS_CI,
+        lsn,
         &[ci, row1, row2],
     ));
 
-    let mtf = wrap_pages_in_mtf(&pages);
+    let mtf = wrap_pages_in_mtf(&pages, 32 * 1024);
     let source = MssqlBakSource::from_bytes(mtf);
     let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
     let ctx = Ctx::new(
