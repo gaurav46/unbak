@@ -15,6 +15,7 @@ use hyper_util::service::TowerToHyperService;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
+use unbak_core::Zeroizing;
 use unbak_server::models::Role;
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, EventHub, InMemoryStore, MetadataStore, NewUser,
@@ -79,7 +80,7 @@ async fn bootstrap_account(
     if username.trim().is_empty() {
         anyhow::bail!("bootstrap username for {display_name} must not be empty or whitespace-only");
     }
-    let raw_pw = zeroize::Zeroizing::new(std::fs::read_to_string(pw_path).with_context(|| {
+    let raw_pw = Zeroizing::new(std::fs::read_to_string(pw_path).with_context(|| {
         format!(
             "failed to read bootstrap password file `{}`",
             pw_path.display()
@@ -115,7 +116,19 @@ async fn build_app_components(
     args: &ServerArgs,
     shutdown: CancellationToken,
 ) -> anyhow::Result<BuiltApp> {
-    let mut store = InMemoryStore::new();
+    build_app_components_with_store_init(args, shutdown, InMemoryStore::try_from_env).await
+}
+
+async fn build_app_components_with_store_init<F>(
+    args: &ServerArgs,
+    shutdown: CancellationToken,
+    init_store: F,
+) -> anyhow::Result<BuiltApp>
+where
+    F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
+{
+    let mut store = init_store()
+        .context("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE")?;
     if let Some(ref dir) = args.allowed_backup_dir {
         store = store.with_allowed_backup_dir(dir.clone());
     }
@@ -204,6 +217,22 @@ async fn build_app_components(
 #[cfg(test)]
 async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Result<axum::Router> {
     Ok(build_app_components(args, shutdown).await?.router)
+}
+
+#[cfg(test)]
+async fn build_app_with_store_init<F>(
+    args: &ServerArgs,
+    shutdown: CancellationToken,
+    init_store: F,
+) -> anyhow::Result<axum::Router>
+where
+    F: FnOnce() -> unbak_keys::Result<InMemoryStore>,
+{
+    Ok(
+        build_app_components_with_store_init(args, shutdown, init_store)
+            .await?
+            .router,
+    )
 }
 
 async fn serve_app<F>(
@@ -818,5 +847,105 @@ mod tests {
             .await
             .expect("join serve task")
             .expect("serve exited cleanly");
+    }
+
+    #[tokio::test]
+    async fn build_app_fails_closed_when_kek_file_validation_fails() {
+        let tmp =
+            std::env::temp_dir().join(format!("unbak-server-main-kek-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        let args = ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"])
+            .expect("parse args");
+
+        // 1. Missing KEK file fails startup with UNBAK_KEK_FILE context.
+        let missing_path = tmp.join("missing.kek");
+        let err = build_app_with_store_init(&args, CancellationToken::new(), || {
+            unbak_keys::FileKekProvider::from_path(&missing_path, true)
+                .map(|kek| InMemoryStore::new().with_kek_provider(Arc::new(kek)))
+        })
+        .await
+        .expect_err("missing KEK file must fail build_app");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("UNBAK_KEK_FILE"),
+            "error should mention UNBAK_KEK_FILE, got: {msg}"
+        );
+
+        // 2. Malformed KEK file (with 0600 permissions) fails startup.
+        let malformed_path = tmp.join("malformed.kek");
+        std::fs::write(&malformed_path, "not-valid-key-material").expect("write malformed");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&malformed_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+        let err = build_app_with_store_init(&args, CancellationToken::new(), || {
+            unbak_keys::FileKekProvider::from_path(&malformed_path, true)
+                .map(|kek| InMemoryStore::new().with_kek_provider(Arc::new(kek)))
+        })
+        .await
+        .expect_err("malformed KEK file must fail build_app");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("UNBAK_KEK_FILE"),
+            "error should mention UNBAK_KEK_FILE, got: {msg}"
+        );
+
+        // 3. Mode 0644 KEK file fails startup on Unix without leaking key bytes; 0600 succeeds.
+        let valid_path = tmp.join("valid.kek");
+        let synthetic_key_hex = "7a".repeat(unbak_keys::KEK_LEN);
+        std::fs::write(
+            &valid_path,
+            format!(
+                "{{\"active_kek_id\":\"kek-v1\",\"keys\":{{\"kek-v1\":\"{synthetic_key_hex}\"}}}}"
+            ),
+        )
+        .expect("write valid kek");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o644))
+                .expect("chmod 0644");
+            let err = build_app_with_store_init(&args, CancellationToken::new(), || {
+                unbak_keys::FileKekProvider::from_path(&valid_path, true)
+                    .map(|kek| InMemoryStore::new().with_kek_provider(Arc::new(kek)))
+            })
+            .await
+            .expect_err("0644 KEK file must fail build_app");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("UNBAK_KEK_FILE") && msg.contains("0644"),
+                "error should mention UNBAK_KEK_FILE and mode 0644, got: {msg}"
+            );
+            assert!(
+                !msg.contains(&synthetic_key_hex),
+                "startup error must never leak KEK bytes"
+            );
+
+            std::fs::set_permissions(&valid_path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600");
+        }
+
+        let app = build_app_with_store_init(&args, CancellationToken::new(), || {
+            unbak_keys::FileKekProvider::from_path(&valid_path, true)
+                .map(|kek| InMemoryStore::new().with_kek_provider(Arc::new(kek)))
+        })
+        .await
+        .expect("0600 KEK file must succeed in build_app");
+        let resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("healthz response");
+        assert_eq!(resp.status(), http::StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

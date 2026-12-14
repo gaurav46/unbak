@@ -15,12 +15,14 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
 | [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.0`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
-| Node.js | 22 or newer (with npm) | `ui/` |
+| Node.js | 22 or newer (with npm) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
+| Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
-| Python | 3.10 or newer (standard library only) | The backup factory (`testdata/factory/generate.py`) and the deck build |
+| Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, and `.github/scripts/` |
+| Helm | 3.x (`v3.17.2` in CI) | Chart lint and render contract checks (`python3 deploy/helm/verify_render.py`) |
+| `lychee` | 0.24.x (installed by `.agents/install.sh`) | Offline Markdown link checks (`lychee --offline --no-progress './**/*.md'`, enforced by CI) |
 | `curl`, `jq`, `openssl` | any | The local run examples below (health checks, login, generating dev secrets) |
 | Rust nightly + `cargo-fuzz` | optional | Running fuzz targets locally |
-| `lychee` | optional | Checking Markdown links like CI does |
 
 On Linux and in cloud agent sessions, [`.agents/install.sh`](../.agents/install.sh) installs
 `cargo-deny` and `lychee` (checksum-verified), fetches Cargo dependencies, runs `npm ci` in `ui/`,
@@ -291,15 +293,22 @@ any world permission, so keep the mode at `0400` or `0600`.
 
 ### 6.1 The everyday loop
 
-For the full list of CI-enforced pre-PR commands, see
-[ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands).
+For the full list of CI-enforced pre-PR commands, see [AGENTS.md](../AGENTS.md#checks-before-every-pr)
+and [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (including rustdoc with
+`RUSTDOCFLAGS="-D warnings"`, `cargo deny`, UI `format:check`/`build`/`test:e2e`, `lychee`, and
+`deploy/helm/verify_render.py`).
 
 While iterating locally, use quick inner-loop commands such as auto-formatting (`cargo fmt --all`
-rewrites files locally; CI enforces `cargo fmt --all --check`) or running a single crate or test:
+and `cd ui && npm run format` rewrite files locally; CI enforces `--check` and `format:check`) or
+running a single crate or test:
 
 ```bash
 cargo fmt --all
 cargo fmt --manifest-path fuzz/Cargo.toml --all
+```
+
+```bash
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 ```
 
 ```bash
@@ -310,10 +319,10 @@ cargo test -p unbak-policy
 cargo test -p source-mssql-bak --test v1_features -- some_test_name
 ```
 
-For quick UI iteration before running the full CI UI suite (which also runs `build` and `test:e2e`):
+For quick UI iteration before running the full CI UI suite (which also runs `npm run test:e2e`):
 
 ```bash
-cd ui && npm run format:check && npm run lint && npm run typecheck && npm test
+cd ui && npm run format:check && npm run lint && npm run typecheck && npm test && npm run build
 ```
 
 ### 6.2 Synthetic backups (the factory)
@@ -382,6 +391,15 @@ Check relative Markdown links the way CI does:
 lychee --offline --no-progress './**/*.md'
 ```
 
+### 6.8 Helm chart verification
+
+CI lints the Helm chart and verifies that rendered flags match the `unbak-server` / `unbak-worker`
+CLI contract (requires Helm 3 and PyYAML):
+
+```bash
+python3 deploy/helm/verify_render.py
+```
+
 ## 7. Before you open a PR
 
 Enable the repository's versioned native Git hooks once per clone (done automatically by
@@ -396,10 +414,12 @@ The hooks run automatically during normal Git workflows:
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
 - `pre-push`: runs `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `(cd ui && npm run typecheck)` when relevant paths changed.
 
-Run the canonical CI-enforced checks in
-[ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands), sign off every commit
-with `git commit -s`, and use a Conventional Commits PR title. The full process, review rules and
-the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
+Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
+[ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
+`cargo deny`, UI `format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`, `docs/deck/build.py`,
+`lychee --offline --no-progress './**/*.md'`, and `python3 deploy/helm/verify_render.py`), sign off
+every commit with `git commit -s`, and use a Conventional Commits PR title. The full process, review
+rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ## 8. Troubleshooting
 

@@ -186,11 +186,20 @@ export function RealtimeHeaderControls({ onNavigate }: RealtimeHeaderControlsPro
         bellButtonRef.current?.focus();
       }
     };
+    const handleFocusIn = (ev: FocusEvent) => {
+      const target = ev.target;
+      if (!(target instanceof Node)) return;
+      if (containerRef.current && !containerRef.current.contains(target)) {
+        setOpen(false);
+      }
+    };
     document.addEventListener('mousedown', handlePointerDown);
     document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
     return () => {
       document.removeEventListener('mousedown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
     };
   }, [open]);
 
