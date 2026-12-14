@@ -1,0 +1,292 @@
+import { describe, expect, it } from 'vitest';
+import type { PolicyDefinition, PolicyExport } from '../api/types';
+import { formatPolicyExportJson, parsePolicyImportJson, policyExportFilename } from './policyJson';
+
+const SAMPLE_DEFINITION: PolicyDefinition = {
+  tables: [
+    {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'patient',
+      entity_key_column: 'patient_id',
+      columns: [
+        {
+          column: 'patient_id',
+          classification: 'public',
+          action: 'tokenize',
+          key_name: 'patient-token-key',
+        },
+        {
+          column: 'dob',
+          classification: 'phi.quasi',
+          action: 'date_shift',
+          entity_type: 'patient',
+        },
+      ],
+      rows: [
+        {
+          exclude_when: "status = 'archived'",
+          column_overrides: {},
+        },
+        {
+          when: "region = 'restricted'",
+          column_overrides: { dob: 'null' },
+        },
+      ],
+    },
+  ],
+};
+
+const SAMPLE_EXPORT: PolicyExport = {
+  export_version: '1',
+  policy: {
+    id: '00000000-0000-4000-8008-000000000001',
+    name: 'Lower-Env Clinical De-ID',
+    description: 'Tokenized clinical subset',
+    connection_id: '00000000-0000-4000-8002-000000000001',
+    sink_id: '00000000-0000-4000-8003-000000000001',
+    environment: 'lower-env',
+    target_mode: 'raw',
+    created_by: '00000000-0000-4000-8001-000000000002',
+    created_at: '2026-12-01T00:00:00Z',
+    latest_version: 3,
+    latest_version_state: 'in_review',
+  },
+  version: {
+    id: '00000000-0000-4000-8009-000000000003',
+    policy_id: '00000000-0000-4000-8008-000000000001',
+    version: 3,
+    state: 'in_review',
+    author_id: '00000000-0000-4000-8001-000000000002',
+    definition: SAMPLE_DEFINITION,
+    definition_hash: 'abc123',
+    created_at: '2026-12-02T00:00:00Z',
+    submitted_at: '2026-12-02T01:00:00Z',
+    finalized_at: null,
+  },
+  approvals: [],
+};
+
+describe('policyExportFilename', () => {
+  it('slugifies policy names and appends version and optional draft suffix', () => {
+    expect(policyExportFilename('Lower-Env Clinical De-ID', 3)).toBe(
+      'lower-env-clinical-de-id-v3.json',
+    );
+    expect(policyExportFilename('Lower-Env Clinical De-ID', 3, true)).toBe(
+      'lower-env-clinical-de-id-v3-draft.json',
+    );
+    expect(policyExportFilename('   !!!   ', 1)).toBe('policy-v1.json');
+  });
+});
+
+describe('formatPolicyExportJson', () => {
+  it('serializes a clean PolicyExport bundle with trailing newline', () => {
+    const json = formatPolicyExportJson(SAMPLE_EXPORT);
+    expect(json.endsWith('\n')).toBe(true);
+    expect(JSON.parse(json)).toEqual(SAMPLE_EXPORT);
+  });
+
+  it('merges a dirty draft override into version.definition without mutating the source export', () => {
+    const dirtyDraft: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [{ column: 'encounter_id', classification: 'public', action: 'keep' }],
+          rows: [],
+        },
+      ],
+    };
+
+    const json = formatPolicyExportJson(SAMPLE_EXPORT, dirtyDraft);
+    const parsed = JSON.parse(json) as PolicyExport;
+    expect(parsed.version.definition).toEqual(dirtyDraft);
+    expect(parsed.policy).toEqual(SAMPLE_EXPORT.policy);
+    expect(SAMPLE_EXPORT.version.definition).toEqual(SAMPLE_DEFINITION);
+  });
+});
+
+describe('parsePolicyImportJson', () => {
+  it('parses a valid PolicyExport bundle and round-trips formatPolicyExportJson output', () => {
+    const exportedJson = formatPolicyExportJson(SAMPLE_EXPORT);
+    const result = parsePolicyImportJson(exportedJson);
+    expect(result).toEqual({
+      ok: true,
+      definition: SAMPLE_DEFINITION,
+    });
+  });
+
+  it('parses a standalone PolicyDefinition object and defaults omitted rows/overrides', () => {
+    const result = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Claims',
+            columns: [{ column: 'claim_id', action: 'tokenize', classification: 'pii' }],
+          },
+        ],
+      }),
+    );
+
+    expect(result).toEqual({
+      ok: true,
+      definition: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Claims',
+            columns: [{ column: 'claim_id', action: 'tokenize', classification: 'pii' }],
+            rows: [],
+          },
+        ],
+      },
+    });
+  });
+
+  it('rejects empty input, malformed JSON, and non-object roots', () => {
+    expect(parsePolicyImportJson('   ')).toEqual({
+      ok: false,
+      error: 'Policy JSON file is empty.',
+    });
+
+    const malformed = parsePolicyImportJson('{ not valid json');
+    expect(malformed.ok).toBe(false);
+    if (!malformed.ok) {
+      expect(malformed.error).toMatch(/invalid json file/i);
+    }
+
+    expect(parsePolicyImportJson('[]')).toEqual({
+      ok: false,
+      error: 'Policy JSON must be an object (PolicyExport bundle or PolicyDefinition).',
+    });
+  });
+
+  it('rejects unrecognized objects, missing definitions, empty tables, and duplicate tables', () => {
+    const unrecognized = parsePolicyImportJson(JSON.stringify({ foo: 'bar' }));
+    expect(unrecognized.ok).toBe(false);
+    if (!unrecognized.ok) {
+      expect(unrecognized.error).toMatch(/PolicyExport bundle|PolicyDefinition/i);
+    }
+
+    const missingDef = parsePolicyImportJson(JSON.stringify({ version: {} }));
+    expect(missingDef.ok).toBe(false);
+    if (!missingDef.ok) {
+      expect(missingDef.error).toMatch(/version\.definition/i);
+    }
+
+    const emptyTables = parsePolicyImportJson(JSON.stringify({ tables: [] }));
+    expect(emptyTables.ok).toBe(false);
+    if (!emptyTables.ok) {
+      expect(emptyTables.error).toMatch(/at least one table/i);
+    }
+
+    const dupTables = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          { schema_name: 'dbo', table_name: 'Patients', columns: [] },
+          { schema_name: 'dbo', table_name: 'Patients', columns: [] },
+        ],
+      }),
+    );
+    expect(dupTables.ok).toBe(false);
+    if (!dupTables.ok) {
+      expect(dupTables.error).toMatch(/duplicate table "dbo\.Patients"/i);
+    }
+  });
+
+  it('validates table names, column names, actions, classification labels, and row overrides', () => {
+    const blankTable = parsePolicyImportJson(
+      JSON.stringify({ tables: [{ schema_name: 'dbo', table_name: '  ', columns: [] }] }),
+    );
+    expect(blankTable.ok).toBe(false);
+    if (!blankTable.ok) {
+      expect(blankTable.error).toMatch(/schema_name and table_name/i);
+    }
+
+    const badAction = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'ssn', action: 'encrypt_magic' }],
+          },
+        ],
+      }),
+    );
+    expect(badAction.ok).toBe(false);
+    if (!badAction.ok) {
+      expect(badAction.error).toMatch(/invalid column action "encrypt_magic"/i);
+    }
+
+    const badLabel = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'ssn', action: 'redact', classification: 'top_secret' }],
+          },
+        ],
+      }),
+    );
+    expect(badLabel.ok).toBe(false);
+    if (!badLabel.ok) {
+      expect(badLabel.error).toMatch(/invalid classification label "top_secret"/i);
+    }
+
+    const dupCol = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              { column: 'ssn', action: 'redact' },
+              { column: 'ssn', action: 'null' },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(dupCol.ok).toBe(false);
+    if (!dupCol.ok) {
+      expect(dupCol.error).toMatch(/duplicate column "ssn"/i);
+    }
+
+    const dropRowOverride = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'ssn', action: 'redact' }],
+            rows: [{ when: "region = 'eu'", column_overrides: { ssn: 'drop' } }],
+          },
+        ],
+      }),
+    );
+    expect(dropRowOverride.ok).toBe(false);
+    if (!dropRowOverride.ok) {
+      expect(dropRowOverride.error).toMatch(/cannot use "drop"/i);
+    }
+
+    const badRowOverride = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'ssn', action: 'redact' }],
+            rows: [{ when: "region = 'eu'", column_overrides: { ssn: 'bogus' } }],
+          },
+        ],
+      }),
+    );
+    expect(badRowOverride.ok).toBe(false);
+    if (!badRowOverride.ok) {
+      expect(badRowOverride.error).toMatch(/invalid row override action "bogus"/i);
+    }
+  });
+});

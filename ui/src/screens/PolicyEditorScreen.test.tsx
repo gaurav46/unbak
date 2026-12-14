@@ -1,8 +1,9 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import type { PolicyExport } from '../api/types';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -968,5 +969,157 @@ describe('PolicyEditorScreen', () => {
     const keyInput = screen.getByLabelText(/key name for mrn/i);
     expect(keyInput).toHaveClass('w-full', 'min-w-[7.5rem]');
     expect(keyInput).not.toHaveClass('w-40');
+  });
+
+  it('exports policy JSON (clean and with unsaved draft edits merged) and announces completion', async () => {
+    const user = userEvent.setup();
+    const downloadedBlobs: Blob[] = [];
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockImplementation((obj) => {
+      if (obj instanceof Blob) downloadedBlobs.push(obj);
+      return `blob:mock-policy-${downloadedBlobs.length}`;
+    });
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByText('v3');
+
+      // Export clean v3 bundle.
+      await user.click(screen.getByRole('button', { name: /export json/i }));
+      expect(downloadedBlobs).toHaveLength(1);
+      const cleanExport = JSON.parse(await downloadedBlobs[0]!.text()) as PolicyExport;
+      expect(cleanExport.export_version).toBe('1');
+      expect(cleanExport.policy.name).toBe('Lower-Env Clinical De-ID');
+      expect(cleanExport.version.version).toBe(3);
+      expect(
+        cleanExport.version.definition.tables.some(
+          (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+        ),
+      ).toBe(true);
+      expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+        /exported lower-env-clinical-de-id-v3\.json\./i,
+      );
+
+      // Make an unsaved edit and export again — dirty draft must be merged into version.definition.
+      const entityType = screen.getByLabelText(/entity type/i);
+      await user.clear(entityType);
+      await user.type(entityType, 'clinical_member');
+
+      await user.click(screen.getByRole('button', { name: /export json/i }));
+      expect(downloadedBlobs).toHaveLength(2);
+      const dirtyExport = JSON.parse(await downloadedBlobs[1]!.text()) as PolicyExport;
+      const patientsTable = dirtyExport.version.definition.tables.find(
+        (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+      );
+      expect(patientsTable?.entity_type).toBe('clinical_member');
+      expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+        /exported lower-env-clinical-de-id-v3-draft\.json \(including unsaved draft changes\)\./i,
+      );
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('imports PolicyExport and PolicyDefinition JSON into unsaved draft, preserves draft on error, and resets file input', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const fileInput = screen.getByTestId<HTMLInputElement>('policy-import-input');
+
+    // 1. Import a standalone PolicyDefinition JSON file.
+    const definitionPayload = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          entity_type: 'imported_patient',
+          entity_key_column: 'patient_id',
+          columns: [
+            {
+              column: 'patient_id',
+              classification: 'public',
+              action: 'tokenize',
+              key_name: 'patient-token-key',
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+    const definitionFile = new File([JSON.stringify(definitionPayload)], 'patients-def.json', {
+      type: 'application/json',
+    });
+    await user.upload(fileInput, definitionFile);
+
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('imported_patient');
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /imported 1 table from patients-def\.json as an unsaved draft/i,
+    );
+    // Input value is reset so re-importing the same file triggers onChange.
+    expect(fileInput.value).toBe('');
+
+    // 2. Attempt to import an invalid JSON file — error is announced and existing draft is preserved.
+    const invalidFile = new File(['{ broken json'], 'broken.json', {
+      type: 'application/json',
+    });
+    await user.upload(fileInput, invalidFile);
+
+    expect(await screen.findByTestId('policy-status-alert')).toHaveTextContent(
+      /invalid json file/i,
+    );
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('imported_patient');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(fileInput.value).toBe('');
+
+    // 3. Import a PolicyExport bundle and save it as draft v4.
+    const exportBundle = {
+      export_version: '1',
+      version: {
+        definition: {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              entity_type: 'bundle_patient',
+              entity_key_column: 'patient_id',
+              columns: [
+                {
+                  column: 'patient_id',
+                  classification: 'public',
+                  action: 'tokenize',
+                  key_name: 'patient-token-key',
+                },
+              ],
+              rows: [],
+            },
+          ],
+        },
+      },
+    };
+    const bundleFile = new File([JSON.stringify(exportBundle)], 'bundle.json', {
+      type: 'application/json',
+    });
+    await user.upload(fileInput, bundleFile);
+
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('bundle_patient');
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
+  });
+
+  it('keeps Export JSON enabled and Import JSON disabled for users without policies:author', async () => {
+    renderAppAs('pat.viewer', 'policies');
+    await screen.findByText('v3');
+
+    expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
   });
 });
