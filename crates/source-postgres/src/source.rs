@@ -845,12 +845,15 @@ fn chunk_arc_stream(
 ) -> PgCopyByteStream {
     let step = chunk_bytes.max(1);
     let s = stream::unfold(
-        (bytes, 0usize, step, cancel),
-        |(buf, pos, step, cancel)| async move {
+        (bytes, 0usize, step, cancel, false),
+        |(buf, pos, step, cancel, terminated)| async move {
+            if terminated {
+                return None;
+            }
             if cancel.is_cancelled() {
                 return Some((
                     Err(PgSourceError::Core(CoreError::Cancelled)),
-                    (buf, pos, step, cancel),
+                    (buf, pos, step, cancel, true),
                 ));
             }
             if pos >= buf.len() {
@@ -858,7 +861,7 @@ fn chunk_arc_stream(
             }
             let end = pos.saturating_add(step).min(buf.len());
             let chunk = buf.get(pos..end).unwrap_or_default().to_vec();
-            Some((Ok(chunk), (buf, end, step, cancel)))
+            Some((Ok(chunk), (buf, end, step, cancel, false)))
         },
     );
     Box::pin(s)
@@ -1747,6 +1750,39 @@ mod tests {
         // Yield once so aborted producer task finishes dropping any stack locals.
         tokio::task::yield_now().await;
         assert_eq!(ctx.budget().stats().in_use, 0);
+    }
+
+    #[tokio::test]
+    async fn chunk_arc_stream_terminates_after_yielding_cancelled_once() {
+        // Pre-cancelled stream: collecting yields exactly one Cancelled error and terminates.
+        let pre_cancel = CancellationToken::new();
+        pre_cancel.cancel();
+        let pre_items: Vec<_> = chunk_arc_stream(Arc::from(&b"abcdef"[..]), 2, pre_cancel)
+            .collect()
+            .await;
+        assert_eq!(pre_items.len(), 1);
+        assert!(matches!(
+            pre_items.first(),
+            Some(Err(PgSourceError::Core(CoreError::Cancelled)))
+        ));
+
+        // Mid-stream cancellation: yields first chunk, then exactly one Cancelled error, then None.
+        let mid_cancel = CancellationToken::new();
+        let mut stream = chunk_arc_stream(Arc::from(&b"abcdef"[..]), 2, mid_cancel.clone());
+        let first = stream
+            .next()
+            .await
+            .expect("first chunk")
+            .expect("first chunk ok");
+        assert_eq!(first, b"ab");
+
+        mid_cancel.cancel();
+        let rest: Vec<_> = stream.collect().await;
+        assert_eq!(rest.len(), 1);
+        assert!(matches!(
+            rest.first(),
+            Some(Err(PgSourceError::Core(CoreError::Cancelled)))
+        ));
     }
 
     #[tokio::test]
