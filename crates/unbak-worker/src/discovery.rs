@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use arrow_array::RecordBatch;
 use futures::StreamExt;
-use source_mssql_bak::MssqlBakSource;
+use source_mssql_bak::{BakReader, MssqlBakSource};
 use tokio_util::sync::CancellationToken;
 use unbak_classify::{Classifier, SampleMasker};
 use unbak_core::{
@@ -64,8 +64,8 @@ pub async fn execute_discovery_job(
     );
     match connection.kind.as_str() {
         "mssql-bak" => {
-            let path = resolve_local_bak_path(&connection.config, allowed_backup_dir).await?;
-            let source = MssqlBakSource::from_path(&path);
+            let reader = open_confined_local_bak(&connection.config, allowed_backup_dir).await?;
+            let source = MssqlBakSource::from_reader(Arc::new(reader));
             discover_and_classify_source(&ctx, worker_id, connection, &source).await
         }
         "postgres" => Err(WorkerError::InvalidConfig(
@@ -402,16 +402,19 @@ fn percent_decode_uri_path(input: &str) -> Result<String> {
     })
 }
 
-/// Parse, validate, and canonically confine a local backup path inside `allowed_backup_dir`.
+/// Parse, validate, canonically confine, and open a local backup regular file inside
+/// `allowed_backup_dir`.
 ///
 /// Fails closed when `allowed_backup_dir` is `None`. Rejects `..` parent-directory components,
 /// NUL/control bytes, backslashes, and non-`file://` URI schemes, then canonicalizes both
-/// `allowed_backup_dir` and the resolved candidate on a blocking thread and verifies
-/// `canonical_candidate.starts_with(&canonical_root)` so symlinks cannot escape the backup root.
-async fn resolve_local_bak_path(
+/// `allowed_backup_dir` and the resolved candidate on a blocking thread, verifies
+/// `canonical_candidate.starts_with(&canonical_root)` so symlinks cannot escape the backup root,
+/// and opens the canonical path directly via [`BakReader::open_path_nofollow`] (`O_NONBLOCK |
+/// O_NOFOLLOW` + `fstat` `is_file()` on Unix) to eliminate the symlink-swap TOCTOU window.
+async fn open_confined_local_bak(
     config: &serde_json::Value,
     allowed_backup_dir: Option<&Path>,
-) -> Result<PathBuf> {
+) -> Result<BakReader> {
     let Some(root_dir) = allowed_backup_dir else {
         return Err(WorkerError::LocalSourceUnavailable(
             "worker --allowed-backup-dir is not configured".to_owned(),
@@ -506,7 +509,7 @@ async fn resolve_local_bak_path(
     }
 
     let root_owned = root_dir.to_path_buf();
-    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+    tokio::task::spawn_blocking(move || -> Result<BakReader> {
         let canonical_root = std::fs::canonicalize(&root_owned).map_err(|_| {
             WorkerError::LocalSourceUnavailable("allowed backup directory unavailable".to_owned())
         })?;
@@ -541,7 +544,11 @@ async fn resolve_local_bak_path(
             ));
         }
 
-        Ok(canonical_candidate)
+        BakReader::open_path_nofollow(&canonical_candidate).map_err(|_| {
+            WorkerError::LocalSourceUnavailable(
+                "backup candidate could not be opened as a regular file".to_owned(),
+            )
+        })
     })
     .await
     .map_err(|e| WorkerError::TaskJoin(e.to_string()))?
@@ -698,11 +705,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_local_bak_path_enforces_root_confinement_and_rejects_escapes() {
+    async fn open_confined_local_bak_enforces_root_confinement_and_rejects_escapes() {
+        use source_mssql_bak::BakReadAt as _;
+
         let base = std::env::temp_dir().join(format!("unbak-disc-confine-{}", Uuid::new_v4()));
         let backups = base.join("backups");
         let outside = base.join("outside");
-        std::fs::create_dir_all(&backups).expect("mkdir backups");
+        let nested_dir = backups.join("subdir");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir backups/subdir");
         std::fs::create_dir_all(&outside).expect("mkdir outside");
 
         let inside_file = backups.join("valid.bak");
@@ -711,42 +721,42 @@ mod tests {
         std::fs::write(&outside_file, b"canary").expect("write outside");
 
         // Fails closed when allowed_backup_dir is None.
-        let no_root = resolve_local_bak_path(&json!({"uri": "valid.bak"}), None)
+        let no_root = open_confined_local_bak(&json!({"uri": "valid.bak"}), None)
             .await
             .expect_err("must fail closed without allowed_backup_dir");
         assert!(matches!(no_root, WorkerError::LocalSourceUnavailable(_)));
 
-        // Relative path inside allowed root resolves cleanly.
-        let resolved = resolve_local_bak_path(&json!({"uri": "valid.bak"}), Some(&backups))
+        // Relative path inside allowed root opens cleanly as a BakReader.
+        let reader = open_confined_local_bak(&json!({"uri": "valid.bak"}), Some(&backups))
             .await
-            .expect("relative valid.bak should resolve");
-        assert_eq!(
-            resolved,
-            std::fs::canonicalize(&inside_file).expect("canonical inside")
-        );
+            .expect("relative valid.bak should open");
+        let mut buf = [0u8; 9];
+        reader
+            .read_exact_at(0, &mut buf)
+            .expect("read opened BakReader");
+        assert_eq!(&buf, b"synthetic");
 
-        // Absolute file:// URI inside allowed root resolves cleanly (including redundant slashes).
+        // Absolute file:// URI inside allowed root opens cleanly (including redundant slashes).
         let abs_uri = format!("file:////{}", inside_file.display());
-        let resolved_abs = resolve_local_bak_path(&json!({"uri": abs_uri}), Some(&backups))
+        let reader_abs = open_confined_local_bak(&json!({"uri": abs_uri}), Some(&backups))
             .await
-            .expect("absolute inside backups should resolve");
-        assert_eq!(
-            resolved_abs,
-            std::fs::canonicalize(&inside_file).expect("canonical inside")
-        );
+            .expect("absolute inside backups should open");
+        assert_eq!(reader_abs.len(), 9);
 
-        // Traversal (`..`), percent-encoded traversal, outside absolute path, and missing files are rejected.
+        // Traversal (`..`), percent-encoded traversal, outside absolute path, directories, and
+        // missing files are rejected.
         for bad_cfg in [
             json!({"uri": "../outside/canary.txt"}),
             json!({"uri": format!("{}/../outside/canary.txt", backups.display())}),
             json!({"uri": format!("file://{}/%2e%2e/outside/canary.txt", backups.display())}),
             json!({"uri": outside_file.display().to_string()}),
             json!({"uri": "does_not_exist.bak"}),
+            json!({"uri": "subdir"}),
             json!({"uri": "s3://bucket/a.bak"}),
             json!({"uri": "valid.bak\0.txt"}),
             json!({"uri": "."}),
         ] {
-            let err = resolve_local_bak_path(&bad_cfg, Some(&backups))
+            let err = open_confined_local_bak(&bad_cfg, Some(&backups))
                 .await
                 .expect_err("expected confinement rejection");
             assert!(
@@ -760,7 +770,7 @@ mod tests {
         {
             let link_path = backups.join("escape.bak");
             std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
-            let sym_err = resolve_local_bak_path(&json!({"uri": "escape.bak"}), Some(&backups))
+            let sym_err = open_confined_local_bak(&json!({"uri": "escape.bak"}), Some(&backups))
                 .await
                 .expect_err("symlink escape must be rejected");
             assert!(matches!(sym_err, WorkerError::LocalSourceUnavailable(_)));

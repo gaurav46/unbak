@@ -29,7 +29,7 @@ unbak-types.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc.workspace = true
 
 [dev-dependencies]
 arrow-ipc.workspace = true

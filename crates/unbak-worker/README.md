@@ -17,6 +17,17 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   byte-identical sink output to a single worker, sorted deterministically by [`unbak_core::PartitionId`].
 - **Value-free diagnostics:** logs, errors, checkpoints, and lineage reports record table/column/partition
   identifiers and counts — never row values or key bytes.
+- **Confined local `mssql-bak` discovery (`--allowed-backup-dir`, fail-closed):** local `mssql-bak`
+  discovery fails closed unless `unbak-worker` is started with `--allowed-backup-dir`
+  (`WorkerConfig::allowed_backup_dir`). Before reading, the worker rejects traversal (`..`,
+  `%2e%2e`), backslashes, NUL/control bytes, and non-`file://` schemes, canonicalizes both the
+  backup root and candidate path on `tokio::task::spawn_blocking`, verifies canonical containment
+  (blocking symlink escapes), and opens the confined regular file directly via
+  `BakReader::open_path_nofollow` (`O_NONBLOCK | O_NOFOLLOW` + `fstat` `is_file()` on Unix) before
+  constructing `MssqlBakSource::from_reader` to eliminate symlink-swap TOCTOU races and FIFO
+  blocking. Confinement, I/O open, non-regular file, and decode failures collapse into
+  [`UNIFORM_LOCAL_SOURCE_ERROR`] so `DiscoveryJob.error_detail` cannot act as a file-existence
+  oracle.
 - **Asynchronous snapshot discovery loop:** [`WorkerRunner::run_lease_loop_with_discovery`] polls
   both discovery jobs (`POST /api/worker/discovery/lease`) and run partitions with bounded backoff
   on transient control-plane HTTP errors. During discovery, `unbak-worker` reads local sources
