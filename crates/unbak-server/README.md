@@ -127,9 +127,16 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
-    returning `total`, `limit`, `offset`, and `has_more`) and incremental verified-prefix
-    checkpointing so repeated reads verify only newly appended entries while `GET /api/audit/verify`
+    returning `total`, `limit`, `offset`, and `has_more`), optional server-side filters
+    (`actor_id`, `actor_role`, `action` prefix, `resource_kind`, `from`, `to`), and incremental
+    verified-prefix checkpointing so repeated reads verify only newly appended entries while
+    preserving global SHA-256 + `ML-DSA-65` chain status across filtered views. `GET /api/audit/verify`
     always performs full-chain verification.
+  - `GET /api/audit/export` (`audit:read`) downloads filtered entries as formula-neutralized RFC 4180
+    CSV or compact JSON capped at `MAX_AUDIT_EXPORT_LIMIT` (`10,000` rows) and `MAX_AUDIT_EXPORT_BYTES`
+    (`16 MiB`, signaling truncation via `X-Audit-Export-Truncated: true`), records an `audit.export`
+    audit entry, and is guarded by a bounded concurrency semaphore returning HTTP `429 Too Many Requests`
+    (`Retry-After: 1`) when saturated.
   - Concurrent cryptographic verifications on `GET /api/audit` (unverified suffix) and
     `GET /api/audit/verify` run off-lock on `tokio::task::spawn_blocking` behind a bounded
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)

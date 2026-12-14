@@ -1730,7 +1730,7 @@ export interface operations {
                 actor_id?: string;
                 /** @description Filter by actor role (case-insensitive, e.g. admin, approver) */
                 actor_role?: string;
-                /** @description Filter by action prefix or exact action name (e.g. policy.approve or policy.) */
+                /** @description Filter by action prefix or exact action name (e.g. policy.version.approve or policy.) */
                 action?: string;
                 /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
                 resource_kind?: string;
@@ -1830,7 +1830,7 @@ export interface operations {
                 actor_id?: string;
                 /** @description Filter by actor role (case-insensitive, e.g. admin, approver) */
                 actor_role?: string;
-                /** @description Filter by action prefix or exact action name (e.g. policy.approve or policy.) */
+                /** @description Filter by action prefix or exact action name (e.g. policy.version.approve or policy.) */
                 action?: string;
                 /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
                 resource_kind?: string;

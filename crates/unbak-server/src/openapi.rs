@@ -551,7 +551,7 @@ fn build_paths() -> Value {
             "name": "action",
             "in": "query",
             "required": false,
-            "description": "Filter by action prefix or exact action name (e.g. policy.approve or policy.)",
+            "description": "Filter by action prefix or exact action name (e.g. policy.version.approve or policy.)",
             "schema": { "type": "string" }
         },
         {

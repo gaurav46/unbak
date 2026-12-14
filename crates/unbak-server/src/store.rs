@@ -81,7 +81,7 @@ pub struct AuditListParams {
     pub actor_id: Option<Uuid>,
     /// Optional case-insensitive actor role filter (e.g. `"admin"`, `"approver"`).
     pub actor_role: Option<String>,
-    /// Optional action prefix filter (e.g. `"policy."` or `"policy.approve"`).
+    /// Optional action prefix filter (e.g. `"policy."` or `"policy.version.approve"`).
     pub action: Option<String>,
     /// Optional case-insensitive resource kind filter (e.g. `"policy"`, `"run"`).
     pub resource_kind: Option<String>,

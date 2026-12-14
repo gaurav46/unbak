@@ -3134,7 +3134,7 @@
             }
           },
           {
-            "description": "Filter by action prefix or exact action name (e.g. policy.approve or policy.)",
+            "description": "Filter by action prefix or exact action name (e.g. policy.version.approve or policy.)",
             "in": "query",
             "name": "action",
             "required": false,
@@ -3314,7 +3314,7 @@
             }
           },
           {
-            "description": "Filter by action prefix or exact action name (e.g. policy.approve or policy.)",
+            "description": "Filter by action prefix or exact action name (e.g. policy.version.approve or policy.)",
             "in": "query",
             "name": "action",
             "required": false,
