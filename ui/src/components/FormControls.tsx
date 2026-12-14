@@ -75,7 +75,7 @@ export function Checkbox({ className, ...props }: CheckboxProps) {
   );
 }
 
-export type OutlinedButtonTone = 'neutral' | 'primary' | 'danger';
+type OutlinedButtonTone = 'neutral' | 'primary' | 'danger';
 
 export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
   tone?: OutlinedButtonTone;

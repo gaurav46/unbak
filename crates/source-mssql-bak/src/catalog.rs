@@ -172,244 +172,304 @@ struct SysRsColRow {
     leaf_bit_position: u8,
 }
 
+/// Streaming accumulator for automatic SQL Server system catalog discovery fed one parsed
+/// 8 KiB [`Page`] at a time without retaining raw page buffers in memory.
+#[derive(Default)]
+pub struct CatalogAccumulator {
+    database_name: Option<String>,
+    checkpoint_lsn: Option<PageLsn>,
+    owners: HashMap<i32, String>,
+    objects: Vec<SysObjectRow>,
+    rowsets: Vec<SysRowsetRow>,
+    alloc_units: Vec<SysAllocUnitRow>,
+    colpars: HashMap<i32, Vec<SysColParRow>>,
+    rscols: HashMap<u64, HashMap<i32, SysRsColRow>>,
+    scratch: String,
+}
+
+impl std::fmt::Debug for CatalogAccumulator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogAccumulator")
+            .field("database_name", &self.database_name)
+            .field("checkpoint_lsn", &self.checkpoint_lsn)
+            .field("owners_count", &self.owners.len())
+            .field("objects_count", &self.objects.len())
+            .field("rowsets_count", &self.rowsets.len())
+            .field("alloc_units_count", &self.alloc_units.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl CatalogAccumulator {
+    /// Construct an empty [`CatalogAccumulator`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the checkpoint LSN observed on boot page `(1:9)`, if already encountered.
+    #[must_use]
+    pub const fn checkpoint_lsn(&self) -> Option<PageLsn> {
+        self.checkpoint_lsn
+    }
+
+    /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`].
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if a boot page or system base table page is malformed.
+    pub fn observe_page(&mut self, page: &Page<'_>) -> BakResult<()> {
+        let hdr = page.header();
+
+        // Boot page (1:9) carries the database name (`dbi_dbname`) and checkpoint LSN.
+        if hdr.page_type == PageType::Boot && hdr.file_id == 1 && hdr.page_id == 9 {
+            if let Some(name) = parse_boot_database_name(page, &mut self.scratch)? {
+                self.database_name = Some(name);
+            }
+            if let Some(lsn) = parse_boot_checkpoint_lsn(page)? {
+                self.checkpoint_lsn = Some(lsn);
+            }
+            return Ok(());
+        }
+
+        if hdr.page_type != PageType::Data {
+            return Ok(());
+        }
+
+        let key = (hdr.obj_id, hdr.index_id);
+        match key {
+            SYS_OWNERS_AU => parse_sysowners_page(page, &mut self.owners, &mut self.scratch)?,
+            SYS_SCHOBJS_AU => parse_sysschobjs_page(page, &mut self.objects, &mut self.scratch)?,
+            SYS_ROWSETS_AU => parse_sysrowsets_page(page, &mut self.rowsets)?,
+            SYS_ALLOCUNITS_AU => parse_sysallocunits_page(page, &mut self.alloc_units)?,
+            SYS_COLPARS_AU => parse_syscolpars_page(page, &mut self.colpars, &mut self.scratch)?,
+            SYS_RSCOLS_AU => parse_sysrscols_page(page, &mut self.rscols)?,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Finalize catalog discovery and build the deterministic [`DiscoveredBackup`].
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if system catalog metadata is inconsistent or a discovered column type
+    /// is unsupported by [`MssqlTypeMapper`].
+    #[allow(clippy::too_many_lines)]
+    pub fn finish(self) -> BakResult<DiscoveredBackup> {
+        let Self {
+            database_name,
+            checkpoint_lsn,
+            owners,
+            objects,
+            rowsets,
+            alloc_units,
+            colpars,
+            rscols,
+            scratch: _,
+        } = self;
+
+        // Index IN_ROW_DATA allocation units by owner hobt_id.
+        let mut aunits_by_hobt: HashMap<u64, Vec<&SysAllocUnitRow>> = HashMap::new();
+        for au in &alloc_units {
+            aunits_by_hobt.entry(au.owner_hobt_id).or_default().push(au);
+        }
+
+        // Index base rowsets (index_id 0 = heap, 1 = clustered index) by object_id.
+        let mut rowsets_by_obj: HashMap<i32, Vec<&SysRowsetRow>> = HashMap::new();
+        for rs in &rowsets {
+            if rs.index_id == 0 || rs.index_id == 1 {
+                rowsets_by_obj.entry(rs.object_id).or_default().push(rs);
+            }
+        }
+
+        let mapper = MssqlTypeMapper;
+        let mut table_metas: Vec<TableMeta> = Vec::new();
+        let mut layouts: BTreeMap<TableId, TablePhysicalLayout> = BTreeMap::new();
+
+        for obj in &objects {
+            let schema_name = owners
+                .get(&obj.schema_id)
+                .cloned()
+                .unwrap_or_else(|| format!("schema_{}", obj.schema_id));
+            let table_id = TableId::new(schema_name, obj.name.clone());
+
+            let Some(obj_rowsets) = rowsets_by_obj.get(&obj.object_id) else {
+                continue;
+            };
+
+            let mut au_ids = Vec::new();
+            let mut lob_au_ids = Vec::new();
+            let mut total_rows: u64 = 0;
+            let mut total_data_pages: u64 = 0;
+            let mut primary_hobt: Option<u64> = None;
+
+            for rs in obj_rowsets {
+                if primary_hobt.is_none() {
+                    primary_hobt = Some(rs.hobt_id);
+                }
+                if let Ok(r) = u64::try_from(rs.row_count) {
+                    total_rows = total_rows.saturating_add(r);
+                }
+                if let Some(aus) = aunits_by_hobt.get(&rs.hobt_id) {
+                    for au in aus {
+                        if au.alloc_type == ALLOC_TYPE_IN_ROW_DATA {
+                            au_ids.push(au.auid);
+                            if let Ok(dp) = u64::try_from(au.data_pages) {
+                                total_data_pages = total_data_pages.saturating_add(dp);
+                            }
+                        } else if au.alloc_type == ALLOC_TYPE_LOB_DATA
+                            || au.alloc_type == ALLOC_TYPE_ROW_OVERFLOW_DATA
+                        {
+                            lob_au_ids.push(au.auid);
+                        }
+                    }
+                }
+            }
+            au_ids.sort_unstable();
+            au_ids.dedup();
+            lob_au_ids.sort_unstable();
+            lob_au_ids.dedup();
+
+            let Some(hobt_id) = primary_hobt else {
+                continue;
+            };
+            let Some(raw_cols) = colpars.get(&obj.object_id) else {
+                continue;
+            };
+            let rscol_map = rscols.get(&hobt_id);
+
+            let mut sorted_cols: Vec<&SysColParRow> = raw_cols.iter().collect();
+            sorted_cols.sort_by_key(|c| c.col_id);
+
+            let mut physical_cols = Vec::with_capacity(sorted_cols.len());
+            let mut meta_cols = Vec::with_capacity(sorted_cols.len());
+            let mut pk_entries: Vec<(u16, String)> = Vec::new();
+            let mut bit_counts_by_offset: HashMap<i16, u8> = HashMap::new();
+
+            for (ordinal_idx, col) in sorted_cols.iter().enumerate() {
+                let sql_type = sql_type_name_from_xtype(col.xtype).ok_or(BakError::Catalog {
+                    detail: "unrecognized SQL Server system_type_id in syscolpars",
+                })?;
+                let native = build_native_type(sql_type, col.max_length, col.precision, col.scale)?;
+                let logical_type = mapper
+                    .to_logical(&native)
+                    .map_err(|e| BakError::Core(e.into()))?;
+
+                let rscol = rscol_map.and_then(|m| m.get(&col.col_id).copied()).ok_or(
+                    BakError::Catalog {
+                        detail: "missing sysrscols physical column layout entry",
+                    },
+                )?;
+
+                let mut bit_pos = rscol.leaf_bit_position;
+                if col.xtype == 104 {
+                    // Track sequential BIT columns sharing a single fixed-region byte.
+                    let counter = bit_counts_by_offset.entry(rscol.leaf_offset).or_insert(0);
+                    if bit_pos == 0 && *counter > 0 {
+                        bit_pos = *counter;
+                    }
+                    *counter = counter.saturating_add(1);
+                }
+
+                let is_primary_key = rscol.ordkey > 0;
+                if is_primary_key {
+                    pk_entries.push((rscol.ordkey, col.name.clone()));
+                }
+
+                let ordinal = u32::try_from(ordinal_idx).map_err(|_| BakError::Overflow {
+                    context: "catalog_column_ordinal",
+                })?;
+
+                meta_cols.push(ColumnMeta {
+                    name: col.name.clone(),
+                    ordinal,
+                    native_type: native,
+                    logical_type: logical_type.clone(),
+                    nullable: col.nullable,
+                    is_primary_key,
+                });
+
+                let cd_ordinal = if rscol.leaf_null_bit > 0 {
+                    usize::from(rscol.leaf_null_bit - 1)
+                } else {
+                    ordinal_idx
+                };
+
+                physical_cols.push(PhysicalColumn {
+                    name: col.name.clone(),
+                    column_id: col.col_id,
+                    system_type_id: col.xtype,
+                    sql_type: sql_type.to_owned(),
+                    logical_type,
+                    nullable: col.nullable,
+                    max_length: col.max_length,
+                    precision: col.precision,
+                    scale: col.scale,
+                    leaf_offset: rscol.leaf_offset,
+                    leaf_null_bit: rscol.leaf_null_bit,
+                    leaf_bit_position: bit_pos,
+                    cd_ordinal,
+                });
+            }
+
+            pk_entries.sort_by_key(|(ord, _)| *ord);
+            let primary_key: Vec<String> = pk_entries.into_iter().map(|(_, name)| name).collect();
+            let estimated_bytes = total_data_pages.saturating_mul(PAGE_SIZE as u64);
+
+            table_metas.push(TableMeta {
+                id: table_id.clone(),
+                columns: meta_cols,
+                primary_key,
+                foreign_keys: Vec::new(),
+                estimated_rows: Some(total_rows),
+                estimated_bytes: Some(estimated_bytes),
+            });
+
+            layouts.insert(
+                table_id.clone(),
+                TablePhysicalLayout {
+                    table_id,
+                    object_id: obj.object_id,
+                    allocation_unit_ids: au_ids,
+                    lob_allocation_unit_ids: lob_au_ids,
+                    columns: physical_cols,
+                },
+            );
+        }
+
+        // Deterministic ordering independent of page scan order.
+        table_metas.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let catalog = Catalog {
+            source_kind: "mssql-bak".to_owned(),
+            database_name,
+            snapshot_id: checkpoint_lsn.map(|lsn| lsn.to_string()),
+            tables: table_metas,
+        };
+
+        Ok(DiscoveredBackup {
+            catalog,
+            layouts,
+            checkpoint_lsn,
+        })
+    }
+}
+
 /// Discover database metadata, user tables, column types, and physical storage layouts directly
 /// from the 8 KiB SQL Server pages extracted out of a `.bak` MTF stream.
 ///
 /// # Errors
 /// Returns [`BakError`] if system catalog pages are corrupt or a discovered column type is
 /// unsupported by [`MssqlTypeMapper`].
-#[allow(clippy::too_many_lines)]
 pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
-    let mut database_name: Option<String> = None;
-    let mut checkpoint_lsn: Option<PageLsn> = None;
-    let mut owners: HashMap<i32, String> = HashMap::new();
-    let mut objects: Vec<SysObjectRow> = Vec::new();
-    let mut rowsets: Vec<SysRowsetRow> = Vec::new();
-    let mut alloc_units: Vec<SysAllocUnitRow> = Vec::new();
-    let mut colpars: HashMap<i32, Vec<SysColParRow>> = HashMap::new();
-    let mut rscols: HashMap<u64, HashMap<i32, SysRsColRow>> = HashMap::new();
-
-    let mut scratch = String::new();
-
+    let mut acc = CatalogAccumulator::new();
     for &raw_page in pages {
         if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
             continue;
         }
         let page = Page::parse(raw_page)?;
-        let hdr = page.header();
-
-        // Boot page (1:9) carries the database name (`dbi_dbname`) and checkpoint LSN.
-        if hdr.page_type == PageType::Boot && hdr.file_id == 1 && hdr.page_id == 9 {
-            if let Some(name) = parse_boot_database_name(&page, &mut scratch)? {
-                database_name = Some(name);
-            }
-            if let Some(lsn) = parse_boot_checkpoint_lsn(&page)? {
-                checkpoint_lsn = Some(lsn);
-            }
-            continue;
-        }
-
-        if hdr.page_type != PageType::Data {
-            continue;
-        }
-
-        let key = (hdr.obj_id, hdr.index_id);
-        match key {
-            SYS_OWNERS_AU => parse_sysowners_page(&page, &mut owners, &mut scratch)?,
-            SYS_SCHOBJS_AU => parse_sysschobjs_page(&page, &mut objects, &mut scratch)?,
-            SYS_ROWSETS_AU => parse_sysrowsets_page(&page, &mut rowsets)?,
-            SYS_ALLOCUNITS_AU => parse_sysallocunits_page(&page, &mut alloc_units)?,
-            SYS_COLPARS_AU => parse_syscolpars_page(&page, &mut colpars, &mut scratch)?,
-            SYS_RSCOLS_AU => parse_sysrscols_page(&page, &mut rscols)?,
-            _ => {}
-        }
+        acc.observe_page(&page)?;
     }
-
-    // Index IN_ROW_DATA allocation units by owner hobt_id.
-    let mut aunits_by_hobt: HashMap<u64, Vec<&SysAllocUnitRow>> = HashMap::new();
-    for au in &alloc_units {
-        aunits_by_hobt.entry(au.owner_hobt_id).or_default().push(au);
-    }
-
-    // Index base rowsets (index_id 0 = heap, 1 = clustered index) by object_id.
-    let mut rowsets_by_obj: HashMap<i32, Vec<&SysRowsetRow>> = HashMap::new();
-    for rs in &rowsets {
-        if rs.index_id == 0 || rs.index_id == 1 {
-            rowsets_by_obj.entry(rs.object_id).or_default().push(rs);
-        }
-    }
-
-    let mapper = MssqlTypeMapper;
-    let mut table_metas: Vec<TableMeta> = Vec::new();
-    let mut layouts: BTreeMap<TableId, TablePhysicalLayout> = BTreeMap::new();
-
-    for obj in &objects {
-        let schema_name = owners
-            .get(&obj.schema_id)
-            .cloned()
-            .unwrap_or_else(|| format!("schema_{}", obj.schema_id));
-        let table_id = TableId::new(schema_name, obj.name.clone());
-
-        let Some(obj_rowsets) = rowsets_by_obj.get(&obj.object_id) else {
-            continue;
-        };
-
-        let mut au_ids = Vec::new();
-        let mut lob_au_ids = Vec::new();
-        let mut total_rows: u64 = 0;
-        let mut total_data_pages: u64 = 0;
-        let mut primary_hobt: Option<u64> = None;
-
-        for rs in obj_rowsets {
-            if primary_hobt.is_none() {
-                primary_hobt = Some(rs.hobt_id);
-            }
-            if let Ok(r) = u64::try_from(rs.row_count) {
-                total_rows = total_rows.saturating_add(r);
-            }
-            if let Some(aus) = aunits_by_hobt.get(&rs.hobt_id) {
-                for au in aus {
-                    if au.alloc_type == ALLOC_TYPE_IN_ROW_DATA {
-                        au_ids.push(au.auid);
-                        if let Ok(dp) = u64::try_from(au.data_pages) {
-                            total_data_pages = total_data_pages.saturating_add(dp);
-                        }
-                    } else if au.alloc_type == ALLOC_TYPE_LOB_DATA
-                        || au.alloc_type == ALLOC_TYPE_ROW_OVERFLOW_DATA
-                    {
-                        lob_au_ids.push(au.auid);
-                    }
-                }
-            }
-        }
-        au_ids.sort_unstable();
-        au_ids.dedup();
-        lob_au_ids.sort_unstable();
-        lob_au_ids.dedup();
-
-        let Some(hobt_id) = primary_hobt else {
-            continue;
-        };
-        let Some(raw_cols) = colpars.get(&obj.object_id) else {
-            continue;
-        };
-        let rscol_map = rscols.get(&hobt_id);
-
-        let mut sorted_cols: Vec<&SysColParRow> = raw_cols.iter().collect();
-        sorted_cols.sort_by_key(|c| c.col_id);
-
-        let mut physical_cols = Vec::with_capacity(sorted_cols.len());
-        let mut meta_cols = Vec::with_capacity(sorted_cols.len());
-        let mut pk_entries: Vec<(u16, String)> = Vec::new();
-        let mut bit_counts_by_offset: HashMap<i16, u8> = HashMap::new();
-
-        for (ordinal_idx, col) in sorted_cols.iter().enumerate() {
-            let sql_type = sql_type_name_from_xtype(col.xtype).ok_or(BakError::Catalog {
-                detail: "unrecognized SQL Server system_type_id in syscolpars",
-            })?;
-            let native = build_native_type(sql_type, col.max_length, col.precision, col.scale)?;
-            let logical_type = mapper
-                .to_logical(&native)
-                .map_err(|e| BakError::Core(e.into()))?;
-
-            let rscol =
-                rscol_map
-                    .and_then(|m| m.get(&col.col_id).copied())
-                    .ok_or(BakError::Catalog {
-                        detail: "missing sysrscols physical column layout entry",
-                    })?;
-
-            let mut bit_pos = rscol.leaf_bit_position;
-            if col.xtype == 104 {
-                // Track sequential BIT columns sharing a single fixed-region byte.
-                let counter = bit_counts_by_offset.entry(rscol.leaf_offset).or_insert(0);
-                if bit_pos == 0 && *counter > 0 {
-                    bit_pos = *counter;
-                }
-                *counter = counter.saturating_add(1);
-            }
-
-            let is_primary_key = rscol.ordkey > 0;
-            if is_primary_key {
-                pk_entries.push((rscol.ordkey, col.name.clone()));
-            }
-
-            let ordinal = u32::try_from(ordinal_idx).map_err(|_| BakError::Overflow {
-                context: "catalog_column_ordinal",
-            })?;
-
-            meta_cols.push(ColumnMeta {
-                name: col.name.clone(),
-                ordinal,
-                native_type: native,
-                logical_type: logical_type.clone(),
-                nullable: col.nullable,
-                is_primary_key,
-            });
-
-            let cd_ordinal = if rscol.leaf_null_bit > 0 {
-                usize::from(rscol.leaf_null_bit - 1)
-            } else {
-                ordinal_idx
-            };
-
-            physical_cols.push(PhysicalColumn {
-                name: col.name.clone(),
-                column_id: col.col_id,
-                system_type_id: col.xtype,
-                sql_type: sql_type.to_owned(),
-                logical_type,
-                nullable: col.nullable,
-                max_length: col.max_length,
-                precision: col.precision,
-                scale: col.scale,
-                leaf_offset: rscol.leaf_offset,
-                leaf_null_bit: rscol.leaf_null_bit,
-                leaf_bit_position: bit_pos,
-                cd_ordinal,
-            });
-        }
-
-        pk_entries.sort_by_key(|(ord, _)| *ord);
-        let primary_key: Vec<String> = pk_entries.into_iter().map(|(_, name)| name).collect();
-        let estimated_bytes = total_data_pages.saturating_mul(PAGE_SIZE as u64);
-
-        table_metas.push(TableMeta {
-            id: table_id.clone(),
-            columns: meta_cols,
-            primary_key,
-            foreign_keys: Vec::new(),
-            estimated_rows: Some(total_rows),
-            estimated_bytes: Some(estimated_bytes),
-        });
-
-        layouts.insert(
-            table_id.clone(),
-            TablePhysicalLayout {
-                table_id,
-                object_id: obj.object_id,
-                allocation_unit_ids: au_ids,
-                lob_allocation_unit_ids: lob_au_ids,
-                columns: physical_cols,
-            },
-        );
-    }
-
-    // Deterministic ordering independent of page scan order.
-    table_metas.sort_by(|a, b| a.id.cmp(&b.id));
-
-    let catalog = Catalog {
-        source_kind: "mssql-bak".to_owned(),
-        database_name,
-        snapshot_id: checkpoint_lsn.map(|lsn| lsn.to_string()),
-        tables: table_metas,
-    };
-
-    Ok(DiscoveredBackup {
-        catalog,
-        layouts,
-        checkpoint_lsn,
-    })
+    acc.finish()
 }
 
 /// Extract `dbi_checkptLSN` (10-byte LSN at slot 0 offset `348`) from SQL Server boot page `(1:9)`.

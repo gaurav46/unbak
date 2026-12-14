@@ -79,9 +79,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
     and invalidates all pending KEM challenges on `rotate_kem`.
-  - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
-    challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
-    pending-challenge capacity of 4,096 with FIFO/expiry eviction).
+  - `POST /api/crypto/pqc-challenge` (public, capped at `PQC_CHALLENGE_MAX_BODY_BYTES` and
+    `DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT`) issues a stateless, HMAC-SHA256-authenticated
+    base64url challenge token (`nonce || expires_at || key_id || tag`) scoped to the active
+    `ML-KEM-768` `key_id` with a 60-second TTL, storing zero server-side state for unredeemed
+    challenges and recording consumed nonces (`MAX_CONSUMED_PQC_CHALLENGES = 8,192`) only after
+    ML-KEM-768 decapsulation succeeds (with a monotonic eviction watermark so capacity-evicted
+    unexpired nonces can never be replayed). Rotating `ML-KEM-768` rotates the ephemeral challenge
+    MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
+    challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
     `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
     into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
@@ -179,6 +185,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
   control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
   and credential key-value pairs).
+- **Local `mssql-bak` connection path validation (`--allowed-backup-dir`):** `POST /api/connections`
+  and `PATCH /api/connections/{id}` validate `mssql-bak` `config.uri` and `config.path` via
+  [`store::validate_connection_config`], rejecting parent-directory traversal (`..`, `%2e%2e`),
+  backslashes, NUL/control bytes, malformed `file:` URIs, and unexpected URI schemes (HTTP `422`).
+  Relative paths are accepted for resolution inside the worker's backup root; absolute host paths
+  are rejected unless `--allowed-backup-dir` is configured on `unbak-server` and the normalized path
+  falls strictly inside that prefix. Local discovery fails closed on the worker unless the worker is
+  also started with `--allowed-backup-dir`.
 - **Connection & sink CRUD and SSRF-hardened synchronous test probes:**
   - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
     `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for

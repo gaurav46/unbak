@@ -251,7 +251,7 @@ export function PolicyEditorScreen({
         </AsyncSection>
       </aside>
 
-      <div className="lg:col-span-9">
+      <div className="lg:col-span-9 min-w-0">
         {policy ? (
           <PolicyVersionEditor
             key={policy.id}
@@ -803,10 +803,10 @@ function PolicyVersionEditor({
         </section>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+      <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
-          className="xl:col-span-4 rounded-xl border border-slate-200 bg-white shadow-xs self-start"
+          className="2xl:col-span-4 min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs self-start"
         >
           <div className="border-b border-slate-200 px-4 py-3">
             <h3 className="text-sm font-semibold text-slate-900">Tables</h3>
@@ -883,7 +883,7 @@ function PolicyVersionEditor({
           </AsyncSection>
         </section>
 
-        <div className="xl:col-span-8 min-w-0 space-y-4">
+        <div className="2xl:col-span-8 min-w-0 space-y-4">
           {activeKey && activeRule ? (
             <TableRuleEditor
               key={activeKey}
@@ -1669,7 +1669,7 @@ function TableRuleEditor({
                               onChange={(e) =>
                                 patchColumn(name, { key_name: e.target.value || null })
                               }
-                              className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
                             >
                               <option value="">Select key…</option>
                               {col.key_name &&
@@ -1693,7 +1693,7 @@ function TableRuleEditor({
                                 patchColumn(name, { key_name: e.target.value || null })
                               }
                               placeholder="patient-token-key"
-                              className="w-full rounded-md px-2 py-1 font-mono text-xs"
+                              className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
                             />
                           )
                         ) : (

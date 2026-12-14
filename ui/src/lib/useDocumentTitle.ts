@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 
-export const APP_TITLE_SUFFIX = 'unbak';
+const APP_TITLE_SUFFIX = 'unbak';
 
 export function formatDocumentTitle(title: string): string {
   const trimmed = title.trim();
