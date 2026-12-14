@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import type { PolicyDefinition, PolicyExport } from '../api/types';
-import { formatPolicyExportJson, parsePolicyImportJson, policyExportFilename } from './policyJson';
+import {
+  formatPolicyExportJson,
+  MAX_POLICY_IMPORT_BYTES,
+  parsePolicyImportJson,
+  policyExportFilename,
+} from './policyJson';
 
 const SAMPLE_DEFINITION: PolicyDefinition = {
   tables: [
@@ -288,5 +293,78 @@ describe('parsePolicyImportJson', () => {
     if (!badRowOverride.ok) {
       expect(badRowOverride.error).toMatch(/invalid row override action "bogus"/i);
     }
+  });
+
+  it('enforces MAX_POLICY_IMPORT_BYTES on both ASCII and multi-byte UTF-8 inputs', () => {
+    const oversizedAscii = ' '.repeat(MAX_POLICY_IMPORT_BYTES + 1);
+    const asciiResult = parsePolicyImportJson(oversizedAscii);
+    expect(asciiResult.ok).toBe(false);
+    if (!asciiResult.ok) {
+      expect(asciiResult.error).toMatch(/exceeds the maximum allowed size/i);
+    }
+
+    // 400,000 3-byte UTF-8 characters = 1,200,000 bytes (> 1 MiB) while .length < MAX_POLICY_IMPORT_BYTES.
+    const oversizedUtf8 = '€'.repeat(400_000);
+    expect(oversizedUtf8.length).toBeLessThan(MAX_POLICY_IMPORT_BYTES);
+    const utf8Result = parsePolicyImportJson(oversizedUtf8);
+    expect(utf8Result.ok).toBe(false);
+    if (!utf8Result.ok) {
+      expect(utf8Result.error).toMatch(/exceeds the maximum allowed size/i);
+    }
+  });
+
+  it('rejects __proto__, constructor, and prototype keys anywhere in parsed JSON including column_overrides', () => {
+    const unsafePayloads: Array<{ label: string; raw: string; key: string }> = [
+      {
+        label: 'root __proto__',
+        raw: '{"__proto__":{"polluted":true},"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[]}]}',
+        key: '__proto__',
+      },
+      {
+        label: 'root constructor',
+        raw: '{"constructor":{"prototype":{"polluted":true}},"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[]}]}',
+        key: 'constructor',
+      },
+      {
+        label: 'root prototype',
+        raw: '{"prototype":{"polluted":true},"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[]}]}',
+        key: 'prototype',
+      },
+      {
+        label: 'nested inside PolicyExport version',
+        raw: '{"export_version":"1","version":{"__proto__":{"polluted":true},"definition":{"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[]}]}}}',
+        key: '__proto__',
+      },
+      {
+        label: 'column_overrides __proto__',
+        raw: '{"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[{"column":"ssn","action":"redact"}],"rows":[{"when":"region = \'eu\'","column_overrides":{"__proto__":"null"}}]}]}',
+        key: '__proto__',
+      },
+      {
+        label: 'column_overrides constructor',
+        raw: '{"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[{"column":"ssn","action":"redact"}],"rows":[{"when":"region = \'eu\'","column_overrides":{"constructor":"null"}}]}]}',
+        key: 'constructor',
+      },
+      {
+        label: 'column_overrides prototype',
+        raw: '{"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[{"column":"ssn","action":"redact"}],"rows":[{"when":"region = \'eu\'","column_overrides":{"prototype":"null"}}]}]}',
+        key: 'prototype',
+      },
+      {
+        label: 'column_overrides whitespace-padded __proto__',
+        raw: '{"tables":[{"schema_name":"dbo","table_name":"Patients","columns":[{"column":"ssn","action":"redact"}],"rows":[{"when":"region = \'eu\'","column_overrides":{" __proto__ ":"null"}}]}]}',
+        key: '__proto__',
+      },
+    ];
+
+    for (const { label, raw, key } of unsafePayloads) {
+      const result = parsePolicyImportJson(raw);
+      expect(result.ok, `expected ${label} to be rejected`).toBe(false);
+      if (!result.ok) {
+        expect(result.error, `expected error for ${label} to mention ${key}`).toContain(key);
+      }
+    }
+
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
 });

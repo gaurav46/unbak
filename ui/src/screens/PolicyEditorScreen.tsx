@@ -79,6 +79,7 @@ import {
 } from '../lib/policyDraftStorage';
 import {
   formatPolicyExportJson,
+  MAX_POLICY_IMPORT_BYTES,
   parsePolicyImportJson,
   POLICY_CLASSIFICATION_LABELS,
   POLICY_COLUMN_ACTIONS,
@@ -622,6 +623,14 @@ function PolicyVersionEditor({
     const file = input.files?.[0];
     input.value = '';
     if (!file || !editable) return;
+
+    if (file.size > MAX_POLICY_IMPORT_BYTES) {
+      setMessage({
+        tone: 'error',
+        text: `Policy JSON file exceeds the maximum allowed size of ${MAX_POLICY_IMPORT_BYTES / (1024 * 1024)} MiB.`,
+      });
+      return;
+    }
 
     let raw: string;
     try {

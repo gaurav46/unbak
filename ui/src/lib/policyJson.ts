@@ -34,6 +34,10 @@ export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
   'free_text_possible_phi',
 ];
 
+export const MAX_POLICY_IMPORT_BYTES = 1024 * 1024;
+
+const UNSAFE_JSON_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
+
 const COLUMN_ACTION_SET: ReadonlySet<string> = new Set(POLICY_COLUMN_ACTIONS);
 const ROW_OVERRIDE_ACTION_SET: ReadonlySet<string> = new Set(POLICY_ROW_OVERRIDE_ACTIONS);
 const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICATION_LABELS);
@@ -58,6 +62,29 @@ function isNonEmptyString(value: unknown): value is string {
 
 function isOptionalNullableString(value: unknown): value is string | null | undefined {
   return value === undefined || value === null || typeof value === 'string';
+}
+
+function findUnsafeJsonKey(root: unknown): string | null {
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (Array.isArray(current)) {
+      for (let i = current.length - 1; i >= 0; i -= 1) {
+        stack.push(current[i]);
+      }
+    } else if (isRecord(current)) {
+      const keys = Object.keys(current);
+      for (const key of keys) {
+        if (UNSAFE_JSON_KEYS.has(key)) {
+          return key;
+        }
+      }
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        stack.push(current[keys[i]!]);
+      }
+    }
+  }
+  return null;
 }
 
 function describeValue(value: unknown): string {
@@ -220,6 +247,13 @@ function validateRowRule(
           error: `Invalid column_overrides key at ${tableKey}.rows[${index}]: column name must be non-empty.`,
         };
       }
+      const trimmedColName = colName.trim();
+      if (UNSAFE_JSON_KEYS.has(trimmedColName)) {
+        return {
+          ok: false,
+          error: `Invalid column_overrides key "${trimmedColName}" at ${tableKey}.rows[${index}]: unsafe key is not allowed.`,
+        };
+      }
       if (typeof overrideAction !== 'string' || !COLUMN_ACTION_SET.has(overrideAction)) {
         return {
           ok: false,
@@ -232,7 +266,7 @@ function validateRowRule(
           error: `Row override on ${tableKey}.${colName} cannot use "drop"; use "null" instead.`,
         };
       }
-      columnOverrides[colName.trim()] = overrideAction as ColumnAction;
+      columnOverrides[trimmedColName] = overrideAction as ColumnAction;
     }
   }
 
@@ -337,6 +371,16 @@ function validateTableRule(
  * or a standalone `PolicyDefinition` object (`{ tables }`).
  */
 export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
+  if (
+    raw.length > MAX_POLICY_IMPORT_BYTES ||
+    new TextEncoder().encode(raw).byteLength > MAX_POLICY_IMPORT_BYTES
+  ) {
+    return {
+      ok: false,
+      error: `Policy JSON file exceeds the maximum allowed size of ${MAX_POLICY_IMPORT_BYTES / (1024 * 1024)} MiB.`,
+    };
+  }
+
   if (raw.trim().length === 0) {
     return { ok: false, error: 'Policy JSON file is empty.' };
   }
@@ -347,6 +391,14 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
   } catch (err) {
     const detail = err instanceof Error ? err.message : 'syntax error';
     return { ok: false, error: `Invalid JSON file: ${detail}.` };
+  }
+
+  const unsafeKey = findUnsafeJsonKey(parsed);
+  if (unsafeKey !== null) {
+    return {
+      ok: false,
+      error: `Policy JSON contains unsafe key "${unsafeKey}".`,
+    };
   }
 
   if (!isRecord(parsed)) {

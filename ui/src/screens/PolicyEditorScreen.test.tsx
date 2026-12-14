@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyExport } from '../api/types';
+import { MAX_POLICY_IMPORT_BYTES } from '../lib/policyJson';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { CONN_CLAIMS, MOCK_USERS, SINK_ICEBERG } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -1121,5 +1122,31 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
     expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
+  });
+
+  it('rejects oversized policy JSON uploads before reading file contents and preserves draft state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const entityType = screen.getByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'preserved_draft_entity');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    const oversizedFile = new File(['{}'], 'huge-policy.json', { type: 'application/json' });
+    Object.defineProperty(oversizedFile, 'size', { value: MAX_POLICY_IMPORT_BYTES + 1 });
+    const textSpy = vi.spyOn(oversizedFile, 'text');
+
+    const fileInput = screen.getByTestId<HTMLInputElement>('policy-import-input');
+    await user.upload(fileInput, oversizedFile);
+
+    expect(await screen.findByTestId('policy-status-alert')).toHaveTextContent(
+      /exceeds the maximum allowed size/i,
+    );
+    expect(textSpy).not.toHaveBeenCalled();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('preserved_draft_entity');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(fileInput.value).toBe('');
   });
 });
