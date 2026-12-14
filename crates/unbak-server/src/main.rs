@@ -411,6 +411,7 @@ mod tests {
             bootstrap_admin_password_file: None,
             bootstrap_approver_user: None,
             bootstrap_approver_password_file: None,
+            probe_allow_private_networks: false,
         };
 
         let cases = [
@@ -423,6 +424,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
                 }
             },
             ServerArgs {
@@ -434,6 +436,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
                 }
             },
             ServerArgs {
@@ -445,6 +448,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
                 }
             },
             ServerArgs {
@@ -458,6 +462,7 @@ mod tests {
                     bootstrap_admin_password_file: None,
                     bootstrap_approver_user: None,
                     bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
                 }
             },
         ];
