@@ -60,6 +60,7 @@ export type Pipeline = Schemas['Pipeline'];
 export type CreatePipelineRequest = Schemas['CreatePipelineRequest'];
 export type UpdatePipelineRequest = Schemas['UpdatePipelineRequest'];
 export type DeletePipelineResponse = Schemas['DeletePipelineResponse'];
+export type UpdatePipelineScheduleRequest = Schemas['UpdatePipelineScheduleRequest'];
 export type DryRunResponse = Schemas['DryRunResponse'];
 export type StartRunRequest = Schemas['StartRunRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];

@@ -250,7 +250,11 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'pipelines':
-      if (event.kind === 'pipeline_created' || event.resource_kind === 'pipeline') {
+      if (
+        event.kind === 'pipeline_created' ||
+        event.kind === 'pipeline_updated' ||
+        event.resource_kind === 'pipeline'
+      ) {
         return {
           screen: 'pipelines',
           params: {
