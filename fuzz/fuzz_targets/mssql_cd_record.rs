@@ -1,3 +1,5 @@
+//! Fuzz target for MSSQL ROW-compressed (CD) records, complex pointers, IAM/PFS pages, and LOB B-trees.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -79,19 +81,16 @@ fuzz_target!(|data: &[u8]| {
     let _ = parse_complex_pointer(data);
 
     // 3. Index all 8 KiB pages in `data` to fuzz IAM, PFS, multi-page LOB B-trees, and multi-hop cycles.
-    let mut chunks = data.chunks_exact(PAGE_SIZE);
+    let (chunks, remainder) = data.as_chunks::<PAGE_SIZE>();
     let mut store = LobPageStore::new();
-    for page_bytes in chunks.by_ref().take(16) {
+    for page_bytes in chunks.iter().take(16) {
         if let Ok(page) = Page::parse(page_bytes) {
             let _ = IamPage::parse(&page);
             let _ = PfsPage::parse(&page);
         }
         let _ = store.insert_page(page_bytes);
     }
-    if store.page_count() > 0 {
-        let ptr = chunks.remainder();
-        if !ptr.is_empty() {
-            let _ = store.resolve_complex_column(ptr, DEFAULT_MAX_LOB_BYTES.min(65_536), None);
-        }
+    if store.page_count() > 0 && !remainder.is_empty() {
+        let _ = store.resolve_complex_column(remainder, DEFAULT_MAX_LOB_BYTES.min(65_536), None);
     }
 });

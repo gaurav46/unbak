@@ -298,6 +298,7 @@ rewrites files locally; CI enforces `cargo fmt --all --check`) or running a sing
 
 ```bash
 cargo fmt --all
+cargo fmt --manifest-path fuzz/Cargo.toml --all
 ```
 
 ```bash
