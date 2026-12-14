@@ -1142,6 +1142,7 @@ pub struct InMemoryStore {
     audit_verify_timeout: Duration,
     argon2_limiter: Argon2Limiter,
     pqc_verify_count: Arc<AtomicUsize>,
+    token_auth_count: Arc<AtomicUsize>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
@@ -1187,6 +1188,7 @@ impl InMemoryStore {
             audit_verify_timeout: timeout,
             argon2_limiter,
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
+            token_auth_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
         };
@@ -1279,6 +1281,12 @@ impl InMemoryStore {
     /// store instance (shared across clones).
     pub fn pqc_verify_count(&self) -> usize {
         self.pqc_verify_count.load(Ordering::Relaxed)
+    }
+
+    /// Return the number of times [`MetadataStore::authenticate_token`] has been invoked on this
+    /// store instance (shared across clones).
+    pub fn token_auth_count(&self) -> usize {
+        self.token_auth_count.load(Ordering::Relaxed)
     }
 
     /// Return a cloned handle to this store's per-instance [`Argon2Limiter`] so [`crate::AppState`]
@@ -1544,6 +1552,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<UserProfile> {
+        self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let guard = self.read()?;
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
@@ -3476,6 +3485,28 @@ impl MetadataStore for InMemoryStore {
         };
         await_audit_entry(audit_rx).await?;
         Ok(result)
+    }
+
+    async fn list_policy_versions(
+        &self,
+        policy_id: Uuid,
+        state: Option<PolicyVersionState>,
+    ) -> Result<Vec<PolicyVersion>> {
+        let guard = self.read()?;
+        if !guard.policies.contains_key(&policy_id) {
+            return Err(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            });
+        }
+        let versions = guard
+            .policy_versions
+            .range((policy_id, 0)..=(policy_id, u32::MAX))
+            .rev()
+            .filter(|(_, pv)| state.is_none_or(|s| pv.state == s))
+            .map(|(_, pv)| pv.clone())
+            .collect();
+        Ok(versions)
     }
 
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport> {

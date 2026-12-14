@@ -1,3 +1,5 @@
+//! Fuzz target for MSSQL 8 KiB pages, uncompressed records, and wire-value decoders.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -49,13 +51,13 @@ fuzz_target!(|data: &[u8]| {
     let _ = decode_datetime2_ns(data, "c");
 
     // 2. If enough bytes are present, exercise full 8 KiB page header + slot array + records.
-    if let Some(page_bytes) = data.get(0..PAGE_SIZE) {
-        if let Ok(page) = Page::parse(page_bytes) {
-            let hdr = page.header();
-            for slot in 0..hdr.slot_count {
-                if let Ok(Some(rec_slice)) = page.record_slice(slot) {
-                    let _ = parse_record(rec_slice, hdr.file_id, hdr.page_id, slot);
-                }
+    if let Some(page_bytes) = data.get(0..PAGE_SIZE)
+        && let Ok(page) = Page::parse(page_bytes)
+    {
+        let hdr = page.header();
+        for slot in 0..hdr.slot_count {
+            if let Ok(Some(rec_slice)) = page.record_slice(slot) {
+                let _ = parse_record(rec_slice, hdr.file_id, hdr.page_id, slot);
             }
         }
     }

@@ -23,10 +23,13 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   columns are never emitted.
 - **Classification required**: every included column must carry an approved `ClassificationLabel`
   (re-exported from `unbak-core`).
-- **Lower-env guard**: when `environment == EnvironmentTag::LowerEnv`, `ColumnRule::Keep` (as well
-  as `Cast`, `Generalize`, and overly-permissive `Redact`) on any `ClassificationLabel::PhiDirect`,
-  `ClassificationLabel::FreeTextPossiblePhi`, or `ClassificationLabel::Secret` column (whether
-  directly or inside a `RowRule::ConditionalColumn`) is a hard compile error.
+- **Lower-env guard**: when `environment == EnvironmentTag::LowerEnv`, `enforce_lower_env_rule`
+  returns a hard compile error for `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
+  `ColumnRule::Generalize { .. }`, and `ColumnRule::Redact` with
+  `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST` (`4`) on `ClassificationLabel::PhiDirect` and
+  `ClassificationLabel::FreeTextPossiblePhi` columns, and rejects `ColumnRule::Keep`,
+  `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`, and `ColumnRule::Generalize { .. }` on
+  `ClassificationLabel::Secret` columns — both directly and inside `RowRule::ConditionalColumn`.
 - **Hidden helper columns**: entity key columns and row-predicate columns not explicitly selected
   for output are added to `Selection::projection` for transform execution and recorded in
   `CompiledTablePlan::hidden_columns` so the transform drops them before emitting.

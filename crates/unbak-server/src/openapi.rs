@@ -402,7 +402,28 @@ fn build_paths() -> Value {
     );
     add(
         "/api/policies/{id}/versions",
-        json!({ "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (DataSteward/Admin)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion")) }),
+        json!({
+            "get": op(
+                "listPolicyVersions",
+                "policies",
+                "List immutable versions of a policy sorted by version descending, optionally filtered by lifecycle state",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "state",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional lifecycle state filter",
+                        "schema": ref_schema("PolicyVersionState")
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("PolicyVersion") })
+            ),
+            "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (DataSteward/Admin)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion"))
+        }),
     );
     add(
         "/api/policies/{id}/versions/{v}/submit",

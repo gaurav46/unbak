@@ -265,7 +265,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await form
       .getByRole('combobox', { name: 'Policy', exact: true })
       .selectOption({ label: 'Claims Sandbox Subset' });
-    await form.getByLabel(/policy version/i).fill('1');
+    await expect(form.getByLabel(/policy version/i)).toHaveValue('1');
     await form.getByRole('button', { name: /create pipeline/i }).click();
     await expect(page.getByRole('heading', { name: 'qa-claims-iceberg' })).toBeVisible();
 

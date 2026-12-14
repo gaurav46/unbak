@@ -33,7 +33,11 @@ pub use plan::{
 };
 pub use registry::ConnectorRegistry;
 pub use sensitive::{SecretBytes, Sensitive, secret_bytes};
-pub use sink::{CommitInfo, PartitionWrite, StageHandle, TargetSchema, WriteMode};
+pub use sink::{
+    CommitInfo, CommitTally, MAX_IDENT_LEN, MAX_RUN_ID_SEGMENT_LEN, PartitionWrite,
+    RunIdHyphenPolicy, StageHandle, TargetSchema, ValidatedTargetSchema, WriteMode,
+    sanitize_run_id_segment, validate_commit_writes, validate_ident, validate_target_schema,
+};
 pub use traits::{SendableBatchStream, Sink, Source, Transform};
 pub use unbak_types::TypeMapper;
 pub use zeroize::Zeroizing;

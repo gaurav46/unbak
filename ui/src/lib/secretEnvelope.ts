@@ -10,7 +10,6 @@
  * unavailable — never falls back to deterministic or non-AEAD masking.
  */
 import type { PqcChallengedEnvelope, PqcKemPublicKey } from './pqcCommon';
-import { encapsulateChallengedPassword } from './pqcKem';
 
 /**
  * Construct the canonical AAD prefix binding a sealed secret upload to its logical name and purpose.
@@ -42,6 +41,7 @@ export async function sealSecretForUpload(
       'Web Crypto API (HTTPS/secure context with CSPRNG) is required to seal secrets before upload.',
     );
   }
+  const { encapsulateChallengedPassword } = await import('./pqcKem');
   return encapsulateChallengedPassword(
     kemKey,
     secretUploadAad(name, purpose),

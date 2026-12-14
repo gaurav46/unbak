@@ -59,13 +59,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
     (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
-    to `"users"`), never emits sample values or secrets, re-validates tokens on targeted auth mutations,
-    `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
-    while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
-    `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
-    `profile_updated` frames on permission expansion, pushes immediate `session_revoked` + close
-    `4401` on revocation/expiry/downgrade (or `1011` on transient store errors), and observes a
-    `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
+    to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
+    the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
+    scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
+    `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks (resetting the recheck timer after each
+    successful check or rotation), pushes live `profile_updated` frames on permission expansion,
+    pushes immediate `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on
+    transient store errors), and observes a `CancellationToken` to close active sockets with
+    `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
@@ -108,9 +110,23 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
-  as `phi.direct` (rejected as a validation error).
+- **Lower-environment validation:** `validate_policy_definition_with_catalog` and
+  `is_lower_env_action_forbidden` require every selected column in a `lower-env` policy to carry a
+  classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
+  caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
+  `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
+  `secret` columns — both on base column rules and in row-rule `column_overrides`.
+- **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
+  `sink_id`, and `target_mode` to match the bound policy.
+- **Lineage edge deduplication:** lineage edges are deduplicated per run on
+  `(run_id, source_table, source_column, rule, dest_table, dest_column)` via
+  `insert_lineage_edge_if_absent` (keyed by `LineageEdgeKey`) in `InMemoryStore` and
+  `INSERT_LINEAGE_EDGE_SQL`
+  (`ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column) DO NOTHING`)
+  in Postgres SQL.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
+  - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
+    `version DESC` with an optional `state` filter (`draft`, `in_review`, `approved`, `retired`, `rejected`).
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.

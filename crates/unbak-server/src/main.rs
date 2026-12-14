@@ -39,19 +39,23 @@ struct ServerArgs {
     #[arg(long = "cors-origin")]
     cors_origins: Vec<String>,
 
-    /// Optional local dev bootstrap admin username (never use static dev credentials in prod).
+    /// Optional local dev bootstrap admin username; requires `--bootstrap-admin-password-file`
+    /// (both flags must be provided together; never use static dev credentials in prod).
     #[arg(long, requires = "bootstrap_admin_password_file")]
     bootstrap_admin_user: Option<String>,
 
-    /// Path to a file containing the bootstrap admin password (preferred over CLI flags/env).
+    /// Path to a file containing the bootstrap admin password; requires `--bootstrap-admin-user`
+    /// (both flags must be provided together; preferred over CLI flags/env).
     #[arg(long, requires = "bootstrap_admin_user")]
     bootstrap_admin_password_file: Option<std::path::PathBuf>,
 
-    /// Optional bootstrap approver username (provisions initial `approver` role under strict SoD).
+    /// Optional bootstrap approver username (provisions initial `approver` role under strict SoD);
+    /// requires `--bootstrap-approver-password-file` (both flags must be provided together).
     #[arg(long, requires = "bootstrap_approver_password_file")]
     bootstrap_approver_user: Option<String>,
 
-    /// Path to a file containing the bootstrap approver password.
+    /// Path to a file containing the bootstrap approver password; requires
+    /// `--bootstrap-approver-user` (both flags must be provided together).
     #[arg(long, requires = "bootstrap_approver_user")]
     bootstrap_approver_password_file: Option<std::path::PathBuf>,
 
@@ -68,13 +72,23 @@ async fn bootstrap_account(
     pw_path: &std::path::Path,
     roles: Vec<Role>,
 ) -> anyhow::Result<()> {
-    let raw_pw = std::fs::read_to_string(pw_path).with_context(|| {
+    if username.trim().is_empty() {
+        anyhow::bail!("bootstrap username for {display_name} must not be empty or whitespace-only");
+    }
+    let raw_pw = zeroize::Zeroizing::new(std::fs::read_to_string(pw_path).with_context(|| {
         format!(
             "failed to read bootstrap password file `{}`",
             pw_path.display()
         )
-    })?;
-    let trimmed = secret_string(raw_pw.trim_end_matches(&['\r', '\n'][..]));
+    })?);
+    let trimmed_pw = raw_pw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed_pw.trim().is_empty() {
+        anyhow::bail!(
+            "bootstrap password file `{}` must not be empty or whitespace-only",
+            pw_path.display()
+        );
+    }
+    let trimmed = secret_string(trimmed_pw);
     let password_hash = store.argon2_limiter().hash_password_async(trimmed).await?;
     store
         .create_user(NewUser {
@@ -94,34 +108,60 @@ async fn build_app(args: &ServerArgs, shutdown: CancellationToken) -> anyhow::Re
     // for nonexistent accounts do not pay or race on initialization.
     let _ = dummy_password_hash_async().await?;
 
-    if let (Some(username), Some(pw_path)) = (
+    let mut bootstrapped_users = 0usize;
+
+    match (
         args.bootstrap_admin_user.as_ref(),
         args.bootstrap_admin_password_file.as_ref(),
     ) {
-        bootstrap_account(
-            &store,
-            username,
-            "Bootstrap Administrator",
-            pw_path,
-            vec![Role::Admin, Role::Operator, Role::DataSteward],
-        )
-        .await?;
-        tracing::info!(username = %username, "bootstrapped local admin user");
+        (Some(username), Some(pw_path)) => {
+            bootstrap_account(
+                &store,
+                username,
+                "Bootstrap Administrator",
+                pw_path,
+                vec![Role::Admin, Role::Operator, Role::DataSteward],
+            )
+            .await?;
+            bootstrapped_users += 1;
+            tracing::info!(username = %username, "bootstrapped local admin user");
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!(
+                "--bootstrap-admin-user and --bootstrap-admin-password-file must be provided together"
+            );
+        }
+        (None, None) => {}
     }
 
-    if let (Some(username), Some(pw_path)) = (
+    match (
         args.bootstrap_approver_user.as_ref(),
         args.bootstrap_approver_password_file.as_ref(),
     ) {
-        bootstrap_account(
-            &store,
-            username,
-            "Bootstrap Approver",
-            pw_path,
-            vec![Role::Approver],
-        )
-        .await?;
-        tracing::info!(username = %username, "bootstrapped local approver user");
+        (Some(username), Some(pw_path)) => {
+            bootstrap_account(
+                &store,
+                username,
+                "Bootstrap Approver",
+                pw_path,
+                vec![Role::Approver],
+            )
+            .await?;
+            bootstrapped_users += 1;
+            tracing::info!(username = %username, "bootstrapped local approver user");
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!(
+                "--bootstrap-approver-user and --bootstrap-approver-password-file must be provided together"
+            );
+        }
+        (None, None) => {}
+    }
+
+    if bootstrapped_users == 0 {
+        tracing::warn!(
+            "unbak-server started with zero users in InMemoryStore; pass --bootstrap-admin-user and --bootstrap-admin-password-file together to provision an initial login account"
+        );
     }
 
     Ok(build_router(
@@ -347,6 +387,249 @@ mod tests {
             ])
             .is_err()
         );
+
+        use clap::CommandFactory as _;
+        let help = ServerArgs::command().render_help().to_string();
+        assert!(
+            help.contains("requires `--bootstrap-admin-password-file`")
+                && help.contains("requires `--bootstrap-admin-user`"),
+            "CLI --help should document admin bootstrap flag pairing:\n{help}"
+        );
+        assert!(
+            help.contains("requires `--bootstrap-approver-password-file`")
+                && help.contains("requires `--bootstrap-approver-user`"),
+            "CLI --help should document approver bootstrap flag pairing:\n{help}"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_app_rejects_programmatic_partial_bootstrap_args() {
+        let base = ServerArgs {
+            bind: "127.0.0.1:0".parse().expect("addr"),
+            cors_origins: Vec::new(),
+            bootstrap_admin_user: None,
+            bootstrap_admin_password_file: None,
+            bootstrap_approver_user: None,
+            bootstrap_approver_password_file: None,
+            probe_allow_private_networks: false,
+        };
+
+        let cases = [
+            ServerArgs {
+                bootstrap_admin_user: Some("bootadmin".to_owned()),
+                ..ServerArgs {
+                    bind: base.bind,
+                    cors_origins: Vec::new(),
+                    bootstrap_admin_user: None,
+                    bootstrap_admin_password_file: None,
+                    bootstrap_approver_user: None,
+                    bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
+                }
+            },
+            ServerArgs {
+                bootstrap_admin_password_file: Some(std::path::PathBuf::from("/tmp/admin.pw")),
+                ..ServerArgs {
+                    bind: base.bind,
+                    cors_origins: Vec::new(),
+                    bootstrap_admin_user: None,
+                    bootstrap_admin_password_file: None,
+                    bootstrap_approver_user: None,
+                    bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
+                }
+            },
+            ServerArgs {
+                bootstrap_approver_user: Some("bootapprover".to_owned()),
+                ..ServerArgs {
+                    bind: base.bind,
+                    cors_origins: Vec::new(),
+                    bootstrap_admin_user: None,
+                    bootstrap_admin_password_file: None,
+                    bootstrap_approver_user: None,
+                    bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
+                }
+            },
+            ServerArgs {
+                bootstrap_approver_password_file: Some(std::path::PathBuf::from(
+                    "/tmp/approver.pw",
+                )),
+                ..ServerArgs {
+                    bind: base.bind,
+                    cors_origins: Vec::new(),
+                    bootstrap_admin_user: None,
+                    bootstrap_admin_password_file: None,
+                    bootstrap_approver_user: None,
+                    bootstrap_approver_password_file: None,
+                    probe_allow_private_networks: false,
+                }
+            },
+        ];
+
+        for args in &cases {
+            let err = build_app(args, CancellationToken::new())
+                .await
+                .expect_err("partial ServerArgs must fail build_app");
+            assert!(
+                err.to_string().contains("must be provided together"),
+                "unexpected error for partial ServerArgs: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn build_app_rejects_empty_or_whitespace_bootstrap_passwords_and_usernames() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbak-server-bootstrap-empty-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // Empty and whitespace-only password files must fail with a path-scoped error.
+        for (name, content) in [
+            ("empty.pw", ""),
+            ("lf.pw", "\n"),
+            ("crlf.pw", "\r\n"),
+            ("spaces.pw", "   \t \r\n"),
+        ] {
+            let pw_path = tmp.join(name);
+            std::fs::write(&pw_path, content).expect("write pw");
+
+            let admin_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--bootstrap-admin-user",
+                "bootadmin",
+                "--bootstrap-admin-password-file",
+                pw_path.to_str().expect("str"),
+            ])
+            .expect("parse admin args");
+            let err = build_app(&admin_args, CancellationToken::new())
+                .await
+                .expect_err("empty/whitespace admin password file must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(pw_path.to_str().expect("str")),
+                "error should identify password file path, got: {msg}"
+            );
+            assert!(
+                msg.contains("empty or whitespace-only"),
+                "error should explain empty/whitespace password, got: {msg}"
+            );
+
+            let approver_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--bootstrap-approver-user",
+                "bootapprover",
+                "--bootstrap-approver-password-file",
+                pw_path.to_str().expect("str"),
+            ])
+            .expect("parse approver args");
+            let err = build_app(&approver_args, CancellationToken::new())
+                .await
+                .expect_err("empty/whitespace approver password file must fail");
+            assert!(
+                err.to_string().contains(pw_path.to_str().expect("str")),
+                "approver error should identify password file path, got: {err}"
+            );
+        }
+
+        // Empty and whitespace-only usernames must fail before user creation.
+        let valid_pw = tmp.join("valid.pw");
+        std::fs::write(&valid_pw, "synthetic-bootstrap-pass-2\n").expect("write valid pw");
+        for bad_user in ["", "   ", "\t\n"] {
+            let args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--bootstrap-admin-user",
+                bad_user,
+                "--bootstrap-admin-password-file",
+                valid_pw.to_str().expect("str"),
+            ])
+            .expect("parse args with bad username");
+            let err = build_app(&args, CancellationToken::new())
+                .await
+                .expect_err("empty/whitespace username must fail");
+            assert!(
+                err.to_string().contains("bootstrap username"),
+                "error should mention bootstrap username, got: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn build_app_without_bootstrap_flags_warns_and_serves_healthz() {
+        use std::io::Write;
+        use std::sync::Mutex;
+        use tracing::instrument::WithSubscriber as _;
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0
+                    .lock()
+                    .expect("lock log buffer")
+                    .extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let logs = SharedBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(logs.clone())
+            .finish();
+
+        let args = ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"])
+            .expect("parse zero-flag args");
+        let app = build_app(&args, CancellationToken::new())
+            .with_subscriber(subscriber)
+            .await
+            .expect("zero-flag build_app should succeed");
+
+        let logged = String::from_utf8(logs.0.lock().expect("lock log buffer").clone())
+            .expect("valid utf-8 logs");
+        assert!(
+            logged.contains("zero users")
+                && logged.contains("--bootstrap-admin-user")
+                && logged.contains("--bootstrap-admin-password-file"),
+            "expected startup warning for zero users, got:\n{logged}"
+        );
+
+        let resp = app
+            .oneshot(
+                http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("healthz response");
+        assert_eq!(resp.status(), http::StatusCode::OK);
     }
 
     #[tokio::test]

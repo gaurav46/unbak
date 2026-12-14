@@ -46,7 +46,7 @@ table will list the supported release lines.
   until triaged.
 - **Data-protection bypass:** any way to export a column or row that the approved policy excludes,
   defeat de-identification (recover original values, link tokens across keys), or leak sample values
-  to a user without the approver role.
+  to a user without the `samples:unmask` permission.
 - **Keys and secrets:** exposure of key material, wrapped keys or credentials through logs, errors,
   API responses, process arguments, environment, disk, or the metadata database without the KEK.
 - **Auth and access control:** RBAC bypass, privilege escalation, approving your own policy, session
