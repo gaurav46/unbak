@@ -1,6 +1,7 @@
 //! Partition-aware worker execution engine (`WorkerRunner`) and multi-worker pool coordinator.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -40,6 +41,9 @@ pub struct WorkerConfig {
     pub lease_ttl_secs: i64,
     /// Delay between polls when no leaseable partition is available.
     pub poll_interval: Duration,
+    /// Optional local backup root directory confining local `mssql-bak` discovery.
+    /// When `None`, local `mssql-bak` discovery fails closed.
+    pub allowed_backup_dir: Option<PathBuf>,
 }
 
 impl WorkerConfig {
@@ -51,6 +55,7 @@ impl WorkerConfig {
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             lease_ttl_secs: 60,
             poll_interval: Duration::from_millis(250),
+            allowed_backup_dir: None,
         }
     }
 }
@@ -498,6 +503,7 @@ impl WorkerRunner {
                 self.config.lease_ttl_secs,
                 Arc::clone(&budget),
                 cancel.child_token(),
+                self.config.allowed_backup_dir.as_deref(),
             )
             .await
             {

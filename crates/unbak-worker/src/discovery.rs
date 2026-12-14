@@ -4,7 +4,7 @@
 //! inside the data-plane worker so `unbak-server` never reads backup files or raw sample values.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,18 +34,28 @@ const MAX_MASKED_SAMPLES_PER_COLUMN: usize = 3;
 /// Maximum length of sanitized failure detail reported to `unbak-server`.
 const MAX_SANITIZED_ERROR_LEN: usize = 200;
 
+/// Uniform sanitized error message returned for local backup path-confinement, I/O open,
+/// non-regular file, and backup decode failures so discovery status cannot act as a
+/// file-existence oracle.
+pub const UNIFORM_LOCAL_SOURCE_ERROR: &str = "failed to read or decode source backup";
+
 /// Execute a leased discovery job against the registered source under `budget` and `cancel`,
 /// returning a [`CompleteDiscoveryJobRequest`] populated with catalog metadata and masked-only
 /// classification suggestions.
 ///
+/// Local `mssql-bak` discovery requires an explicit `allowed_backup_dir` root and fails closed
+/// when `None`.
+///
 /// # Errors
-/// Returns [`WorkerError`] if the connection configuration is invalid, the backup file cannot be
-/// read or decoded, or the `ByteBudget` / cancellation token aborts execution.
+/// Returns [`WorkerError`] if the connection configuration is invalid, the backup path cannot be
+/// confined within `allowed_backup_dir`, the backup file cannot be read or decoded, or the
+/// `ByteBudget` / cancellation token aborts execution.
 pub async fn execute_discovery_job(
     worker_id: &str,
     connection: &Connection,
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
+    allowed_backup_dir: Option<&Path>,
 ) -> Result<CompleteDiscoveryJobRequest> {
     let ctx = Ctx::new(
         RunId::new(format!("discovery-{}", connection.id)),
@@ -54,7 +64,7 @@ pub async fn execute_discovery_job(
     );
     match connection.kind.as_str() {
         "mssql-bak" => {
-            let path = resolve_local_bak_path(&connection.config)?;
+            let path = resolve_local_bak_path(&connection.config, allowed_backup_dir).await?;
             let source = MssqlBakSource::from_path(&path);
             discover_and_classify_source(&ctx, worker_id, connection, &source).await
         }
@@ -165,14 +175,18 @@ pub async fn poll_discovery_once<C: DiscoveryLeaseClient>(
     lease_ttl_secs: i64,
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
+    allowed_backup_dir: Option<&Path>,
 ) -> Result<bool> {
+    let allowed_dir = allowed_backup_dir.map(Path::to_path_buf);
     poll_discovery_once_with(
         client,
         worker_id,
         lease_ttl_secs,
         budget,
         cancel,
-        |wid, conn, b, c| async move { execute_discovery_job(&wid, &conn, b, c).await },
+        move |wid, conn, b, c| async move {
+            execute_discovery_job(&wid, &conn, b, c, allowed_dir.as_deref()).await
+        },
     )
     .await
 }
@@ -307,10 +321,14 @@ where
 
 /// Convert a [`WorkerError`] into a short, value-free, credential-free diagnostic message safe
 /// for persistence in `DiscoveryJob.error_detail` and display in the UI.
+///
+/// Collapses local path-confinement, I/O open, non-regular file, and backup decode failures into
+/// [`UNIFORM_LOCAL_SOURCE_ERROR`] so discovery job status cannot act as a file-existence oracle.
 #[must_use]
 pub fn sanitize_discovery_error(err: &WorkerError) -> String {
     let raw = match err {
         WorkerError::InvalidConfig(msg) => msg.clone(),
+        WorkerError::LocalSourceUnavailable(_) => UNIFORM_LOCAL_SOURCE_ERROR.to_owned(),
         WorkerError::ControlPlaneHttp { context, detail } => {
             format!("control-plane {context} failed: {detail}")
         }
@@ -321,11 +339,8 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
                 "discovery scan exceeded worker memory budget".to_owned()
             }
             other => match other.kind() {
-                unbak_core::ErrorKind::Data => {
-                    "failed to decode source backup or catalog metadata".to_owned()
-                }
-                unbak_core::ErrorKind::Transient => {
-                    "failed to read source due to a transient I/O error".to_owned()
+                unbak_core::ErrorKind::Data | unbak_core::ErrorKind::Transient => {
+                    UNIFORM_LOCAL_SOURCE_ERROR.to_owned()
                 }
                 unbak_core::ErrorKind::Bug => "internal discovery worker error".to_owned(),
             },
@@ -343,9 +358,66 @@ pub fn sanitize_discovery_error(err: &WorkerError) -> String {
     collapsed.chars().take(MAX_SANITIZED_ERROR_LEN).collect()
 }
 
-/// Parse a local backup path from connection config without performing blocking filesystem
-/// metadata calls on the async executor or exposing a path-existence oracle.
-fn resolve_local_bak_path(config: &serde_json::Value) -> Result<PathBuf> {
+/// Percent-decode a `file://` URI path, rejecting malformed escapes, invalid UTF-8, NUL bytes,
+/// and ASCII control characters.
+fn percent_decode_uri_path(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(WorkerError::LocalSourceUnavailable(
+                    "malformed percent-encoding in backup URI".to_owned(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(h), Some(l)) = (hi, lo) else {
+                return Err(WorkerError::LocalSourceUnavailable(
+                    "invalid hex escape in backup URI".to_owned(),
+                ));
+            };
+            let decoded = u8::try_from((h << 4) | l).unwrap_or(0);
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
+                return Err(WorkerError::LocalSourceUnavailable(
+                    "backup URI contains NUL or control byte".to_owned(),
+                ));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 || b < 0x20 || b == 0x7f {
+                return Err(WorkerError::LocalSourceUnavailable(
+                    "backup URI contains NUL or control byte".to_owned(),
+                ));
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        WorkerError::LocalSourceUnavailable("backup URI is not valid UTF-8".to_owned())
+    })
+}
+
+/// Parse, validate, and canonically confine a local backup path inside `allowed_backup_dir`.
+///
+/// Fails closed when `allowed_backup_dir` is `None`. Rejects `..` parent-directory components,
+/// NUL/control bytes, backslashes, and non-`file://` URI schemes, then canonicalizes both
+/// `allowed_backup_dir` and the resolved candidate on a blocking thread and verifies
+/// `canonical_candidate.starts_with(&canonical_root)` so symlinks cannot escape the backup root.
+async fn resolve_local_bak_path(
+    config: &serde_json::Value,
+    allowed_backup_dir: Option<&Path>,
+) -> Result<PathBuf> {
+    let Some(root_dir) = allowed_backup_dir else {
+        return Err(WorkerError::LocalSourceUnavailable(
+            "worker --allowed-backup-dir is not configured".to_owned(),
+        ));
+    };
+
     let raw = config
         .get("uri")
         .or_else(|| config.get("path"))
@@ -353,28 +425,126 @@ fn resolve_local_bak_path(config: &serde_json::Value) -> Result<PathBuf> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
-            WorkerError::InvalidConfig(
-                "connection config must specify a non-empty `uri` or `path`".to_owned(),
+            WorkerError::LocalSourceUnavailable(
+                "connection config missing non-empty `uri` or `path`".to_owned(),
             )
         })?;
 
-    let local_str = if let Some(rest) = raw.strip_prefix("file://") {
-        rest.trim()
-    } else if raw.contains("://") {
-        return Err(WorkerError::InvalidConfig(
-            "remote object-store URIs are not readable locally; configure a local file:// backup path"
-                .to_owned(),
-        ));
-    } else {
-        raw
-    };
-
-    if local_str.is_empty() {
-        return Err(WorkerError::InvalidConfig(
-            "connection config must specify a non-empty `uri` or `path`".to_owned(),
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(WorkerError::LocalSourceUnavailable(
+            "backup path contains NUL or control bytes".to_owned(),
         ));
     }
-    Ok(PathBuf::from(local_str))
+
+    if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("file:") && !raw[5..].starts_with("//") {
+        return Err(WorkerError::LocalSourceUnavailable(
+            "malformed file: URI".to_owned(),
+        ));
+    }
+
+    let decoded = if let Some(idx) = raw.find("://") {
+        let scheme = raw[..idx].to_ascii_lowercase();
+        if scheme != "file" {
+            return Err(WorkerError::LocalSourceUnavailable(
+                "unsupported non-file URI scheme for local backup discovery".to_owned(),
+            ));
+        }
+        let rest = raw[idx + 3..].trim();
+        if rest.is_empty() || rest.contains('?') || rest.contains('#') {
+            return Err(WorkerError::LocalSourceUnavailable(
+                "invalid file:// backup URI".to_owned(),
+            ));
+        }
+        let stripped = if rest.len() >= "localhost/".len()
+            && rest[..9].eq_ignore_ascii_case("localhost")
+            && rest.as_bytes().get(9) == Some(&b'/')
+        {
+            &rest[9..]
+        } else {
+            rest
+        };
+        percent_decode_uri_path(stripped)?
+    } else {
+        raw.to_owned()
+    };
+
+    if decoded.contains('\\') {
+        return Err(WorkerError::LocalSourceUnavailable(
+            "backup path contains backslashes".to_owned(),
+        ));
+    }
+
+    let is_abs = decoded.starts_with('/');
+    let mut normalized = PathBuf::new();
+    if is_abs {
+        normalized.push("/");
+    }
+    let mut has_normal = false;
+    for comp in Path::new(&decoded).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                has_normal = true;
+                normalized.push(seg);
+            }
+            Component::ParentDir => {
+                return Err(WorkerError::LocalSourceUnavailable(
+                    "backup path contains parent-directory traversal".to_owned(),
+                ));
+            }
+            Component::Prefix(_) => {
+                return Err(WorkerError::LocalSourceUnavailable(
+                    "backup path contains platform prefix".to_owned(),
+                ));
+            }
+        }
+    }
+    if !has_normal {
+        return Err(WorkerError::LocalSourceUnavailable(
+            "backup path has no file component".to_owned(),
+        ));
+    }
+
+    let root_owned = root_dir.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let canonical_root = std::fs::canonicalize(&root_owned).map_err(|_| {
+            WorkerError::LocalSourceUnavailable("allowed backup directory unavailable".to_owned())
+        })?;
+        let root_meta = std::fs::metadata(&canonical_root).map_err(|_| {
+            WorkerError::LocalSourceUnavailable(
+                "allowed backup directory metadata failed".to_owned(),
+            )
+        })?;
+        if !root_meta.is_dir() {
+            return Err(WorkerError::LocalSourceUnavailable(
+                "allowed backup path is not a directory".to_owned(),
+            ));
+        }
+
+        let candidate = if normalized.is_absolute() {
+            normalized
+        } else {
+            canonical_root.join(&normalized)
+        };
+
+        let canonical_candidate = std::fs::canonicalize(&candidate).map_err(|_| {
+            WorkerError::LocalSourceUnavailable(
+                "backup candidate path could not be resolved".to_owned(),
+            )
+        })?;
+
+        if !canonical_candidate.starts_with(&canonical_root)
+            || canonical_candidate == canonical_root
+        {
+            return Err(WorkerError::LocalSourceUnavailable(
+                "backup candidate escapes allowed backup directory".to_owned(),
+            ));
+        }
+
+        Ok(canonical_candidate)
+    })
+    .await
+    .map_err(|e| WorkerError::TaskJoin(e.to_string()))?
 }
 
 async fn sample_table_batches(
@@ -480,4 +650,122 @@ fn catalog_to_dtos(catalog: &Catalog) -> Vec<CatalogTableDto> {
                 .collect(),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn sanitize_discovery_error_collapses_local_confinement_io_and_decode_failures() {
+        let confinement = WorkerError::LocalSourceUnavailable("escaped root".to_owned());
+        let io_err = WorkerError::Core(unbak_core::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no such file /outside/canary.txt",
+        )));
+        let decode_err = WorkerError::Core(unbak_core::Error::data(
+            "source_mssql_bak",
+            "invalid MTF header",
+        ));
+
+        assert_eq!(
+            sanitize_discovery_error(&confinement),
+            UNIFORM_LOCAL_SOURCE_ERROR
+        );
+        assert_eq!(
+            sanitize_discovery_error(&io_err),
+            UNIFORM_LOCAL_SOURCE_ERROR
+        );
+        assert_eq!(
+            sanitize_discovery_error(&decode_err),
+            UNIFORM_LOCAL_SOURCE_ERROR
+        );
+
+        // Non-oracle operational errors retain distinct messages.
+        assert_eq!(
+            sanitize_discovery_error(&WorkerError::Core(unbak_core::Error::Cancelled)),
+            "discovery scan cancelled"
+        );
+        assert_eq!(
+            sanitize_discovery_error(&WorkerError::Core(unbak_core::Error::BudgetExceeded {
+                requested: 10,
+                capacity: 5,
+            })),
+            "discovery scan exceeded worker memory budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_local_bak_path_enforces_root_confinement_and_rejects_escapes() {
+        let base = std::env::temp_dir().join(format!("unbak-disc-confine-{}", Uuid::new_v4()));
+        let backups = base.join("backups");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&backups).expect("mkdir backups");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let inside_file = backups.join("valid.bak");
+        let outside_file = outside.join("canary.txt");
+        std::fs::write(&inside_file, b"synthetic").expect("write inside");
+        std::fs::write(&outside_file, b"canary").expect("write outside");
+
+        // Fails closed when allowed_backup_dir is None.
+        let no_root = resolve_local_bak_path(&json!({"uri": "valid.bak"}), None)
+            .await
+            .expect_err("must fail closed without allowed_backup_dir");
+        assert!(matches!(no_root, WorkerError::LocalSourceUnavailable(_)));
+
+        // Relative path inside allowed root resolves cleanly.
+        let resolved = resolve_local_bak_path(&json!({"uri": "valid.bak"}), Some(&backups))
+            .await
+            .expect("relative valid.bak should resolve");
+        assert_eq!(
+            resolved,
+            std::fs::canonicalize(&inside_file).expect("canonical inside")
+        );
+
+        // Absolute file:// URI inside allowed root resolves cleanly (including redundant slashes).
+        let abs_uri = format!("file:////{}", inside_file.display());
+        let resolved_abs = resolve_local_bak_path(&json!({"uri": abs_uri}), Some(&backups))
+            .await
+            .expect("absolute inside backups should resolve");
+        assert_eq!(
+            resolved_abs,
+            std::fs::canonicalize(&inside_file).expect("canonical inside")
+        );
+
+        // Traversal (`..`), percent-encoded traversal, outside absolute path, and missing files are rejected.
+        for bad_cfg in [
+            json!({"uri": "../outside/canary.txt"}),
+            json!({"uri": format!("{}/../outside/canary.txt", backups.display())}),
+            json!({"uri": format!("file://{}/%2e%2e/outside/canary.txt", backups.display())}),
+            json!({"uri": outside_file.display().to_string()}),
+            json!({"uri": "does_not_exist.bak"}),
+            json!({"uri": "s3://bucket/a.bak"}),
+            json!({"uri": "valid.bak\0.txt"}),
+            json!({"uri": "."}),
+        ] {
+            let err = resolve_local_bak_path(&bad_cfg, Some(&backups))
+                .await
+                .expect_err("expected confinement rejection");
+            assert!(
+                matches!(err, WorkerError::LocalSourceUnavailable(_)),
+                "expected LocalSourceUnavailable for {bad_cfg}, got {err:?}"
+            );
+        }
+
+        // Symlink inside backups/ pointing outside backups/ must be rejected.
+        #[cfg(unix)]
+        {
+            let link_path = backups.join("escape.bak");
+            std::os::unix::fs::symlink(&outside_file, &link_path).expect("create symlink");
+            let sym_err = resolve_local_bak_path(&json!({"uri": "escape.bak"}), Some(&backups))
+                .await
+                .expect_err("symlink escape must be rejected");
+            assert!(matches!(sym_err, WorkerError::LocalSourceUnavailable(_)));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

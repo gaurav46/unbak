@@ -267,9 +267,7 @@ impl MssqlBakSource {
                 let open_path = path.clone();
                 let (file, file_len) = tokio::task::spawn_blocking(
                     move || -> std::io::Result<(std::fs::File, u64)> {
-                        let file = std::fs::File::open(&open_path)?;
-                        let len = file.metadata()?.len();
-                        Ok((file, len))
+                        crate::reader::open_regular_file(&open_path)
                     },
                 )
                 .await

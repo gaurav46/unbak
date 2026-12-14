@@ -2,6 +2,7 @@
 //! DuckDB SQL view rendering, and configuration credential-leak guards.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
 use jiff::Timestamp;
@@ -996,6 +997,242 @@ pub fn render_duckdb_views_sql(
     Ok(sql)
 }
 
+/// Allowed remote object-store URI schemes for `mssql-bak` connection `uri` fields.
+const ALLOWED_MSSQL_BAK_REMOTE_SCHEMES: &[&str] =
+    &["s3", "s3a", "az", "abfs", "abfss", "gs", "gcs"];
+
+/// Percent-decode a local backup path string, rejecting malformed `%XX` escapes, invalid UTF-8,
+/// NUL bytes, and ASCII control characters.
+fn percent_decode_local_path(input: &str) -> Result<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err(ServerError::Validation(
+                    "mssql-bak path contains a malformed percent-encoding sequence".to_owned(),
+                ));
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(h), Some(l)) = (hi, lo) else {
+                return Err(ServerError::Validation(
+                    "mssql-bak path contains an invalid hex escape".to_owned(),
+                ));
+            };
+            let decoded = u8::try_from((h << 4) | l).unwrap_or(0);
+            if decoded == 0 || decoded < 0x20 || decoded == 0x7f {
+                return Err(ServerError::Validation(
+                    "mssql-bak path must not contain NUL bytes or control characters".to_owned(),
+                ));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 || b < 0x20 || b == 0x7f {
+                return Err(ServerError::Validation(
+                    "mssql-bak path must not contain NUL bytes or control characters".to_owned(),
+                ));
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        ServerError::Validation(
+            "mssql-bak path must be valid UTF-8 after percent-decoding".to_owned(),
+        )
+    })
+}
+
+/// Normalize a local path by collapsing redundant slashes and stripping `.` components while
+/// rejecting backslashes, `..` parent-directory components, and platform path prefixes.
+fn normalize_local_backup_path(raw_path: &str) -> Result<PathBuf> {
+    if raw_path.contains('\\') {
+        return Err(ServerError::Validation(
+            "mssql-bak local path must not contain backslashes".to_owned(),
+        ));
+    }
+
+    let is_abs = raw_path.starts_with('/');
+    let mut normalized = PathBuf::new();
+    if is_abs {
+        normalized.push("/");
+    }
+
+    let mut has_normal = false;
+    for comp in Path::new(raw_path).components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                has_normal = true;
+                normalized.push(seg);
+            }
+            Component::ParentDir => {
+                return Err(ServerError::Validation(
+                    "mssql-bak local path must not contain `..` parent-directory traversal segments"
+                        .to_owned(),
+                ));
+            }
+            Component::Prefix(_) => {
+                return Err(ServerError::Validation(
+                    "mssql-bak local path must not contain platform drive prefixes".to_owned(),
+                ));
+            }
+        }
+    }
+
+    if !has_normal {
+        return Err(ServerError::Validation(
+            "mssql-bak local path must specify a backup file path".to_owned(),
+        ));
+    }
+
+    Ok(normalized)
+}
+
+fn validate_mssql_bak_location(
+    field_name: &str,
+    raw: &str,
+    allowed_backup_prefix: Option<&Path>,
+) -> Result<()> {
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(ServerError::Validation(format!(
+            "mssql-bak config `{field_name}` must not contain NUL bytes or control characters"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(format!(
+            "mssql-bak config `{field_name}` must be non-empty"
+        )));
+    }
+
+    // Reject `file:` without `://` (e.g., `file:/etc/passwd`).
+    if trimmed.len() >= 5
+        && trimmed[..5].eq_ignore_ascii_case("file:")
+        && !trimmed[5..].starts_with("//")
+    {
+        return Err(ServerError::Validation(format!(
+            "mssql-bak config `{field_name}` uses a malformed `file:` URI"
+        )));
+    }
+
+    let (is_file_uri, local_raw) = if let Some(idx) = trimmed.find("://") {
+        if field_name == "path" {
+            return Err(ServerError::Validation(
+                "mssql-bak config `path` must be a local filesystem path without a URI scheme"
+                    .to_owned(),
+            ));
+        }
+        let scheme = trimmed[..idx].to_ascii_lowercase();
+        let rest = &trimmed[idx + 3..];
+        if scheme == "file" {
+            if rest.contains('?') || rest.contains('#') {
+                return Err(ServerError::Validation(
+                    "mssql-bak `file://` URI must not contain query parameters or fragments"
+                        .to_owned(),
+                ));
+            }
+            let stripped = if rest.len() >= "localhost/".len()
+                && rest[..9].eq_ignore_ascii_case("localhost")
+                && rest.as_bytes().get(9) == Some(&b'/')
+            {
+                &rest[9..]
+            } else {
+                rest
+            };
+            (true, stripped)
+        } else if ALLOWED_MSSQL_BAK_REMOTE_SCHEMES.contains(&scheme.as_str()) {
+            let decoded = percent_decode_local_path(rest)?;
+            if decoded.contains('\\')
+                || Path::new(&decoded)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{field_name}` must not contain `..` traversal segments"
+                )));
+            }
+            return Ok(());
+        } else {
+            return Err(ServerError::Validation(format!(
+                "mssql-bak config `{field_name}` uses an unsupported URI scheme"
+            )));
+        }
+    } else {
+        (false, trimmed)
+    };
+
+    let decoded = if is_file_uri {
+        percent_decode_local_path(local_raw)?
+    } else {
+        // Also reject percent-encoded traversal in plain paths or check raw bytes directly.
+        if local_raw.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+            return Err(ServerError::Validation(format!(
+                "mssql-bak config `{field_name}` must not contain NUL bytes or control characters"
+            )));
+        }
+        local_raw.to_owned()
+    };
+
+    let normalized = normalize_local_backup_path(&decoded)?;
+    if normalized.is_absolute() {
+        let Some(prefix) = allowed_backup_prefix else {
+            return Err(ServerError::Validation(format!(
+                "mssql-bak config `{field_name}` must be a relative path unless the server configures an allowed backup directory"
+            )));
+        };
+        let norm_prefix = normalize_local_backup_path(&prefix.to_string_lossy())?;
+        if !normalized.starts_with(&norm_prefix) || normalized == norm_prefix {
+            return Err(ServerError::Validation(format!(
+                "mssql-bak config `{field_name}` must reside within the configured allowed backup directory"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validate connector-specific configuration fields before persisting a source connection.
+///
+/// For `mssql-bak` connections, validates `config.uri` and `config.path` (when present) by
+/// rejecting NUL/control bytes, `..` parent-directory components (including percent-encoded
+/// `file://` URIs and redundant slashes), unexpected URI schemes, and arbitrary absolute host
+/// paths outside `allowed_backup_prefix`.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if any `mssql-bak` location field violates confinement or
+/// syntax rules.
+pub fn validate_connection_config(
+    kind: &str,
+    config: &serde_json::Value,
+    allowed_backup_prefix: Option<&Path>,
+) -> Result<()> {
+    if kind != "mssql-bak" {
+        return Ok(());
+    }
+    let Some(obj) = config.as_object() else {
+        return Ok(());
+    };
+    for key in ["uri", "path"] {
+        if let Some(val) = obj.get(key) {
+            if val.is_null() {
+                continue;
+            }
+            let Some(raw) = val.as_str() else {
+                return Err(ServerError::Validation(format!(
+                    "mssql-bak config `{key}` must be a string"
+                )));
+            };
+            validate_mssql_bak_location(key, raw, allowed_backup_prefix)?;
+        }
+    }
+    Ok(())
+}
+
 /// Recursively reject credential-like field names inside non-secret JSON configuration objects
 /// (`Connection.config` and `SinkRecord.config`), enforcing ADR 0008 `secret_id` indirection.
 ///
@@ -1928,5 +2165,86 @@ mod tests {
         let bounded = sanitize_error_detail(&oversized);
         assert_eq!(bounded.chars().count(), MAX_ERROR_DETAIL_CHARS);
         assert!(bounded.ends_with('…'));
+    }
+
+    #[test]
+    fn validate_connection_config_confines_mssql_bak_paths_and_rejects_traversal() {
+        let prefix = Path::new("/var/lib/unbak/backups");
+
+        // Relative paths and remote object-store URIs are accepted even without a server prefix.
+        for ok_cfg in [
+            json!({}),
+            json!({"bucket": "synthetic-baks"}),
+            json!({"uri": "nightly/clinic.bak"}),
+            json!({"path": "clinic.bak"}),
+            json!({"uri": "file://nightly/clinic.bak"}),
+            json!({"uri": "s3://synthetic-bucket/nightly/clinic.bak"}),
+        ] {
+            validate_connection_config("mssql-bak", &ok_cfg, None)
+                .unwrap_or_else(|e| panic!("expected {ok_cfg} to pass without prefix: {e}"));
+        }
+
+        // Absolute paths inside configured backup prefix (including redundant slashes and localhost) pass.
+        for ok_abs in [
+            json!({"uri": "file:///var/lib/unbak/backups/clinic.bak"}),
+            json!({"uri": "file:////var/lib/unbak/backups//sub/clinic.bak"}),
+            json!({"uri": "file://localhost/var/lib/unbak/backups/clinic.bak"}),
+            json!({"path": "/var/lib/unbak/backups/clinic.bak"}),
+            json!({"uri": "file:///var/lib/unbak/backups/my%20clinic.bak"}),
+        ] {
+            validate_connection_config("mssql-bak", &ok_abs, Some(prefix))
+                .unwrap_or_else(|e| panic!("expected {ok_abs} to pass with prefix: {e}"));
+        }
+
+        // Absolute paths without a configured prefix are rejected.
+        assert!(
+            validate_connection_config(
+                "mssql-bak",
+                &json!({"uri": "file:///var/lib/unbak/backups/clinic.bak"}),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_connection_config("mssql-bak", &json!({"path": "/etc/passwd"}), None,)
+                .is_err()
+        );
+
+        // Traversal, percent-encoded traversal, NUL bytes, unexpected schemes, and outside-prefix paths are rejected.
+        for bad_cfg in [
+            json!({"uri": "../outside/canary.txt"}),
+            json!({"path": "sub/../../outside/canary.txt"}),
+            json!({"uri": "/var/lib/unbak/backups/../outside/canary.txt"}),
+            json!({"uri": "file:///var/lib/unbak/backups/%2e%2e/outside/canary.txt"}),
+            json!({"uri": "file:///var/lib/unbak/backups/%2E%2E/outside/canary.txt"}),
+            json!({"uri": "file:///var/lib/unbak/backups_evil/canary.bak"}),
+            json!({"uri": "file:///var/lib/unbak/backups"}),
+            json!({"uri": "file:///outside/missing.bak"}),
+            json!({"uri": "file:///var/lib/unbak/backups/a%00b.bak"}),
+            json!({"path": "a\0b.bak"}),
+            json!({"uri": "http://169.254.169.254/latest/meta-data"}),
+            json!({"uri": "ftp://example.invalid/a.bak"}),
+            json!({"uri": "file:/etc/passwd"}),
+            json!({"path": "file:///var/lib/unbak/backups/a.bak"}),
+            json!({"uri": "file:///var/lib/unbak/backups/a%2.bak"}),
+            json!({"uri": "a\\..\\b.bak"}),
+            json!({"uri": ""}),
+            json!({"uri": 123}),
+        ] {
+            assert!(
+                validate_connection_config("mssql-bak", &bad_cfg, Some(prefix)).is_err(),
+                "expected {bad_cfg} to be rejected"
+            );
+        }
+
+        // Non-mssql-bak kinds are unaffected.
+        assert!(
+            validate_connection_config(
+                "postgres",
+                &json!({"uri": "postgres://db.example.invalid/app"}),
+                None
+            )
+            .is_ok()
+        );
     }
 }

@@ -5,6 +5,7 @@
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -60,8 +61,9 @@ use crate::store::{
     AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, MAX_AUDIT_PAGE_LIMIT,
     MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
     has_full_admin_permissions, hash_policy_definition, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, validate_object_store_url,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_username,
+    render_duckdb_views_sql, sanitize_error_detail, validate_connection_config,
+    validate_object_store_url, validate_policy_definition_with_catalog, validate_role_slug,
+    validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -1142,6 +1144,7 @@ pub struct InMemoryStore {
     argon2_limiter: Argon2Limiter,
     pqc_verify_count: Arc<AtomicUsize>,
     token_auth_count: Arc<AtomicUsize>,
+    allowed_backup_dir: Option<PathBuf>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
@@ -1188,6 +1191,7 @@ impl InMemoryStore {
             argon2_limiter,
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             token_auth_count: Arc::new(AtomicUsize::new(0)),
+            allowed_backup_dir: None,
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
         };
@@ -1201,6 +1205,13 @@ impl InMemoryStore {
     #[must_use]
     pub fn with_kek_provider(mut self, kek_provider: Arc<dyn KekProvider>) -> Self {
         self.kek_provider = kek_provider;
+        self
+    }
+
+    /// Configure an explicit allowed backup directory prefix for absolute `mssql-bak` paths.
+    #[must_use]
+    pub fn with_allowed_backup_dir(mut self, dir: PathBuf) -> Self {
+        self.allowed_backup_dir = Some(dir);
         self
     }
 
@@ -1585,6 +1596,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         reject_credential_keys_in_config(&req.config)?;
+        validate_connection_config(&req.kind, &req.config, self.allowed_backup_dir.as_deref())?;
         let audit_permit = self.reserve_audit_slot().await?;
         let (result, audit_rx) = {
             let mut guard = self.write()?;
