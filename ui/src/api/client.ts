@@ -205,6 +205,7 @@ export interface ApiDownloadResult {
   blob: Blob;
   filename: string | null;
   contentType: string;
+  truncated: boolean;
 }
 
 function parseContentDispositionFilename(headerValue: string | null): string | null {
@@ -247,6 +248,7 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
     blob,
     filename: parseContentDispositionFilename(response.headers.get('Content-Disposition')),
     contentType: response.headers.get('Content-Type') ?? 'application/octet-stream',
+    truncated: response.headers.get('X-Audit-Export-Truncated')?.toLowerCase() === 'true',
   };
 }
 

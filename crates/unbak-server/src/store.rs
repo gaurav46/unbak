@@ -62,6 +62,13 @@ pub const MAX_AUDIT_PAGE_LIMIT: usize = 500;
 /// Maximum number of audit entries returned by a single `GET /api/audit/export` request.
 pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
 
+/// Maximum response payload size (16 MiB) returned by a single `GET /api/audit/export` request.
+///
+/// Each signed `AuditEntry` is ~5.5 KB (including base64 `ML-DSA-65` signatures); capping the
+/// serialized response body prevents excessive per-request memory allocation alongside the
+/// per-server export concurrency semaphore.
+pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Filter and pagination parameters for [`MetadataStore::list_audit`] and
 /// [`MetadataStore::list_audit_export`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

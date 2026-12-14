@@ -28,7 +28,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Download filtered audit entries as CSV or JSON and record an audit.export event (audit:read) */
+        /** Download filtered audit entries as CSV or compact JSON (max 10,000 rows / 16 MiB) and record an audit.export event (audit:read) */
         get: operations["exportAudit"];
         put?: never;
         post?: never;
@@ -1799,7 +1799,7 @@ export interface operations {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
-            /** @description Validation error */
+            /** @description Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer) */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -1824,7 +1824,7 @@ export interface operations {
             query?: {
                 /** @description Export file format (csv or json, default csv) */
                 format?: "csv" | "json";
-                /** @description Maximum number of matching entries to export (default 10000, max 10000) */
+                /** @description Maximum number of matching entries to export (default 10000, max 10000; responses are also capped at 16 MiB) */
                 limit?: number;
                 /** @description Filter by exact actor user UUID */
                 actor_id?: string;
@@ -1845,9 +1845,11 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Downloadable CSV or JSON audit export attachment */
+            /** @description Downloadable CSV or compact JSON audit export attachment (capped at 10,000 rows or 16 MiB) */
             200: {
                 headers: {
+                    /** @description Set to `true` when additional matching entries were omitted due to row or byte bounds */
+                    "X-Audit-Export-Truncated"?: "true" | "false";
                     [name: string]: unknown;
                 };
                 content: {
@@ -1875,6 +1877,24 @@ export interface operations {
             };
             /** @description Insufficient permissions (requires audit:read) */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer) */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent audit verifications; retry shortly */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

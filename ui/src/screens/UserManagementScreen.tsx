@@ -257,6 +257,7 @@ export function UserManagementScreen({
                     pqcKeys={pqcKeys}
                     canManageKeys={canManageKeys}
                     canReadAudit={canReadAudit}
+                    canReadRoles={canManageUsers || canManageRoles}
                   />
                 );
               }
@@ -2048,6 +2049,7 @@ interface PqcAuditTabProps {
   pqcKeys: PqcPublicKeysResponse | undefined;
   canManageKeys: boolean;
   canReadAudit: boolean;
+  canReadRoles: boolean;
 }
 
 const AUDIT_PAGE_SIZE = 100;
@@ -2055,35 +2057,44 @@ const AUDIT_PAGE_SIZE = 100;
 const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'audit.export',
   'auth.login',
+  'catalog.doc.upsert',
   'classification.review',
   'connection.create',
-  'doc.upsert',
+  'discovery.complete',
+  'discovery.enqueue',
+  'discovery.fail',
   'key.create',
   'key.rotate',
   'pipeline.create',
-  'policy.approve',
   'policy.create',
-  'policy.reject',
-  'policy.submit',
+  'policy.version.approve',
+  'policy.version.draft',
+  'policy.version.reject',
+  'policy.version.submit',
   'pqc.keys.rotate',
   'role.create',
   'role.delete',
   'role.update',
   'run.abort',
   'run.commit',
+  'run.commit_rejected',
   'run.start',
   'sample.unmask',
   'sink.create',
   'user.create',
   'user.delete',
+  'user.password_reset',
+  'user.sessions_revoke',
   'user.update',
 ];
 
 const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'audit_log',
   'classification',
+  'column',
   'connection',
-  'doc',
+  'discovery_job',
+  'glossary',
   'pipeline',
   'policy',
   'policy_version',
@@ -2093,20 +2104,24 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'sample',
   'secret',
   'sink',
+  'system',
+  'table',
   'user',
 ];
 
-const AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
+const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
   'admin',
   'approver',
   'data_steward',
   'operator',
   'viewer',
+  'system',
   'anonymous',
 ];
 
-function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps) {
+function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit, canReadRoles }: PqcAuditTabProps) {
   const rotateKeys = useRotatePqcKeys();
+  const rolesQuery = useRoles(canReadRoles);
   const [auditOffset, setAuditOffset] = useState(0);
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -2114,6 +2129,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   const [resourceFilter, setResourceFilter] = useState('');
   const [actorRoleFilter, setActorRoleFilter] = useState('');
   const [exportError, setExportError] = useState<string | null>(null);
+  const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
 
   const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
@@ -2185,6 +2201,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
+    setExportTruncatedNotice(null);
   };
 
   const updateFilter = (setter: (value: string) => void) => (value: string) => {
@@ -2194,6 +2211,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     setClientVerifyResult(null);
     setClientVerifyError(null);
     setExportError(null);
+    setExportTruncatedNotice(null);
   };
 
   const handleExportAudit = async (format: 'csv' | 'json') => {
@@ -2202,6 +2220,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
       return;
     }
     setExportError(null);
+    setExportTruncatedNotice(null);
     setExportingFormat(format);
     try {
       const result = await exportAudit.mutateAsync({ format, filters: activeFilters });
@@ -2210,6 +2229,11 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
         result.filename ?? `unbak-audit-log.${format}`,
         result.contentType,
       );
+      if (result.truncated) {
+        setExportTruncatedNotice(
+          'Audit export was capped at the server export limit (10,000 rows or 16 MiB). Narrow your date range or filters to download all matching entries.',
+        );
+      }
     } catch (err) {
       setExportError(errorMessage(err, `Failed to export audit log as ${format.toUpperCase()}.`));
     } finally {
@@ -2291,6 +2315,16 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
     () => auditQuery.data?.entries ?? [],
     [auditQuery.data?.entries],
   );
+  const actorRoleOptions = useMemo(() => {
+    const seen = new Set<string>(DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS);
+    for (const role of rolesQuery.data ?? []) {
+      if (role.name.trim()) seen.add(role.name.trim());
+    }
+    for (const entry of entries) {
+      if (entry.actor_role.trim()) seen.add(entry.actor_role.trim());
+    }
+    return Array.from(seen).sort((a, b) => a.localeCompare(b));
+  }, [rolesQuery.data, entries]);
   const reversedEntries = useMemo(() => [...entries].reverse(), [entries]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
@@ -2573,7 +2607,7 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
                   className="h-9 rounded-lg px-2.5 py-1 text-xs"
                 >
                   <option value="">All roles</option>
-                  {AUDIT_ACTOR_ROLE_OPTIONS.map((role) => (
+                  {actorRoleOptions.map((role) => (
                     <option key={role} value={role}>
                       {formatRoleLabel(role)}
                     </option>
@@ -2608,6 +2642,19 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
             >
               <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
               <span>{exportError}</span>
+            </div>
+          )}
+
+          {exportTruncatedNotice && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
+            >
+              <AlertTriangle
+                className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                aria-hidden="true"
+              />
+              <span>{exportTruncatedNotice}</span>
             </div>
           )}
 
@@ -2721,15 +2768,10 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
             />
           ) : (
             <>
-              <div className="space-y-2">
-                {reversedEntries.map((entry) => (
-                  <AuditEntryRow
-                    key={entry.id}
-                    entry={entry}
-                    verifiedLocally={clientVerifyResult?.bySeq.get(entry.seq)}
-                  />
-                ))}
-              </div>
+              <AuditEntriesList
+                entries={reversedEntries}
+                verifiedBySeq={clientVerifyResult?.bySeq}
+              />
 
               {isPartialPage && (
                 <nav
@@ -2780,6 +2822,26 @@ function PqcAuditTab({ pqcKeys, canManageKeys, canReadAudit }: PqcAuditTabProps)
   );
 }
 
+const AuditEntriesList = memo(function AuditEntriesList({
+  entries,
+  verifiedBySeq,
+}: {
+  entries: readonly AuditEntry[];
+  verifiedBySeq: ReadonlyMap<number, boolean> | undefined;
+}) {
+  return (
+    <div className="space-y-2">
+      {entries.map((entry) => (
+        <AuditEntryRow
+          key={entry.id}
+          entry={entry}
+          verifiedLocally={verifiedBySeq?.get(entry.seq)}
+        />
+      ))}
+    </div>
+  );
+});
+
 const AuditEntryRow = memo(function AuditEntryRow({
   entry,
   verifiedLocally,
@@ -2788,7 +2850,10 @@ const AuditEntryRow = memo(function AuditEntryRow({
   verifiedLocally: boolean | undefined;
 }) {
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+    <div
+      style={{ contentVisibility: 'auto', containIntrinsicSize: 'auto 64px' }}
+      className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+    >
       <div className="min-w-0 space-y-0.5">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-mono font-semibold text-slate-500">#{entry.seq}</span>

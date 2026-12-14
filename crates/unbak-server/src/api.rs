@@ -48,7 +48,7 @@ use crate::models::{
 };
 use crate::openapi::build_openapi_spec;
 use crate::store::{
-    AuditListParams, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
+    AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
     validate_password_strength,
 };
 
@@ -67,6 +67,9 @@ pub const DEFAULT_LOGIN_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default end-to-end request timeout applied to non-WebSocket HTTP routes.
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Default maximum simultaneous in-flight `GET /api/audit/export` requests per server instance.
+pub const DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT: usize = 2;
+
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -79,6 +82,11 @@ pub struct AppState {
     /// Maximum simultaneous in-flight `POST /api/auth/login` requests before load shedding.
     pub login_concurrency_limit: usize,
     login_semaphore: Arc<Semaphore>,
+    /// Maximum simultaneous in-flight `GET /api/audit/export` requests before load shedding.
+    pub audit_export_concurrency_limit: usize,
+    audit_export_semaphore: Arc<Semaphore>,
+    /// Maximum serialized payload size (bytes) returned by `GET /api/audit/export`.
+    pub audit_export_max_bytes: usize,
     /// End-to-end request timeout enforced on `POST /api/auth/login`.
     pub login_request_timeout: Duration,
     /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
@@ -92,12 +100,16 @@ impl AppState {
     /// origins allowed by default) and a fresh [`EventHub`].
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
         let login_concurrency_limit = default_login_concurrency_limit().max(1);
+        let audit_export_concurrency_limit = DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT;
         Self {
             store,
             allowed_origins: Vec::new(),
             events: EventHub::new(),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
+            audit_export_concurrency_limit,
+            audit_export_semaphore: Arc::new(Semaphore::new(audit_export_concurrency_limit)),
+            audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
@@ -111,6 +123,23 @@ impl AppState {
         let cap = limit.max(1);
         self.login_concurrency_limit = cap;
         self.login_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Override the maximum number of simultaneous in-flight `GET /api/audit/export` requests
+    /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
+    #[must_use]
+    pub fn with_audit_export_concurrency_limit(mut self, limit: usize) -> Self {
+        let cap = limit.max(1);
+        self.audit_export_concurrency_limit = cap;
+        self.audit_export_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Override the maximum serialized response byte budget enforced by `GET /api/audit/export`.
+    #[must_use]
+    pub fn with_audit_export_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.audit_export_max_bytes = max_bytes.max(1);
         self
     }
 
@@ -1551,10 +1580,12 @@ struct AuditExportQuery {
     to: Option<Timestamp>,
 }
 
-/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR) and apply RFC 4180 CSV
-/// quoting when needed.
+/// Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR, LF, or leading
+/// whitespace before `=`, `+`, `-`, `@`) and apply RFC 4180 CSV quoting when needed.
 fn sanitize_csv_cell(value: &str) -> String {
-    let neutralized = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let neutralized = if value.starts_with(['=', '+', '-', '@', '\t', '\r', '\n'])
+        || value.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{value}")
     } else {
         value.to_owned()
@@ -1566,10 +1597,16 @@ fn sanitize_csv_cell(value: &str) -> String {
     }
 }
 
-fn render_audit_csv(entries: &[AuditEntry]) -> String {
+/// Render audit entries as RFC 4180 CSV while respecting `max_bytes`.
+///
+/// Returns `(csv_body, emitted_count, truncated_by_bytes)`.
+fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize, bool) {
     let mut out = String::from(
         "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n",
     );
+    let mut emitted = 0usize;
+    let mut truncated_by_bytes = false;
+
     for entry in entries {
         let seq = entry.seq.to_string();
         let id = entry.id.to_string();
@@ -1595,15 +1632,57 @@ fn render_audit_csv(entries: &[AuditEntry]) -> String {
             pqc_algorithm,
             pqc_signature_b64,
         ];
+        let mut row = String::new();
         for (idx, field) in fields.iter().enumerate() {
             if idx > 0 {
-                out.push(',');
+                row.push(',');
             }
-            out.push_str(&sanitize_csv_cell(field));
+            row.push_str(&sanitize_csv_cell(field));
         }
-        out.push_str("\r\n");
+        row.push_str("\r\n");
+
+        if emitted > 0 && out.len().saturating_add(row.len()) > max_bytes {
+            truncated_by_bytes = true;
+            break;
+        }
+        out.push_str(&row);
+        emitted = emitted.saturating_add(1);
     }
-    out
+
+    (out, emitted, truncated_by_bytes)
+}
+
+/// Render audit entries as compact JSON array while respecting `max_bytes`.
+///
+/// Returns `(json_body, emitted_count, truncated_by_bytes)`.
+fn render_audit_json(entries: &[AuditEntry], max_bytes: usize) -> Result<(String, usize, bool)> {
+    let mut out = String::from("[");
+    let mut emitted = 0usize;
+    let mut truncated_by_bytes = false;
+
+    for entry in entries {
+        let encoded = serde_json::to_string(entry)
+            .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
+        let sep_len = usize::from(emitted > 0);
+        // Reserve 1 byte for the closing `]`.
+        let projected_len = out
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(encoded.len())
+            .saturating_add(1);
+        if emitted > 0 && projected_len > max_bytes {
+            truncated_by_bytes = true;
+            break;
+        }
+        if emitted > 0 {
+            out.push(',');
+        }
+        out.push_str(&encoded);
+        emitted = emitted.saturating_add(1);
+    }
+
+    out.push(']');
+    Ok((out, emitted, truncated_by_bytes))
 }
 
 async fn export_audit(
@@ -1636,6 +1715,16 @@ async fn export_audit(
     }
     .normalized()?;
 
+    let _export_permit = state
+        .audit_export_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "audit export concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+
     let max_rows = params
         .limit
         .unwrap_or(MAX_AUDIT_EXPORT_LIMIT)
@@ -1644,6 +1733,30 @@ async fn export_audit(
         .store
         .list_audit_export(params.clone(), max_rows)
         .await?;
+
+    let max_bytes = state.audit_export_max_bytes;
+    let (content_type, disposition, body, emitted_count, bytes_truncated) = if format == "json" {
+        let (json_body, emitted, truncated_by_bytes) =
+            render_audit_json(&exported.entries, max_bytes)?;
+        (
+            HeaderValue::from_static("application/json; charset=utf-8"),
+            HeaderValue::from_static("attachment; filename=\"unbak-audit-log.json\""),
+            json_body,
+            emitted,
+            truncated_by_bytes,
+        )
+    } else {
+        let (csv_body, emitted, truncated_by_bytes) =
+            render_audit_csv(&exported.entries, max_bytes);
+        (
+            HeaderValue::from_static("text/csv; charset=utf-8"),
+            HeaderValue::from_static("attachment; filename=\"unbak-audit-log.csv\""),
+            csv_body,
+            emitted,
+            truncated_by_bytes,
+        )
+    };
+    let truncated = exported.truncated || bytes_truncated;
 
     state
         .store
@@ -1655,9 +1768,10 @@ async fn export_audit(
             resource_id: format.to_owned(),
             metadata: json!({
                 "format": format,
-                "exported_count": exported.entries.len(),
+                "exported_count": emitted_count,
+                "exported_bytes": body.len(),
                 "total_matching": exported.total_matching,
-                "truncated": exported.truncated,
+                "truncated": truncated,
                 "actor_id": params.actor_id,
                 "actor_role": params.actor_role,
                 "action": params.action,
@@ -1668,23 +1782,7 @@ async fn export_audit(
         })
         .await?;
 
-    let (content_type, disposition, body) = if format == "json" {
-        let json_body = serde_json::to_string_pretty(&exported.entries)
-            .map_err(|e| ServerError::Internal(format!("failed to serialize audit export: {e}")))?;
-        (
-            HeaderValue::from_static("application/json; charset=utf-8"),
-            HeaderValue::from_static("attachment; filename=\"unbak-audit-log.json\""),
-            json_body,
-        )
-    } else {
-        (
-            HeaderValue::from_static("text/csv; charset=utf-8"),
-            HeaderValue::from_static("attachment; filename=\"unbak-audit-log.csv\""),
-            render_audit_csv(&exported.entries),
-        )
-    };
-
-    let truncated_header = if exported.truncated {
+    let truncated_header = if truncated {
         HeaderValue::from_static("true")
     } else {
         HeaderValue::from_static("false")
@@ -1716,7 +1814,11 @@ async fn verify_audit(
 
 #[cfg(test)]
 mod audit_export_tests {
-    use super::sanitize_csv_cell;
+    use super::{render_audit_csv, render_audit_json, sanitize_csv_cell};
+    use crate::models::AuditEntry;
+    use jiff::Timestamp;
+    use serde_json::json;
+    use uuid::Uuid;
 
     #[test]
     fn csv_formula_injection_cells_are_neutralized_and_quoted() {
@@ -1727,8 +1829,144 @@ mod audit_export_tests {
         );
         assert_eq!(sanitize_csv_cell("-2+3"), "'-2+3");
         assert_eq!(sanitize_csv_cell("@SUM(1+1)"), "'@SUM(1+1)");
+        assert_eq!(sanitize_csv_cell("  =1+1"), "'  =1+1");
+        assert_eq!(sanitize_csv_cell(" \t+cmd"), "' \t+cmd");
+        assert_eq!(sanitize_csv_cell("\n=1+1"), "\"'\n=1+1\"");
+        assert_eq!(sanitize_csv_cell("\r-2+3"), "\"'\r-2+3\"");
         assert_eq!(sanitize_csv_cell("=1+1,2"), "\"'=1+1,2\"");
         assert_eq!(sanitize_csv_cell("say \"hi\""), "\"say \"\"hi\"\"\"");
-        assert_eq!(sanitize_csv_cell("policy.approve"), "policy.approve");
+        assert_eq!(
+            sanitize_csv_cell("policy.version.approve"),
+            "policy.version.approve"
+        );
+    }
+
+    #[test]
+    fn render_audit_exports_respect_byte_bound_and_compact_json() {
+        let make_entry = |seq: u64| AuditEntry {
+            id: Uuid::new_v4(),
+            seq,
+            occurred_at: Timestamp::now(),
+            actor_id: None,
+            actor_role: "admin".to_owned(),
+            action: "policy.version.approve".to_owned(),
+            resource_kind: "policy_version".to_owned(),
+            resource_id: format!("pv-{seq}"),
+            metadata: json!({"note": "x".repeat(120)}),
+            prev_hash: "0".repeat(64),
+            entry_hash: "a".repeat(64),
+            pqc_key_id: None,
+            pqc_algorithm: None,
+            pqc_signature_b64: None,
+        };
+        let entries = vec![make_entry(1), make_entry(2), make_entry(3)];
+
+        let (full_json, full_count, full_truncated) =
+            render_audit_json(&entries, 1024 * 1024).expect("compact json");
+        assert_eq!(full_count, 3);
+        assert!(!full_truncated);
+        assert!(!full_json.contains('\n'), "JSON export must be compact");
+
+        // Cap below 2 entries -> emits 1 entry and sets truncated_by_bytes = true.
+        let one_entry_len = render_audit_json(&entries[..1], 1024 * 1024)
+            .expect("single json")
+            .0
+            .len();
+        let (capped_json, capped_count, capped_truncated) =
+            render_audit_json(&entries, one_entry_len + 10).expect("capped json");
+        assert_eq!(capped_count, 1);
+        assert!(capped_truncated);
+        let parsed: Vec<AuditEntry> =
+            serde_json::from_str(&capped_json).expect("capped JSON must remain valid");
+        assert_eq!(parsed.len(), 1);
+
+        // CSV byte bound truncates cleanly on a row boundary.
+        let one_csv_len = render_audit_csv(&entries[..1], 1024 * 1024).0.len();
+        let (capped_csv, csv_count, csv_truncated) = render_audit_csv(&entries, one_csv_len + 5);
+        assert_eq!(csv_count, 1);
+        assert!(csv_truncated);
+        assert_eq!(capped_csv.lines().count(), 2); // header + 1 row
+    }
+
+    #[tokio::test]
+    async fn export_audit_returns_429_with_retry_after_when_semaphore_is_saturated() {
+        use super::{AppState, build_router};
+        use crate::auth::{hash_password, secret_string};
+        use crate::models::Role;
+        use crate::store::{MetadataStore, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use axum::body::Body;
+        use axum::http::{Method, Request, StatusCode, header};
+        use std::sync::Arc;
+        use tower::ServiceExt;
+
+        let store = Arc::new(InMemoryStore::new());
+        let password_hash =
+            hash_password(&secret_string("Synthetic-Export-Pass-1!")).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "export.sem.admin".to_owned(),
+                display_name: "Export Admin".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let state = AppState::new(store).with_audit_export_concurrency_limit(1);
+        let export_semaphore = state.audit_export_semaphore.clone();
+        let app = build_router(state);
+
+        let login_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/auth/login")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "username": "export.sem.admin",
+                    "password": "Synthetic-Export-Pass-1!"
+                })
+                .to_string(),
+            ))
+            .expect("build login request");
+        let login_resp = app.clone().oneshot(login_req).await.expect("login");
+        assert_eq!(login_resp.status(), StatusCode::OK);
+        let login_bytes = axum::body::to_bytes(login_resp.into_body(), usize::MAX)
+            .await
+            .expect("read login body");
+        let login_json: serde_json::Value =
+            serde_json::from_slice(&login_bytes).expect("parse login json");
+        let raw_token = login_json["access_token"]
+            .as_str()
+            .expect("access_token")
+            .to_owned();
+
+        let held_permit = export_semaphore
+            .try_acquire_owned()
+            .expect("acquire sole export permit");
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=csv")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build request");
+        let resp = app.clone().oneshot(req).await.expect("send saturated");
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+
+        drop(held_permit);
+        let req2 = Request::builder()
+            .method(Method::GET)
+            .uri("/api/audit/export?format=csv")
+            .header(header::AUTHORIZATION, format!("Bearer {raw_token}"))
+            .body(Body::empty())
+            .expect("build request 2");
+        let resp2 = app.oneshot(req2).await.expect("send after release");
+        assert_eq!(resp2.status(), StatusCode::OK);
     }
 }

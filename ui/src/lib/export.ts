@@ -3,12 +3,14 @@ import type { ComplianceReport, LineageEdge } from '../api/types';
 export type CsvCellValue = string | number | boolean | null | undefined;
 
 /**
- * Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR) by prefixing with a
- * single quote, then apply RFC 4180 quoting when a cell contains commas, quotes, or newlines.
+ * Neutralize spreadsheet formula injection (`=`, `+`, `-`, `@`, tab, CR, LF, or leading whitespace
+ * before `=`, `+`, `-`, `@`) by prefixing with a single quote, then apply RFC 4180 quoting when a
+ * cell contains commas, quotes, or newlines.
  */
 export function sanitizeCsvCell(value: CsvCellValue): string {
   const raw = value === null || value === undefined ? '' : String(value);
-  const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+  const neutralized =
+    /^[=+\-@\t\r\n]/.test(raw) || /^[=+\-@]/.test(raw.trimStart()) ? `'${raw}` : raw;
   if (/[",\n\r]/.test(neutralized)) {
     return `"${neutralized.replace(/"/g, '""')}"`;
   }

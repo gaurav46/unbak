@@ -18,6 +18,10 @@ describe('CSV formula neutralization and RFC 4180 escaping', () => {
       `"'@HYPERLINK(""http://example.invalid"")"`,
     );
     expect(sanitizeCsvCell('\t=1+1')).toBe("'\t=1+1");
+    expect(sanitizeCsvCell('  =1+1')).toBe("'  =1+1");
+    expect(sanitizeCsvCell(' \t+cmd')).toBe("' \t+cmd");
+    expect(sanitizeCsvCell('\n=1+1')).toBe(`"'\n=1+1"`);
+    expect(sanitizeCsvCell('\r-2+3')).toBe(`"'\r-2+3"`);
   });
 
   it('quotes cells containing commas, quotes, or newlines', () => {

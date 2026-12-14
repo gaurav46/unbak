@@ -3241,7 +3241,7 @@
                 }
               }
             },
-            "description": "Validation error"
+            "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer)"
           },
           "429": {
             "content": {
@@ -3284,7 +3284,7 @@
             }
           },
           {
-            "description": "Maximum number of matching entries to export (default 10000, max 10000)",
+            "description": "Maximum number of matching entries to export (default 10000, max 10000; responses are also capped at 16 MiB)",
             "in": "query",
             "name": "limit",
             "required": false,
@@ -3369,7 +3369,19 @@
                 }
               }
             },
-            "description": "Downloadable CSV or JSON audit export attachment"
+            "description": "Downloadable CSV or compact JSON audit export attachment (capped at 10,000 rows or 16 MiB)",
+            "headers": {
+              "X-Audit-Export-Truncated": {
+                "description": "Set to `true` when additional matching entries were omitted due to row or byte bounds",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
           },
           "400": {
             "content": {
@@ -3400,6 +3412,26 @@
               }
             },
             "description": "Insufficient permissions (requires audit:read)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer)"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent audit verifications; retry shortly"
           }
         },
         "security": [
@@ -3407,7 +3439,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Download filtered audit entries as CSV or JSON and record an audit.export event (audit:read)",
+        "summary": "Download filtered audit entries as CSV or compact JSON (max 10,000 rows / 16 MiB) and record an audit.export event (audit:read)",
         "tags": [
           "audit"
         ]

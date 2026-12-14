@@ -374,14 +374,14 @@ function filterMockAuditEntries(url: URL) {
   if (rawFrom) {
     const parsed = Date.parse(rawFrom);
     if (!Number.isFinite(parsed)) {
-      throw badRequest('invalid `from` timestamp');
+      throw validation('invalid `from` timestamp');
     }
     fromMs = parsed;
   }
   if (rawTo) {
     const parsed = Date.parse(rawTo);
     if (!Number.isFinite(parsed)) {
-      throw badRequest('invalid `to` timestamp');
+      throw validation('invalid `to` timestamp');
     }
     toMs = parsed;
   }
@@ -1515,7 +1515,7 @@ export const handlers: HttpHandler[] = [
       });
 
       if (rawFormat === 'json') {
-        return new HttpResponse(`${JSON.stringify(entries, null, 2)}\n`, {
+        return new HttpResponse(JSON.stringify(entries), {
           status: 200,
           headers: {
             'Content-Type': 'application/json; charset=utf-8',

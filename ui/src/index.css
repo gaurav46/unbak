@@ -329,24 +329,26 @@
   .print-lineage-section {
     border: 1px solid #cbd5e1 !important;
     box-shadow: none !important;
-    break-inside: avoid-page;
-    page-break-inside: avoid;
   }
 
-  .print-compliance-section .overflow-x-auto {
+  .print-compliance-section .overflow-x-auto,
+  .print-lineage-section .overflow-x-auto {
     overflow: visible !important;
   }
 
-  .print-compliance-section table {
+  .print-compliance-section table,
+  .print-lineage-section table {
     width: 100%;
     border-collapse: collapse;
   }
 
-  .print-compliance-section thead {
+  .print-compliance-section thead,
+  .print-lineage-section thead {
     display: table-header-group;
   }
 
-  .print-compliance-section tr {
+  .print-compliance-section tr,
+  .print-lineage-section tr {
     break-inside: avoid;
     page-break-inside: avoid;
   }

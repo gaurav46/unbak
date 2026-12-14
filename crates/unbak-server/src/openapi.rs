@@ -618,6 +618,13 @@ fn build_paths() -> Value {
                 "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
             }),
         );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
     }
     add("/api/audit", json!({ "get": list_audit_op }));
 
@@ -633,46 +640,52 @@ fn build_paths() -> Value {
             "name": "limit",
             "in": "query",
             "required": false,
-            "description": "Maximum number of matching entries to export (default 10000, max 10000)",
+            "description": "Maximum number of matching entries to export (default 10000, max 10000; responses are also capped at 16 MiB)",
             "schema": { "type": "integer", "minimum": 1, "maximum": 10000 }
         }),
     ];
     if let Some(filters) = audit_filter_params.as_array() {
         export_audit_params.extend(filters.iter().cloned());
     }
-    add(
-        "/api/audit/export",
-        json!({
-            "get": {
-                "operationId": "exportAudit",
-                "tags": ["audit"],
-                "summary": "Download filtered audit entries as CSV or JSON and record an audit.export event (audit:read)",
-                "security": [{ "bearerAuth": [] }],
-                "parameters": export_audit_params,
-                "responses": {
-                    "200": {
-                        "description": "Downloadable CSV or JSON audit export attachment",
-                        "content": {
-                            "text/csv": { "schema": { "type": "string" } },
-                            "application/json": { "schema": { "type": "array", "items": ref_schema("AuditEntry") } }
-                        }
-                    },
-                    "400": {
-                        "description": "Invalid format or date range (from > to)",
-                        "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
-                    },
-                    "401": {
-                        "description": "Authentication required",
-                        "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
-                    },
-                    "403": {
-                        "description": "Insufficient permissions (requires audit:read)",
-                        "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+    let export_audit_op = with_rate_limit_response(json!({
+        "operationId": "exportAudit",
+        "tags": ["audit"],
+        "summary": "Download filtered audit entries as CSV or compact JSON (max 10,000 rows / 16 MiB) and record an audit.export event (audit:read)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": export_audit_params,
+        "responses": {
+            "200": {
+                "description": "Downloadable CSV or compact JSON audit export attachment (capped at 10,000 rows or 16 MiB)",
+                "headers": {
+                    "X-Audit-Export-Truncated": {
+                        "description": "Set to `true` when additional matching entries were omitted due to row or byte bounds",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
                     }
+                },
+                "content": {
+                    "text/csv": { "schema": { "type": "string" } },
+                    "application/json": { "schema": { "type": "array", "items": ref_schema("AuditEntry") } }
                 }
+            },
+            "400": {
+                "description": "Invalid format or date range (from > to)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "401": {
+                "description": "Authentication required",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "403": {
+                "description": "Insufficient permissions (requires audit:read)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "422": {
+                "description": "Malformed query parameter (invalid UUID, RFC 3339 timestamp, or integer)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
             }
-        }),
-    );
+        }
+    }));
+    add("/api/audit/export", json!({ "get": export_audit_op }));
     add(
         "/api/audit/verify",
         json!({
@@ -2077,10 +2090,23 @@ mod tests {
         );
         assert!(paths.contains_key("/api/worker/lease"));
         assert!(paths.contains_key("/api/audit"));
+        assert!(paths.contains_key("/api/audit/export"));
         assert!(paths.contains_key("/api/audit/verify"));
+        assert!(
+            paths["/api/audit"]["get"]["responses"]["422"].is_object(),
+            "/api/audit must document 422 Unprocessable Entity"
+        );
         assert!(
             paths["/api/audit"]["get"]["responses"]["429"].is_object(),
             "/api/audit must document 429 Too Many Requests"
+        );
+        assert!(
+            paths["/api/audit/export"]["get"]["responses"]["422"].is_object(),
+            "/api/audit/export must document 422 Unprocessable Entity"
+        );
+        assert!(
+            paths["/api/audit/export"]["get"]["responses"]["429"].is_object(),
+            "/api/audit/export must document 429 Too Many Requests"
         );
         assert!(
             paths["/api/audit/verify"]["get"]["responses"]["429"].is_object(),

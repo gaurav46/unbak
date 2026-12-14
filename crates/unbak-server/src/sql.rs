@@ -185,7 +185,7 @@ RETURNING seq, id, occurred_at, actor_id, actor_role, action,
 /// Parameters:
 /// - `$1`: optional `actor_id` (`UUID`, nullable)
 /// - `$2`: optional `actor_role` (`TEXT`, nullable, case-insensitive exact match)
-/// - `$3`: optional `action` prefix (`TEXT`, nullable, matched via `action LIKE $3 || '%'`)
+/// - `$3`: optional `action` prefix (`TEXT`, nullable, matched via `starts_with(action, $3)`)
 /// - `$4`: optional `resource_kind` (`TEXT`, nullable, case-insensitive exact match)
 /// - `$5`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
 /// - `$6`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
@@ -198,7 +198,7 @@ SELECT seq, id, occurred_at, actor_id, actor_role, action,
 FROM audit_log
 WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($2::text IS NULL OR lower(actor_role) = lower($2))
-  AND ($3::text IS NULL OR action LIKE $3 || '%')
+  AND ($3::text IS NULL OR starts_with(action, $3))
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
   AND ($5::timestamptz IS NULL OR occurred_at >= $5)
   AND ($6::timestamptz IS NULL OR occurred_at <= $6)
@@ -213,7 +213,7 @@ SELECT COUNT(*) AS total
 FROM audit_log
 WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($2::text IS NULL OR lower(actor_role) = lower($2))
-  AND ($3::text IS NULL OR action LIKE $3 || '%')
+  AND ($3::text IS NULL OR starts_with(action, $3))
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
   AND ($5::timestamptz IS NULL OR occurred_at >= $5)
   AND ($6::timestamptz IS NULL OR occurred_at <= $6);
@@ -511,7 +511,9 @@ mod tests {
         assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_occurred_at_seq"));
         assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_action_seq"));
         assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_resource_kind_seq"));
+        assert!(MIGRATION_0006_UP.contains("ON audit_log (lower(resource_kind), seq)"));
         assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_actor_role_seq"));
+        assert!(MIGRATION_0006_UP.contains("ON audit_log (lower(actor_role), seq)"));
         assert!(MIGRATION_0006_UP.contains("CREATE INDEX idx_audit_log_actor_id_seq"));
         assert!(
             MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_occurred_at_seq;")
@@ -523,9 +525,13 @@ mod tests {
         assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_actor_role_seq;"));
         assert!(MIGRATION_0006_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_actor_id_seq;"));
         assert!(LIST_AUDIT_LOG_SQL.contains("FROM audit_log"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(!LIST_AUDIT_LOG_SQL.contains("LIKE"));
         assert!(LIST_AUDIT_LOG_SQL.contains("ORDER BY seq ASC"));
         assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $7"));
         assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $8"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
+        assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
+        assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
     }
 }

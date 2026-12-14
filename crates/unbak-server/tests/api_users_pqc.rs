@@ -1796,12 +1796,70 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
     let json_bytes = to_bytes(resp.into_body(), usize::MAX)
         .await
         .expect("collect json body");
+    let json_text = String::from_utf8(json_bytes.to_vec()).expect("utf8 json");
+    assert!(
+        !json_text.contains('\n'),
+        "JSON audit export must be compact without pretty-print newlines"
+    );
     let exported_entries: Vec<AuditEntry> =
         serde_json::from_slice(&json_bytes).expect("parse exported json entries");
     assert_eq!(exported_entries.len(), 1);
     assert_eq!(exported_entries[0].id, formula_entry.id);
 
-    // Verify both audit.export entries were appended to the audit log.
+    // 6. Malformed timestamp returns 422 Unprocessable Entity on both /api/audit and /api/audit/export.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?from=not-a-timestamp",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv&from=not-a-timestamp")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build malformed timestamp export request");
+    let resp = app
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("malformed timestamp export");
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7. Byte-bounded export sets X-Audit-Export-Truncated: true when capped below total matches.
+    let capped_app = build_router(AppState::new(store.clone()).with_audit_export_max_bytes(512));
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=json")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build byte-capped export request");
+    let resp = capped_app.oneshot(req).await.expect("byte-capped export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("x-audit-export-truncated")
+            .and_then(|v| v.to_str().ok()),
+        Some("true")
+    );
+    let capped_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect capped json body");
+    let capped_entries: Vec<AuditEntry> =
+        serde_json::from_slice(&capped_bytes).expect("parse capped json entries");
+    assert_eq!(capped_entries.len(), 1);
+
+    // Verify all three audit.export entries were appended to the audit log.
     let (st, export_events_val) = send_json(
         &app,
         Method::GET,
@@ -1813,7 +1871,7 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
     assert_eq!(st, StatusCode::OK);
     let export_events: AuditListResponse =
         serde_json::from_value(export_events_val).expect("parse audit.export events");
-    assert_eq!(export_events.total, 2);
+    assert_eq!(export_events.total, 3);
     assert!(export_events.chain_valid);
     assert!(export_events.pqc_verified);
 }
