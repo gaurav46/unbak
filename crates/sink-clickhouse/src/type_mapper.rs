@@ -1,12 +1,11 @@
 //! ClickHouse [`TypeMapper`] implementation, strict SQL identifier quoting, and table DDL builder.
 
-use std::collections::BTreeSet;
-
-use unbak_core::{Error, Result, TargetSchema, WriteMode};
+use unbak_core::{
+    Error, Result, RunIdHyphenPolicy, TargetSchema, WriteMode, validate_target_schema,
+};
 use unbak_types::{LogicalType, TypeError, TypeMapper};
 
-/// Maximum permitted byte length for a ClickHouse SQL identifier (database, table, or column).
-pub const MAX_IDENT_LEN: usize = 255;
+pub use unbak_core::{MAX_IDENT_LEN, validate_ident};
 
 /// ClickHouse binary wire width for `Decimal(P, S)` columns in `FORMAT Native`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -112,50 +111,6 @@ impl TypeMapper for ClickHouseTypeMapper {
     }
 }
 
-/// Strictly validate a ClickHouse SQL identifier (`[A-Za-z_][A-Za-z0-9_]{0,254}`).
-///
-/// Restricting identifiers to ASCII letters, digits, and underscores (starting with a letter or
-/// underscore) prevents SQL injection across database, table, and column positions even before
-/// backtick quoting.
-///
-/// # Errors
-/// Returns [`Error::InvalidInput`] if `ident` is empty, exceeds [`MAX_IDENT_LEN`], or contains
-/// disallowed characters.
-pub fn validate_ident(ident: &str, role: &'static str) -> Result<()> {
-    let bytes = ident.as_bytes();
-    let Some(&first) = bytes.first() else {
-        return Err(Error::data(
-            "validate_ident",
-            format!("{role} identifier must not be empty"),
-        ));
-    };
-    if bytes.len() > MAX_IDENT_LEN {
-        return Err(Error::data(
-            "validate_ident",
-            format!(
-                "{role} identifier length {} exceeds maximum {MAX_IDENT_LEN}",
-                bytes.len()
-            ),
-        ));
-    }
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return Err(Error::data(
-            "validate_ident",
-            format!("{role} identifier must start with an ASCII letter or underscore"),
-        ));
-    }
-    if !bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        return Err(Error::data(
-            "validate_ident",
-            format!("{role} identifier must contain only ASCII letters, digits, and underscores"),
-        ));
-    }
-    Ok(())
-}
-
 /// Validate and backtick-quote a ClickHouse SQL identifier.
 ///
 /// # Errors
@@ -174,32 +129,7 @@ pub fn quote_ident(ident: &str) -> Result<String> {
 /// Returns [`Error::InvalidInput`] if `run_id` is empty, exceeds 128 bytes, or contains
 /// characters outside `[A-Za-z0-9_-]`.
 pub fn sanitize_run_id_segment(run_id: &str) -> Result<String> {
-    if run_id.is_empty() {
-        return Err(Error::data(
-            "sanitize_run_id_segment",
-            "run_id must not be empty",
-        ));
-    }
-    if run_id.len() > 128 {
-        return Err(Error::data(
-            "sanitize_run_id_segment",
-            format!("run_id length {} exceeds maximum 128", run_id.len()),
-        ));
-    }
-    let mut out = String::with_capacity(run_id.len());
-    for byte in run_id.bytes() {
-        if byte.is_ascii_alphanumeric() || byte == b'_' {
-            out.push(char::from(byte));
-        } else if byte == b'-' {
-            out.push('_');
-        } else {
-            return Err(Error::data(
-                "sanitize_run_id_segment",
-                "run_id must contain only ASCII alphanumerics, underscores, and hyphens",
-            ));
-        }
-    }
-    Ok(out)
+    unbak_core::sanitize_run_id_segment(run_id, RunIdHyphenPolicy::ReplaceWithUnderscore)
 }
 
 /// Generate a `CREATE TABLE IF NOT EXISTS` DDL statement for `db`.`table` from `schema` and `mode`.
@@ -249,43 +179,13 @@ fn build_table_ddl_with_settings(
     validate_ident(db, "database")?;
     validate_ident(table, "table")?;
 
+    let validated = validate_target_schema(schema, "build_create_table_ddl")?;
     let fields = schema.arrow_schema.fields();
-    if fields.is_empty() {
-        return Err(Error::data(
-            "build_create_table_ddl",
-            "target schema must contain at least one column",
-        ));
-    }
-
-    let mut column_names = BTreeSet::new();
-    for field in fields {
-        validate_ident(field.name(), "column")?;
-        if !column_names.insert(field.name().as_str()) {
-            return Err(Error::data(
-                "build_create_table_ddl",
-                format!("duplicate column `{}` in target schema", field.name()),
-            ));
-        }
-    }
-
-    let mut pk_set = BTreeSet::new();
-    let mut quoted_pk = Vec::with_capacity(schema.primary_key.len());
-    for pk_col in &schema.primary_key {
-        validate_ident(pk_col, "primary_key")?;
-        if !column_names.contains(pk_col.as_str()) {
-            return Err(Error::UnknownColumn {
-                table: schema.table.to_string(),
-                column: pk_col.clone(),
-            });
-        }
-        if !pk_set.insert(pk_col.as_str()) {
-            return Err(Error::data(
-                "build_create_table_ddl",
-                format!("duplicate primary key column `{pk_col}`"),
-            ));
-        }
-        quoted_pk.push(quote_ident(pk_col)?);
-    }
+    let quoted_pk: Vec<String> = schema
+        .primary_key
+        .iter()
+        .map(|pk_col| quote_ident(pk_col))
+        .collect::<Result<Vec<_>>>()?;
 
     let mapper = ClickHouseTypeMapper;
     let mut col_defs = Vec::with_capacity(fields.len().saturating_add(1));
@@ -293,7 +193,7 @@ fn build_table_ddl_with_settings(
 
     for field in fields {
         let logical = LogicalType::from_arrow_field(field)?;
-        let is_pk = pk_set.contains(field.name().as_str());
+        let is_pk = validated.primary_key_names.contains(field.name().as_str());
         let effective_nullable = match mode {
             WriteMode::Raw => field.is_nullable(),
             WriteMode::Lake => {
@@ -312,7 +212,7 @@ fn build_table_ddl_with_settings(
         col_defs.push(format!("    {quoted_col} {col_ddl}"));
     }
 
-    if mode == WriteMode::Lake && !column_names.contains("_version") {
+    if mode == WriteMode::Lake && !validated.column_names.contains("_version") {
         col_defs.push("    `_version` UInt64 DEFAULT 0".to_owned());
     }
 

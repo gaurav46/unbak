@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildWsUrl } from '../../api/client';
 import type { Permission, RealtimeEvent, UserProfile } from '../../api/types';
 import { deriveSessionKey, RealtimeClient } from './client';
-import { canUserReceiveEvent } from './mockRealtimeBus';
+import { canUserReceiveEvent, emitSimulatedRemotePacket } from './mockRealtimeBus';
 import {
   WS_CLOSE_UNAUTHORIZED,
   WS_READY_STATE_OPEN,
@@ -419,7 +419,7 @@ describe('SharedWorkerHub WebSocket multiplexer', () => {
 });
 
 describe('RealtimeClient transport selection & WebSocket URL builder', () => {
-  it('selects SharedWorker when available, answers port_ping, handles pagehide, and falls back to direct WebSocket', () => {
+  it('selects SharedWorker when available, answers port_ping, handles pagehide, and falls back to direct WebSocket', async () => {
     const pair = createFakePortPair({ autoPong: false });
     const hub = new SharedWorkerHub({
       transport: 'shared-worker',
@@ -469,7 +469,9 @@ describe('RealtimeClient transport selection & WebSocket URL builder', () => {
     fallbackClient.subscribe((msg) => received.push(msg));
     fallbackClient.connect('unbak_pqt_ios_tok', makeUser());
 
-    expect(directSockets).toHaveLength(1);
+    await vi.waitFor(() => {
+      expect(directSockets).toHaveLength(1);
+    });
     directSockets[0]!.simulateOpen();
     expect(directSockets[0]!.sent).toEqual([
       JSON.stringify({ type: 'auth', token: 'unbak_pqt_ios_tok' }),
@@ -485,6 +487,91 @@ describe('RealtimeClient transport selection & WebSocket URL builder', () => {
       transport: 'direct-ws',
     });
     fallbackClient.dispose();
+  });
+
+  it('cancels pending direct-ws setup if disconnect or dispose runs before workerCore loads', async () => {
+    const socketsOnDisconnect: FakeWebSocket[] = [];
+    const disconnectClient = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => {
+        throw new Error('SharedWorker blocked');
+      },
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        socketsOnDisconnect.push(ws);
+        return ws;
+      },
+    });
+    disconnectClient.connect('tok-cancel-1', makeUser({ id: 'u-cancel-1' }));
+    disconnectClient.disconnect();
+
+    const socketsOnDispose: FakeWebSocket[] = [];
+    const disposeClient = new RealtimeClient({
+      useMockBus: false,
+      wsUrl: 'wss://console.example/api/events/ws',
+      createSharedWorker: () => {
+        throw new Error('SharedWorker blocked');
+      },
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        socketsOnDispose.push(ws);
+        return ws;
+      },
+    });
+    disposeClient.connect('tok-cancel-2', makeUser({ id: 'u-cancel-2' }));
+    disposeClient.dispose();
+
+    // Flush dynamic import microtasks and confirm neither client opened an orphaned WebSocket.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(socketsOnDisconnect).toHaveLength(0);
+    expect(socketsOnDispose).toHaveLength(0);
+
+    // Reconnecting the disconnected client later still initializes cleanly.
+    disconnectClient.connect('tok-reconnect', makeUser({ id: 'u-cancel-1' }));
+    await vi.waitFor(() => {
+      expect(socketsOnDisconnect).toHaveLength(1);
+    });
+    disconnectClient.dispose();
+  });
+
+  it('cancels pending mock-bus subscription if disconnect or dispose runs before mockRealtimeBus loads', async () => {
+    const client = new RealtimeClient({ useMockBus: true });
+    expect(client.transportKind).toBe('mock-bus');
+    const received: WorkerToTabMessage[] = [];
+    client.subscribe((msg) => received.push(msg));
+
+    client.connect('tok-mock-1', makeUser({ id: 'u-mock-1' }));
+    client.disconnect();
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    emitSimulatedRemotePacket({
+      event: makeEvent({ kind: 'connection_created', actor_id: 'other-user' }),
+    });
+    expect(received.some((m) => m.type === 'event')).toBe(false);
+    expect(received.at(-1)).toEqual({
+      type: 'status',
+      state: 'disconnected',
+      transport: 'mock-bus',
+    });
+
+    const disposedClient = new RealtimeClient({ useMockBus: true });
+    const disposedReceived: WorkerToTabMessage[] = [];
+    disposedClient.subscribe((msg) => disposedReceived.push(msg));
+    disposedClient.connect('tok-mock-2', makeUser({ id: 'u-mock-2' }));
+    disposedClient.dispose();
+
+    await Promise.resolve();
+    await Promise.resolve();
+
+    emitSimulatedRemotePacket({
+      event: makeEvent({ kind: 'connection_created', actor_id: 'other-user' }),
+    });
+    expect(disposedReceived).toHaveLength(0);
+    client.dispose();
   });
 
   it('builds ws: and wss: URLs preserving the single /api prefix', () => {

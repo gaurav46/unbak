@@ -106,6 +106,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
               (query.state.data as PolicyExport | undefined)?.version?.id === event.resource_id,
           },
         });
+        targets.push(opTarget(['policies', event.parent_id, 'versions-list']));
       }
       targets.push(auditTarget());
       return targets;
