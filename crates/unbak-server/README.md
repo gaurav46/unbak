@@ -79,9 +79,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
     and invalidates all pending KEM challenges on `rotate_kem`.
-  - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
-    challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
-    pending-challenge capacity of 4,096 with FIFO/expiry eviction).
+  - `POST /api/crypto/pqc-challenge` (public, capped at `PQC_CHALLENGE_MAX_BODY_BYTES` and
+    `DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT`) issues a stateless, HMAC-SHA256-authenticated
+    base64url challenge token (`nonce || expires_at || key_id || tag`) scoped to the active
+    `ML-KEM-768` `key_id` with a 60-second TTL, storing zero server-side state for unredeemed
+    challenges and recording consumed nonces (`MAX_CONSUMED_PQC_CHALLENGES = 8,192`) only after
+    ML-KEM-768 decapsulation succeeds (with a monotonic eviction watermark so capacity-evicted
+    unexpired nonces can never be replayed). Rotating `ML-KEM-768` rotates the ephemeral challenge
+    MAC key, clears consumed nonces, and resets the eviction watermark so all pre-rotation
+    challenges are immediately invalidated.
   - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
     `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
     into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
