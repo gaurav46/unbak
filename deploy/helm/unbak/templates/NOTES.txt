@@ -54,7 +54,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      --memory-limit-bytes, --poll-interval-ms (all wired by the chart), plus optional fail-closed
      --allowed-backup-dir (not wired by the chart; local mssql-bak backup reads fail closed if omitted).
    - Environment variables: unbak-server reads RUST_LOG (plain-text logs) and UNBAK_KEK_FILE (loaded via
-     FileKekProvider::from_env(), falling back to EphemeralKekProvider only when unset or unreadable).
+     InMemoryStore::try_from_env() / FileKekProvider::from_env(); fails closed at startup if set and
+     unreadable or failing permissions/format validation, falling back to EphemeralKekProvider only when
+     UNBAK_KEK_FILE is unset).
      unbak-worker reads ONLY RUST_LOG and still ignores UNBAK_KEK_FILE. Every other injected variable
      (DATABASE_URL, other UNBAK_*, and OTEL_EXPORTER_OTLP_ENDPOINT; UNBAK_WORKER_ID is only substituted
      by Kubernetes into --worker-id) is ignored.
@@ -65,8 +67,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 
 4. CRITICAL SECURITY REMINDERS (ADR 0008 & Risk R7):
    - KEK Secret "{{ .Values.kek.existingSecretName }}" is mounted read-only at {{ clean .Values.kek.mountPath }}
-     (UNBAK_KEK_FILE; loaded by unbak-server via FileKekProvider::from_env() with fallback to
-     EphemeralKekProvider only when unset or unreadable, and still ignored by unbak-worker).
+     (UNBAK_KEK_FILE; loaded by unbak-server via InMemoryStore::try_from_env() / FileKekProvider::from_env() —
+     fails closed at startup if set and unreadable or invalid, falling back to EphemeralKekProvider only when
+     unset — and still ignored by unbak-worker).
    - BLAST-RADIUS SEPARATION (Risk R7): Ensure "{{ .Values.kek.existingSecretName }}" is synced from
      an isolated secret store with narrow RBAC and is NEVER backed up alongside the Postgres metadata DB.
    - KEK BACKUP PROCEDURE (ADR 0008): Losing the KEK permanently renders every envelope-encrypted secret

@@ -178,8 +178,10 @@ connection/sink test probes to reach RFC 1918, CGNAT, and IPv6 ULA private netwo
 loopback, link-local, and cloud metadata addresses blocked). Passing only one flag from either
 bootstrap pair returns a CLI argument error. Omitting all bootstrap flags starts `InMemoryStore`
 with zero users and logs a startup warning. `unbak-server` loads `UNBAK_KEK_FILE` via
-`FileKekProvider::from_env()` and falls back to `EphemeralKekProvider` only when unset or
-unreadable (logging a warning if unreadable). Logging is controlled by `RUST_LOG`.
+`InMemoryStore::try_from_env()` / `FileKekProvider::from_env()`: it fails closed at startup if
+`UNBAK_KEK_FILE` is set and unreadable or fails permissions/format validation, falling back to
+`EphemeralKekProvider` only when `UNBAK_KEK_FILE` is unset (`KeyError::MissingEnvVar`). Logging is
+controlled by `RUST_LOG`.
 
 ### 5.3 A worker
 
