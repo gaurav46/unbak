@@ -47,10 +47,12 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     expect(loginEnv?.algorithm).toBe('ML-KEM-768+AES-256-GCM');
     expect(loginEnv?.challenge).toMatch(/^[A-Za-z0-9_-]{32,}$/);
 
-    // Open Users & Access screen.
+    // Open Users & Access screen (no cryptography banner here).
     await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
-    await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
+    await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toHaveCount(
+      0,
+    );
 
     // 1. Create custom role `compliance_auditor` in Roles & Permissions tab.
     await page.getByRole('tab', { name: /roles & permissions/i }).click();
@@ -91,8 +93,10 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     expect(createEnv?.challenge).toMatch(/^[A-Za-z0-9_-]{32,}$/);
     expect(createEnv?.challenge).not.toBe(loginEnv?.challenge);
 
-    // 3. Rotate ML-KEM-768 & ML-DSA-65 keys and verify all audit signatures client-side!
-    await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
+    // 3. Open Security & Audit screen, rotate ML-KEM-768 & ML-DSA-65 keys, and verify all audit signatures client-side!
+    await page.getByRole('link', { name: /security & audit/i }).click();
+    await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
+    await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toBeVisible();
     const activeKeys = page.getByRole('region', { name: /active post-quantum keys/i });
     await expect(activeKeys.getByText('pqc-kem-v1', { exact: true })).toBeVisible();
 
@@ -122,17 +126,30 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
       page.getByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
     ).toBeVisible();
 
-    // Verify `taylor.auditor` sees Post-Quantum Security & Audit (audit:read), NOT Users/Roles admin tabs.
+    // Verify `taylor.auditor` sees the permission gate on Users & Access (without crypto banner),
+    // and can verify the audit log on Security & Audit (audit:read).
     await page.getByRole('link', { name: /users & access/i }).click();
-    await expect(page.getByRole('tab', { name: /post-quantum security & audit/i })).toBeVisible();
+    await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toHaveCount(
+      0,
+    );
     await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);
     await expect(page.getByRole('tab', { name: /roles & permissions/i })).toHaveCount(0);
+
+    await page.getByRole('link', { name: /security & audit/i }).click();
+    await expect(
+      page.getByRole('region', { name: /post-quantum signed audit log/i }),
+    ).toBeVisible();
+    await expect(page.getByRole('form', { name: /rotate post-quantum keys/i })).toHaveCount(0);
   });
 
   test('Non-admin Viewer cannot access Users & Access admin mutations', async ({ page }) => {
     await signIn(page, 'pat.viewer');
     await page.getByRole('link', { name: /users & access/i }).click();
     await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toHaveCount(
+      0,
+    );
     await expect(page.getByRole('list', { name: /your effective permissions/i })).toContainText(
       'catalog:read',
     );
@@ -193,8 +210,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
         };
       }, entryCount);
 
-      await page.getByRole('link', { name: /users & access/i }).click();
-      await page.getByRole('tab', { name: /post-quantum security & audit/i }).click();
+      await page.getByRole('link', { name: /security & audit/i }).click();
       await expect(page.getByText(`${entryCount} entries`)).toBeVisible();
 
       // Let initial render settle before observing main-thread long tasks.

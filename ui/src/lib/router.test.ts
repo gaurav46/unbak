@@ -30,8 +30,9 @@ function makeEvent(overrides: Partial<RealtimeEvent>): RealtimeEvent {
 }
 
 describe('router', () => {
-  it('validates screen ids and parses/serializes all seven screens', () => {
+  it('validates screen ids and parses/serializes all screens', () => {
     expect(isScreenId('policies')).toBe(true);
+    expect(isScreenId('security')).toBe(true);
     expect(isScreenId('unknown')).toBe(false);
 
     expect(parseRoute('/connections', '')).toEqual({ screen: 'connections', params: {} });
@@ -67,6 +68,11 @@ describe('router', () => {
       params: { tab: 'roles', roleId: 'role-1' },
     });
     expect(parseRoute('/users', '?tab=invalid')).toEqual({ screen: 'users', params: {} });
+    expect(parseRoute('/users', '?tab=pqc')).toEqual({ screen: 'security', params: {} });
+
+    const securityRoute = parseRoute('/security', '');
+    expect(securityRoute).toEqual({ screen: 'security', params: {} });
+    expect(serializeRoute(securityRoute)).toBe('/security');
   });
 
   it('respects initialScreen when browser URL is root without query params', () => {
@@ -152,8 +158,8 @@ describe('router', () => {
         }),
       ),
     ).toEqual({
-      screen: 'users',
-      params: { tab: 'pqc' },
+      screen: 'security',
+      params: {},
     });
 
     expect(

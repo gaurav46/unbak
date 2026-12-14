@@ -1,7 +1,7 @@
 import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 
-export type AccessTab = 'users' | 'roles' | 'pqc';
+export type AccessTab = 'users' | 'roles';
 
 interface RouteParams {
   connectionId?: string;
@@ -30,6 +30,7 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
   pipelines: '/pipelines',
   keys: '/keys',
   users: '/users',
+  security: '/security',
 };
 
 const PATH_TO_SCREEN: Record<string, ScreenId> = {
@@ -42,6 +43,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/pipelines': 'pipelines',
   '/keys': 'keys',
   '/users': 'users',
+  '/security': 'security',
 };
 
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
@@ -53,6 +55,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   pipelines: ['runId', 'pipelineId'],
   keys: [],
   users: ['tab', 'userId', 'roleId'],
+  security: [],
 };
 
 const VALID_SCREENS = new Set<ScreenId>([
@@ -64,9 +67,10 @@ const VALID_SCREENS = new Set<ScreenId>([
   'pipelines',
   'keys',
   'users',
+  'security',
 ]);
 
-const VALID_TABS = new Set<AccessTab>(['users', 'roles', 'pqc']);
+const VALID_TABS = new Set<AccessTab>(['users', 'roles']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -97,6 +101,9 @@ export function parseRoute(
   const normalized = normalizePathname(pathname);
   const screen = PATH_TO_SCREEN[normalized] ?? fallbackScreen;
   const searchParams = new URLSearchParams(search);
+  if (screen === 'users' && cleanParam(searchParams.get('tab')) === 'pqc') {
+    return { screen: 'security', params: {} };
+  }
   const params: RouteParams = {};
 
   for (const key of ALLOWED_PARAMS_BY_SCREEN[screen]) {
@@ -246,11 +253,14 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         };
       }
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
-        return { screen: 'users', params: { tab: 'pqc' } };
+        return { screen: 'security', params: {} };
       }
       return {
         screen: 'users',
         params: { tab: 'users', ...(resourceId ? { userId: resourceId } : {}) },
       };
+
+    case 'security':
+      return { screen: 'security', params: {} };
   }
 }
