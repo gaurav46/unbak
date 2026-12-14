@@ -72,6 +72,7 @@ const ID = {
   discoveryJob: 19,
   secret: 20,
   schemaChange: 21,
+  apiToken: 22,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -1008,10 +1009,22 @@ const CLINICAL_SUGGESTIONS: SuggestionSeed[] = [
   },
 ];
 
+export interface MockPersonalApiToken {
+  id: string;
+  user_id: string;
+  name: string;
+  raw_token: string;
+  pqc_key_id: string | null;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+}
+
 export interface MockState {
   users: MockUser[];
   roles: RoleRecord[];
   tokens: Map<string, string>;
+  personalTokens: MockPersonalApiToken[];
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
@@ -1607,6 +1620,35 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const seededPersonalTokens: MockPersonalApiToken[] = [
+    {
+      id: mockId(ID.apiToken, 1),
+      user_id: OPERATOR,
+      name: 'nightly-iceberg-ci',
+      raw_token: 'unbak_pqt_seeded_nightly_iceberg_ci',
+      pqc_key_id: 'pqc-token-v1',
+      created_at: '2026-11-28T10:00:00Z',
+      expires_at: '2026-12-28T10:00:00Z',
+      revoked_at: null,
+    },
+    {
+      id: mockId(ID.apiToken, 2),
+      user_id: OPERATOR,
+      name: 'dev-laptop-old',
+      raw_token: 'unbak_pqt_seeded_dev_laptop_old',
+      pqc_key_id: 'pqc-token-v1',
+      created_at: '2026-10-02T14:30:00Z',
+      expires_at: '2026-10-09T14:30:00Z',
+      revoked_at: '2026-10-05T09:15:00Z',
+    },
+  ];
+  const initialTokens = new Map<string, string>();
+  for (const tok of seededPersonalTokens) {
+    if (!tok.revoked_at) {
+      initialTokens.set(tok.raw_token, tok.user_id);
+    }
+  }
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
@@ -1614,7 +1656,8 @@ export function createInitialMockState(): MockState {
       permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     })),
     roles: createInitialRoles(),
-    tokens: new Map(),
+    tokens: initialTokens,
+    personalTokens: seededPersonalTokens,
     pqc: null,
     pqcInit: null,
     auditEntries: [],

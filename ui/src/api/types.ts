@@ -6,6 +6,11 @@ export type Role = Schemas['Role'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
+export type ApiTokenStatus = Schemas['ApiTokenStatus'];
+export type ApiTokenSummary = Schemas['ApiTokenSummary'];
+export type CreateApiTokenRequest = Schemas['CreateApiTokenRequest'];
+export type CreateApiTokenResponse = Schemas['CreateApiTokenResponse'];
+export type RevokeApiTokenResponse = Schemas['RevokeApiTokenResponse'];
 
 export type Connection = Schemas['Connection'];
 export type ConnectionOverview = Schemas['ConnectionOverview'];

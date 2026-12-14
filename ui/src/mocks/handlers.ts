@@ -16,12 +16,15 @@ import {
 import { getRunPollIntervalMs } from '../api/hooks';
 import type {
   AbortRunRequest,
+  ApiTokenStatus,
+  ApiTokenSummary,
   ApprovalDecisionRequest,
   ClassificationLabel,
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
   ConnectionTestResponse,
+  CreateApiTokenRequest,
   CreateConnectionRequest,
   CreatePipelineRequest,
   CreatePolicyRequest,
@@ -502,7 +505,41 @@ function revokeUserTokens(userId: string): number {
       count += 1;
     }
   }
+  const nowIso = new Date().toISOString();
+  const nowMs = Date.now();
+  for (const tok of state.personalTokens) {
+    if (tok.user_id === userId && !tok.revoked_at && Date.parse(tok.expires_at) > nowMs) {
+      tok.revoked_at = nowIso;
+    }
+  }
   return count;
+}
+
+const ALLOWED_API_TOKEN_TTL_DAYS = new Set([7, 30, 90, 180, 365]);
+const MAX_ACTIVE_API_TOKENS_PER_USER = 25;
+
+function personalTokenStatus(
+  tok: { revoked_at: string | null; expires_at: string },
+  nowMs = Date.now(),
+): ApiTokenStatus {
+  if (tok.revoked_at) return 'revoked';
+  if (Date.parse(tok.expires_at) <= nowMs) return 'expired';
+  return 'active';
+}
+
+function toApiTokenSummary(
+  tok: MockState['personalTokens'][number],
+  nowMs = Date.now(),
+): ApiTokenSummary {
+  return {
+    id: tok.id,
+    name: tok.name,
+    pqc_key_id: tok.pqc_key_id,
+    created_at: tok.created_at,
+    expires_at: tok.expires_at,
+    revoked_at: tok.revoked_at,
+    status: personalTokenStatus(tok, nowMs),
+  };
 }
 
 function roleRecordWithCounts(role: RoleRecord): RoleRecord {
@@ -1510,6 +1547,120 @@ export const handlers: HttpHandler[] = [
     { public: true },
   ),
   route('get', '/auth/me', ({ caller }) => caller),
+  route('get', '/auth/tokens', ({ caller }) => {
+    const nowMs = Date.now();
+    return state.personalTokens
+      .filter((tok) => tok.user_id === caller.id)
+      .sort(
+        (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id.localeCompare(a.id),
+      )
+      .map((tok) => toApiTokenSummary(tok, nowMs));
+  }),
+  route(
+    'post',
+    '/auth/tokens',
+    async ({ request, caller }) => {
+      const body = await jsonBody<CreateApiTokenRequest>(request);
+      const name = body.name?.trim() ?? '';
+      if (!name) {
+        throw validation('token name must be non-empty');
+      }
+      if (name.length > 80) {
+        throw validation('token name must be at most 80 characters');
+      }
+      if (!ALLOWED_API_TOKEN_TTL_DAYS.has(body.expires_in_days)) {
+        throw validation('expires_in_days must be one of 7, 30, 90, 180, or 365 days');
+      }
+      const nowMs = Date.now();
+      const activeCount = state.personalTokens.filter(
+        (tok) => tok.user_id === caller.id && personalTokenStatus(tok, nowMs) === 'active',
+      ).length;
+      if (activeCount >= MAX_ACTIVE_API_TOKENS_PER_USER) {
+        throw conflict(
+          `maximum of ${MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached`,
+        );
+      }
+      const pqc = await ensureMockPqc(state);
+      const id = nextMockId(MOCK_ID_KIND.apiToken);
+      const createdAt = new Date(nowMs).toISOString();
+      const expiresAt = new Date(nowMs + body.expires_in_days * 24 * 3600 * 1000).toISOString();
+      const rawToken = `unbak_pqt_${btoa(
+        JSON.stringify({
+          v: 1,
+          uid: caller.id,
+          exp: Math.floor(Date.parse(expiresAt) / 1000),
+          kid: pqc.tokenKeyId,
+        }),
+      )
+        .replace(/\+/g, '-')
+        .replace(/\//g, '_')
+        .replace(/=+$/, '')}.${id.replace(/-/g, '')}`;
+      const stored = {
+        id,
+        user_id: caller.id,
+        name,
+        raw_token: rawToken,
+        pqc_key_id: pqc.tokenKeyId,
+        created_at: createdAt,
+        expires_at: expiresAt,
+        revoked_at: null,
+      };
+      state.personalTokens.push(stored);
+      state.tokens.set(rawToken, caller.id);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.token.create',
+        resource_kind: 'api_token',
+        resource_id: id,
+        metadata: {
+          token_id: id,
+          name,
+          expires_at: expiresAt,
+          pqc_key_id: stored.pqc_key_id,
+          token_signature_algorithm: PQC_SIG_ALGORITHM,
+        },
+      });
+      return {
+        token: toApiTokenSummary(stored, nowMs),
+        access_token: rawToken,
+        token_type: 'Bearer',
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+      };
+    },
+    { status: 201 },
+  ),
+  route('delete', '/auth/tokens/{id}', async ({ params, caller }) => {
+    const tokenId = params.id ?? '';
+    const existing = state.personalTokens.find(
+      (tok) => tok.id === tokenId && tok.user_id === caller.id,
+    );
+    if (!existing) {
+      throw notFound('api_token', tokenId);
+    }
+    if (!existing.revoked_at) {
+      existing.revoked_at = new Date().toISOString();
+      state.tokens.delete(existing.raw_token);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.token.revoke',
+        resource_kind: 'api_token',
+        resource_id: existing.id,
+        metadata: {
+          token_id: existing.id,
+          name: existing.name,
+          expires_at: existing.expires_at,
+        },
+      });
+    }
+    return {
+      id: existing.id,
+      name: existing.name,
+      revoked_at: existing.revoked_at,
+      status: 'revoked' as const,
+    };
+  }),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------
   route('get', '/permissions', () => [...PERMISSION_CATALOG]),

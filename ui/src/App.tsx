@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { errorMessage } from './api/client';
-import { AppShell, NAV_ITEMS, type ScreenId } from './components/AppShell';
+import { AppShell, getScreenMeta, type ScreenId } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import type { SnapshotSelection } from './components/SnapshotPicker';
 import { UnsavedChangesDialog } from './components/UnsavedChangesDialog';
@@ -24,6 +24,9 @@ import { useDocumentTitle } from './lib/useDocumentTitle';
 import { LoginScreen } from './screens/LoginScreen';
 import type { PolicyDirtyGuard } from './screens/PolicyEditorScreen';
 
+const AccountScreen = lazy(() =>
+  import('./screens/AccountScreen').then((m) => ({ default: m.AccountScreen })),
+);
 const ApprovalsScreen = lazy(() =>
   import('./screens/ApprovalsScreen').then((m) => ({ default: m.ApprovalsScreen })),
 );
@@ -258,7 +261,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
     dirtyGuardRef.current = guard;
   }, []);
 
-  const activeNav = NAV_ITEMS.find((item) => item.id === activeScreen) ?? NAV_ITEMS[0]!;
+  const activeNav = getScreenMeta(activeScreen);
   useDocumentTitle(user ? activeNav.label : null);
 
   const currentView = user ? activeNav.label : 'Sign in';
@@ -538,6 +541,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             />
           )}
           {activeScreen === 'security' && <SecurityAuditScreen />}
+          {activeScreen === 'account' && <AccountScreen />}
         </Suspense>
       </ErrorBoundary>
 
