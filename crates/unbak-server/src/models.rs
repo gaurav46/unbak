@@ -785,9 +785,10 @@ pub struct CreateSecretRequest {
     #[serde(default)]
     pub wrapped_dek_hex: Option<String>,
     /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated secret envelope sealed in the
-    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) with AAD
-    /// `keys.create:<name>:<purpose>`. The server unwraps into zeroizing memory and re-encrypts
-    /// under a fresh 256-bit DEK wrapped by the KEK (ADR 0008).
+    /// browser against `GET /api/crypto/pqc-keys` (`credential_kem`) using a single-use challenge
+    /// from `POST /api/crypto/pqc-challenge` with AAD `keys.create:<name>:<purpose>:<challenge>`.
+    /// The server unwraps into zeroizing memory and re-encrypts under a fresh 256-bit DEK wrapped
+    /// by the KEK (ADR 0008).
     #[serde(default)]
     pub pqc_encrypted_secret: Option<PqcEncryptedEnvelope>,
 }
