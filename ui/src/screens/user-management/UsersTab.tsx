@@ -22,6 +22,7 @@ import {
   useUsers,
 } from '../../api/hooks';
 import type {
+  Permission,
   PermissionInfo,
   PermissionOverride,
   PqcEncryptedEnvelope,
@@ -35,6 +36,7 @@ import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { formatTimestamp } from '../../lib/format';
 import {
+  DELEGABLE_APPROVER_PERMISSIONS,
   HIGH_RISK_PERMISSIONS,
   HighRiskConfirmationBanner,
   InlineErrorAlert,
@@ -43,6 +45,9 @@ import {
   TabFeedbackBanner,
   computeLocalEffectivePermissions,
   groupPermissions,
+  hasFullAdminPermissions,
+  isDelegatedApproverRole,
+  missingGrantablePermissions,
   type FeedbackMessage,
 } from './shared';
 
@@ -55,10 +60,11 @@ interface PendingUserAction {
 
 export interface UsersTabProps {
   currentUserId: string;
+  callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
 }
 
-export function UsersTab({ currentUserId, permissions }: UsersTabProps) {
+export function UsersTab({ currentUserId, callerPermissions, permissions }: UsersTabProps) {
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
@@ -282,6 +288,7 @@ export function UsersTab({ currentUserId, permissions }: UsersTabProps) {
                 <CreateUserForm
                   roles={roles}
                   permissions={permissions}
+                  callerPermissions={callerPermissions}
                   pqcKeys={pqcKeys}
                   pending={createUser.isPending}
                   onSubmit={async (payload) => {
@@ -455,8 +462,10 @@ export function UsersTab({ currentUserId, permissions }: UsersTabProps) {
                       <div {...editDisclosure.panelProps}>
                         <EditUserAccessPanel
                           user={u}
+                          isSelf={isSelf}
                           roles={roles}
                           permissions={permissions}
+                          callerPermissions={callerPermissions}
                           pending={updateUser.isPending}
                           onSave={async (body) => {
                             const updated = await updateUser.mutateAsync({
@@ -827,6 +836,7 @@ function UserActionConfirmationBar({
 interface CreateUserFormProps {
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
   pending: boolean;
   onSubmit: (body: {
@@ -842,6 +852,7 @@ interface CreateUserFormProps {
 function CreateUserForm({
   roles,
   permissions,
+  callerPermissions,
   pqcKeys,
   pending,
   onSubmit,
@@ -865,6 +876,17 @@ function CreateUserForm({
         .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
         .map(([perm]) => perm),
     [effectiveMap],
+  );
+  const includesDelegatedApprover = useMemo(
+    () =>
+      hasFullAdminPermissions(callerPermissions) &&
+      [...effectiveMap.entries()].some(
+        ([perm, src]) =>
+          src !== 'deny' &&
+          DELEGABLE_APPROVER_PERMISSIONS.has(perm) &&
+          !callerPermissions.includes(perm),
+      ),
+    [callerPermissions, effectiveMap],
   );
 
   const toggleRole = (roleName: string) => {
@@ -988,23 +1010,43 @@ function CreateUserForm({
         <div className="flex flex-wrap gap-2 pt-1">
           {roles.map((r) => {
             const checked = selectedRoles.includes(r.name);
+            const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
+            const disabled = !checked && missing.length > 0;
+            const delegated = isDelegatedApproverRole(r, callerPermissions, false);
             return (
-              <label
-                key={r.id}
-                className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer ${
-                  checked
-                    ? 'border-indigo-500 bg-indigo-50 text-indigo-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-                }`}
-              >
-                <Checkbox checked={checked} onChange={() => toggleRole(r.name)} />
-                <span>{r.display_name}</span>
-                {!r.built_in && (
-                  <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                    Custom
+              <div key={r.id} className="inline-flex items-center gap-1.5">
+                <label
+                  title={
+                    disabled
+                      ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                      : undefined
+                  }
+                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                    disabled
+                      ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                      : checked
+                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                  }`}
+                >
+                  <Checkbox
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={() => toggleRole(r.name)}
+                  />
+                  <span>{r.display_name}</span>
+                  {!r.built_in && (
+                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                      Custom
+                    </span>
+                  )}
+                </label>
+                {delegated && (
+                  <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                    Delegated
                   </span>
                 )}
-              </label>
+              </div>
             );
           })}
         </div>
@@ -1013,6 +1055,8 @@ function CreateUserForm({
       <PermissionOverridesEditor
         overrides={overrides}
         permissions={permissions}
+        callerPermissions={callerPermissions}
+        isSelf={false}
         defaultEffect="grant"
         onChange={setOverrides}
         heading="Optional per-user permission overrides (deny always overrides grant)"
@@ -1028,6 +1072,11 @@ function CreateUserForm({
         permissions={grantedHighRisk}
         headingPrefix="High-risk permissions selected"
         confirmationLabel="I confirm granting these high-risk permissions (recorded in the ML-DSA-65 signed audit log)."
+        note={
+          includesDelegatedApprover
+            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
+            : undefined
+        }
         confirmed={highRiskConfirmed}
         onConfirmedChange={setHighRiskConfirmed}
       />
@@ -1056,8 +1105,10 @@ function CreateUserForm({
 
 interface EditUserAccessPanelProps {
   user: UserProfile;
+  isSelf: boolean;
   roles: readonly RoleRecord[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
   pending: boolean;
   onSave: (body: {
     display_name: string;
@@ -1069,8 +1120,10 @@ interface EditUserAccessPanelProps {
 
 function EditUserAccessPanel({
   user,
+  isSelf,
   roles,
   permissions,
+  callerPermissions,
   pending,
   onSave,
   onCancel,
@@ -1097,6 +1150,15 @@ function EditUserAccessPanel({
         )
         .map(([perm]) => perm),
     [effectiveMap, user.permissions],
+  );
+  const newlyGrantsApprover = useMemo(
+    () =>
+      !isSelf &&
+      hasFullAdminPermissions(callerPermissions) &&
+      newlyGrantedHighRisk.some(
+        (perm) => DELEGABLE_APPROVER_PERMISSIONS.has(perm) && !callerPermissions.includes(perm),
+      ),
+    [isSelf, callerPermissions, newlyGrantedHighRisk],
   );
 
   const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
@@ -1151,36 +1213,63 @@ function EditUserAccessPanel({
           <div className="flex flex-wrap gap-1.5 pt-1">
             {roles.map((r) => {
               const checked = selectedRoles.includes(r.name);
+              const missing = missingGrantablePermissions(callerPermissions, r.permissions, isSelf);
+              const disabled = !checked && missing.length > 0;
+              const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
               return (
-                <label
-                  key={r.id}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs cursor-pointer ${
-                    checked
-                      ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium'
-                      : 'border-slate-200 bg-slate-50 text-slate-700'
-                  }`}
-                >
-                  <Checkbox
-                    checked={checked}
-                    onChange={() =>
-                      setSelectedRoles((prev) =>
-                        prev.includes(r.name)
-                          ? prev.filter((item) => item !== r.name)
-                          : [...prev, r.name],
-                      )
+                <div key={r.id} className="inline-flex items-center gap-1">
+                  <label
+                    title={
+                      disabled
+                        ? isSelf
+                          ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                          : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                        : undefined
                     }
-                  />
-                  {r.display_name}
-                </label>
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                      disabled
+                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                        : checked
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() =>
+                        setSelectedRoles((prev) =>
+                          prev.includes(r.name)
+                            ? prev.filter((item) => item !== r.name)
+                            : [...prev, r.name],
+                        )
+                      }
+                    />
+                    <span>{r.display_name}</span>
+                  </label>
+                  {delegated && (
+                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                      Delegated
+                    </span>
+                  )}
+                </div>
               );
             })}
           </div>
+          {isSelf && (
+            <p className="mt-2 text-[11px] text-slate-600">
+              Separation of duties: you cannot assign Approver or grant unheld permissions to your
+              own account.
+            </p>
+          )}
         </fieldset>
       </div>
 
       <PermissionOverridesEditor
         overrides={overrides}
         permissions={permissions}
+        callerPermissions={callerPermissions}
+        isSelf={isSelf}
         defaultEffect="deny"
         onChange={setOverrides}
         heading="Per-user permission overrides (deny overrides role & grant)"
@@ -1249,6 +1338,11 @@ function EditUserAccessPanel({
         permissions={newlyGrantedHighRisk}
         headingPrefix="New high-risk permissions"
         confirmationLabel={`I confirm granting elevated high-risk permissions to ${user.username}.`}
+        note={
+          !isSelf && newlyGrantsApprover
+            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
+            : undefined
+        }
         confirmed={highRiskConfirmed}
         onConfirmedChange={setHighRiskConfirmed}
       />

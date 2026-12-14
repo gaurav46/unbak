@@ -19,6 +19,49 @@ export const HIGH_RISK_PERMISSIONS = new Set<Permission>([
   'roles:manage',
 ]);
 
+export const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>([
+  'samples:unmask',
+  'policies:approve',
+]);
+
+export function hasFullAdminPermissions(perms: readonly Permission[]): boolean {
+  return perms.includes('users:manage') && perms.includes('roles:manage');
+}
+
+export function canGrantPermission(
+  callerPermissions: readonly Permission[],
+  perm: Permission,
+  isSelf: boolean,
+): boolean {
+  if (callerPermissions.includes(perm)) return true;
+  return (
+    !isSelf &&
+    hasFullAdminPermissions(callerPermissions) &&
+    DELEGABLE_APPROVER_PERMISSIONS.has(perm)
+  );
+}
+
+export function missingGrantablePermissions(
+  callerPermissions: readonly Permission[],
+  targetPermissions: readonly Permission[],
+  isSelf: boolean,
+): Permission[] {
+  return targetPermissions.filter((p) => !canGrantPermission(callerPermissions, p, isSelf));
+}
+
+export function isDelegatedApproverRole(
+  role: RoleRecord,
+  callerPermissions: readonly Permission[],
+  isSelf: boolean,
+): boolean {
+  if (isSelf || !hasFullAdminPermissions(callerPermissions)) return false;
+  const usesDelegation = role.permissions.some(
+    (p) => !callerPermissions.includes(p) && DELEGABLE_APPROVER_PERMISSIONS.has(p),
+  );
+  if (!usesDelegation) return false;
+  return missingGrantablePermissions(callerPermissions, role.permissions, false).length === 0;
+}
+
 export function groupPermissions(infos: readonly PermissionInfo[]): [string, PermissionInfo[]][] {
   const groups = new Map<string, PermissionInfo[]>();
   for (const info of infos) {
@@ -53,6 +96,8 @@ export function computeLocalEffectivePermissions(
 export interface PermissionOverridesEditorProps {
   overrides: readonly PermissionOverride[];
   permissions: readonly PermissionInfo[];
+  callerPermissions: readonly Permission[];
+  isSelf?: boolean;
   defaultEffect: PermissionEffect;
   onChange: (next: PermissionOverride[]) => void;
   heading: string;
@@ -67,6 +112,8 @@ export interface PermissionOverridesEditorProps {
 export function PermissionOverridesEditor({
   overrides,
   permissions,
+  callerPermissions,
+  isSelf = false,
   defaultEffect,
   onChange,
   heading,
@@ -81,7 +128,11 @@ export function PermissionOverridesEditor({
   const [overrideEffect, setOverrideEffect] = useState<PermissionEffect>(defaultEffect);
   const [overrideReason, setOverrideReason] = useState('');
 
+  const canApplyOverride =
+    overrideEffect === 'deny' || canGrantPermission(callerPermissions, overridePerm, isSelf);
+
   const upsertOverride = () => {
+    if (!canApplyOverride) return;
     onChange([
       ...overrides.filter((ov) => ov.permission !== overridePerm),
       { permission: overridePerm, effect: overrideEffect, reason: overrideReason.trim() },
@@ -103,11 +154,17 @@ export function PermissionOverridesEditor({
           onChange={(e) => setOverridePerm(e.target.value as Permission)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
         >
-          {permissions.map((p) => (
-            <option key={p.permission} value={p.permission}>
-              {p.permission} — {p.label}
-            </option>
-          ))}
+          {permissions.map((p) => {
+            const permDisabled =
+              overrideEffect === 'grant' &&
+              !canGrantPermission(callerPermissions, p.permission, isSelf);
+            return (
+              <option key={p.permission} value={p.permission} disabled={permDisabled}>
+                {p.permission} — {p.label}
+                {permDisabled ? (isSelf ? ' (self-escalation blocked)' : ' (unheld)') : ''}
+              </option>
+            );
+          })}
         </Select>
         <Select
           aria-label={effectAriaLabel}
@@ -128,8 +185,9 @@ export function PermissionOverridesEditor({
         />
         <OutlinedButton
           tone="primary"
+          disabled={!canApplyOverride}
           onClick={upsertOverride}
-          className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold"
+          className="sm:col-span-2 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:opacity-40"
         >
           {actionLabel}
         </OutlinedButton>
@@ -167,6 +225,7 @@ export interface HighRiskConfirmationBannerProps {
   permissions: readonly Permission[];
   headingPrefix: string;
   confirmationLabel: string;
+  note?: string;
   confirmed: boolean;
   onConfirmedChange: (confirmed: boolean) => void;
 }
@@ -175,6 +234,7 @@ export function HighRiskConfirmationBanner({
   permissions,
   headingPrefix,
   confirmationLabel,
+  note,
   confirmed,
   onConfirmedChange,
 }: HighRiskConfirmationBannerProps) {
@@ -189,6 +249,7 @@ export function HighRiskConfirmationBanner({
         <Checkbox checked={confirmed} onChange={(e) => onConfirmedChange(e.target.checked)} />
         <span>{confirmationLabel}</span>
       </label>
+      {note && <p className="pl-6 text-[11px] text-amber-900">{note}</p>}
     </div>
   );
 }

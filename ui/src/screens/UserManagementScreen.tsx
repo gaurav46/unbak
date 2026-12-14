@@ -98,7 +98,13 @@ export function UserManagementScreen({
             ariaLabel="Users and access sections"
             renderPanel={(tabId) => {
               if (tabId === 'users' && canManageUsers) {
-                return <UsersTab currentUserId={currentUser.id} permissions={permissions} />;
+                return (
+                  <UsersTab
+                    currentUserId={currentUser.id}
+                    callerPermissions={currentUser.permissions}
+                    permissions={permissions}
+                  />
+                );
               }
               if (tabId === 'roles' && canManageRoles) {
                 return <RolesTab permissions={permissions} />;
