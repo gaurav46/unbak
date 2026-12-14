@@ -44,7 +44,9 @@ describe('LoginScreen', () => {
 
     const statusRegion = screen.getByRole('region', { name: /post-quantum transport status/i });
     expect(statusRegion).toHaveClass('bg-slate-50');
-    expect(statusRegion).toHaveTextContent(/connecting to unbak-server/i);
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
     expect(statusRegion).toHaveTextContent(/fetching nist fips 203 public key/i);
     expect(statusRegion).not.toHaveTextContent(/ml-kem-768 \+ ml-dsa-65 active/i);
     expect(screen.getByRole('button', { name: /sign in/i })).toBeDisabled();

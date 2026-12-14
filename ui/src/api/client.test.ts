@@ -7,6 +7,7 @@ import {
   ApiClientError,
   SERVER_UNREACHABLE_MESSAGE,
   apiCall,
+  apiDownload,
   errorMessage,
   hasBearerToken,
   setBearerToken,
@@ -14,6 +15,7 @@ import {
 } from './client';
 
 const CONNECTIONS_URL = `${API_BASE}/connections`;
+const AUDIT_EXPORT_URL = `${API_BASE}/audit/export`;
 
 describe('API client', () => {
   afterEach(() => {
@@ -69,13 +71,30 @@ describe('API client', () => {
     expect(errorMessage(error)).toMatch(/endpoint requires permission `connections:manage`/);
   });
 
-  it('falls back to HTTP_ERROR when the error body has no envelope fields', async () => {
-    server.use(http.get(CONNECTIONS_URL, () => HttpResponse.json({}, { status: 502 })));
+  it('falls back to HTTP_ERROR when a non-gateway JSON error body has no envelope fields', async () => {
+    server.use(http.get(CONNECTIONS_URL, () => HttpResponse.json({}, { status: 500 })));
     await expect(apiCall('get', '/connections')).rejects.toMatchObject({
-      status: 502,
+      status: 500,
       code: 'HTTP_ERROR',
-      message: 'Request failed with status 502',
+      message: 'Request failed with status 500',
     });
+  });
+
+  it('keeps SERVER_UNREACHABLE for empty or non-envelope JSON on 502, 503, and 504 responses', async () => {
+    const cases: Array<{ status: 502 | 503 | 504; payload: Record<string, unknown> }> = [
+      { status: 502, payload: {} },
+      { status: 503, payload: { detail: 'proxy unavailable' } },
+      { status: 504, payload: { error: {} } },
+    ];
+
+    for (const { status, payload } of cases) {
+      server.use(http.get(CONNECTIONS_URL, () => HttpResponse.json(payload, { status })));
+      await expect(apiCall('get', '/connections')).rejects.toMatchObject({
+        status,
+        code: 'SERVER_UNREACHABLE',
+        message: SERVER_UNREACHABLE_MESSAGE,
+      });
+    }
   });
 
   it('preserves structured JSON error envelopes on 502, 503, and 504 responses', async () => {
@@ -176,6 +195,25 @@ describe('API client', () => {
     const controller = new AbortController();
     controller.abort();
     const err = await apiCall('get', '/connections', { signal: controller.signal }).catch(
+      (e: unknown) => e,
+    );
+    expect(err).not.toBeInstanceOf(ApiClientError);
+    expect((err as Error).name).toBe('AbortError');
+  });
+
+  it('wraps fetch network errors in apiDownload into NETWORK_ERROR', async () => {
+    server.use(http.get(AUDIT_EXPORT_URL, () => HttpResponse.error()));
+    await expect(apiDownload('get', '/audit/export')).rejects.toMatchObject({
+      status: 0,
+      code: 'NETWORK_ERROR',
+      message: SERVER_UNREACHABLE_MESSAGE,
+    });
+  });
+
+  it('rethrows AbortError in apiDownload without wrapping it as NETWORK_ERROR', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const err = await apiDownload('get', '/audit/export', { signal: controller.signal }).catch(
       (e: unknown) => e,
     );
     expect(err).not.toBeInstanceOf(ApiClientError);

@@ -137,11 +137,16 @@ export function LoginScreen() {
             aria-label="Post-quantum transport status"
             className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
           >
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-slate-500" aria-hidden="true" />
-            <div className="min-w-0">
-              <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
-              <div className="truncate font-mono text-[11px] text-slate-500">
-                Fetching NIST FIPS 203 public key…
+            <div role="status" className="flex items-center gap-2.5 min-w-0">
+              <Loader2
+                className="h-4 w-4 shrink-0 animate-spin text-slate-500"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
+                <div className="truncate font-mono text-[11px] text-slate-500">
+                  Fetching NIST FIPS 203 public key…
+                </div>
               </div>
             </div>
           </section>

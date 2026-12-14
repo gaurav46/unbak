@@ -47,9 +47,11 @@ describe('sign-in', () => {
     await user.click(screen.getByRole('link', { name: /pipelines & runs/i }));
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(within(screen.getByRole('main')).getByRole('status')).toHaveTextContent(
-      /session expired or was revoked/i,
-    );
+    expect(
+      within(screen.getByRole('main'))
+        .getAllByRole('status')
+        .some((el) => /session expired or was revoked/i.test(el.textContent ?? '')),
+    ).toBe(true);
 
     // Re-signing in as the same user resets activeScreen back to initialScreen.
     await user.type(screen.getByLabelText(/username/i), 'alex.steward');
