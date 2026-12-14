@@ -15,6 +15,7 @@ use hyper_util::service::TowerToHyperService;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
+use unbak_core::Zeroizing;
 use unbak_server::models::Role;
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router,
@@ -79,7 +80,7 @@ async fn bootstrap_account(
     if username.trim().is_empty() {
         anyhow::bail!("bootstrap username for {display_name} must not be empty or whitespace-only");
     }
-    let raw_pw = zeroize::Zeroizing::new(std::fs::read_to_string(pw_path).with_context(|| {
+    let raw_pw = Zeroizing::new(std::fs::read_to_string(pw_path).with_context(|| {
         format!(
             "failed to read bootstrap password file `{}`",
             pw_path.display()
