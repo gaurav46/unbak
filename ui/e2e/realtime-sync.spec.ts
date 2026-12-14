@@ -187,10 +187,29 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
 
     // Reload and sign in again to verify the Keep toasts open preference persisted in localStorage.
     await signIn(page, 'alex.steward');
-    await page.getByRole('button', { name: /^live notifications$/i }).click();
-    await expect(page.getByRole('button', { name: /keep toasts open/i })).toHaveAttribute(
+    const reloadedBell = page.getByRole('button', { name: /^live notifications$/i });
+    await reloadedBell.click();
+    const reloadedDialog = page.getByRole('dialog', { name: /live activity notifications/i });
+    await expect(reloadedDialog).toBeVisible();
+    await expect(reloadedDialog).toBeFocused();
+    await expect(reloadedDialog.getByRole('button', { name: /keep toasts open/i })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
+
+    // Tabbing through the popover visits the scrollable Live activity feed region, then closes on the next Tab.
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog.getByRole('button', { name: /keep toasts open/i })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(
+      reloadedDialog.getByRole('button', { name: /close notifications/i }),
+    ).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog).toBeVisible();
+    await expect(reloadedDialog.getByRole('region', { name: /live activity feed/i })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(reloadedDialog).toBeHidden();
+    await expect(reloadedBell).toHaveAttribute('aria-expanded', 'false');
+    await expect(page.getByRole('button', { name: /^light$/i })).toBeFocused();
   });
 });
