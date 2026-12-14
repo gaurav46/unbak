@@ -3,14 +3,88 @@
 use std::time::Duration;
 
 use async_trait::async_trait;
+use jiff::{SignedDuration, Timestamp};
+use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, RwLock};
+use tokio_util::sync::CancellationToken;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
-    CompletePartitionRequest, FailPartitionRequest, HeartbeatRequest, LeasePartitionRequest,
-    LeasePartitionResponse, PartitionWriteManifest, ReportedLineageEdge, RunPartition,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LeasedDiscoveryJob, PartitionWriteManifest, ReportedLineageEdge,
+    RunPartition,
 };
 use uuid::Uuid;
 
 use crate::error::{Result, WorkerError};
+
+/// Maximum exponential backoff exponent (`2^10`) matching `deploy/dev/stage_worker_secrets.py`.
+const MAX_BACKOFF_EXPONENT: u32 = 10;
+
+/// Retry and backoff policy for worker `POST /api/auth/login` calls (startup and 401 refresh).
+///
+/// Defaults match `deploy/dev/stage_worker_secrets.py`: up to 30 attempts, 1 s base backoff,
+/// 250 ms minimum delay, 30 s maximum delay, and up to 250 ms jitter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoginRetryPolicy {
+    /// Total login attempts before failing (minimum 1).
+    pub max_attempts: usize,
+    /// Base delay for exponential backoff when HTTP 429 omits a valid `Retry-After` header.
+    pub base_backoff: Duration,
+    /// Lower bound applied to computed retry delays (including `Retry-After`).
+    pub min_retry_delay: Duration,
+    /// Upper bound applied to computed retry delays (including `Retry-After`).
+    pub max_retry_delay: Duration,
+    /// Maximum uniform random jitter added to HTTP 429 retry delays.
+    pub max_jitter: Duration,
+    /// Fixed delay between retries on HTTP 5xx or transient transport errors.
+    pub default_retry_delay: Duration,
+}
+
+impl Default for LoginRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: 30,
+            base_backoff: Duration::from_secs(1),
+            min_retry_delay: Duration::from_millis(250),
+            max_retry_delay: Duration::from_secs(30),
+            max_jitter: Duration::from_millis(250),
+            default_retry_delay: Duration::from_secs(1),
+        }
+    }
+}
+
+struct TokenSlot {
+    token: Sensitive<Zeroizing<String>>,
+    generation: u64,
+}
+
+struct CredentialAuth {
+    username: String,
+    password: Sensitive<Zeroizing<String>>,
+    token: RwLock<TokenSlot>,
+    /// Serializes concurrent re-login attempts when multiple in-flight requests observe HTTP 401.
+    refresh_lock: Mutex<()>,
+    retry_policy: LoginRetryPolicy,
+}
+
+enum AuthMode {
+    StaticToken(Sensitive<Zeroizing<String>>),
+    Credentials(Box<CredentialAuth>),
+}
+
+#[derive(Serialize)]
+struct LoginPayload<'a> {
+    username: &'a str,
+    password: &'a str,
+}
+
+#[derive(Deserialize)]
+struct LoginTokenResponse {
+    access_token: String,
+}
 
 /// Control-plane lease API client contract (ADR 0010).
 #[async_trait]
@@ -52,10 +126,44 @@ pub trait PartitionLeaseClient: Send + Sync {
     ) -> Result<RunPartition>;
 }
 
+/// Control-plane asynchronous snapshot discovery lease API client contract.
+#[async_trait]
+pub trait DiscoveryLeaseClient: Send + Sync {
+    /// Lease the next pending or expired discovery job for `worker_id`.
+    async fn lease_next_discovery(
+        &self,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedDiscoveryJob>>;
+
+    /// Renew an active discovery job lease owned by `worker_id`.
+    async fn heartbeat_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<DiscoveryJob>;
+
+    /// Report successful discovery completion with catalog metadata and masked suggestions.
+    async fn complete_discovery(
+        &self,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse>;
+
+    /// Report a sanitized discovery failure for `job_id`.
+    async fn fail_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        error_detail: &str,
+    ) -> Result<DiscoveryJob>;
+}
+
 /// HTTP client implementing [`PartitionLeaseClient`] against `unbak-server` over `rustls`.
 pub struct HttpLeaseClient {
     base_url: String,
-    bearer_token: Sensitive<Zeroizing<String>>,
+    auth: AuthMode,
     http: reqwest::Client,
 }
 
@@ -73,45 +181,162 @@ impl HttpLeaseClient {
         base_url: impl Into<String>,
         bearer_token: Sensitive<Zeroizing<String>>,
     ) -> Result<Self> {
-        let raw_url = base_url.into();
-        let parsed = reqwest::Url::parse(raw_url.trim()).map_err(|_| {
-            WorkerError::InvalidConfig("server base_url is not a valid URL".to_owned())
-        })?;
-        if !matches!(parsed.scheme(), "http" | "https") {
-            return Err(WorkerError::InvalidConfig(
-                "server base_url must use `http` or `https` scheme".to_owned(),
-            ));
-        }
-        if parsed.host_str().is_none() {
-            return Err(WorkerError::InvalidConfig(
-                "server base_url must include a host".to_owned(),
-            ));
-        }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(WorkerError::InvalidConfig(
-                "server base_url must not contain embedded userinfo credentials".to_owned(),
-            ));
-        }
-        if parsed.query().is_some() || parsed.fragment().is_some() {
-            return Err(WorkerError::InvalidConfig(
-                "server base_url must not contain query parameters or fragments".to_owned(),
-            ));
-        }
-
-        let normalized = parsed.as_str().trim_end_matches('/').to_owned();
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(30))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| {
-                WorkerError::InvalidConfig("failed to initialize rustls HTTP client".to_owned())
-            })?;
+        let normalized = validate_base_url(&base_url.into())?;
+        let http = build_http_client()?;
 
         Ok(Self {
             base_url: normalized,
-            bearer_token,
+            auth: AuthMode::StaticToken(bearer_token),
             http,
         })
+    }
+
+    /// Create a new [`HttpLeaseClient`] that authenticates via `POST /api/auth/login` using
+    /// `username` and `password`, minting an in-memory `ML-DSA-65` bearer token and automatically
+    /// re-authenticating on HTTP 401 responses.
+    ///
+    /// Uses [`LoginRetryPolicy::default`] for startup login and subsequent 401 refreshes.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InvalidConfig`] if `base_url`, `username`, or `password` is invalid,
+    /// or [`WorkerError::ControlPlaneHttp`] if startup login fails.
+    pub async fn with_credentials(
+        base_url: impl Into<String>,
+        username: impl Into<String>,
+        password: Sensitive<Zeroizing<String>>,
+    ) -> Result<Self> {
+        Self::with_credentials_and_policy(
+            base_url,
+            username,
+            password,
+            LoginRetryPolicy::default(),
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Create a new credential-backed [`HttpLeaseClient`] with an explicit [`LoginRetryPolicy`]
+    /// and startup [`CancellationToken`].
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InvalidConfig`] if `base_url`, `username`, or `password` is invalid,
+    /// [`WorkerError::Core`] with [`unbak_core::Error::Cancelled`] if cancelled during startup
+    /// retry backoff, or [`WorkerError::ControlPlaneHttp`] if startup login fails.
+    pub async fn with_credentials_and_policy(
+        base_url: impl Into<String>,
+        username: impl Into<String>,
+        password: Sensitive<Zeroizing<String>>,
+        retry_policy: LoginRetryPolicy,
+        cancel: CancellationToken,
+    ) -> Result<Self> {
+        let normalized = validate_base_url(&base_url.into())?;
+        let username = username.into();
+        if username.trim().is_empty() {
+            return Err(WorkerError::InvalidConfig(
+                "worker username must be non-empty".to_owned(),
+            ));
+        }
+        if password.expose_secret().is_empty() {
+            return Err(WorkerError::InvalidConfig(
+                "worker password must be non-empty".to_owned(),
+            ));
+        }
+
+        let http = build_http_client()?;
+        let initial_token = login_with_retry(
+            &http,
+            &normalized,
+            &username,
+            &password,
+            &retry_policy,
+            Some(&cancel),
+        )
+        .await?;
+
+        Ok(Self {
+            base_url: normalized,
+            auth: AuthMode::Credentials(Box::new(CredentialAuth {
+                username,
+                password,
+                token: RwLock::new(TokenSlot {
+                    token: initial_token,
+                    generation: 1,
+                }),
+                refresh_lock: Mutex::new(()),
+                retry_policy,
+            })),
+            http,
+        })
+    }
+
+    async fn send_authed_post<Req: serde::Serialize>(
+        &self,
+        context: &'static str,
+        url: &str,
+        body: &Req,
+    ) -> Result<(reqwest::Response, u64)> {
+        let (request_builder, generation) = match &self.auth {
+            AuthMode::StaticToken(token) => (
+                self.http
+                    .post(url)
+                    .bearer_auth(token.expose_secret().as_str())
+                    .json(body),
+                0,
+            ),
+            AuthMode::Credentials(creds) => {
+                // Drop the read guard before awaiting network I/O.
+                let slot = creds.token.read().await;
+                let builder = self
+                    .http
+                    .post(url)
+                    .bearer_auth(slot.token.expose_secret().as_str())
+                    .json(body);
+                let generation = slot.generation;
+                drop(slot);
+                (builder, generation)
+            }
+        };
+
+        let resp = request_builder
+            .send()
+            .await
+            .map_err(|e| WorkerError::ControlPlaneHttp {
+                context,
+                detail: classify_transport_error(&e).to_owned(),
+            })?;
+        Ok((resp, generation))
+    }
+
+    async fn refresh_token_after_unauthorized(
+        &self,
+        creds: &CredentialAuth,
+        failed_generation: u64,
+    ) -> Result<()> {
+        let _refresh_guard = creds.refresh_lock.lock().await;
+
+        let current_generation = creds.token.read().await.generation;
+        if current_generation != failed_generation {
+            return Ok(());
+        }
+
+        tracing::info!(
+            username = %creds.username,
+            "control-plane bearer token rejected with HTTP 401; re-authenticating"
+        );
+        let fresh_token = login_with_retry(
+            &self.http,
+            &self.base_url,
+            &creds.username,
+            &creds.password,
+            &creds.retry_policy,
+            None,
+        )
+        .await?;
+
+        let mut slot = creds.token.write().await;
+        slot.token = fresh_token;
+        slot.generation = slot.generation.wrapping_add(1);
+        Ok(())
     }
 
     async fn post_json<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(
@@ -121,17 +346,16 @@ impl HttpLeaseClient {
         body: &Req,
     ) -> Result<Resp> {
         let url = format!("{}{path}", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(self.bearer_token.expose_secret().as_str())
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| WorkerError::ControlPlaneHttp {
-                context,
-                detail: classify_transport_error(&e).to_owned(),
-            })?;
+        let (mut resp, generation) = self.send_authed_post(context, &url, body).await?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED
+            && let AuthMode::Credentials(creds) = &self.auth
+        {
+            self.refresh_token_after_unauthorized(creds, generation)
+                .await?;
+            let (retry_resp, _) = self.send_authed_post(context, &url, body).await?;
+            resp = retry_resp;
+        }
 
         let status = resp.status();
         if !status.is_success() {
@@ -148,6 +372,214 @@ impl HttpLeaseClient {
                 detail: "failed to decode JSON response body".to_owned(),
             })
     }
+}
+
+fn validate_base_url(raw_url: &str) -> Result<String> {
+    let parsed = reqwest::Url::parse(raw_url.trim())
+        .map_err(|_| WorkerError::InvalidConfig("server base_url is not a valid URL".to_owned()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(WorkerError::InvalidConfig(
+            "server base_url must use `http` or `https` scheme".to_owned(),
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(WorkerError::InvalidConfig(
+            "server base_url must include a host".to_owned(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(WorkerError::InvalidConfig(
+            "server base_url must not contain embedded userinfo credentials".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(WorkerError::InvalidConfig(
+            "server base_url must not contain query parameters or fragments".to_owned(),
+        ));
+    }
+
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+fn build_http_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| {
+            WorkerError::InvalidConfig("failed to initialize rustls HTTP client".to_owned())
+        })
+}
+
+fn normalize_bounds(min_delay: Duration, max_delay: Duration) -> (Duration, Duration) {
+    if min_delay <= max_delay {
+        (min_delay, max_delay)
+    } else {
+        (max_delay, min_delay)
+    }
+}
+
+/// Parse an HTTP `Retry-After` header (delta-seconds or IMF-fixdate/RFC 2822 HTTP-date) into a
+/// bounded retry delay. Returns `None` if missing, negative, non-finite, or malformed so the
+/// caller falls back to exponential backoff.
+fn parse_retry_after(
+    header_value: Option<&str>,
+    now: Timestamp,
+    min_delay: Duration,
+    max_delay: Duration,
+) -> Option<Duration> {
+    let raw = header_value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let (min_d, max_d) = normalize_bounds(min_delay, max_delay);
+
+    if let Ok(seconds) = raw.parse::<f64>() {
+        if !seconds.is_finite() || seconds < 0.0 {
+            return None;
+        }
+        let bounded_secs = seconds.min(max_d.as_secs_f64());
+        return Some(Duration::from_secs_f64(bounded_secs).clamp(min_d, max_d));
+    }
+
+    let retry_at = jiff::fmt::rfc2822::parse(raw).ok()?.timestamp();
+    let delta = now.duration_until(retry_at);
+    if delta <= SignedDuration::ZERO {
+        return Some(min_d);
+    }
+    Some(delta.unsigned_abs().clamp(min_d, max_d))
+}
+
+/// Compute a bounded retry delay with jitter for HTTP 429 responses, matching
+/// `deploy/dev/stage_worker_secrets.py`.
+fn compute_retry_delay(
+    attempt: usize,
+    retry_after: Option<&str>,
+    policy: &LoginRetryPolicy,
+    now: Timestamp,
+    jitter: Duration,
+) -> Duration {
+    let (min_d, max_d) = normalize_bounds(policy.min_retry_delay, policy.max_retry_delay);
+    let base_delay = parse_retry_after(retry_after, now, min_d, max_d).unwrap_or_else(|| {
+        let exponent = u32::try_from(attempt)
+            .unwrap_or(MAX_BACKOFF_EXPONENT)
+            .min(MAX_BACKOFF_EXPONENT);
+        let factor = 1u32 << exponent;
+        policy.base_backoff.saturating_mul(factor).min(max_d)
+    });
+
+    base_delay.saturating_add(jitter).clamp(min_d, max_d)
+}
+
+fn random_jitter(max_jitter: Duration) -> Duration {
+    if max_jitter.is_zero() {
+        return Duration::ZERO;
+    }
+    let max_nanos = max_jitter.as_nanos();
+    let sample = u128::from_le_bytes(*Uuid::new_v4().as_bytes());
+    let jitter_nanos = sample % (max_nanos.saturating_add(1));
+    Duration::from_nanos(u64::try_from(jitter_nanos).unwrap_or(u64::MAX)).min(max_jitter)
+}
+
+async fn login_with_retry(
+    http: &reqwest::Client,
+    base_url: &str,
+    username: &str,
+    password: &Sensitive<Zeroizing<String>>,
+    policy: &LoginRetryPolicy,
+    cancel: Option<&CancellationToken>,
+) -> Result<Sensitive<Zeroizing<String>>> {
+    let url = format!("{base_url}/api/auth/login");
+    let total_attempts = policy.max_attempts.max(1);
+    let mut last_error = "no attempt made".to_owned();
+
+    for attempt in 0..total_attempts {
+        if let Some(token) = cancel
+            && token.is_cancelled()
+        {
+            return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+        }
+
+        let payload = LoginPayload {
+            username,
+            password: password.expose_secret().as_str(),
+        };
+
+        let mut delay = policy.default_retry_delay;
+        match http.post(&url).json(&payload).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    let body = resp.json::<LoginTokenResponse>().await.map_err(|_| {
+                        WorkerError::ControlPlaneHttp {
+                            context: "login",
+                            detail: "failed to decode JSON response body".to_owned(),
+                        }
+                    })?;
+                    let token = Sensitive::new(Zeroizing::new(body.access_token));
+                    if token.expose_secret().is_empty() {
+                        return Err(WorkerError::ControlPlaneHttp {
+                            context: "login",
+                            detail: "login response carried empty access_token".to_owned(),
+                        });
+                    }
+                    return Ok(token);
+                }
+
+                // 4xx (except 429 Too Many Requests) indicates invalid credentials or a bad
+                // request: retrying will not help.
+                if status.is_client_error() && status != StatusCode::TOO_MANY_REQUESTS {
+                    return Err(WorkerError::ControlPlaneHttp {
+                        context: "login",
+                        detail: format!("unexpected HTTP status {}", status.as_u16()),
+                    });
+                }
+
+                last_error = format!("unexpected HTTP status {}", status.as_u16());
+                if status == StatusCode::TOO_MANY_REQUESTS {
+                    let retry_after = resp
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok());
+                    delay = compute_retry_delay(
+                        attempt,
+                        retry_after,
+                        policy,
+                        Timestamp::now(),
+                        random_jitter(policy.max_jitter),
+                    );
+                }
+            }
+            Err(err) => {
+                last_error = classify_transport_error(&err).to_owned();
+            }
+        }
+
+        if attempt + 1 < total_attempts {
+            tracing::warn!(
+                attempt = attempt + 1,
+                total_attempts,
+                delay_ms = delay.as_millis(),
+                reason = %last_error,
+                "worker login attempt failed; retrying"
+            );
+            if let Some(token) = cancel {
+                tokio::select! {
+                    () = token.cancelled() => {
+                        return Err(WorkerError::Core(unbak_core::Error::Cancelled));
+                    }
+                    () = tokio::time::sleep(delay) => {}
+                }
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+
+    Err(WorkerError::ControlPlaneHttp {
+        context: "login",
+        detail: last_error,
+    })
 }
 
 /// Scrub `reqwest::Error` into a static, value-free transport reason so URLs, headers, or tokens
@@ -244,6 +676,73 @@ impl PartitionLeaseClient for HttpLeaseClient {
         self.post_json(
             "fail",
             &format!("/api/worker/partitions/{partition_row_id}/fail"),
+            &req,
+        )
+        .await
+    }
+}
+
+#[async_trait]
+impl DiscoveryLeaseClient for HttpLeaseClient {
+    async fn lease_next_discovery(
+        &self,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<Option<LeasedDiscoveryJob>> {
+        let req = LeaseDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        let resp: LeaseDiscoveryJobResponse = self
+            .post_json("lease_next_discovery", "/api/worker/discovery/lease", &req)
+            .await?;
+        Ok(resp.lease)
+    }
+
+    async fn heartbeat_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        lease_ttl_secs: i64,
+    ) -> Result<DiscoveryJob> {
+        let req = HeartbeatDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            lease_ttl_secs: Some(lease_ttl_secs),
+        };
+        self.post_json(
+            "heartbeat_discovery",
+            &format!("/api/worker/discovery/{job_id}/heartbeat"),
+            &req,
+        )
+        .await
+    }
+
+    async fn complete_discovery(
+        &self,
+        job_id: Uuid,
+        req: CompleteDiscoveryJobRequest,
+    ) -> Result<CompleteDiscoveryJobResponse> {
+        self.post_json(
+            "complete_discovery",
+            &format!("/api/worker/discovery/{job_id}/complete"),
+            &req,
+        )
+        .await
+    }
+
+    async fn fail_discovery(
+        &self,
+        job_id: Uuid,
+        worker_id: &str,
+        error_detail: &str,
+    ) -> Result<DiscoveryJob> {
+        let req = FailDiscoveryJobRequest {
+            worker_id: worker_id.to_owned(),
+            error_detail: error_detail.to_owned(),
+        };
+        self.post_json(
+            "fail_discovery",
+            &format!("/api/worker/discovery/{job_id}/fail"),
             &req,
         )
         .await
@@ -559,5 +1058,266 @@ mod tests {
             .expect_err("redirect error expected");
         assert_eq!(classify_transport_error(&redir_err), "redirect rejected");
         redir_handle.await.expect("join");
+    }
+
+    fn fast_retry_policy() -> LoginRetryPolicy {
+        LoginRetryPolicy {
+            max_attempts: 5,
+            base_backoff: Duration::from_millis(2),
+            min_retry_delay: Duration::from_millis(1),
+            max_retry_delay: Duration::from_millis(20),
+            max_jitter: Duration::from_millis(2),
+            default_retry_delay: Duration::from_millis(2),
+        }
+    }
+
+    #[test]
+    fn parse_retry_after_and_compute_retry_delay_match_bounded_policy() {
+        let now: Timestamp = "2026-05-01T12:00:00Z".parse().expect("ts");
+        let min_d = Duration::from_millis(250);
+        let max_d = Duration::from_secs(30);
+
+        assert_eq!(
+            parse_retry_after(Some("2"), now, min_d, max_d),
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            parse_retry_after(Some("0.05"), now, min_d, max_d),
+            Some(min_d)
+        );
+        assert_eq!(
+            parse_retry_after(Some("120"), now, min_d, max_d),
+            Some(max_d)
+        );
+        assert_eq!(parse_retry_after(Some("-5"), now, min_d, max_d), None);
+        assert_eq!(parse_retry_after(Some("NaN"), now, min_d, max_d), None);
+        assert_eq!(parse_retry_after(Some("inf"), now, min_d, max_d), None);
+        assert_eq!(parse_retry_after(Some("   "), now, min_d, max_d), None);
+        assert_eq!(parse_retry_after(None, now, min_d, max_d), None);
+
+        // RFC 2822 / IMF-fixdate HTTP-date
+        assert_eq!(
+            parse_retry_after(Some("Fri, 01 May 2026 12:00:10 GMT"), now, min_d, max_d),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            parse_retry_after(Some("Fri, 01 May 2026 11:59:50 GMT"), now, min_d, max_d),
+            Some(min_d)
+        );
+        assert_eq!(
+            parse_retry_after(Some("Fri, 01 May 2026 12:05:00 GMT"), now, min_d, max_d),
+            Some(max_d)
+        );
+        assert_eq!(
+            parse_retry_after(Some("not-a-date"), now, min_d, max_d),
+            None
+        );
+
+        let policy = LoginRetryPolicy::default();
+        assert_eq!(
+            compute_retry_delay(0, None, &policy, now, Duration::ZERO),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_retry_delay(1, None, &policy, now, Duration::ZERO),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            compute_retry_delay(2, None, &policy, now, Duration::from_millis(100)),
+            Duration::from_millis(4100)
+        );
+        assert_eq!(
+            compute_retry_delay(12, None, &policy, now, Duration::from_millis(250)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            compute_retry_delay(0, Some("5"), &policy, now, Duration::from_millis(100)),
+            Duration::from_millis(5100)
+        );
+    }
+
+    #[tokio::test]
+    async fn with_credentials_handles_429_backoff_and_reauthenticates_after_401() {
+        let row_id = Uuid::new_v4();
+        let part = sample_partition(row_id);
+        let lease_body = serde_json::to_string(&LeasePartitionResponse {
+            partition: Some(part.clone()),
+        })
+        .expect("json");
+        let hb_body = serde_json::to_string(&part).expect("json");
+
+        let (base_url, recorded, server_handle) = spawn_mock_http_server(vec![
+            // 1. Startup login #1: 429 with Retry-After
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.002\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+            // 2. Startup login #2: 429 without Retry-After (exponential backoff)
+            http_response("429 Too Many Requests", r#"{"error":{"code":"too_many_requests"}}"#),
+            // 3. Startup login #3: 200 OK with initial PQC token
+            http_response("200 OK", r#"{"access_token":"unbak_pqt_initial_token"}"#),
+            // 4. lease_next with initial token -> 401 (expired/restarted server)
+            http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+            // 5. Automatic re-login -> 200 OK with refreshed token
+            http_response("200 OK", r#"{"access_token":"unbak_pqt_refreshed_token"}"#),
+            // 6. Retried lease_next with refreshed token -> 200 OK
+            http_response("200 OK", &lease_body),
+            // 7. heartbeat with refreshed token -> 401
+            http_response("401 Unauthorized", r#"{"error":{"code":"unauthorized"}}"#),
+            // 8. Automatic re-login -> 200 OK with heartbeat token
+            http_response("200 OK", r#"{"access_token":"unbak_pqt_heartbeat_token"}"#),
+            // 9. Retried heartbeat -> 200 OK
+            http_response("200 OK", &hb_body),
+        ])
+        .await;
+
+        let password = Sensitive::new(Zeroizing::new("synthetic-worker-pass-1".to_owned()));
+        let client = HttpLeaseClient::with_credentials_and_policy(
+            &base_url,
+            "worker-svc",
+            password,
+            fast_retry_policy(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("credential login should succeed after 429 backoff");
+
+        let leased = client
+            .lease_next("worker-1", Some(part.run_id), 60)
+            .await
+            .expect("lease_next should recover after 401")
+            .expect("partition");
+        assert_eq!(leased.id, row_id);
+
+        let hb = client
+            .heartbeat(row_id, "worker-1", 60, None)
+            .await
+            .expect("heartbeat should recover after 401");
+        assert_eq!(hb.id, row_id);
+
+        server_handle.await.expect("server join");
+
+        let reqs = recorded.lock().expect("lock");
+        assert_eq!(reqs.len(), 9);
+        assert!(reqs[0].contains("POST /api/auth/login "));
+        assert!(reqs[1].contains("POST /api/auth/login "));
+        assert!(reqs[2].contains("POST /api/auth/login "));
+        assert!(reqs[3].contains("POST /api/worker/lease "));
+        assert!(reqs[3].contains("Bearer unbak_pqt_initial_token"));
+        assert!(reqs[4].contains("POST /api/auth/login "));
+        assert!(reqs[5].contains("POST /api/worker/lease "));
+        assert!(reqs[5].contains("Bearer unbak_pqt_refreshed_token"));
+        assert!(reqs[6].contains(&format!("/api/worker/partitions/{row_id}/heartbeat")));
+        assert!(reqs[6].contains("Bearer unbak_pqt_refreshed_token"));
+        assert!(reqs[7].contains("POST /api/auth/login "));
+        assert!(reqs[8].contains(&format!("/api/worker/partitions/{row_id}/heartbeat")));
+        assert!(reqs[8].contains("Bearer unbak_pqt_heartbeat_token"));
+    }
+
+    #[tokio::test]
+    async fn with_credentials_fails_fast_on_401_and_validates_inputs() {
+        let bad_user = HttpLeaseClient::with_credentials_and_policy(
+            "http://127.0.0.1:8080",
+            "   ",
+            Sensitive::new(Zeroizing::new("synthetic-pass".to_owned())),
+            fast_retry_policy(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(bad_user, Err(WorkerError::InvalidConfig(_))));
+
+        let bad_pass = HttpLeaseClient::with_credentials_and_policy(
+            "http://127.0.0.1:8080",
+            "worker-svc",
+            Sensitive::new(Zeroizing::new(String::new())),
+            fast_retry_policy(),
+            CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(bad_pass, Err(WorkerError::InvalidConfig(_))));
+
+        let (base_url, recorded, server_handle) = spawn_mock_http_server(vec![http_response(
+            "401 Unauthorized",
+            r#"{"error":{"code":"unauthorized"}}"#,
+        )])
+        .await;
+
+        let err = HttpLeaseClient::with_credentials_and_policy(
+            &base_url,
+            "worker-svc",
+            Sensitive::new(Zeroizing::new("synthetic-wrong-pass-xyz".to_owned())),
+            fast_retry_policy(),
+            CancellationToken::new(),
+        )
+        .await
+        .err()
+        .expect("401 login must fail fast");
+        assert!(matches!(
+            err,
+            WorkerError::ControlPlaneHttp {
+                context: "login",
+                ref detail,
+            } if detail == "unexpected HTTP status 401"
+        ));
+        assert!(!err.to_string().contains("synthetic-wrong-pass-xyz"));
+        server_handle.await.expect("server join");
+        assert_eq!(recorded.lock().expect("lock").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn with_credentials_mints_pqc_token_and_leases_against_real_unbak_server() {
+        use unbak_server::models::Role;
+        use unbak_server::{
+            AppState, InMemoryStore, MetadataStore, NewUser, build_router, secret_string,
+        };
+
+        let store = Arc::new(InMemoryStore::new());
+        let password_hash = store
+            .argon2_limiter()
+            .hash_password_async(secret_string("synthetic-helm-worker-pass-123!"))
+            .await
+            .expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "worker-admin".to_owned(),
+                display_name: "Bootstrap Administrator".to_owned(),
+                password_hash,
+                roles: vec![Role::Admin, Role::Operator],
+            })
+            .await
+            .expect("create user");
+
+        let app = build_router(AppState::new(store));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = HttpLeaseClient::with_credentials(
+            format!("http://{addr}"),
+            "worker-admin",
+            Sensitive::new(Zeroizing::new("synthetic-helm-worker-pass-123!".to_owned())),
+        )
+        .await
+        .expect("real server login should mint ML-DSA-65 token");
+
+        if let AuthMode::Credentials(ref creds) = client.auth {
+            let slot = creds.token.read().await;
+            assert!(
+                slot.token
+                    .expose_secret()
+                    .starts_with(unbak_server::auth::PQC_TOKEN_PREFIX),
+                "expected minted ML-DSA-65 bearer token with `unbak_pqt_` prefix"
+            );
+        } else {
+            panic!("expected credential auth mode");
+        }
+
+        let leased = client
+            .lease_next("worker-e2e-1", None, 60)
+            .await
+            .expect("POST /api/worker/lease with minted ML-DSA-65 token must return 200");
+        assert!(leased.is_none());
+
+        server_task.abort();
     }
 }

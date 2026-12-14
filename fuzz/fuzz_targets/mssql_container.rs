@@ -1,3 +1,5 @@
+//! Fuzz target for MSSQL backup containers, MTF/MSSQLBAK v2 decompression, and catalog discovery.
+
 #![no_main]
 #![forbid(unsafe_code)]
 
@@ -21,10 +23,10 @@ fuzz_target!(|data: &[u8]| {
             }
         }
         ContainerFormat::MssqlBakV2 { .. } => {
-            if let Ok(mtf) = decompress_mssqlbak_v2(data, FUZZ_MAX_DECOMPRESSED) {
-                if let Ok(pages) = extract_mqda_pages(&mtf) {
-                    let _ = discover_catalog(&pages);
-                }
+            if let Ok(mtf) = decompress_mssqlbak_v2(data, FUZZ_MAX_DECOMPRESSED)
+                && let Ok(pages) = extract_mqda_pages(&mtf)
+            {
+                let _ = discover_catalog(&pages);
             }
         }
     }

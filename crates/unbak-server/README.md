@@ -64,8 +64,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions,
-    never emits sample values or secrets, re-validates tokens on targeted auth mutations,
+    (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
+    (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
+    to `"users"`), never emits sample values or secrets, re-validates tokens on targeted auth mutations,
     `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
     while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
     `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
@@ -79,10 +80,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `POST /api/crypto/pqc-challenge` (public) issues a single-use, 32-byte random base64url
     challenge token scoped to the active `ML-KEM-768` `key_id` with a 60-second TTL (bounded
     pending-challenge capacity of 4,096 with FIFO/expiry eviction).
-  - `POST /api/auth/login`, `POST /api/users`, and `POST /api/users/{id}/reset-password` require
-    `PqcEncryptedEnvelope.challenge` and bind it into AAD as `<op>:<principal>:<challenge>`
-    (`auth.login:<username>:<challenge>`, `users.create:<username>:<challenge>`,
-    `users.reset-password:<user_id>:<challenge>`). Each challenge is atomically consumed on first
+  - `POST /api/auth/login`, `POST /api/users`, `POST /api/users/{id}/reset-password`, and
+    `POST /api/keys` (`pqc_encrypted_secret`) require `PqcEncryptedEnvelope.challenge` and bind it
+    into AAD as `<op>:<principal>:<challenge>` (`auth.login:<username>:<challenge>`,
+    `users.create:<username>:<challenge>`, `users.reset-password:<user_id>:<challenge>`,
+    `keys.create:<name>:<purpose>:<challenge>`). Each challenge is atomically consumed on first
     use and validated against a bounded envelope replay cache (`SHA-256` length-prefixed digest of
     `(key_id, kem_ciphertext, nonce)`, 600-second TTL, max 8,192 entries) managed behind a dedicated
     mutex decoupled from the global store `RwLock`, with `ML-KEM-768 + HKDF-SHA256 + AES-256-GCM`
@@ -113,8 +115,20 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment validation:** a `lower-env` policy version cannot keep any column classified
-  as `phi.direct` (rejected as a validation error).
+- **Lower-environment validation:** `validate_policy_definition_with_catalog` and
+  `is_lower_env_action_forbidden` require every selected column in a `lower-env` policy to carry a
+  classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
+  caller-supplied labels), and forbid `keep`, `cast`, and `generalize` on `phi.direct` and
+  `free_text_possible_phi` columns as well as `keep`, `cast`, `redact`, and `generalize` on
+  `secret` columns — both on base column rules and in row-rule `column_overrides`.
+- **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
+  `sink_id`, and `target_mode` to match the bound policy.
+- **Lineage edge deduplication:** lineage edges are deduplicated per run on
+  `(run_id, source_table, source_column, rule, dest_table, dest_column)` via
+  `insert_lineage_edge_if_absent` (keyed by `LineageEdgeKey`) in `InMemoryStore` and
+  `INSERT_LINEAGE_EDGE_SQL`
+  (`ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column) DO NOTHING`)
+  in Postgres SQL.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
@@ -127,9 +141,32 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `GET /api/audit/verify` run off-lock on `tokio::task::spawn_blocking` behind a bounded
     concurrency semaphore and return HTTP `429 Too Many Requests` (`code: "too_many_requests"`)
     when saturated.
-- **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only; plaintext is never
-  returned, logged, or persisted in the metadata store.
+- **Secrets (ADR 0008):** envelope-encrypted ciphertext + wrapped DEK only (`EnvelopeCipher`
+  under `UNBAK_KEK_FILE` when configured); browser-uploaded secrets arrive sealed to the server's
+  `ML-KEM-768` public key (`pqc_encrypted_secret`), are unwrapped into zeroizing buffers, and are
+  re-encrypted under a fresh 256-bit DEK wrapped by the KEK. Plaintext is never returned, logged,
+  or persisted in the metadata store.
 - **Distributed runs (ADR 0010):** atomic partition lease acquisition (matching Postgres
   `FOR UPDATE SKIP LOCKED`), heartbeat renewal, expired-lease reclaim, and idempotent completion.
+  - `GET /api/runs` (`catalog:read`) lists persisted runs ordered by `started_at DESC, id DESC` with
+    optional `pipeline_id` and `status` filters and clamped pagination (`limit` default `50` / max
+    `500`, `offset` default `0`).
+  - `RunPartition.error_detail` is sanitized and bounded on persistence via
+    [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
+    `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
+    capping length to `MAX_ERROR_DETAIL_CHARS` = `512`).
+- **Worker-driven asynchronous snapshot discovery queue:** `unbak-server` stays completely
+  decoupled from source I/O crates (`source-mssql-bak`, `source-postgres`). Operators enqueue scans
+  via `POST /api/connections/{id}/discover` (`connections:manage`, HTTP `202`) and monitor progress
+  via `GET /api/connections/{id}/discovery-jobs` (`catalog:read`). Workers coordinate via
+  `POST /api/worker/discovery/lease`, `POST /api/worker/discovery/{job_id}/heartbeat`,
+  `POST /api/worker/discovery/{job_id}/complete`, and `POST /api/worker/discovery/{job_id}/fail`
+  (`runs:execute`). Active-job deduplication prevents concurrent scans for the same connection,
+  queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
+  completion atomically verifies lease ownership and persists the snapshot, catalog, masked-only
+  suggestions, and audit event (with idempotent retries), and error details are sanitized and
+  bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
+  control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
+  and credential key-value pairs).
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

@@ -165,9 +165,15 @@ describe('Pipelines & Runs', () => {
     await user.click(
       screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
     );
-    await waitFor(() => expect(screen.getByText('Committed')).toBeInTheDocument(), {
-      timeout: 5000,
-    });
+    await waitFor(
+      () =>
+        expect(
+          within(screen.getByRole('article', { name: /^Run / })).getByText('Committed'),
+        ).toBeInTheDocument(),
+      {
+        timeout: 5000,
+      },
+    );
     expect(await screen.findByText(/canary leak scan/i)).toHaveTextContent(/passed/i);
     expect(await screen.findByText(/column lineage/i)).toBeInTheDocument();
     await act(async () => {});

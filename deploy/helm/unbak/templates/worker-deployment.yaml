@@ -4,6 +4,7 @@
 # - Non-root UID 65532, readOnlyRootFilesystem, drop ALL capabilities, RuntimeDefault seccomp.
 # - Bounded emptyDir scratch with explicit sizeLimit for encrypted LOB spill files.
 # - Dedicated read-only KEK mount at /run/secrets/unbak/kek/kek.json (UNBAK_KEK_FILE).
+{{- include "unbak.validateSecretNames" . }}
 {{- include "unbak.validateSecretMountPaths" . }}
 {{- include "unbak.validateWorkerConfig" . }}
 apiVersion: apps/v1
@@ -56,8 +57,14 @@ spec:
           args:
             - {{ printf "--server-url=http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
             - "--worker-id=$(UNBAK_WORKER_ID)"
+            {{- if eq .Values.worker.auth.mode "credentials" }}
+            - {{ printf "--username=%s" .Values.worker.auth.username | quote }}
+            - "--password-file"
+            - {{ clean .Values.worker.auth.mountPath | quote }}
+            {{- else }}
             - "--token-file"
             - {{ clean .Values.worker.auth.mountPath | quote }}
+            {{- end }}
             - {{ printf "--memory-limit-bytes=%d" (int64 .Values.worker.byteBudgetBytes) | quote }}
             - {{ printf "--poll-interval-ms=%d" (int64 (round (mulf .Values.worker.concurrency.leasePollIntervalSeconds 1000) 0)) | quote }}
           securityContext:
@@ -65,8 +72,13 @@ spec:
           env:
             - name: UNBAK_SERVER_URL
               value: {{ printf "http://%s-server:%d" (include "unbak.fullname" .) (int64 .Values.server.service.port) | quote }}
+            {{- if eq .Values.worker.auth.mode "credentials" }}
+            - name: UNBAK_WORKER_PASSWORD_FILE
+              value: {{ clean .Values.worker.auth.mountPath | quote }}
+            {{- else }}
             - name: UNBAK_WORKER_TOKEN_FILE
               value: {{ clean .Values.worker.auth.mountPath | quote }}
+            {{- end }}
             - name: UNBAK_KEK_FILE
               value: {{ clean .Values.kek.mountPath | quote }}
             - name: UNBAK_BYTE_BUDGET_BYTES
@@ -126,7 +138,7 @@ spec:
             defaultMode: {{ .Values.worker.auth.defaultMode }}
             optional: false
             items:
-              - key: {{ .Values.worker.auth.keyName | quote }}
+              - key: {{ include "unbak.worker.authSecretKey" . | quote }}
                 path: {{ base (clean .Values.worker.auth.mountPath) | quote }}
         - name: scratch
           emptyDir:

@@ -36,6 +36,33 @@ pub const MIGRATION_0004_UP: &str =
 pub const MIGRATION_0004_DOWN: &str =
     include_str!("../../../migrations/0004_lineage_edges_unique_index.down.sql");
 
+/// Embedded SQL for `migrations/0005_discovery_jobs.up.sql`.
+pub const MIGRATION_0005_UP: &str = include_str!("../../../migrations/0005_discovery_jobs.up.sql");
+
+/// Embedded SQL for `migrations/0005_discovery_jobs.down.sql`.
+pub const MIGRATION_0005_DOWN: &str =
+    include_str!("../../../migrations/0005_discovery_jobs.down.sql");
+
+/// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
+/// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
+///
+/// Parameters:
+/// - `$1`: optional `pipeline_id` (`UUID`, nullable)
+/// - `$2`: optional `status` (`TEXT`, nullable)
+/// - `$3`: `limit` (`BIGINT`)
+/// - `$4`: `offset` (`BIGINT`)
+pub const LIST_RUNS_SQL: &str = r#"
+SELECT id, pipeline_id, snapshot_id, policy_version_id, status, read_mode,
+       stage_id, commit_id, key_versions, rows_in, rows_out, bytes_written,
+       triggered_by, started_at, finished_at
+FROM runs
+WHERE ($1::uuid IS NULL OR pipeline_id = $1)
+  AND ($2::text IS NULL OR status = $2)
+ORDER BY started_at DESC, id DESC
+LIMIT $3
+OFFSET $4;
+"#;
+
 /// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
 ///
 /// Parameters:
@@ -220,6 +247,91 @@ RETURNING id, run_id, policy_version_id,
           source_table, source_column, rule, dest_table, dest_column, created_at;
 "#;
 
+/// Atomically lease the next pending or expired-lease snapshot discovery job using
+/// `FOR UPDATE SKIP LOCKED`.
+///
+/// Parameters:
+/// - `$1`: `worker_id` (`TEXT`)
+/// - `$2`: `lease_ttl_secs` (`BIGINT`)
+pub const LEASE_NEXT_DISCOVERY_JOB_SQL: &str = r#"
+WITH candidate AS (
+    SELECT id
+    FROM discovery_jobs
+    WHERE status = 'pending'
+       OR (status = 'leased' AND lease_expires_at <= now())
+    ORDER BY created_at ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+UPDATE discovery_jobs dj
+SET status = 'leased',
+    lease_owner = $1,
+    lease_expires_at = now() + make_interval(secs => $2),
+    started_at = COALESCE(dj.started_at, now())
+FROM candidate
+WHERE dj.id = candidate.id
+RETURNING dj.*;
+"#;
+
+/// Renew the lease for an active snapshot discovery job owned by a worker.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `lease_ttl_secs` (`BIGINT`)
+pub const HEARTBEAT_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET lease_expires_at = now() + make_interval(secs => $3)
+WHERE id = $1
+  AND status = 'leased'
+  AND lease_owner = $2
+RETURNING *;
+"#;
+
+/// Idempotently complete a leased snapshot discovery job within the same transaction that
+/// registers the discovered `source_snapshots`, `catalog_*`, and `classification_suggestions` rows.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `snapshot_id` (`UUID`)
+/// - `$4`: `tables_discovered` (`INTEGER`)
+/// - `$5`: `suggestions_registered` (`INTEGER`)
+pub const COMPLETE_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET status = 'completed',
+    lease_expires_at = NULL,
+    snapshot_id = $3,
+    tables_discovered = $4,
+    suggestions_registered = $5,
+    error_detail = NULL,
+    finished_at = COALESCE(finished_at, now())
+WHERE id = $1
+  AND (
+      (status = 'leased' AND lease_owner = $2)
+      OR (status = 'completed' AND lease_owner = $2 AND snapshot_id = $3)
+  )
+RETURNING *;
+"#;
+
+/// Mark a leased snapshot discovery job failed with a sanitized, value-free error diagnostic.
+///
+/// Parameters:
+/// - `$1`: `job_id` (`UUID`)
+/// - `$2`: `worker_id` (`TEXT`)
+/// - `$3`: `error_detail` (`TEXT`)
+pub const FAIL_DISCOVERY_JOB_SQL: &str = r#"
+UPDATE discovery_jobs
+SET status = 'failed',
+    lease_expires_at = NULL,
+    error_detail = $3,
+    finished_at = now()
+WHERE id = $1
+  AND status = 'leased'
+  AND lease_owner = $2
+RETURNING *;
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +445,147 @@ mod tests {
             "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
         ));
         assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+        assert!(LIST_RUNS_SQL.contains("FROM runs"));
+        assert!(LIST_RUNS_SQL.contains("ORDER BY started_at DESC, id DESC"));
+        assert!(LIST_RUNS_SQL.contains("LIMIT $3"));
+        assert!(LIST_RUNS_SQL.contains("OFFSET $4"));
+
+        // Migration 0005: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
+        assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));
+        assert!(MIGRATION_0005_UP.contains("ux_discovery_jobs_active_connection"));
+        assert!(MIGRATION_0005_UP.contains("idx_discovery_jobs_leaseable"));
+        assert!(MIGRATION_0005_DOWN.contains("DROP TABLE IF EXISTS discovery_jobs;"));
+        assert!(LEASE_NEXT_DISCOVERY_JOB_SQL.contains("FOR UPDATE SKIP LOCKED"));
+        assert!(HEARTBEAT_DISCOVERY_JOB_SQL.contains("lease_expires_at"));
+        assert!(COMPLETE_DISCOVERY_JOB_SQL.contains("status = 'completed'"));
+        assert!(FAIL_DISCOVERY_JOB_SQL.contains("status = 'failed'"));
+    }
+
+    #[test]
+    fn docker_compose_mounts_all_up_migrations_in_lexical_order() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let migrations_dir = repo_root.join("migrations");
+
+        let mut expected_up_migrations = Vec::new();
+        for entry in std::fs::read_dir(&migrations_dir).expect("read migrations directory") {
+            let entry = entry.expect("read migration dir entry");
+            let file_name = entry.file_name().to_string_lossy().into_owned();
+            if file_name.ends_with(".up.sql") {
+                expected_up_migrations.push(file_name);
+            }
+        }
+        expected_up_migrations.sort();
+        assert!(
+            !expected_up_migrations.is_empty(),
+            "expected at least one migrations/*.up.sql file"
+        );
+
+        let compose_path = repo_root.join("deploy/docker-compose.yml");
+        let compose =
+            std::fs::read_to_string(&compose_path).expect("read deploy/docker-compose.yml");
+
+        assert!(
+            !compose.contains(".down.sql"),
+            "deploy/docker-compose.yml must never mount *.down.sql rollback scripts"
+        );
+
+        let mut in_services = false;
+        let mut postgres_indent: Option<usize> = None;
+        let mut volumes_indent: Option<usize> = None;
+        let mut mounted_migrations = Vec::new();
+
+        for raw_line in compose.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = raw_line.len() - raw_line.trim_start_matches(' ').len();
+
+            if !in_services {
+                if indent == 0 && trimmed == "services:" {
+                    in_services = true;
+                }
+                continue;
+            }
+
+            if indent == 0 {
+                break;
+            }
+
+            if postgres_indent.is_none() {
+                if trimmed == "postgres:" {
+                    postgres_indent = Some(indent);
+                }
+                continue;
+            }
+
+            let pg_indent = postgres_indent.expect("postgres indent set");
+            if indent <= pg_indent {
+                break;
+            }
+
+            if volumes_indent.is_none() {
+                if trimmed == "volumes:" {
+                    volumes_indent = Some(indent);
+                }
+                continue;
+            }
+
+            let vol_indent = volumes_indent.expect("volumes indent set");
+            if indent <= vol_indent {
+                break;
+            }
+
+            let Some(item) = trimmed.strip_prefix('-') else {
+                continue;
+            };
+            let mount = item.trim().trim_matches('"').trim_matches('\'');
+
+            assert!(
+                !mount.contains(".down.sql"),
+                "postgres volumes must not mount rollback script: {mount}"
+            );
+
+            let parts: Vec<&str> = mount.split(':').collect();
+            let Some(&source) = parts.first() else {
+                continue;
+            };
+            let Some(&target) = parts.get(1) else {
+                continue;
+            };
+
+            if source.trim_end_matches('/') == "../migrations"
+                || target.trim_end_matches('/') == "/docker-entrypoint-initdb.d"
+            {
+                panic!(
+                    "postgres volumes must mount individual *.up.sql files, not the whole migrations directory: {mount}"
+                );
+            }
+
+            if let Some(target_file) = target.strip_prefix("/docker-entrypoint-initdb.d/") {
+                let source_file = source.strip_prefix("../migrations/").unwrap_or_else(|| {
+                    panic!("unexpected migration source path in mount: {mount}")
+                });
+                assert_eq!(
+                    source_file, target_file,
+                    "migration source and initdb target filenames must match: {mount}"
+                );
+                assert!(
+                    source_file.ends_with(".up.sql"),
+                    "only *.up.sql migrations may be mounted into initdb: {mount}"
+                );
+                assert_eq!(
+                    parts.get(2).copied(),
+                    Some("ro"),
+                    "migration bind mount must be read-only (:ro): {mount}"
+                );
+                mounted_migrations.push(target_file.to_owned());
+            }
+        }
+
+        assert_eq!(
+            mounted_migrations, expected_up_migrations,
+            "deploy/docker-compose.yml postgres volumes must mount every migrations/*.up.sql file in lexical order"
+        );
     }
 }
