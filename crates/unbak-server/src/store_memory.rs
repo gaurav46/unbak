@@ -1307,6 +1307,19 @@ impl StoreInner {
         self.active_discovery_by_connection.remove(&connection_id);
     }
 
+    fn discovery_jobs_for_connection(&self, connection_id: Uuid) -> Vec<DiscoveryJob> {
+        self.discovery_jobs_by_connection
+            .get(&connection_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .rev()
+                    .filter_map(|(_, job_id)| self.discovery_jobs.get(job_id).cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn run_partitions_for(&self, run_id: Uuid) -> Vec<RunPartition> {
         let Some(entries) = self.partitions_by_run.get(&run_id) else {
             return Vec::new();
@@ -2038,27 +2051,13 @@ impl MetadataStore for InMemoryStore {
                 .or_default()
                 .push(snap.clone());
         }
-        let mut jobs_by_conn: HashMap<Uuid, Vec<DiscoveryJob>> = HashMap::new();
-        for job in guard.discovery_jobs.values() {
-            jobs_by_conn
-                .entry(job.connection_id)
-                .or_default()
-                .push(job.clone());
-        }
-        for jobs in jobs_by_conn.values_mut() {
-            jobs.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then_with(|| b.id.cmp(&a.id))
-            });
-        }
         Ok(guard
             .connections
             .values()
             .map(|conn| ConnectionOverview {
                 connection: conn.clone(),
                 snapshots: snapshots_by_conn.remove(&conn.id).unwrap_or_default(),
-                discovery_jobs: jobs_by_conn.remove(&conn.id).unwrap_or_default(),
+                discovery_jobs: guard.discovery_jobs_for_connection(conn.id),
             })
             .collect())
     }
@@ -2906,18 +2905,7 @@ impl MetadataStore for InMemoryStore {
                 id: connection_id.to_string(),
             });
         }
-        let jobs = guard
-            .discovery_jobs_by_connection
-            .get(&connection_id)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .rev()
-                    .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        Ok(jobs)
+        Ok(guard.discovery_jobs_for_connection(connection_id))
     }
 
     async fn lease_next_discovery_job(
@@ -11560,5 +11548,76 @@ mod tests {
         assert_eq!(reclaimed.job.id, job.id);
         assert_eq!(reclaimed.job.lease_owner.as_deref(), Some("worker-2"));
         assert_discovery_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn list_connections_overview_uses_descending_discovery_job_index() {
+        let store = InMemoryStore::new();
+        let op = mk_user(&store, "op", vec![Role::Operator]).await;
+        let conn_a = mk_discovery_connection(&store, &op, "overview-idx-a").await;
+        let conn_b = mk_discovery_connection(&store, &op, "overview-idx-b").await;
+
+        let t0 = Timestamp::now();
+        let t_old = t0 - SignedDuration::from_secs(10);
+        let id_old = Uuid::from_u128(10);
+        let id_tie_low = Uuid::from_u128(20);
+        let id_tie_high = Uuid::from_u128(21);
+        {
+            let mut guard = store.write().expect("write");
+            for (id, created_at) in [(id_old, t_old), (id_tie_low, t0), (id_tie_high, t0)] {
+                guard.discovery_jobs.insert(
+                    id,
+                    DiscoveryJob {
+                        id,
+                        connection_id: conn_a.id,
+                        status: DiscoveryJobStatus::Failed,
+                        requested_by: Some(op.id()),
+                        lease_owner: Some("w0".to_owned()),
+                        lease_expires_at: None,
+                        snapshot_id: None,
+                        tables_discovered: 0,
+                        suggestions_registered: 0,
+                        error_detail: Some("synthetic failure".to_owned()),
+                        created_at,
+                        started_at: Some(created_at),
+                        finished_at: Some(created_at),
+                    },
+                );
+                guard.terminal_discovery_jobs.insert((created_at, id));
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(conn_a.id)
+                    .or_default()
+                    .insert((created_at, id));
+            }
+        }
+        assert_discovery_indexes_consistent(&store);
+
+        let overview = store
+            .list_connections_overview()
+            .await
+            .expect("list_connections_overview");
+        assert_eq!(overview.len(), 2);
+
+        let entry_a = overview
+            .iter()
+            .find(|e| e.connection.id == conn_a.id)
+            .expect("conn_a overview");
+        let overview_ids: Vec<Uuid> = entry_a.discovery_jobs.iter().map(|j| j.id).collect();
+        let direct_ids: Vec<Uuid> = store
+            .list_discovery_jobs(conn_a.id)
+            .await
+            .expect("list_discovery_jobs")
+            .into_iter()
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(overview_ids, vec![id_tie_high, id_tie_low, id_old]);
+        assert_eq!(overview_ids, direct_ids);
+
+        let entry_b = overview
+            .iter()
+            .find(|e| e.connection.id == conn_b.id)
+            .expect("conn_b overview");
+        assert!(entry_b.discovery_jobs.is_empty());
     }
 }
