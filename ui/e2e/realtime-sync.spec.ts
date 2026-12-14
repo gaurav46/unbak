@@ -100,7 +100,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     // Both navigate to Pipelines & Runs; Operator starts a run -> Viewer auto-discovers the run live!
     await operatorPage.getByRole('link', { name: /pipelines & runs/i }).click();
     await viewerPage.getByRole('link', { name: /pipelines & runs/i }).click();
-    await expect(viewerPage.getByText(/start a run, or open one by id/i)).toBeVisible();
+    await expect(viewerPage.getByText(/no run selected yet/i)).toBeVisible();
 
     await operatorPage
       .getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i })

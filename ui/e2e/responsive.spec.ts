@@ -89,7 +89,7 @@ async function assertNoHorizontalOverflow(page: Page, context: string) {
 
 test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', () => {
   for (const device of DEVICES) {
-    test(`${device.name}: zero overflow across login and all 8 screens`, async ({ page }) => {
+    test(`${device.name}: zero overflow across login and all 9 screens`, async ({ page }) => {
       await page.setViewportSize({ width: device.width, height: device.height });
       await page.goto('/');
 
