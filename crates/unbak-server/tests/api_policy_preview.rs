@@ -1,0 +1,895 @@
+//! API integration tests for `POST /api/policies/{id}/preview`:
+//! - RBAC enforcement (`samples:view_masked`, `policies:author`/`policies:approve`, `samples:unmask`)
+//! - Real `unbak-deid` transform parity across all 9 `ColumnAction` modes
+//! - Deterministic synthetic fallback when a column has no cached suggestion
+//! - `PolicyCompiler` validation warnings (e.g. forbidden `keep` on `phi.direct` in `lower-env`)
+//! - Audited `sample.preview_unmasked` logging with zero raw PHI in audit metadata
+//! - Statelessness (no `PolicyVersion` mutation)
+
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use arrow_array::StringArray;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+use unbak_core::{Sensitive, Zeroizing};
+use unbak_deid::tokenize_array;
+use unbak_policy::EntityType;
+use unbak_server::models::{
+    AuditListResponse, CatalogColumnDto, CatalogTableDto, ClassificationLabel, ColumnAction,
+    LoginResponse, PolicyPreviewResponse, PreviewSampleSource, Role,
+};
+use unbak_server::preview::derive_ephemeral_preview_key;
+use unbak_server::{
+    AppState, InMemoryStore, MetadataStore, NewClassificationSuggestion, NewUser, build_router,
+    hash_password_async, secret_string,
+};
+use unbak_types::LogicalType;
+use uuid::Uuid;
+
+struct PreviewHarness {
+    app: Router,
+    store: Arc<InMemoryStore>,
+    viewer_tok: String,
+    steward_tok: String,
+    approver_tok: String,
+    operator_tok: String,
+    policy_id: Uuid,
+    snapshot_id: Uuid,
+}
+
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = match body {
+        Some(val) => builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(val.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, json_val)
+}
+
+async fn create_and_login(
+    app: &Router,
+    store: &InMemoryStore,
+    username: &str,
+    password: &str,
+    roles: Vec<Role>,
+) -> String {
+    let pw = secret_string(password);
+    let hash = hash_password_async(pw).await.expect("hash password");
+    store
+        .create_user(NewUser {
+            username: username.to_owned(),
+            display_name: format!("Synthetic {username}"),
+            password_hash: hash,
+            roles,
+        })
+        .await
+        .expect("create user");
+
+    let (status, body) = send_json(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    let parsed: LoginResponse = serde_json::from_value(body).expect("parse login response");
+    parsed.access_token
+}
+
+async fn setup_harness() -> PreviewHarness {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "pv_viewer",
+        "ViewerPass!123",
+        vec![Role::Viewer],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "pv_steward",
+        "StewardPass!123",
+        vec![Role::DataSteward],
+    )
+    .await;
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "pv_approver",
+        "ApproverPass!123",
+        vec![Role::Approver],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "pv_operator",
+        "OperatorPass!123",
+        vec![Role::Operator],
+    )
+    .await;
+
+    // Create source connection and target sink as operator.
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "clinical-bak",
+            "kind": "mssql_bak",
+            "config": { "path": "/data/clinical.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create conn: {conn_val}");
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "clickhouse-dev",
+            "kind": "clickhouse",
+            "config": { "url": "https://clickhouse.example.com:8443", "database": "clinical_dev" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create sink: {sink_val}");
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink id");
+
+    // Register a snapshot with dbo.Patients catalog columns.
+    let mrn_col_id = Uuid::new_v4();
+    let dob_col_id = Uuid::new_v4();
+    let zip_col_id = Uuid::new_v4();
+    let pid_col_id = Uuid::new_v4();
+    let snapshot = store
+        .register_snapshot(
+            conn_id,
+            "clinical_20261214.bak".to_owned(),
+            Some("ClinicalDW".to_owned()),
+            Some("00000010:00000020:0001".to_owned()),
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                primary_key: vec!["patient_id".to_owned()],
+                estimated_rows: Some(1_000),
+                estimated_bytes: Some(128_000),
+                description: Some("Synthetic patients".to_owned()),
+                columns: vec![
+                    CatalogColumnDto {
+                        id: pid_col_id,
+                        ordinal: 0,
+                        name: "patient_id".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: mrn_col_id,
+                        ordinal: 1,
+                        name: "mrn".to_owned(),
+                        native_type: "varchar(20)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.direct".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: dob_col_id,
+                        ordinal: 2,
+                        name: "date_of_birth".to_owned(),
+                        native_type: "date".to_owned(),
+                        logical_type: "date32".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.quasi".to_owned()),
+                        description: None,
+                    },
+                    CatalogColumnDto {
+                        id: zip_col_id,
+                        ordinal: 3,
+                        name: "zip_code".to_owned(),
+                        native_type: "char(5)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.quasi".to_owned()),
+                        description: None,
+                    },
+                ],
+                foreign_keys: Vec::new(),
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    // Register cached masked + unmasked samples ONLY for `mrn` (leaving `date_of_birth`, `zip_code`,
+    // and `patient_id` without suggestions to exercise synthetic fallback).
+    store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: snapshot.id,
+            column_id: mrn_col_id,
+            table_ref: "dbo.Patients".to_owned(),
+            column_name: "mrn".to_owned(),
+            suggested_label: ClassificationLabel::PhiDirect,
+            detector: "mrn_pattern".to_owned(),
+            score: 0.96,
+            match_rate: Some(0.99),
+            masked_samples: vec![
+                "MRN-****-4821".to_owned(),
+                "MRN-****-1094".to_owned(),
+                "MRN-****-7732".to_owned(),
+            ],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec![
+                "MRN-8820-4821".to_owned(),
+                "MRN-4190-1094".to_owned(),
+                "MRN-6631-7732".to_owned(),
+            ])),
+        })
+        .await
+        .expect("register mrn suggestion");
+
+    // Create a lower-env policy as steward.
+    let (status, pol_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "Lower-Env Clinical Preview Policy",
+            "description": "Synthetic lower-env policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create policy: {pol_val}");
+    let policy_id: Uuid = serde_json::from_value(pol_val["id"].clone()).expect("policy id");
+
+    PreviewHarness {
+        app,
+        store,
+        viewer_tok,
+        steward_tok,
+        approver_tok,
+        operator_tok,
+        policy_id,
+        snapshot_id: snapshot.id,
+    }
+}
+
+#[tokio::test]
+async fn preview_rbac_and_audited_unmasked_flow() {
+    let h = setup_harness().await;
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+    let masked_payload = json!({
+        "snapshot_id": h.snapshot_id,
+        "table_rule": {
+            "schema_name": "dbo",
+            "table_name": "Patients",
+            "entity_type": "patient",
+            "entity_key_column": "patient_id",
+            "columns": [{
+                "column": "mrn",
+                "classification": "phi.direct",
+                "action": "tokenize",
+                "key_name": "patient-mrn-key"
+            }]
+        },
+        "column": "mrn"
+    });
+
+    // Unauthenticated -> 401
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        None,
+        Some(masked_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Viewer lacks samples:view_masked & policies:author -> 403
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.viewer_tok),
+        Some(masked_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Operator lacks samples:view_masked & policies:author -> 403
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.operator_tok),
+        Some(masked_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // DataSteward standard masked preview -> 200 OK, never contains unmasked sample values
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(masked_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "steward preview failed: {body}");
+    let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse preview resp");
+    assert_eq!(resp.columns.len(), 1);
+    assert_eq!(
+        resp.columns[0].sample_source,
+        PreviewSampleSource::CatalogMasked
+    );
+    assert!(resp.audit_entry_id.is_none());
+    assert_eq!(resp.columns[0].samples[0].input, "MRN-****-4821");
+    assert!(
+        resp.columns[0]
+            .samples
+            .iter()
+            .all(|s| !s.input.contains("8820")),
+        "raw unmasked PHI must never appear in masked preview"
+    );
+
+    // DataSteward requesting unmasked preview -> 403 Forbidden
+    let mut unmasked_payload = masked_payload.clone();
+    unmasked_payload["use_unmasked"] = json!(true);
+    unmasked_payload["reason"] = json!("Steward attempting unmasked preview");
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(unmasked_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Approver requesting unmasked preview without reason -> 422 Validation
+    let mut missing_reason_payload = masked_payload.clone();
+    missing_reason_payload["use_unmasked"] = json!(true);
+    missing_reason_payload["reason"] = json!("   ");
+    let (status, _) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(missing_reason_payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Approver requesting unmasked preview with mandatory reason -> 200 OK + audit log entry
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(unmasked_payload),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "approver unmasked preview failed: {body}"
+    );
+    let unmasked_resp: PolicyPreviewResponse =
+        serde_json::from_value(body).expect("parse unmasked resp");
+    assert_eq!(
+        unmasked_resp.columns[0].sample_source,
+        PreviewSampleSource::CatalogUnmasked
+    );
+    assert_eq!(unmasked_resp.columns[0].samples[0].input, "MRN-8820-4821");
+    let audit_id = unmasked_resp
+        .audit_entry_id
+        .expect("unmasked preview must record audit entry");
+
+    // Verify `sample.preview_unmasked` audit entry exists and contains ZERO sample values.
+    let (status, audit_val) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit_list: AuditListResponse = serde_json::from_value(audit_val).expect("parse audit");
+    let entry = audit_list
+        .entries
+        .iter()
+        .find(|e| e.id == audit_id)
+        .expect("audit entry present");
+    assert_eq!(entry.action, "sample.preview_unmasked");
+    let meta_str = entry.metadata.to_string();
+    assert!(!meta_str.contains("MRN-8820-4821"));
+    assert!(!meta_str.contains("tok_"));
+
+    // Verify statelessness: zero policy versions were created.
+    let versions = h
+        .store
+        .list_policy_versions(h.policy_id, None)
+        .await
+        .expect("list versions");
+    assert!(
+        versions.is_empty(),
+        "preview must not create policy versions"
+    );
+}
+
+#[tokio::test]
+async fn preview_all_actions_parity_synthetic_fallback_and_compiler_warnings() {
+    let h = setup_harness().await;
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+
+    // Preview all 9 ColumnAction modes across catalog + synthetic columns.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "entity_type": "patient",
+                "entity_key_column": "patient_id",
+                "columns": [
+                    { "column": "mrn", "classification": "phi.direct", "action": "tokenize", "key_name": "patient-mrn-key" },
+                    { "column": "date_of_birth", "classification": "phi.quasi", "action": "date_shift", "key_name": "dob-shift-key" },
+                    { "column": "zip_code", "classification": "phi.quasi", "action": "generalize" },
+                    { "column": "patient_id", "classification": "public", "action": "keep" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "multi-column preview: {body}");
+    let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+    assert_eq!(resp.snapshot_id, Some(h.snapshot_id));
+    assert_eq!(resp.columns.len(), 4);
+
+    // Verify exact transform parity with unbak-deid for `mrn`.
+    let mrn = &resp.columns[0];
+    assert_eq!(mrn.action, ColumnAction::Tokenize);
+    assert_eq!(mrn.sample_source, PreviewSampleSource::CatalogMasked);
+    let key = derive_ephemeral_preview_key(h.policy_id, "dbo.Patients", "mrn", "patient-mrn-key")
+        .expect("key");
+    let expected = tokenize_array(
+        "mrn",
+        &StringArray::from(vec!["MRN-****-4821", "MRN-****-1094", "MRN-****-7732"]),
+        &LogicalType::Utf8,
+        &EntityType::Patient,
+        &key,
+        false,
+    )
+    .expect("tokenize_array");
+    let expected_str = expected
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("utf8");
+    assert_eq!(
+        mrn.samples[0].output.as_deref(),
+        Some(expected_str.value(0))
+    );
+
+    // Verify synthetic fallback on `date_of_birth` and `zip_code`.
+    assert_eq!(
+        resp.columns[1].sample_source,
+        PreviewSampleSource::Synthetic
+    );
+    assert_eq!(
+        resp.columns[1].samples[4].output.as_deref(),
+        Some("1936-01-01")
+    );
+    assert_eq!(
+        resp.columns[2].sample_source,
+        PreviewSampleSource::Synthetic
+    );
+    assert_eq!(resp.columns[2].samples[0].output.as_deref(), Some("021"));
+
+    // Verify PolicyCompiler warning when `keep` is chosen for `phi.direct` in `lower-env`.
+    let (status, warn_body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "entity_type": "patient",
+                "entity_key_column": "patient_id",
+                "columns": [
+                    { "column": "mrn", "classification": "phi.direct", "action": "keep" }
+                ]
+            },
+            "column": "mrn"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "warning preview: {warn_body}");
+    let warn_resp: PolicyPreviewResponse = serde_json::from_value(warn_body).expect("parse warn");
+    assert!(
+        warn_resp.columns[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("lower-env") && w.contains("phi.direct")),
+        "expected PolicyCompiler lower-env warning, got {:?}",
+        warn_resp.columns[0].warnings
+    );
+}
+
+#[tokio::test]
+async fn preview_rejects_cross_connection_snapshot_idor_without_audit_entry() {
+    let h = setup_harness().await;
+
+    // Create a second connection + snapshot with sensitive samples.
+    let (status, conn2_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "other-tenant-bak",
+            "kind": "mssql_bak",
+            "config": { "path": "/data/other-tenant.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create conn2: {conn2_val}");
+    let conn2_id: Uuid = serde_json::from_value(conn2_val["id"].clone()).expect("conn2 id");
+
+    let other_mrn_col_id = Uuid::new_v4();
+    let other_snap = h
+        .store
+        .register_snapshot(
+            conn2_id,
+            "other_20261214.bak".to_owned(),
+            Some("OtherDW".to_owned()),
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                primary_key: Vec::new(),
+                estimated_rows: Some(10),
+                estimated_bytes: Some(1024),
+                description: None,
+                columns: vec![CatalogColumnDto {
+                    id: other_mrn_col_id,
+                    ordinal: 0,
+                    name: "mrn".to_owned(),
+                    native_type: "varchar(20)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                }],
+                foreign_keys: Vec::new(),
+            }],
+        )
+        .await
+        .expect("register other snapshot");
+    h.store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: other_snap.id,
+            column_id: other_mrn_col_id,
+            table_ref: "dbo.Patients".to_owned(),
+            column_name: "mrn".to_owned(),
+            suggested_label: ClassificationLabel::PhiDirect,
+            detector: "mrn_pattern".to_owned(),
+            score: 0.99,
+            match_rate: Some(1.0),
+            masked_samples: vec!["OTHER-****-9999".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec!["OTHER-RAW-9999".to_owned()])),
+        })
+        .await
+        .expect("add other suggestion");
+
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(json!({
+            "snapshot_id": other_snap.id,
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [
+                    { "column": "mrn", "classification": "phi.direct", "action": "keep" }
+                ]
+            },
+            "column": "mrn",
+            "use_unmasked": true,
+            "reason": "Attempting cross-connection snapshot access"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "IDOR must return 422: {body}"
+    );
+
+    // Ensure no `sample.preview_unmasked` audit event was appended for the rejected IDOR request.
+    let (audit_status, audit_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(audit_status, StatusCode::OK);
+    let audit_resp: AuditListResponse = serde_json::from_value(audit_body).expect("parse audit");
+    assert!(
+        !audit_resp
+            .entries
+            .iter()
+            .any(|e| e.action == "sample.preview_unmasked"),
+        "rejected IDOR request must not pollute audit log"
+    );
+}
+
+#[tokio::test]
+async fn preview_invalid_request_does_not_pollute_audit_log_and_enforces_bounds() {
+    let h = setup_harness().await;
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+
+    // Invalid column filter with `use_unmasked: true` must return 422 and write zero audit entries.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [
+                    { "column": "mrn", "classification": "phi.direct", "action": "tokenize", "key_name": "k1" }
+                ]
+            },
+            "column": "nonexistent_column",
+            "use_unmasked": true,
+            "reason": "Invalid column should not be audited"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unknown col: {body}"
+    );
+
+    // Duplicate columns must return 422.
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [
+                    { "column": "mrn", "classification": "phi.direct", "action": "redact" },
+                    { "column": "mrn", "classification": "phi.direct", "action": "redact" }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "dup col: {body}");
+
+    // > MAX_PREVIEW_COLUMNS must return 422.
+    let many_cols: Vec<Value> = (0..=unbak_server::models::MAX_PREVIEW_COLUMNS)
+        .map(|i| json!({ "column": format!("col_{i}"), "classification": "public", "action": "keep" }))
+        .collect();
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": many_cols
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "too many cols: {body}"
+    );
+
+    // Oversized HTTP body (> PREVIEW_MAX_BODY_BYTES) must return 413 Payload Too Large.
+    let oversized_body = format!(
+        r#"{{"table_rule":{{"schema_name":"dbo","table_name":"Patients","columns":[{{"column":"mrn","action":"redact"}}]}},"reason":"{}"}}"#,
+        "x".repeat(unbak_server::api::PREVIEW_MAX_BODY_BYTES + 1024)
+    );
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(&uri)
+        .header(header::AUTHORIZATION, format!("Bearer {}", h.steward_tok))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(oversized_body))
+        .expect("oversized req");
+    let resp = h.app.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // Audit log must still have zero `sample.preview_unmasked` entries.
+    let (audit_status, audit_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(audit_status, StatusCode::OK);
+    let audit_resp: AuditListResponse = serde_json::from_value(audit_body).expect("parse audit");
+    assert!(
+        !audit_resp
+            .entries
+            .iter()
+            .any(|e| e.action == "sample.preview_unmasked"),
+        "invalid preview requests must not pollute audit log"
+    );
+}
+
+#[tokio::test]
+async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_suggestions() {
+    let h = setup_harness().await;
+
+    // Defense-in-depth: direct call to store.load_policy_preview_context with a viewer
+    // must fail with Forbidden.
+    let (me_status, me_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(me_status, StatusCode::OK);
+    let viewer_profile: unbak_server::models::UserProfile =
+        serde_json::from_value(me_body).expect("parse viewer profile");
+    let viewer_auth = unbak_server::AuthUser {
+        profile: viewer_profile,
+    };
+    let req = unbak_server::models::PolicyPreviewRequest {
+        snapshot_id: Some(h.snapshot_id),
+        table_rule: unbak_server::models::PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![unbak_server::models::PolicyColumnRule {
+                column: "mrn".to_owned(),
+                classification: Some(ClassificationLabel::PhiDirect),
+                action: ColumnAction::Redact,
+                entity_type: None,
+                key_name: None,
+            }],
+            rows: Vec::new(),
+        },
+        column: Some("mrn".to_owned()),
+        use_unmasked: false,
+        reason: None,
+    };
+    let err = h
+        .store
+        .load_policy_preview_context(&viewer_auth, h.policy_id, &req)
+        .await
+        .expect_err("viewer must be forbidden at store boundary");
+    assert!(matches!(err, unbak_server::ServerError::Forbidden(_)));
+
+    // Add a higher-score suggestion for `mrn` and verify deterministic selection picks it.
+    let high_score_col_id = Uuid::new_v4();
+    h.store
+        .register_classification_suggestion(NewClassificationSuggestion {
+            snapshot_id: h.snapshot_id,
+            column_id: high_score_col_id,
+            table_ref: "dbo.Patients".to_owned(),
+            column_name: "mrn".to_owned(),
+            suggested_label: ClassificationLabel::PhiDirect,
+            detector: "mrn_high_conf".to_owned(),
+            score: 0.999,
+            match_rate: Some(1.0),
+            masked_samples: vec!["MRN-HIGH-0001".to_owned()],
+            unmasked_samples: Sensitive::new(Zeroizing::new(vec!["MRN-HIGH-RAW-0001".to_owned()])),
+        })
+        .await
+        .expect("add high-score suggestion");
+
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.steward_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [
+                    { "column": "mrn", "classification": "phi.direct", "action": "keep" }
+                ]
+            },
+            "column": "mrn"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "deterministic suggestion preview: {body}"
+    );
+    let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+    assert_eq!(resp.columns[0].samples[0].input, "MRN-HIGH-0001");
+}

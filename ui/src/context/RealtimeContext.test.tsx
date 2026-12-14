@@ -275,12 +275,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
   it('updates user permissions live on profile_updated without logging out, then signs out immediately on session_revoked', async () => {
     const viewer = userByName('pat.viewer');
     const admin = userByName('casey.admin');
-    renderAppAs('pat.viewer', 'users');
+    renderAppAs('pat.viewer', 'security');
 
-    // Viewer starts without audit:read, so the Post-Quantum Security & Audit tab is hidden.
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    // Viewer starts without audit:read, so the audit log is hidden behind the permission gate.
+    expect(await screen.findByText(/security & audit permissions required/i)).toBeInTheDocument();
     expect(
-      screen.queryByRole('tab', { name: /post-quantum security & audit/i }),
+      screen.queryByRole('region', { name: /post-quantum signed audit log/i }),
     ).not.toBeInTheDocument();
 
     // Admin grants `audit:read` override to `pat.viewer` concurrently -> live profile_updated!
@@ -315,9 +315,9 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       });
     });
 
-    // Without reloading or logging out, the Post-Quantum Security & Audit tab unlocks live!
+    // Without reloading or logging out, the tamper-evident audit log unlocks live!
     expect(
-      await screen.findByRole('tab', { name: /post-quantum security & audit/i }),
+      await screen.findByRole('region', { name: /post-quantum signed audit log/i }),
     ).toBeInTheDocument();
     expect(
       await screen.findByRole('region', {

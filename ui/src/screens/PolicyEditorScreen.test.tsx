@@ -495,19 +495,28 @@ describe('PolicyEditorScreen', () => {
     });
 
     // Conflict banner appears, local edits stay intact, and Compare / Save / Reload work.
+    const statusRegion = screen.getByTestId('policy-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
     const banner = await screen.findByTestId('policy-conflict-banner');
-    expect(banner).toHaveTextContent(/newer version v4 is available/i);
+    const conflictAlert = within(banner).getByRole('alert');
+    expect(conflictAlert).toHaveTextContent(/newer version v4 is available/i);
+    expect(within(conflictAlert).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
 
     await user.click(within(banner).getByRole('button', { name: /compare changes/i }));
     const diff = screen.getByTestId('policy-conflict-diff');
     expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
 
-    // Save my edits as v5 resolves conflict and clears unsaved badge.
+    // Save my edits as v5 resolves conflict, reuses the persistent status node, and clears unsaved badge.
     await user.click(within(banner).getByRole('button', { name: /save my edits as v5/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v5/i,
-    );
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/saved as draft v5/i);
+    });
+    expect(screen.getByTestId('policy-status-region')).toBe(statusRegion);
     expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
   });
@@ -715,5 +724,249 @@ describe('PolicyEditorScreen', () => {
     await user.click(screen.getByRole('checkbox', { name: /allow column mrn/i }));
     expect(overrideColumn).toHaveValue('');
     expect(within(overrideColumn).queryByRole('option', { name: 'mrn' })).not.toBeInTheDocument();
+  });
+
+  it('opens Column Preview drawer, updates live on action/key edits, surfaces warnings, and falls back to synthetic inputs', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
+    await user.click(previewMrnButton);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.mrn',
+    );
+    expect(within(drawer).getByTestId('column-preview-badge')).toHaveTextContent(
+      'tokenize · phi.direct',
+    );
+
+    // Wait for debounced preview response with masked catalog samples.
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /masked catalog samples/i,
+    );
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /raw phi is never exposed/i,
+    );
+    const firstTokenCell = within(drawer)
+      .getByTestId('column-preview-table')
+      .querySelector('tbody tr:first-child td:last-child');
+    const initialToken = firstTokenCell?.textContent ?? '';
+    expect(initialToken).toMatch(/^tok_[0-9a-f]{12}$/);
+
+    // Steward does not have samples:unmask, so audited unmasked preview is not shown.
+    expect(
+      within(drawer).queryByRole('region', { name: /audited unmasked preview/i }),
+    ).not.toBeInTheDocument();
+
+    // Changing Key name triggers a live debounced update with a different token output.
+    const keyInput = screen.getByLabelText(/key name for mrn/i);
+    await user.clear(keyInput);
+    await user.type(keyInput, 'alternate-mrn-key');
+    await waitFor(() => {
+      const updatedToken =
+        within(drawer)
+          .getByTestId('column-preview-table')
+          .querySelector('tbody tr:first-child td:last-child')?.textContent ?? '';
+      expect(updatedToken).toMatch(/^tok_[0-9a-f]{12}$/);
+      expect(updatedToken).not.toBe(initialToken);
+    });
+
+    // Changing Action to `keep` on phi.direct in lower-env surfaces validation warnings without failing preview.
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'keep');
+    const warningsBox = await within(drawer).findByTestId('column-preview-warnings');
+    expect(warningsBox).toHaveTextContent(/cannot use action `keep` in lower-env/i);
+    expect(
+      within(drawer)
+        .getByTestId('column-preview-table')
+        .querySelector('tbody tr:first-child td:last-child'),
+    ).toHaveTextContent('MRN-****-4821');
+
+    // Switching to date_of_birth (no cached samples) uses deterministic synthetic fallback.
+    await user.click(screen.getByRole('button', { name: /^preview date_of_birth$/i }));
+    const dobDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(await within(dobDrawer).findByText('Synthetic Input')).toBeInTheDocument();
+    expect(within(dobDrawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /no cached samples for this column/i,
+    );
+
+    // Close drawer via Close button.
+    await user.click(within(dobDrawer).getByRole('button', { name: /close column preview/i }));
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('allows approvers to run audited unmasked previews with a mandatory reason and hides preview from viewers', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('morgan.approver', 'policies');
+
+    await screen.findByText('v3');
+    await user.click(await screen.findByRole('button', { name: /^preview mrn$/i }));
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+
+    // Blank reason shows validation alert.
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+    expect(within(unmaskSection).getByRole('alert')).toHaveTextContent(/enter a business reason/i);
+
+    // Valid reason runs audited unmasked preview and displays audit entry ID.
+    await user.type(
+      within(unmaskSection).getByLabelText(/unmasked preview reason/i),
+      'Approver verification of MRN tokenization format',
+    );
+    await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
+
+    expect(await within(drawer).findByText('Unmasked Input')).toBeInTheDocument();
+    expect(within(drawer).getByText('MRN-8820-4821')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(/audit /i);
+
+    // Returning to masked samples switches back cleanly.
+    await user.click(within(unmaskSection).getByRole('button', { name: /use masked samples/i }));
+    expect(await within(drawer).findByText('Masked Input')).toBeInTheDocument();
+    unmount();
+
+    // Viewer lacks policies:author / policies:approve and does not see preview triggers.
+    renderAppAs('pat.viewer', 'policies');
+    await screen.findByText('v3');
+    expect(screen.queryByRole('button', { name: /^preview mrn$/i })).not.toBeInTheDocument();
+  });
+
+  it('manages drawer focus, dismisses unmask form before closing on Escape, and clears stale samples on error', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'policies');
+
+    await screen.findByText('v3');
+    const previewMrnButton = await screen.findByRole('button', { name: /^preview mrn$/i });
+    await user.click(previewMrnButton);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(drawer).toHaveFocus();
+    expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    // Open inline unmask form, press Escape -> form dismisses but drawer stays open.
+    const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
+    await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
+    expect(within(unmaskSection).getByLabelText(/unmasked preview reason/i)).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      within(unmaskSection).queryByLabelText(/unmasked preview reason/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: /column preview/i })).toBeInTheDocument();
+
+    // Second Escape closes drawer and restores focus to the Preview mrn button.
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(previewMrnButton).toHaveFocus();
+
+    // Reopen drawer, wait for data, then simulate a server error on next edit -> stale data is cleared.
+    await user.click(previewMrnButton);
+    const reopened = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(await within(reopened).findByTestId('column-preview-table')).toBeInTheDocument();
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'preview backend unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+    const reopenedUnmask = within(reopened).getByRole('region', {
+      name: /audited unmasked preview/i,
+    });
+    await user.click(within(reopenedUnmask).getByRole('button', { name: /preview unmasked/i }));
+    await user.type(
+      within(reopenedUnmask).getByLabelText(/unmasked preview reason/i),
+      'Triggering error state check',
+    );
+    await user.click(within(reopenedUnmask).getByRole('button', { name: /run audited preview/i }));
+    expect(await within(reopened).findByTestId('column-preview-error')).toHaveTextContent(
+      /preview backend unavailable/i,
+    );
+    expect(within(reopened).queryByTestId('column-preview-table')).not.toBeInTheDocument();
+  });
+
+  it('shows retryable error state when policy version fails to load and Submitting… while submitting for approval', async () => {
+    const user = userEvent.setup();
+    let failVersion = true;
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, () => {
+        if (failVersion) {
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Policy version service offline' } },
+            { status: 403 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load policy version/i);
+    expect(alert).toHaveTextContent(/policy version service offline/i);
+    expect(screen.queryByText(/no policies yet/i)).not.toBeInTheDocument();
+
+    failVersion = false;
+    server.resetHandlers();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('v3')).toBeInTheDocument();
+
+    // Switch to Analytics Prod Export (draft v1) and verify Submitting… pending state.
+    let resolveSubmit!: () => void;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions/:version/submit`, async () => {
+        await new Promise<void>((r) => {
+          resolveSubmit = r;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000099',
+          policy_id: '00000000-0000-4000-8008-000000000002',
+          version: 1,
+          status: 'in_review',
+          spec: { version: 1, mode: 'prod-analytics', default_action: 'drop', tables: {} },
+          created_by: '00000000-0000-4000-8001-000000000002',
+          created_at: '2026-12-01T00:00:00Z',
+        });
+      }),
+    );
+
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
+    const submitBtn = await screen.findByRole('button', { name: /submit v1 for approval/i });
+    await user.click(submitBtn);
+
+    const submittingBtn = await screen.findByRole('button', { name: /submitting…/i });
+    expect(submittingBtn).toBeDisabled();
+    expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveSubmit();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /submitting…/i })).not.toBeInTheDocument(),
+    );
+  });
+
+  it('uses 2xl split with min-w-0 containers and responsive Key name sizing so allow-list fits at 1280px', async () => {
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    expect(tableList).toHaveClass('2xl:col-span-4', 'min-w-0');
+    expect(tableList.parentElement).toHaveClass('2xl:grid-cols-12');
+    expect(tableList.parentElement).not.toHaveClass('xl:grid-cols-12');
+
+    const keyInput = screen.getByLabelText(/key name for mrn/i);
+    expect(keyInput).toHaveClass('w-full', 'min-w-[7.5rem]');
+    expect(keyInput).not.toHaveClass('w-40');
   });
 });

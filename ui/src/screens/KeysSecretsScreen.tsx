@@ -5,8 +5,10 @@ import { useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef } from '../api/types';
 import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
 import { OutlinedButton, TextInput } from '../components/FormControls';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 
@@ -106,26 +108,24 @@ export function KeysSecretsScreen() {
           </div>
         </section>
       ) : (
-        <>
+        <div>
           {!canManageKeys && (
             <p
               role="note"
-              className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600"
+              className="mb-6 rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs text-slate-600"
             >
               Read-only key view: creating and rotating envelope-encrypted keys requires the{' '}
               <code className="font-mono">keys:manage</code> permission (Admin role).
             </p>
           )}
 
-          {statusMessage && (
-            <div
-              role="status"
-              aria-live="polite"
-              className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
-            >
-              {statusMessage}
-            </div>
-          )}
+          <LiveStatusRegion
+            message={statusMessage}
+            tone="success"
+            testId="keys-status-region"
+            className="mb-6"
+            onDismiss={() => setStatusMessage(null)}
+          />
 
           <section
             aria-labelledby="keys-heading"
@@ -161,7 +161,9 @@ export function KeysSecretsScreen() {
             </div>
 
             {keysQuery.isLoading && (
-              <div className="px-5 py-6 text-sm text-slate-500">Loading keys…</div>
+              <LoadingStatus className="px-5 py-6 text-sm text-slate-500">
+                Loading keys…
+              </LoadingStatus>
             )}
             {keysQuery.error && (
               <div className="p-5">
@@ -181,7 +183,7 @@ export function KeysSecretsScreen() {
             )}
 
             {secrets.length > 0 && (
-              <div role="region" aria-label="Keys and secrets table" className="overflow-x-auto">
+              <ScrollableRegion ariaLabel="Keys and secrets table">
                 <table className="min-w-full text-left text-xs">
                   <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                     <tr>
@@ -254,7 +256,7 @@ export function KeysSecretsScreen() {
                     ))}
                   </tbody>
                 </table>
-              </div>
+              </ScrollableRegion>
             )}
           </section>
 
@@ -376,7 +378,7 @@ export function KeysSecretsScreen() {
               </>
             )}
           </ModalDialog>
-        </>
+        </div>
       )}
     </div>
   );
