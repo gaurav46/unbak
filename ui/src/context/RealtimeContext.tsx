@@ -94,7 +94,7 @@ const EMPTY_TOASTS: readonly RealtimeEvent[] = [];
 
 function initialTransportKind(options?: RealtimeClientOptions): RealtimeTransportKind {
   const useMockBus =
-    options?.useMockBus ?? (import.meta.env.DEV && import.meta.env.VITE_USE_MOCKS !== 'false');
+    import.meta.env.DEV && (options?.useMockBus ?? import.meta.env.VITE_USE_MOCKS !== 'false');
   if (useMockBus) return 'mock-bus';
   if (options?.createSharedWorker || typeof SharedWorker !== 'undefined') return 'shared-worker';
   return 'direct-ws';
