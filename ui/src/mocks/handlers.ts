@@ -1930,6 +1930,7 @@ export const handlers: HttpHandler[] = [
       );
     }
     state.connections.splice(idx, 1);
+    state.discoveryJobs = state.discoveryJobs.filter((j) => j.connection_id !== id);
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),

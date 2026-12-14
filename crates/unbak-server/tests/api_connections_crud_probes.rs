@@ -813,7 +813,16 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         "172.16.0.1",
         "192.168.1.1",
         "100.64.0.1",
+        "192.0.0.1",
+        "198.18.0.1",
+        "192.0.2.1",
         "fc00::1",
+        "64:ff9b::169.254.169.254",
+        "::ffff:0:169.254.169.254",
+        "2002:a9fe:a9fe::1",
+        "2001:db8::1",
+        "[::1]",
+        "fe80::1%eth0",
     ];
 
     for host in blocked_hosts {
@@ -884,6 +893,9 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         "::1",
         "::ffff:169.254.169.254",
         "::ffff:127.0.0.1",
+        "64:ff9b::169.254.169.254",
+        "::ffff:0:169.254.169.254",
+        "2002:a9fe:a9fe::1",
         "fe80::1",
         "0.0.0.0",
         "255.255.255.255",

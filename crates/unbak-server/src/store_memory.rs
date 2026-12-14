@@ -1796,6 +1796,9 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
                 guard.connections.remove(&connection_id);
+                guard
+                    .discovery_jobs
+                    .retain(|_, j| j.connection_id != connection_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),

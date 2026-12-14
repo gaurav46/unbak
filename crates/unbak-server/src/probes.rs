@@ -800,6 +800,15 @@ fn validate_ipv4(v4: Ipv4Addr, policy: ProbePolicy) -> std::result::Result<(), &
     if octets[0] >= 240 {
         return Err("reserved address (240.0.0.0/4)");
     }
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return Err("IETF protocol assignment address (192.0.0.0/24)");
+    }
+    if octets[0] == 198 && (octets[1] == 18 || octets[1] == 19) {
+        return Err("benchmarking address (198.18.0.0/15)");
+    }
+    if v4.is_documentation() {
+        return Err("documentation address (TEST-NET)");
+    }
     if v4.is_private() {
         if policy.allow_private_networks {
             return Ok(());
@@ -842,6 +851,36 @@ fn validate_ipv6(v6: Ipv6Addr, policy: ProbePolicy) -> std::result::Result<(), &
     if v6.is_multicast() {
         return Err("multicast IPv6 address (ff00::/8)");
     }
+    // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48 (RFC 8215)
+    if segments[0] == 0x0064
+        && segments[1] == 0xff9b
+        && ((segments[2] == 0 && segments[3] == 0 && segments[4] == 0 && segments[5] == 0)
+            || segments[2] == 0x0001)
+    {
+        return Err("NAT64 translated IPv6 address (64:ff9b::/96 or 64:ff9b:1::/48)");
+    }
+    // IPv4-translated addresses ::ffff:0:0:0/96 (RFC 2765)
+    if segments[0] == 0
+        && segments[1] == 0
+        && segments[2] == 0
+        && segments[3] == 0
+        && segments[4] == 0xffff
+        && segments[5] == 0
+    {
+        return Err("IPv4-translated IPv6 address (::ffff:0:0:0/96)");
+    }
+    // Discard-only prefix 100::/64 (RFC 6666)
+    if segments[0] == 0x0100 && segments[1] == 0 && segments[2] == 0 && segments[3] == 0 {
+        return Err("discard-only IPv6 address (100::/64)");
+    }
+    // Teredo 2001::/32 (RFC 4380) and 6to4 2002::/16 (RFC 3056) tunneling prefixes
+    if (segments[0] == 0x2001 && segments[1] == 0x0000) || segments[0] == 0x2002 {
+        return Err("IPv6 tunneling prefix (Teredo/6to4)");
+    }
+    // Documentation prefix 2001:db8::/32 (RFC 3849)
+    if segments[0] == 0x2001 && segments[1] == 0x0db8 {
+        return Err("documentation IPv6 address (2001:db8::/32)");
+    }
     // Unique Local Address fc00::/7
     if (segments[0] & 0xfe00) == 0xfc00 {
         if policy.allow_private_networks {
@@ -856,7 +895,15 @@ fn validate_probe_hostname(
     host: &str,
     policy: ProbePolicy,
 ) -> std::result::Result<(), &'static str> {
-    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let trimmed = host.trim();
+    if trimmed.contains('%') {
+        return Err("scoped IPv6 zone identifier is not permitted");
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
     if normalized.is_empty() {
         return Err("empty target hostname");
     }
