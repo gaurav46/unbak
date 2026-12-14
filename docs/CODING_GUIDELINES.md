@@ -161,8 +161,10 @@ Run the canonical CI-enforced verification commands in
 
 - Migrations live in `migrations/` as numbered, **reversible** pairs:
   `NNNN_description.up.sql` and `NNNN_description.down.sql`. The local Postgres in
-  `deploy/docker-compose.yml` mounts only `0001_initial_schema.up.sql` on first start and does not
-  auto-apply `0002`, `0003`, or `0004` (apply those manually if needed).
+  `deploy/docker-compose.yml` mounts each `*.up.sql` file into `/docker-entrypoint-initdb.d/` in
+  lexical order and applies them on first start (when adding a new migration, also mount it in
+  `deploy/docker-compose.yml` and recreate an existing `postgres_data` volume with
+  `docker compose -f deploy/docker-compose.yml down -v`).
 - The server reaches storage through the `MetadataStore` trait. Today it runs on `InMemoryStore`; the
   Postgres store implements the same trait and must pass the same API tests.
 - When the Postgres store lands: use compile-time-checked `sqlx::query!` macros and commit the

@@ -73,7 +73,7 @@ rustc --version   # rustc 1.100.0
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -230,7 +230,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | Service | Address | Default user / password (override in a `.env`) |
 |---|---|---|
-| Postgres | `127.0.0.1:5432`, db `unbak` (`deploy/docker-compose.yml` mounts only `0001_initial_schema.up.sql` on first start; apply `0002`–`0004` manually if needed) | `unbak_dev` / `dev_only_change_me` |
+| Postgres | `127.0.0.1:5432`, db `unbak` (mounted `migrations/*.up.sql` files applied on first start; recreate `postgres_data` with `down -v` after new migrations) | `unbak_dev` / `dev_only_change_me` |
 | ClickHouse | HTTP `127.0.0.1:8123`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
 | Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
 
