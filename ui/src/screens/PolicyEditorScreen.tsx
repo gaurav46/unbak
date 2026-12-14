@@ -41,11 +41,20 @@ import type {
   PolicyTableRule,
   TargetMode,
 } from '../api/types';
+import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
-import { Checkbox, OutlinedButton, Select, TextInput } from '../components/FormControls';
+import { EmptyState } from '../components/EmptyState';
+import {
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
@@ -200,40 +209,49 @@ export function PolicyEditorScreen({
             </>
           )}
         </InlineDisclosure>
-        {policiesQuery.isLoading && (
-          <LoadingStatus className="p-4 text-xs text-slate-500">Loading…</LoadingStatus>
-        )}
-        {policiesQuery.error && (
-          <div className="p-3">
-            <QueryErrorBanner
-              error={policiesQuery.error}
-              title="Unable to load policies."
-              onRetry={() => void policiesQuery.refetch()}
-              isRetrying={policiesQuery.isFetching}
-            />
-          </div>
-        )}
-        <ul className="p-2 space-y-1">
-          {policies.map((p) => (
-            <li key={p.id}>
-              <button
-                type="button"
-                aria-pressed={policy?.id === p.id}
-                onClick={() => handleSelectPolicy(p.id)}
-                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm ${
-                  policy?.id === p.id
-                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                    : 'hover:bg-slate-50 text-slate-800'
-                }`}
-              >
-                <div className="font-medium">{p.name}</div>
-                <div className="text-[11px] text-slate-500">
-                  {p.environment} · {p.target_mode} · v{p.latest_version}
-                </div>
-              </button>
-            </li>
-          ))}
-        </ul>
+        <AsyncSection
+          isLoading={policiesQuery.isLoading}
+          error={policiesQuery.error}
+          isEmpty={policies.length === 0}
+          onRetry={() => void policiesQuery.refetch()}
+          isRetrying={policiesQuery.isFetching}
+          loadingLabel="Loading policies…"
+          loadingClassName="p-4 text-xs"
+          errorTitle="Unable to load policies."
+          errorClassName="p-3"
+          empty={
+            <div className="p-3">
+              <EmptyState
+                compact
+                icon={<ShieldCheck className="h-4 w-4" />}
+                title="No policies"
+                description="Use New Policy above to create one."
+              />
+            </div>
+          }
+        >
+          <ul className="p-2 space-y-1">
+            {policies.map((p) => (
+              <li key={p.id}>
+                <button
+                  type="button"
+                  aria-pressed={policy?.id === p.id}
+                  onClick={() => handleSelectPolicy(p.id)}
+                  className={`w-full rounded-lg px-2.5 py-2 text-left text-sm ${
+                    policy?.id === p.id
+                      ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                      : 'hover:bg-slate-50 text-slate-800'
+                  }`}
+                >
+                  <div className="font-medium">{p.name}</div>
+                  <div className="text-[11px] text-slate-500">
+                    {p.environment} · {p.target_mode} · v{p.latest_version}
+                  </div>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </AsyncSection>
       </aside>
 
       <div className="lg:col-span-9 min-w-0">
@@ -247,10 +265,24 @@ export function PolicyEditorScreen({
             onOpenKeys={onOpenKeys}
           />
         ) : (
-          !policiesQuery.isLoading && (
-            <div className="rounded-xl border border-slate-200 bg-white p-6 text-sm text-slate-500">
-              No policies yet.
-            </div>
+          !policiesQuery.isLoading &&
+          !policiesQuery.error && (
+            <EmptyState
+              icon={<ShieldCheck className="h-5 w-5" />}
+              title="No policies yet"
+              description="Create your first deny-by-default policy to configure table allow-lists and column de-identification rules."
+              action={
+                canAuthor ? (
+                  <ActionButton
+                    onClick={() => setShowCreate(true)}
+                    icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                  >
+                    New Policy
+                  </ActionButton>
+                ) : undefined
+              }
+            />
           )
         )}
       </div>
@@ -370,13 +402,14 @@ function CreatePolicyForm({ onCreated }: { onCreated: (policy: Policy) => void }
           {error}
         </div>
       )}
-      <button
+      <ActionButton
         type="submit"
-        disabled={createPolicy.isPending}
-        className="rounded-full bg-indigo-600 px-2.5 py-1 font-semibold text-white"
+        pending={createPolicy.isPending}
+        pendingLabel="Creating…"
+        className="rounded-full px-2.5 py-1 text-xs font-semibold"
       >
         Create Policy
-      </button>
+      </ActionButton>
     </form>
   );
 }
@@ -620,7 +653,13 @@ function PolicyVersionEditor({
                 Unsaved changes
               </span>
             )}
-            {latest ? (
+            {versionQuery.isLoading ? (
+              <LoadingStatus as="p" className="text-slate-500">
+                Loading version…
+              </LoadingStatus>
+            ) : versionQuery.error ? (
+              <span className="font-medium text-rose-700">Version unavailable</span>
+            ) : latest ? (
               <>
                 <span className="font-mono">v{latest.version}</span>
                 <PolicyStateBadge state={latest.state} />
@@ -635,54 +674,56 @@ function PolicyVersionEditor({
           Table allow-list (deny-by-default): only the tables and columns listed in a version are
           read. The server validates every version when it is saved.
         </p>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!editable || !dirty || createVersion.isPending}
-            onClick={saveVersion}
-            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
-          >
-            <Save className="h-3.5 w-3.5" aria-hidden="true" />
-            Save as v{policy.latest_version + 1} (draft)
-          </button>
-          {dirty && (
-            <OutlinedButton
-              disabled={!editable || createVersion.isPending}
-              onClick={discardDraft}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <ActionButton
+              disabled={!editable || !dirty}
+              pending={createVersion.isPending}
+              pendingLabel="Saving…"
+              onClick={saveVersion}
+              icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
+              className="rounded-full px-3 py-1.5 text-xs font-semibold"
             >
-              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-              Discard draft
-            </OutlinedButton>
-          )}
-          {latest && (
-            <OutlinedButton
-              disabled={!editable || dirty || latest?.state !== 'draft' || submitVersion.isPending}
-              onClick={submitForApproval}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-            >
-              <Send className="h-3.5 w-3.5" aria-hidden="true" />
-              Submit v{policy.latest_version} for Approval
-            </OutlinedButton>
-          )}
-          {!canAuthor && (
-            <span className="text-xs text-slate-500">
-              Editing requires the Data Steward or Admin role.
-            </span>
-          )}
-        </div>
-        {message && (
-          <div
-            role={message.tone === 'error' ? 'alert' : 'status'}
-            className={`rounded-md px-3 py-2 text-sm ${
-              message.tone === 'error'
-                ? 'border border-rose-200 bg-rose-50 text-rose-800'
-                : 'border border-emerald-200 bg-emerald-50 text-emerald-800'
-            }`}
-          >
-            {message.text}
+              Save as v{policy.latest_version + 1} (draft)
+            </ActionButton>
+            {dirty && (
+              <OutlinedButton
+                disabled={!editable || createVersion.isPending}
+                onClick={discardDraft}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                Discard draft
+              </OutlinedButton>
+            )}
+            {latest && (
+              <ActionButton
+                tone="outlined"
+                disabled={!editable || dirty || latest?.state !== 'draft'}
+                pending={submitVersion.isPending}
+                pendingLabel="Submitting…"
+                onClick={submitForApproval}
+                icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                Submit v{policy.latest_version} for Approval
+              </ActionButton>
+            )}
+            {!canAuthor && (
+              <span className="text-xs text-slate-500">
+                Editing requires the Data Steward or Admin role.
+              </span>
+            )}
           </div>
-        )}
+          <LiveStatusRegion
+            message={message?.text ?? null}
+            tone={message?.tone === 'error' ? 'error' : 'success'}
+            testId="policy-status-region"
+            alertTestId="policy-status-alert"
+            className="mt-3"
+            onDismiss={() => setMessage(null)}
+          />
+        </div>
         {versionQuery.error && (
           <QueryErrorBanner
             error={versionQuery.error}
@@ -701,7 +742,7 @@ function PolicyVersionEditor({
         >
           <div className="flex items-start gap-2.5">
             <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
-            <div className="min-w-0 flex-1 space-y-1 text-xs">
+            <div role="alert" className="min-w-0 flex-1 space-y-1 text-xs">
               <p className="font-semibold text-sm text-amber-900">
                 Newer version v{latest.version} is available
               </p>
@@ -723,15 +764,16 @@ function PolicyVersionEditor({
               <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
               {showConflictDiff ? 'Hide comparison' : 'Compare changes'}
             </OutlinedButton>
-            <button
-              type="button"
-              disabled={!editable || createVersion.isPending}
+            <ActionButton
+              disabled={!editable}
+              pending={createVersion.isPending}
+              pendingLabel="Saving…"
               onClick={saveVersion}
-              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
+              className="rounded-full px-3 py-1.5 text-xs font-semibold"
             >
-              <Save className="h-3.5 w-3.5" aria-hidden="true" />
               Save my edits as v{policy.latest_version + 1}
-            </button>
+            </ActionButton>
             <OutlinedButton
               disabled={createVersion.isPending}
               onClick={reloadLatestVersion}
@@ -743,9 +785,10 @@ function PolicyVersionEditor({
           </div>
 
           {showConflictDiff && (
-            <div
+            <ScrollableRegion
+              ariaLabel="Policy conflict diff table"
               data-testid="policy-conflict-diff"
-              className="rounded-lg border border-amber-600 bg-white overflow-x-auto"
+              className="rounded-lg border border-amber-600 bg-white"
             >
               {conflictDiff.length === 0 ? (
                 <p className="px-3.5 py-2.5 text-xs text-slate-600">
@@ -791,7 +834,7 @@ function PolicyVersionEditor({
                   </tbody>
                 </table>
               )}
-            </div>
+            </ScrollableRegion>
           )}
         </section>
       )}
@@ -804,39 +847,76 @@ function PolicyVersionEditor({
           <div className="border-b border-slate-200 px-4 py-3">
             <h3 className="text-sm font-semibold text-slate-900">Tables</h3>
             <p className="text-[11px] text-slate-500">
-              {snapshot
-                ? `From ${snapshot.snapshot_key}`
-                : 'No snapshot discovered for this source'}
+              {snapshotsQuery.isLoading
+                ? 'Loading snapshots…'
+                : snapshotsQuery.error
+                  ? 'Unable to load snapshots'
+                  : snapshot
+                    ? `From ${snapshot.snapshot_key}`
+                    : 'No snapshot discovered for this source'}
             </p>
           </div>
-          <ul className="p-2 space-y-1">
-            {allTableKeys.map((key) => {
-              const included = draft.tables.some((t) => tableKey(t) === key);
-              return (
-                <li
-                  key={key}
-                  className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
-                >
-                  <Checkbox
-                    aria-label={`Include table ${key}`}
-                    checked={included}
-                    disabled={!editable}
-                    onChange={(e) => toggleTable(key, e.target.checked)}
-                  />
-                  <button
-                    type="button"
-                    aria-pressed={activeKey === key}
-                    onClick={() => handleSelectTable(key)}
-                    className={`flex-1 text-left font-mono text-xs ${
-                      activeKey === key ? 'font-bold text-indigo-800' : 'text-slate-700'
-                    }`}
+          <AsyncSection
+            isLoading={snapshotsQuery.isLoading || (Boolean(snapshot) && catalogQuery.isLoading)}
+            error={snapshotsQuery.error ?? catalogQuery.error}
+            isEmpty={allTableKeys.length === 0}
+            onRetry={() =>
+              void (snapshotsQuery.error ? snapshotsQuery.refetch() : catalogQuery.refetch())
+            }
+            isRetrying={snapshotsQuery.error ? snapshotsQuery.isFetching : catalogQuery.isFetching}
+            loadingLabel={
+              snapshotsQuery.isLoading ? 'Loading snapshots…' : 'Loading catalog tables…'
+            }
+            loadingClassName="p-4 text-xs"
+            errorTitle={
+              snapshotsQuery.error
+                ? 'Unable to load source snapshots.'
+                : 'Unable to load snapshot catalog.'
+            }
+            errorClassName="p-3"
+            empty={
+              <div className="p-3">
+                <EmptyState
+                  compact
+                  title={snapshot ? 'No tables in this snapshot' : 'No snapshot discovered'}
+                  description={
+                    snapshot
+                      ? 'This snapshot has no cataloged tables yet.'
+                      : 'Scan this source connection to discover tables for policy authoring.'
+                  }
+                />
+              </div>
+            }
+          >
+            <ul className="p-2 space-y-1">
+              {allTableKeys.map((key) => {
+                const included = draft.tables.some((t) => tableKey(t) === key);
+                return (
+                  <li
+                    key={key}
+                    className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
                   >
-                    {key}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
+                    <Checkbox
+                      aria-label={`Include table ${key}`}
+                      checked={included}
+                      disabled={!editable}
+                      onChange={(e) => toggleTable(key, e.target.checked)}
+                    />
+                    <button
+                      type="button"
+                      aria-pressed={activeKey === key}
+                      onClick={() => handleSelectTable(key)}
+                      className={`flex-1 text-left font-mono text-xs ${
+                        activeKey === key ? 'font-bold text-indigo-800' : 'text-slate-700'
+                      }`}
+                    >
+                      {key}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </AsyncSection>
         </section>
 
         <div className="2xl:col-span-8 min-w-0 space-y-4">
@@ -1469,14 +1549,12 @@ function TableRuleEditor({
         </div>
 
         {/* Virtualized column table */}
-        <div
+        <ScrollableRegion
           ref={scrollContainerRef}
+          axis="both"
           data-testid="policy-column-grid"
-          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
-          tabIndex={0}
-          role="region"
-          aria-label="Virtualized column allow-list"
-          className="h-[420px] sm:h-[460px] overflow-auto scroll-pt-12 focus-visible:outline-offset-[-2px]"
+          ariaLabel="Virtualized column allow-list"
+          className="h-[420px] sm:h-[460px] scroll-pt-12"
         >
           <div
             role="table"
@@ -1724,7 +1802,7 @@ function TableRuleEditor({
               </div>
             )}
           </div>
-        </div>
+        </ScrollableRegion>
       </section>
 
       <section

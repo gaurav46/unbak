@@ -293,6 +293,51 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     );
   });
 
+  it('renders a structured empty state for a zero-table snapshot without showing filter-empty copy', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: '00000000-0000-4000-8004-000000000001',
+          tables: [],
+        }),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    expect(
+      (await screen.findAllByText(/no tables in this snapshot/i)).length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/no columns match your filter/i)).not.toBeInTheDocument();
+  });
+
+  it('suppresses filter-empty copy when the catalog query fails and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let fail = true;
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, () => {
+        if (fail) {
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Catalog index offline' } },
+            { status: 403 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load catalog\./i);
+    expect(alert).toHaveTextContent(/catalog index offline/i);
+    expect(screen.queryByText(/no columns match your filter/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/no tables in this snapshot/i)).not.toBeInTheDocument();
+
+    fail = false;
+    server.resetHandlers();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+  });
+
   it('truncates sidebar table names with title tooltip, keeps column badges single-line, and sticks Column cells', async () => {
     renderAppAs('alex.steward', 'catalog');
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
@@ -322,5 +367,26 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       'bg-white',
       'group-hover:bg-slate-50',
     );
+  });
+
+  it('exposes LoadingStatus with role="status" for catalog tree and nested inside role="cell" for columns', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json({ tables: [] });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'catalog');
+    const treeLoading = await screen.findByText(/loading catalog tree…/i);
+    expect(treeLoading).toHaveAttribute('role', 'status');
+    expect(treeLoading).toHaveAttribute('aria-live', 'polite');
+    expect(treeLoading).toHaveAttribute('aria-atomic', 'true');
+
+    const columnsLoading = screen.getByText(/loading columns…/i);
+    expect(columnsLoading).toHaveAttribute('role', 'status');
+    expect(columnsLoading).toHaveAttribute('aria-live', 'polite');
+    expect(columnsLoading).toHaveAttribute('aria-atomic', 'true');
+    expect(columnsLoading.parentElement).toHaveAttribute('role', 'cell');
   });
 });

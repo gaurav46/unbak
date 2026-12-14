@@ -275,9 +275,10 @@ export function useUnmaskSample() {
 // Policies and approvals
 // ---------------------------------------------------------------------------------------------
 
-export function usePolicies() {
+export function usePolicies(enabled = true) {
   return useQuery({
     queryKey: ['policies'],
+    enabled,
     queryFn: ({ signal }) => apiCall('get', '/policies', { signal }),
   });
 }

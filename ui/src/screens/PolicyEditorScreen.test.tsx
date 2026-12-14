@@ -495,19 +495,28 @@ describe('PolicyEditorScreen', () => {
     });
 
     // Conflict banner appears, local edits stay intact, and Compare / Save / Reload work.
+    const statusRegion = screen.getByTestId('policy-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
     const banner = await screen.findByTestId('policy-conflict-banner');
-    expect(banner).toHaveTextContent(/newer version v4 is available/i);
+    const conflictAlert = within(banner).getByRole('alert');
+    expect(conflictAlert).toHaveTextContent(/newer version v4 is available/i);
+    expect(within(conflictAlert).queryByRole('button')).not.toBeInTheDocument();
     expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
 
     await user.click(within(banner).getByRole('button', { name: /compare changes/i }));
     const diff = screen.getByTestId('policy-conflict-diff');
     expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
 
-    // Save my edits as v5 resolves conflict and clears unsaved badge.
+    // Save my edits as v5 resolves conflict, reuses the persistent status node, and clears unsaved badge.
     await user.click(within(banner).getByRole('button', { name: /save my edits as v5/i }));
-    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
-      /saved as draft v5/i,
-    );
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/saved as draft v5/i);
+    });
+    expect(screen.getByTestId('policy-status-region')).toBe(statusRegion);
     expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
   });
@@ -884,6 +893,67 @@ describe('PolicyEditorScreen', () => {
       /preview backend unavailable/i,
     );
     expect(within(reopened).queryByTestId('column-preview-table')).not.toBeInTheDocument();
+  });
+
+  it('shows retryable error state when policy version fails to load and Submitting… while submitting for approval', async () => {
+    const user = userEvent.setup();
+    let failVersion = true;
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, () => {
+        if (failVersion) {
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Policy version service offline' } },
+            { status: 403 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load policy version/i);
+    expect(alert).toHaveTextContent(/policy version service offline/i);
+    expect(screen.queryByText(/no policies yet/i)).not.toBeInTheDocument();
+
+    failVersion = false;
+    server.resetHandlers();
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('v3')).toBeInTheDocument();
+
+    // Switch to Analytics Prod Export (draft v1) and verify Submitting… pending state.
+    let resolveSubmit!: () => void;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions/:version/submit`, async () => {
+        await new Promise<void>((r) => {
+          resolveSubmit = r;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000099',
+          policy_id: '00000000-0000-4000-8008-000000000002',
+          version: 1,
+          status: 'in_review',
+          spec: { version: 1, mode: 'prod-analytics', default_action: 'drop', tables: {} },
+          created_by: '00000000-0000-4000-8001-000000000002',
+          created_at: '2026-12-01T00:00:00Z',
+        });
+      }),
+    );
+
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
+    const submitBtn = await screen.findByRole('button', { name: /submit v1 for approval/i });
+    await user.click(submitBtn);
+
+    const submittingBtn = await screen.findByRole('button', { name: /submitting…/i });
+    expect(submittingBtn).toBeDisabled();
+    expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveSubmit();
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /submitting…/i })).not.toBeInTheDocument(),
+    );
   });
 
   it('uses 2xl split with min-w-0 containers and responsive Key name sizing so allow-list fits at 1280px', async () => {
