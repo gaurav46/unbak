@@ -121,7 +121,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(readBell).toHaveFocus();
   });
 
-  it('invalidates caches on live WS same-user events (multi-tab / CLI) and invalidates audit on all audited kinds', () => {
+  it('invalidates caches on live WS same-user events (multi-tab / CLI) and invalidates audit on all audited kinds', async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
 
@@ -223,7 +223,11 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       </QueryClientProvider>,
     );
 
-    expect(liveSocket).not.toBeNull();
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(liveSocket).not.toBeNull();
+      });
+    });
     act(() => {
       liveSocket!.simulateOpen();
       liveSocket!.simulateFrame({
@@ -725,8 +729,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('coalesces 20 rapid classification_reviewed events within 100 ms into one snapshots and one audit invalidation', () => {
-    vi.useFakeTimers();
+  it('coalesces 20 rapid classification_reviewed events within 100 ms into one snapshots and one audit invalidation', async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     const stewardSession = issueMockSession('alex.steward');
@@ -782,6 +785,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       </QueryClientProvider>,
     );
 
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(liveSocket).not.toBeNull();
+      });
+    });
+    vi.useFakeTimers();
     act(() => {
       liveSocket!.simulateOpen();
       liveSocket!.simulateFrame({
@@ -843,8 +852,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     setBearerToken(null);
   });
 
-  it('coalesces 20 run_updated events with exact run key and flushes run_committed immediately as prefix', () => {
-    vi.useFakeTimers();
+  it('coalesces 20 run_updated events with exact run key and flushes run_committed immediately as prefix', async () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     const operatorSession = issueMockSession('riley.operator');
@@ -901,6 +909,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       </QueryClientProvider>,
     );
 
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(liveSocket).not.toBeNull();
+      });
+    });
+    vi.useFakeTimers();
     act(() => {
       liveSocket!.simulateOpen();
       liveSocket!.simulateFrame({
@@ -1020,7 +1034,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(classificationsState?.isInvalidated).toBe(false);
   });
 
-  it('cleans up pending coalescer timers on unmount and defaults useRealtimeConnectionState to disconnected', () => {
+  it('cleans up pending coalescer timers on unmount and defaults useRealtimeConnectionState to disconnected', async () => {
     function ConnectionStateProbe() {
       const state = useRealtimeConnectionState();
       return <div data-testid="conn-state">{state}</div>;
@@ -1030,7 +1044,6 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(screen.getByTestId('conn-state')).toHaveTextContent('disconnected');
     unmountProbe();
 
-    vi.useFakeTimers();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     const stewardSession = issueMockSession('alex.steward');
@@ -1086,6 +1099,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       </QueryClientProvider>,
     );
 
+    await act(async () => {
+      await vi.waitFor(() => {
+        expect(liveSocket).not.toBeNull();
+      });
+    });
+    vi.useFakeTimers();
     act(() => {
       liveSocket!.simulateOpen();
       liveSocket!.simulateFrame({

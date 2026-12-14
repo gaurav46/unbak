@@ -65,7 +65,6 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { triggerBlobDownload } from '../lib/export';
 import { formatTimestamp } from '../lib/format';
 import { shortFingerprint } from '../lib/pqcCommon';
-import { encapsulateChallengedPassword } from '../lib/pqcKem';
 import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib/pqcVerifyClient';
 
 type AccessTab = 'users' | 'roles' | 'pqc';
@@ -680,7 +679,12 @@ function UsersTab({ currentUserId, permissions, pqcKeys }: UsersTabProps) {
                               pending={resetPassword.isPending}
                               onSubmit={async (newPassword) => {
                                 if (!pqcKeys) throw new Error('PQC keys are still loading.');
-                                let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+                                const [initialChallengeRes, { encapsulateChallengedPassword }] =
+                                  await Promise.all([
+                                    apiCall('post', '/crypto/pqc-challenge'),
+                                    import('../lib/pqcKem'),
+                                  ]);
+                                let challengeRes = initialChallengeRes;
                                 const activeKeys =
                                   pqcKeys.credential_kem.key_id === challengeRes.key_id
                                     ? pqcKeys
@@ -787,7 +791,11 @@ function CreateUserForm({
     }
     try {
       const trimmedUser = username.trim();
-      let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
+      const [initialChallengeRes, { encapsulateChallengedPassword }] = await Promise.all([
+        apiCall('post', '/crypto/pqc-challenge'),
+        import('../lib/pqcKem'),
+      ]);
+      let challengeRes = initialChallengeRes;
       const activeKeys =
         pqcKeys.credential_kem.key_id === challengeRes.key_id
           ? pqcKeys
