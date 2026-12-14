@@ -165,39 +165,26 @@ impl AuthUser {
     }
 }
 
-async fn authenticate_secret_hash_only(
+/// Verify a previously hashed bearer token against [`crate::store::MetadataStore`] using only its
+/// SHA-256 hash and live user status, without re-running `ML-DSA-65` signature verification.
+///
+/// Intended for steady-state WebSocket session revalidation (`Ping`, periodic `recheck_interval`,
+/// `Lagged`, and targeted auth-event rechecks) after initial authentication or in-band
+/// `WsClientFrame::Auth` rotation has already passed full cryptographic verification.
+///
+/// # Errors
+/// Returns [`ServerError::Unauthorized`] if the token hash is unknown, revoked, expired, or
+/// belongs to a deactivated user.
+pub async fn authenticate_token_hash(
     store: &dyn crate::store::MetadataStore,
-    token: &ZeroizingSecret,
-) -> Result<UserProfile> {
-    let token_hash = hash_bearer_token(token);
-    let profile = store.authenticate_token(&token_hash).await?;
+    token_hash: &[u8; 32],
+) -> Result<AuthUser> {
+    let profile = store.authenticate_token(token_hash).await?;
     if !profile.active {
         return Err(ServerError::Unauthorized(
             "invalid or expired bearer token".to_owned(),
         ));
     }
-    Ok(profile)
-}
-
-/// Verify a raw bearer token against [`crate::store::MetadataStore`] using only its SHA-256 hash
-/// and live user status, without re-running `ML-DSA-65` signature verification.
-///
-/// Intended for high-frequency WebSocket keepalive revocation/permission re-checks within a short
-/// cooldown window after the connection has already passed full cryptographic authentication.
-///
-/// # Errors
-/// Returns [`ServerError::Unauthorized`] if the token is empty, unknown, revoked, expired, or
-/// belongs to a deactivated user.
-pub(crate) async fn authenticate_bearer_token_hash_only(
-    store: &dyn crate::store::MetadataStore,
-    raw_token: &str,
-) -> Result<AuthUser> {
-    if raw_token.is_empty() {
-        return Err(ServerError::Unauthorized("empty bearer token".to_owned()));
-    }
-
-    let token = secret_string(raw_token);
-    let profile = authenticate_secret_hash_only(store, &token).await?;
     Ok(AuthUser { profile })
 }
 
@@ -221,14 +208,15 @@ pub async fn authenticate_bearer_token(
     }
 
     let token = secret_string(raw_token);
-    let profile = authenticate_secret_hash_only(store, &token).await?;
+    let token_hash = hash_bearer_token(&token);
+    let auth_user = authenticate_token_hash(store, &token_hash).await?;
     let verified_uid = store.verify_pqc_token(&token).await?;
-    if verified_uid != profile.id {
+    if verified_uid != auth_user.id() {
         return Err(ServerError::Unauthorized(
             "invalid or expired bearer token".to_owned(),
         ));
     }
-    Ok(AuthUser { profile })
+    Ok(auth_user)
 }
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -1043,5 +1031,107 @@ mod tests {
             matches!(err, ServerError::Unauthorized(ref m) if m == "invalid or expired bearer token")
         );
         assert_eq!(store.pqc_verify_count(), 4);
+    }
+
+    #[tokio::test]
+    async fn authenticate_token_hash_checks_hash_and_active_without_pqc_verify() {
+        use crate::models::{Role, UpdateUserRequest};
+        use crate::store::{MetadataStore as _, NewUser};
+        use crate::store_memory::InMemoryStore;
+        use jiff::SignedDuration;
+
+        let store = InMemoryStore::new();
+        let admin = store
+            .create_user(NewUser {
+                username: "hash.admin".to_owned(),
+                display_name: "Hash Admin".to_owned(),
+                password_hash: hash_password(&secret_string("admin-pass-123")).expect("hash"),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let viewer = store
+            .create_user(NewUser {
+                username: "hash.viewer".to_owned(),
+                display_name: "Hash Viewer".to_owned(),
+                password_hash: hash_password(&secret_string("viewer-pass-123")).expect("hash"),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create viewer");
+        let admin_actor = AuthUser { profile: admin };
+        let future = Timestamp::now() + SignedDuration::from_hours(1);
+
+        let token = store
+            .mint_pqc_session_token(viewer.id, "ws-session", future)
+            .await
+            .expect("mint token");
+        let token_hash = hash_bearer_token(&token);
+
+        // Valid active token authenticates in O(1) without calling verify_pqc_token.
+        let authed = authenticate_token_hash(&store, &token_hash)
+            .await
+            .expect("valid hash must authenticate");
+        assert_eq!(authed.id(), viewer.id);
+        assert_eq!(store.pqc_verify_count(), 0);
+        assert_eq!(store.token_auth_count(), 1);
+
+        // Unknown hash fails without calling verify_pqc_token.
+        assert!(matches!(
+            authenticate_token_hash(&store, &[0xAB; 32]).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        assert_eq!(store.pqc_verify_count(), 0);
+
+        // Expired token fails without calling verify_pqc_token.
+        let expired = store
+            .mint_pqc_session_token(
+                viewer.id,
+                "expired",
+                Timestamp::now() - SignedDuration::from_secs(5),
+            )
+            .await
+            .expect("mint expired");
+        let expired_hash = hash_bearer_token(&expired);
+        assert!(matches!(
+            authenticate_token_hash(&store, &expired_hash).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        assert_eq!(store.pqc_verify_count(), 0);
+
+        // Revoked token fails without calling verify_pqc_token.
+        store
+            .revoke_user_sessions(&admin_actor, viewer.id)
+            .await
+            .expect("revoke");
+        assert!(matches!(
+            authenticate_token_hash(&store, &token_hash).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        assert_eq!(store.pqc_verify_count(), 0);
+
+        // Deactivated user is rejected even if a token hash exists in the store.
+        store
+            .update_user(
+                &admin_actor,
+                viewer.id,
+                UpdateUserRequest {
+                    display_name: None,
+                    active: Some(false),
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("deactivate viewer");
+        store
+            .store_token(viewer.id, "inactive-hash", token_hash, future)
+            .await
+            .expect("store inactive hash");
+        assert!(matches!(
+            authenticate_token_hash(&store, &token_hash).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        assert_eq!(store.pqc_verify_count(), 0);
     }
 }

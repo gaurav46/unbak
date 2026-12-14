@@ -32,21 +32,24 @@ use crate::models::{
     AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
     CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, CreateConnectionRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateUserRequest, DeleteRoleResponse, DeleteUserResponse, DiscoveryJob,
-    DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
+    ComplianceReport, Connection, ConnectionTestResponse, CreateConnectionRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse,
+    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
+    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
     HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
     LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PqcChallengeResponse,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
     RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
     RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
+    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
     UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
+use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
     validate_password_strength,
@@ -69,6 +72,9 @@ pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default maximum simultaneous in-flight `GET /api/audit/export` requests per server instance.
 pub const DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT: usize = 2;
+
+/// Default maximum number of simultaneous in-flight synchronous test probes per server instance.
+pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
@@ -93,6 +99,11 @@ pub struct AppState {
     pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
+    /// Network SSRF policy enforced by synchronous connection/sink test probes.
+    pub probe_policy: ProbePolicy,
+    /// Maximum simultaneous in-flight synchronous test probes before returning HTTP 429.
+    pub probe_concurrency_limit: usize,
+    probe_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -101,6 +112,7 @@ impl AppState {
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
         let login_concurrency_limit = default_login_concurrency_limit().max(1);
         let audit_export_concurrency_limit = DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT;
+        let probe_concurrency_limit = DEFAULT_PROBE_MAX_CONCURRENCY;
         Self {
             store,
             allowed_origins: Vec::new(),
@@ -113,7 +125,33 @@ impl AppState {
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
+            probe_policy: ProbePolicy::strict(),
+            probe_concurrency_limit,
+            probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
         }
+    }
+
+    /// Override the SSRF network policy applied to synchronous connection/sink test probes.
+    #[must_use]
+    pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
+        self.probe_policy = policy;
+        self
+    }
+
+    /// Override the maximum number of simultaneous in-flight synchronous test probes allowed
+    /// before excess requests are rejected with HTTP 429 (`too_many_requests`).
+    #[must_use]
+    pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
+        let cap = limit.max(1);
+        self.probe_concurrency_limit = cap;
+        self.probe_semaphore = Arc::new(Semaphore::new(cap));
+        self
+    }
+
+    /// Access the synchronous test probe concurrency semaphore (for diagnostics and tests).
+    #[must_use]
+    pub fn probe_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.probe_semaphore)
     }
 
     /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
@@ -279,7 +317,16 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/connections",
             get(list_connections).post(create_connection),
         )
+        .route("/api/connections/test", post(test_connection_draft))
+        .route(
+            "/api/connections/{id}",
+            patch(update_connection).delete(delete_connection),
+        )
+        .route("/api/connections/{id}/test", post(test_connection_by_id))
         .route("/api/sinks", get(list_sinks).post(create_sink))
+        .route("/api/sinks/test", post(test_sink_draft))
+        .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
+        .route("/api/sinks/{id}/test", post(test_sink_by_id))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
         .route(
             "/api/connections/{id}/discover",
@@ -301,7 +348,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}/versions", post(create_policy_version))
+        .route(
+            "/api/policies/{id}/versions",
+            get(list_policy_versions).post(create_policy_version),
+        )
         .route(
             "/api/policies/{id}/versions/{v}/submit",
             post(submit_policy_version),
@@ -718,7 +768,29 @@ async fn update_role(
     ApiJson(req): ApiJson<UpdateRoleRequest>,
 ) -> Result<Json<RoleRecord>> {
     user.require_permission(Permission::RolesManage)?;
+    let permissions_requested = req.permissions.is_some();
     let updated = state.store.update_role(&user, role_id, req).await?;
+    let affected_user_ids = if permissions_requested {
+        match state.store.list_users().await {
+            Ok(users) => Some(
+                users
+                    .into_iter()
+                    .filter(|u| u.roles.iter().any(|r| r == &updated.name))
+                    .map(|u| u.id)
+                    .collect(),
+            ),
+            Err(err) => {
+                tracing::warn!(
+                    role_id = %updated.id,
+                    error = %err,
+                    "failed to list users after role update; falling back to broadcast revalidation"
+                );
+                None
+            }
+        }
+    } else {
+        Some(Vec::new())
+    };
     emit_event(
         &state,
         &user,
@@ -730,7 +802,7 @@ async fn update_role(
             "{} updated permissions for role \"{}\"",
             user.profile.username, updated.display_name
         ),
-        None,
+        affected_user_ids,
         EventSeverity::Warning,
     );
     Ok(Json(updated))
@@ -751,7 +823,7 @@ async fn delete_role(
         role_id.to_string(),
         None,
         format!("{} deleted a custom role", user.profile.username),
-        None,
+        Some(Vec::new()),
         EventSeverity::Warning,
     );
     Ok(Json(deleted))
@@ -789,6 +861,102 @@ async fn create_connection(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn update_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateConnectionRequest>,
+) -> Result<Json<Connection>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let updated = state
+        .store
+        .update_connection(&user, connection_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ConnectionUpdated,
+        "connection",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated source connection \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteConnectionResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let deleted = state.store.delete_connection(&user, connection_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ConnectionDeleted,
+        "connection",
+        connection_id.to_string(),
+        None,
+        format!("{} deleted a source connection", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn test_connection_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestConnectionRequest>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    Ok(Json(
+        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
+}
+
+async fn test_connection_by_id(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    let conn = state.store.get_connection(connection_id).await?;
+    let req = TestConnectionRequest {
+        name: Some(conn.name),
+        kind: conn.kind,
+        config: conn.config,
+        secret_id: conn.secret_id,
+    };
+    Ok(Json(
+        probe_connection_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
+}
+
 async fn list_sinks(
     user: AuthUser,
     State(state): State<AppState>,
@@ -819,6 +987,100 @@ async fn create_sink(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateSinkRequest>,
+) -> Result<Json<SinkRecord>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let updated = state.store.update_sink(&user, sink_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SinkUpdated,
+        "sink",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated target sink \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteSinkResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let deleted = state.store.delete_sink(&user, sink_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::SinkDeleted,
+        "sink",
+        sink_id.to_string(),
+        None,
+        format!("{} deleted a target sink", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn test_sink_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestSinkRequest>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    Ok(Json(
+        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
+}
+
+async fn test_sink_by_id(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<ConnectionTestResponse>> {
+    user.require_permission(Permission::ConnectionsManage)?;
+    let _permit = state
+        .probe_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "synchronous test probe concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    let sink = state.store.get_sink(sink_id).await?;
+    let req = TestSinkRequest {
+        name: Some(sink.name),
+        kind: sink.kind,
+        object_store_url: sink.object_store_url,
+        config: sink.config,
+        secret_id: sink.secret_id,
+    };
+    Ok(Json(
+        probe_sink_with_policy(state.store.as_ref(), &req, state.probe_policy).await,
+    ))
 }
 
 async fn list_snapshots(
@@ -986,6 +1248,26 @@ async fn create_policy(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Debug, Deserialize)]
+struct ListPolicyVersionsQuery {
+    state: Option<PolicyVersionState>,
+}
+
+async fn list_policy_versions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<ListPolicyVersionsQuery>,
+) -> Result<Json<Vec<PolicyVersion>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_policy_versions(policy_id, query.state)
+            .await?,
+    ))
 }
 
 async fn create_policy_version(

@@ -20,6 +20,7 @@ import type {
   Policy,
   PolicyDefinition,
   PolicyExport,
+  PolicyVersionState,
   ResetPasswordRequest,
   ReviewClassificationRequest,
   RotatePqcKeysRequest,
@@ -28,8 +29,12 @@ import type {
   RunStatus,
   SourceSnapshot,
   StartRunRequest,
+  TestConnectionRequest,
+  TestSinkRequest,
   UnmaskSampleRequest,
+  UpdateConnectionRequest,
   UpdateRoleRequest,
+  UpdateSinkRequest,
   UpdateUserRequest,
 } from './types';
 
@@ -52,6 +57,35 @@ export function useCreateConnection() {
   });
 }
 
+export function useUpdateConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateConnectionRequest }) =>
+      apiCall('patch', '/connections/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+  });
+}
+
+export function useDeleteConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/connections/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['connections'] }),
+  });
+}
+
+export function useTestConnection() {
+  return useMutation({
+    mutationFn: (body: TestConnectionRequest) => apiCall('post', '/connections/test', { body }),
+  });
+}
+
+export function useTestConnectionById() {
+  return useMutation({
+    mutationFn: (id: string) => apiCall('post', '/connections/{id}/test', { path: { id } }),
+  });
+}
+
 export function useSinks() {
   return useQuery({
     queryKey: ['sinks'],
@@ -64,6 +98,35 @@ export function useCreateSink() {
   return useMutation({
     mutationFn: (body: CreateSinkRequest) => apiCall('post', '/sinks', { body }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+export function useUpdateSink() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateSinkRequest }) =>
+      apiCall('patch', '/sinks/{id}', { path: { id }, body }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+export function useDeleteSink() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/sinks/{id}', { path: { id } }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['sinks'] }),
+  });
+}
+
+export function useTestSink() {
+  return useMutation({
+    mutationFn: (body: TestSinkRequest) => apiCall('post', '/sinks/test', { body }),
+  });
+}
+
+export function useTestSinkById() {
+  return useMutation({
+    mutationFn: (id: string) => apiCall('post', '/sinks/{id}/test', { path: { id } }),
   });
 }
 
@@ -237,6 +300,20 @@ function policyExportQuery(policyId: string, version: number) {
         signal,
       }),
   };
+}
+
+/** List immutable versions of a policy sorted descending, optionally filtered by state. */
+export function usePolicyVersions(policyId: string | null, state?: PolicyVersionState) {
+  return useQuery({
+    queryKey: ['policies', policyId, 'versions-list', state ?? 'all'],
+    enabled: Boolean(policyId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/policies/{id}/versions', {
+        path: { id: policyId ?? '' },
+        query: state ? { state } : undefined,
+        signal,
+      }),
+  });
 }
 
 /** A policy version with its policy and recorded approvals (`GET /policies/{id}/export`). */

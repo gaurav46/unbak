@@ -21,11 +21,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user `grant`/`deny`
   overrides (`deny` always wins).
 - **Admin safety guardrails:**
-  - **Privilege-subset, non-self-escalation & target-dominance:** user and role mutations
-    re-verify the caller's live permissions under the store write lock (failing closed if deleted
-    or demoted), reject granting any permission the caller does not hold, block self-escalation on
-    one's own account or assigned roles, and require `target_prev_perms ⊆ actor_perms` before
-    modifying/deleting/resetting/revoking sessions on another user or modifying/deleting a role.
+  - **Privilege-subset, non-self-escalation, target-dominance & scoped approver delegation:** user
+    and role mutations re-verify the caller's live permissions under the store write lock (failing
+    closed if deleted or demoted), block self-escalation on one's own account or assigned roles,
+    and enforce `granted_permissions ⊆ actor_perms` and `target_prev_perms ⊆ actor_perms` across
+    all role mutations (`create_role`, `update_role`, `delete_role`) and all non-admin callers.
+    As a scoped local-auth exception, active full administrators holding **both** `users:manage`
+    and `roles:manage` may delegate `{samples:unmask, policies:approve}` to (and manage/reset
+    passwords/revoke sessions/delete) *other* user accounts without holding those permissions
+    themselves; narrow `users:manage`-only roles receive no delegation. Every approver provisioning
+    and lifecycle mutation records `high_risk: true` in the `ML-DSA-65`-signed audit log, while
+    non-self-escalation and unconditional four-eyes enforcement (`author_id != approver_id`) remain
+    strictly enforced.
   - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
     provisions an initial admin without `policies:approve` or `samples:unmask`;
     `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
@@ -59,13 +66,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
     (`tokio::sync::broadcast`) filters all 27 event kinds per subscriber's effective permissions
     (routing `key_created` and `key_rotated` to the `"keys"` console screen and `pqc_keys_rotated`
-    to `"users"`), never emits sample values or secrets, re-validates tokens on targeted auth mutations,
-    `RecvError::Lagged` (before `Resync`), `Ping` (checking hash/revocation state on every ping
-    while bounding redundant `ML-DSA-65` signature re-checks with `DEFAULT_WS_PING_PQC_COOLDOWN`,
-    `30 s`), and periodic `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks, pushes live
-    `profile_updated` frames on permission expansion, pushes immediate `session_revoked` + close
-    `4401` on revocation/expiry/downgrade (or `1011` on transient store errors), and observes a
-    `CancellationToken` to close active sockets with `1001 Going Away` during graceful shutdown.
+    to `"users"`), never emits sample values or secrets, performs full `ML-DSA-65` verification on
+    initial auth and in-band `Auth` rotations, and re-validates steady-state sessions in O(1) via
+    the stored SHA-256 `token_hash` on targeted auth mutations (with `RoleUpdated`/`RoleDeleted`
+    scoped to assigned users), `RecvError::Lagged` (before `Resync`), `Ping`, and periodic
+    `DEFAULT_WS_AUTH_RECHECK_INTERVAL` (`60 s`) ticks (resetting the recheck timer after each
+    successful check or rotation), pushes live `profile_updated` frames on permission expansion,
+    pushes immediate `session_revoked` + close `4401` on revocation/expiry/downgrade (or `1011` on
+    transient store errors), and observes a `CancellationToken` to close active sockets with
+    `1001 Going Away` during graceful shutdown.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
     retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
@@ -123,6 +132,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   (`ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column) DO NOTHING`)
   in Postgres SQL.
 - **Immutable policy versions:** once approved, policy versions cannot be mutated.
+  - `GET /api/policies/{id}/versions` (`catalog:read`) lists versions for a policy ordered by
+    `version DESC` with an optional `state` filter (`draft`, `in_review`, `approved`, `retired`, `rejected`).
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc`] and `GET /api/audit/verify`.
@@ -168,5 +179,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   bounded via [`store::sanitize_error_detail`] (`MAX_ERROR_DETAIL_CHARS` = `512`, scrubbing
   control characters, URI userinfo, `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens,
   and credential key-value pairs).
+- **Connection & sink CRUD and SSRF-hardened synchronous test probes:**
+  - `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `PATCH /api/sinks/{id}`, and
+    `DELETE /api/sinks/{id}` (`connections:manage`) support double-option `null` clearing for
+    optional fields (`secret_id`, `object_store_url`), trim stored `name`/`kind`, enforce ADR 0008
+    inline-credential rejection, emit audit entries (`connection.update`, `connection.delete`,
+    `sink.update`, `sink.delete`) and realtime events (`connection_updated`, `connection_deleted`,
+    `sink_updated`, `sink_deleted`), and block deletion with HTTP `409 Conflict` when referenced by
+    snapshots, pipelines, policies, or active (`pending`/`leased`) discovery jobs.
+  - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
+    `POST /api/sinks/{id}/test` (`connections:manage`) run 3-step probes capped at `5 s` total
+    behind a bounded concurrency semaphore (`DEFAULT_PROBE_MAX_CONCURRENCY = 8`, returning HTTP
+    `429 Too Many Requests` when saturated).
+  - **SSRF & DNS-rebinding defense (`probes::ProbePolicy`):** TCP probes resolve DNS first within
+    the probe timeout, validate every resolved IP against a strict denylist (unconditionally
+    blocking cloud metadata `169.254.169.254`/`fd00:ec2::254`, link-local, loopback, unspecified,
+    multicast, broadcast, reserved, and IPv4-mapped/compatible IPv6 equivalents; blocking RFC 1918,
+    CGNAT `100.64.0.0/10`, and IPv6 ULA `fc00::/7` by default unless `--probe-allow-private-networks`
+    is set), and connect directly to the validated `SocketAddr`. Local `file://` URIs are never
+    probed via `std::fs::metadata` on the control plane; they return an advisory `warning` noting
+    worker-side verification.
 - **OpenAPI 3.1:** served at `GET /api/openapi.json` and exported to `docs/api/openapi.json` so
   `ui/` generates TypeScript types directly from the server contract.

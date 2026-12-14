@@ -17,13 +17,15 @@ pub mod error;
 pub mod events;
 pub mod models;
 pub mod openapi;
+pub mod probes;
 pub mod sql;
 pub mod store;
 pub mod store_memory;
 
 pub use api::{
     AppState, DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT, DEFAULT_HTTP_REQUEST_TIMEOUT,
-    DEFAULT_LOGIN_REQUEST_TIMEOUT, LOGIN_MAX_BODY_BYTES, build_router,
+    DEFAULT_LOGIN_REQUEST_TIMEOUT, DEFAULT_PROBE_MAX_CONCURRENCY, LOGIN_MAX_BODY_BYTES,
+    build_router,
 };
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
@@ -32,21 +34,22 @@ pub use audit::{
 };
 pub use auth::{
     Argon2Limiter, AuthUser, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX, ZeroizingSecret,
-    argon2_max_concurrency, authenticate_bearer_token, default_login_concurrency_limit,
-    dummy_password_hash, dummy_password_hash_async, enforce_four_eyes, hash_bearer_token,
-    hash_password, hash_password_async, mint_pqc_bearer_token, resolve_effective_permissions,
-    secret_string, verify_password, verify_password_async, verify_pqc_bearer_token_decoded,
+    argon2_max_concurrency, authenticate_bearer_token, authenticate_token_hash,
+    default_login_concurrency_limit, dummy_password_hash, dummy_password_hash_async,
+    enforce_four_eyes, hash_bearer_token, hash_password, hash_password_async,
+    mint_pqc_bearer_token, resolve_effective_permissions, secret_string, verify_password,
+    verify_password_async, verify_pqc_bearer_token_decoded,
 };
 pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
     BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
-    DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL,
-    DEFAULT_WS_PING_PQC_COOLDOWN, EventHub, EventSeverity, RealtimeEvent, RealtimeEventDraft,
-    RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
-    WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
-    WsClientFrame, WsServerFrame, can_receive_event,
+    DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity,
+    RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY,
+    WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE,
+    WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
+pub use probes::ProbePolicy;
 pub use store::{
     AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,

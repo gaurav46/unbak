@@ -30,14 +30,14 @@ use futures::{SinkExt as _, StreamExt as _};
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::auth::{
-    AuthUser, ZeroizingSecret, authenticate_bearer_token, authenticate_bearer_token_hash_only,
-    secret_string,
+    AuthUser, ZeroizingSecret, authenticate_bearer_token, authenticate_token_hash,
+    hash_bearer_token, secret_string,
 };
 use crate::error::{ErrorBody, ErrorEnvelope, ServerError};
 use crate::models::{Permission, UserProfile};
@@ -80,13 +80,6 @@ pub const DEFAULT_MAX_WS_CONNECTIONS_PER_USER: usize = 16;
 /// Default periodic server-side token expiry/revocation re-validation interval for idle sockets.
 pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
-/// Default minimum interval between full `ML-DSA-65` signature re-verifications triggered by
-/// client [`WsClientFrame::Ping`] frames on an already-authenticated WebSocket connection.
-///
-/// Within this cooldown window, `Ping` frames still perform O(1) hash revocation, expiry, and live
-/// permission checks via [`crate::store::MetadataStore::authenticate_token`].
-pub const DEFAULT_WS_PING_PQC_COOLDOWN: Duration = Duration::from_secs(30);
-
 /// Broadcast channel capacity per control-plane instance.
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 
@@ -96,8 +89,16 @@ const EVENT_CHANNEL_CAPACITY: usize = 512;
 pub enum RealtimeEventKind {
     /// A new source connection was registered.
     ConnectionCreated,
+    /// An existing source connection was updated.
+    ConnectionUpdated,
+    /// An existing source connection was deleted.
+    ConnectionDeleted,
     /// A new target sink was registered.
     SinkCreated,
+    /// An existing target sink was updated.
+    SinkUpdated,
+    /// An existing target sink was deleted.
+    SinkDeleted,
     /// A new source snapshot was discovered.
     SnapshotDiscovered,
     /// Catalog documentation was created or updated.
@@ -154,7 +155,13 @@ impl RealtimeEventKind {
     /// Target Governance UI screen ID associated with this event.
     pub const fn default_screen(self) -> &'static str {
         match self {
-            Self::ConnectionCreated | Self::SinkCreated | Self::SnapshotDiscovered => "connections",
+            Self::ConnectionCreated
+            | Self::ConnectionUpdated
+            | Self::ConnectionDeleted
+            | Self::SinkCreated
+            | Self::SinkUpdated
+            | Self::SinkDeleted
+            | Self::SnapshotDiscovered => "connections",
             Self::CatalogDocUpdated => "catalog",
             Self::ClassificationReviewed | Self::SampleUnmasked => "classifications",
             Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
@@ -456,7 +463,6 @@ pub struct EventHub {
     max_connections_per_user: usize,
     shutdown: CancellationToken,
     auth_recheck_interval: Duration,
-    ping_pqc_cooldown: Duration,
 }
 
 impl fmt::Debug for EventHub {
@@ -498,7 +504,6 @@ impl EventHub {
             max_connections_per_user: DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
             shutdown: CancellationToken::new(),
             auth_recheck_interval: DEFAULT_WS_AUTH_RECHECK_INTERVAL,
-            ping_pqc_cooldown: DEFAULT_WS_PING_PQC_COOLDOWN,
         }
     }
 
@@ -543,14 +548,6 @@ impl EventHub {
         self
     }
 
-    /// Override the cooldown window for skipping redundant `ML-DSA-65` signature re-verification
-    /// on repeated [`WsClientFrame::Ping`] frames.
-    #[must_use]
-    pub const fn with_ping_pqc_cooldown(mut self, cooldown: Duration) -> Self {
-        self.ping_pqc_cooldown = cooldown;
-        self
-    }
-
     /// Return a clone of the hub's graceful-shutdown [`CancellationToken`].
     #[must_use]
     pub fn shutdown_token(&self) -> CancellationToken {
@@ -566,12 +563,6 @@ impl EventHub {
     #[must_use]
     pub const fn auth_recheck_interval(&self) -> Duration {
         self.auth_recheck_interval
-    }
-
-    /// Cooldown window between full `ML-DSA-65` signature re-verifications on client `Ping` frames.
-    #[must_use]
-    pub const fn ping_pqc_cooldown(&self) -> Duration {
-        self.ping_pqc_cooldown
     }
 
     /// Publish a typed [`RealtimeEvent`] to all currently connected subscribers.
@@ -722,7 +713,11 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
             Permission::AuditRead,
         ]),
         RealtimeEventKind::ConnectionCreated
+        | RealtimeEventKind::ConnectionUpdated
+        | RealtimeEventKind::ConnectionDeleted
         | RealtimeEventKind::SinkCreated
+        | RealtimeEventKind::SinkUpdated
+        | RealtimeEventKind::SinkDeleted
         | RealtimeEventKind::SnapshotDiscovered
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
@@ -971,7 +966,7 @@ async fn await_initial_auth<R>(
     receiver: &mut R,
     state: &AppState,
     shutdown: &CancellationToken,
-) -> std::result::Result<(AuthUser, ZeroizingSecret), InitialAuthError>
+) -> std::result::Result<(AuthUser, [u8; 32]), InitialAuthError>
 where
     R: futures::Stream<Item = std::result::Result<Message, axum::Error>> + Unpin,
 {
@@ -1018,13 +1013,16 @@ where
     };
 
     match authenticate_bearer_token(state.store.as_ref(), token.expose_secret().as_str()).await {
-        Ok(auth_user) => Ok((auth_user, token)),
+        Ok(auth_user) => {
+            let token_hash = hash_bearer_token(&token);
+            Ok((auth_user, token_hash))
+        }
         Err(ServerError::Unauthorized(msg)) => Err(InitialAuthError::Unauthorized(msg)),
         Err(other) => Err(InitialAuthError::Transient(other.to_string())),
     }
 }
 
-/// Re-validate the active bearer token and live permissions against `state.store`.
+/// Re-validate the active bearer token hash and live permissions against `state.store`.
 ///
 /// Returns `true` if the connection remains authorized and open, or `false` after sending the
 /// appropriate termination frame (`SessionRevoked` + `4401` on revocation/expiry/downgrade, or
@@ -1033,22 +1031,12 @@ async fn revalidate_ws_session<S>(
     ws_tx: &mut S,
     state: &AppState,
     current_user: &mut AuthUser,
-    raw_token: &ZeroizingSecret,
-    verify_pqc_signature: bool,
+    token_hash: &[u8; 32],
 ) -> bool
 where
     S: futures::Sink<Message, Error = axum::Error> + Unpin,
 {
-    let auth_result = if verify_pqc_signature {
-        authenticate_bearer_token(state.store.as_ref(), raw_token.expose_secret().as_str()).await
-    } else {
-        authenticate_bearer_token_hash_only(
-            state.store.as_ref(),
-            raw_token.expose_secret().as_str(),
-        )
-        .await
-    };
-    match auth_result {
+    match authenticate_token_hash(state.store.as_ref(), token_hash).await {
         Err(ServerError::Unauthorized(_)) => {
             close_unauthorized(
                 ws_tx,
@@ -1126,7 +1114,7 @@ async fn handle_ws_connection(
     let (mut ws_tx, mut ws_rx) = socket.split();
     let shutdown = state.events.shutdown_token();
 
-    let (mut current_user, mut raw_token) =
+    let (mut current_user, mut token_hash) =
         match await_initial_auth(&mut ws_rx, &state, &shutdown).await {
             Ok(pair) => pair,
             Err(InitialAuthError::Shutdown) => {
@@ -1225,7 +1213,6 @@ async fn handle_ws_connection(
     recheck_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate tick right after initial auth so the first check occurs after one interval.
     recheck_interval.tick().await;
-    let mut last_full_revalidation = Instant::now();
 
     loop {
         tokio::select! {
@@ -1235,12 +1222,11 @@ async fn handle_ws_connection(
                 break;
             }
             _ = recheck_interval.tick() => {
-                if !revalidate_ws_session(&mut ws_tx, &state, &mut current_user, &raw_token, true)
-                    .await
+                if !revalidate_ws_session(&mut ws_tx, &state, &mut current_user, &token_hash).await
                 {
                     break;
                 }
-                last_full_revalidation = Instant::now();
+                recheck_interval.reset();
             }
             recv = events_rx.recv() => {
                 match recv {
@@ -1252,14 +1238,13 @@ async fn handle_ws_connection(
                                 &mut ws_tx,
                                 &state,
                                 &mut current_user,
-                                &raw_token,
-                                true,
+                                &token_hash,
                             )
                             .await
                             {
                                 break;
                             }
-                            last_full_revalidation = Instant::now();
+                            recheck_interval.reset();
                         }
 
                         if can_receive_event(&current_user, &shared.event) {
@@ -1281,19 +1266,18 @@ async fn handle_ws_connection(
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
                         // A skipped event may have been a session revocation or permission downgrade:
-                        // always re-validate the bearer token before notifying the client to resync.
+                        // always re-validate the bearer token hash before notifying the client to resync.
                         if !revalidate_ws_session(
                             &mut ws_tx,
                             &state,
                             &mut current_user,
-                            &raw_token,
-                            true,
+                            &token_hash,
                         )
                         .await
                         {
                             break;
                         }
-                        last_full_revalidation = Instant::now();
+                        recheck_interval.reset();
                         if !send_frame(&mut ws_tx, &WsServerFrame::Resync { skipped }).await {
                             break;
                         }
@@ -1306,22 +1290,17 @@ async fn handle_ws_connection(
                     Some(Ok(Message::Text(text))) => {
                         match serde_json::from_str::<WsClientFrame>(text.as_str()) {
                             Ok(WsClientFrame::Ping) => {
-                                let verify_pqc = last_full_revalidation.elapsed()
-                                    >= state.events.ping_pqc_cooldown();
                                 if !revalidate_ws_session(
                                     &mut ws_tx,
                                     &state,
                                     &mut current_user,
-                                    &raw_token,
-                                    verify_pqc,
+                                    &token_hash,
                                 )
                                 .await
                                 {
                                     break;
                                 }
-                                if verify_pqc {
-                                    last_full_revalidation = Instant::now();
-                                }
+                                recheck_interval.reset();
                                 if !send_frame(&mut ws_tx, &WsServerFrame::Pong).await {
                                     break;
                                 }
@@ -1353,8 +1332,8 @@ async fn handle_ws_connection(
                                             break;
                                         }
                                         current_user = fresh_user;
-                                        raw_token = token;
-                                        last_full_revalidation = Instant::now();
+                                        token_hash = hash_bearer_token(&token);
+                                        recheck_interval.reset();
                                         if !send_frame(
                                             &mut ws_tx,
                                             &WsServerFrame::Authenticated {
@@ -1595,16 +1574,10 @@ mod tests {
         let hub = EventHub::new()
             .with_max_connections(2)
             .with_shutdown_token(shutdown.clone())
-            .with_auth_recheck_interval(Duration::from_millis(50))
-            .with_ping_pqc_cooldown(Duration::from_secs(15));
+            .with_auth_recheck_interval(Duration::from_millis(50));
 
         assert_eq!(hub.active_connections(), 0);
         assert_eq!(hub.auth_recheck_interval(), Duration::from_millis(50));
-        assert_eq!(hub.ping_pqc_cooldown(), Duration::from_secs(15));
-        assert_eq!(
-            EventHub::new().ping_pqc_cooldown(),
-            DEFAULT_WS_PING_PQC_COOLDOWN
-        );
 
         let p1 = hub.try_acquire_connection().expect("first permit");
         let p2 = hub.try_acquire_connection().expect("second permit");

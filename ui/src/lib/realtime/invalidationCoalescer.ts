@@ -56,8 +56,12 @@ function auditTarget(immediate = false): InvalidationTarget {
 export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly InvalidationTarget[] {
   switch (event.kind) {
     case 'connection_created':
+    case 'connection_updated':
+    case 'connection_deleted':
       return [opTarget(['connections']), auditTarget()];
     case 'sink_created':
+    case 'sink_updated':
+    case 'sink_deleted':
       return [opTarget(['sinks']), auditTarget()];
     case 'snapshot_discovered':
       return [opTarget(['connections']), opTarget(['snapshots']), auditTarget()];
@@ -102,6 +106,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
               (query.state.data as PolicyExport | undefined)?.version?.id === event.resource_id,
           },
         });
+        targets.push(opTarget(['policies', event.parent_id, 'versions-list']));
       }
       targets.push(auditTarget());
       return targets;

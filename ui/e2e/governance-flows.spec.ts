@@ -90,22 +90,20 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     ).toBeDisabled();
   });
 
-  test('Operator registers source/sink with JSON validation and jumps from snapshot to catalog', async ({
+  test('Operator registers source/sink with structured validation and jumps from snapshot to catalog', async ({
     page,
   }) => {
     await signIn(page, 'riley.operator');
 
-    // Register source connection with invalid Advanced JSON first, then valid typed fields.
+    // Register source connection with invalid Backup URI first, then valid Backup URI.
     await page.getByRole('button', { name: /add source/i }).click();
     const connForm = page.getByRole('form', { name: /register source connection/i });
     await connForm.getByLabel(/connection name/i).fill('gcs-synthetic-archive');
-    await connForm.getByLabel(/backup uri/i).fill('gs://synthetic-backups/clinical/');
-    await connForm.getByRole('button', { name: /advanced json \(optional, no secrets\)/i }).click();
-    await connForm.getByLabel(/advanced json \(optional, no secrets\)/i).fill('{ invalid json');
+    await connForm.getByLabel(/backup uri/i).fill('http://invalid-scheme');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
-    await expect(connForm.getByRole('alert')).toContainText(/valid json/i);
+    await expect(connForm.getByRole('alert')).toContainText(/backup uri must start with/i);
 
-    await connForm.getByLabel(/advanced json \(optional, no secrets\)/i).fill('');
+    await connForm.getByLabel(/backup uri/i).fill('gs://synthetic-backups/clinical/');
     await connForm.getByRole('button', { name: /save source connection/i }).click();
     await expect(page.getByText('gcs-synthetic-archive').first()).toBeVisible();
 
@@ -267,7 +265,7 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await form
       .getByRole('combobox', { name: 'Policy', exact: true })
       .selectOption({ label: 'Claims Sandbox Subset' });
-    await form.getByLabel(/policy version/i).fill('1');
+    await expect(form.getByLabel(/policy version/i)).toHaveValue('1');
     await form.getByRole('button', { name: /create pipeline/i }).click();
     await expect(page.getByRole('heading', { name: 'qa-claims-iceberg' })).toBeVisible();
 

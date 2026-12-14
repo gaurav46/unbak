@@ -23,6 +23,7 @@ import {
   useDryRunPipeline,
   usePipelines,
   usePolicies,
+  usePolicyVersions,
   useRun,
   useRunLineage,
   useRuns,
@@ -543,22 +544,33 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
   const create = useCreatePipeline();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState('');
-  const [version, setVersion] = useState('');
+  const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [error, setError] = useState<string | null>(null);
 
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
+  const approvedVersionsQuery = usePolicyVersions(policy?.id ?? null, 'approved');
+  const approvedVersions = approvedVersionsQuery.data ?? [];
+  const effectiveVersion =
+    selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
+      ? selectedVersion
+      : (approvedVersions[0]?.version ?? null);
+  const hasNoApprovedVersions =
+    Boolean(policy) &&
+    !approvedVersionsQuery.isLoading &&
+    !approvedVersionsQuery.error &&
+    approvedVersions.length === 0;
 
   const submit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!policy) return;
+    if (!policy || effectiveVersion === null) return;
     setError(null);
     create.mutate(
       {
         name: name.trim(),
         policy_id: policy.id,
-        policy_version: Number(version) || policy.latest_version,
+        policy_version: effectiveVersion,
         connection_id: policy.connection_id,
         sink_id: policy.sink_id,
         target_mode: targetMode || policy.target_mode,
@@ -587,7 +599,11 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         <span className="font-medium text-slate-700">Policy</span>
         <Select
           value={policy?.id ?? ''}
-          onChange={(e) => setPolicyId(e.target.value)}
+          onChange={(e) => {
+            setPolicyId(e.target.value);
+            setSelectedVersion(null);
+            setError(null);
+          }}
           className="mt-1 w-full rounded-md px-2 py-1"
         >
           {policies.map((p) => (
@@ -598,15 +614,28 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
         </Select>
       </label>
       <label className="block">
-        <span className="font-medium text-slate-700">Policy version (must be approved)</span>
-        <TextInput
-          type="number"
-          min={1}
-          value={version}
-          placeholder={policy ? String(policy.latest_version) : ''}
-          onChange={(e) => setVersion(e.target.value)}
+        <span className="font-medium text-slate-700">Policy version (approved)</span>
+        <Select
+          value={effectiveVersion !== null ? String(effectiveVersion) : ''}
+          disabled={approvedVersionsQuery.isLoading || approvedVersions.length === 0}
+          onChange={(e) => {
+            const parsed = Number.parseInt(e.target.value, 10);
+            setSelectedVersion(Number.isFinite(parsed) ? parsed : null);
+          }}
           className="mt-1 w-full rounded-md px-2 py-1"
-        />
+        >
+          {approvedVersionsQuery.isLoading ? (
+            <option value="">Loading approved versions…</option>
+          ) : approvedVersions.length === 0 ? (
+            <option value="">No approved versions</option>
+          ) : (
+            approvedVersions.map((pv) => (
+              <option key={pv.id} value={String(pv.version)}>
+                v{pv.version} (Approved)
+              </option>
+            ))
+          )}
+        </Select>
       </label>
       <label className="block">
         <span className="font-medium text-slate-700">Target mode</span>
@@ -629,6 +658,17 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
           className="mt-1 w-full rounded-md px-2 py-1 font-mono"
         />
       </label>
+      {hasNoApprovedVersions && (
+        <p role="status" className="sm:col-span-2 text-amber-900 font-medium">
+          An approved policy version is required before creating a pipeline. Submit and approve a
+          version for this policy first.
+        </p>
+      )}
+      {approvedVersionsQuery.error && (
+        <div role="alert" className="sm:col-span-2 text-rose-700">
+          Unable to load approved versions: {errorMessage(approvedVersionsQuery.error)}
+        </div>
+      )}
       <p className="sm:col-span-2 text-slate-500">
         The source connection and sink come from the selected policy.
       </p>
@@ -640,7 +680,12 @@ function CreatePipelineForm({ onDone }: { onDone: () => void }) {
       <div className="sm:col-span-2">
         <button
           type="submit"
-          disabled={create.isPending || !policy}
+          disabled={
+            create.isPending ||
+            !policy ||
+            approvedVersionsQuery.isLoading ||
+            effectiveVersion === null
+          }
           className="rounded-full bg-indigo-600 px-3 py-1.5 font-semibold text-white disabled:opacity-50"
         >
           Create Pipeline
