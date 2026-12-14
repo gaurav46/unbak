@@ -14,7 +14,7 @@
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, and release manifest versions (`Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`) stay consistent | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
-| `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
+| `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync) | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push | Fails if any file or PR commit message matches the secret pattern; prints file names only | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`) in parallel, gates GHCR promotion (`publish-containers`) behind all builds, and publishes flat release archives + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
