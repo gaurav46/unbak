@@ -19,6 +19,7 @@ import type {
   ApiTokenStatus,
   ApiTokenSummary,
   ApprovalDecisionRequest,
+  ChangePasswordRequest,
   ClassificationLabel,
   ColumnAction,
   ColumnPreviewResult,
@@ -272,6 +273,8 @@ function emitMockEvent(
     severity: EventSeverity;
     affectedUserIds?: readonly string[];
     revokedUserIds?: readonly string[];
+    excludeOriginTabFromRevocation?: boolean;
+    revocationReason?: string;
     updatedProfiles?: readonly UserProfile[];
   },
 ): void {
@@ -296,6 +299,8 @@ function emitMockEvent(
     event,
     stateSync: serializeStateSync(),
     revokedUserIds: opts.revokedUserIds,
+    excludeOriginTabFromRevocation: opts.excludeOriginTabFromRevocation,
+    revocationReason: opts.revocationReason,
     updatedProfiles: opts.updatedProfiles,
   });
 }
@@ -1660,6 +1665,98 @@ export const handlers: HttpHandler[] = [
       revoked_at: existing.revoked_at,
       status: 'revoked' as const,
     };
+  }),
+  route('post', '/auth/change-password', async ({ request, caller }) => {
+    const body = await jsonBody<ChangePasswordRequest>(request);
+    const { password: currentPassword, transport: currentTransport } = await resolvePasswordInput(
+      `auth.change-password.current:${caller.id}`,
+      body.pqc_encrypted_current_password,
+      body.current_password,
+    );
+    const { password: newPassword, transport: newTransport } = await resolvePasswordInput(
+      `auth.change-password.new:${caller.id}`,
+      body.pqc_encrypted_new_password,
+      body.new_password,
+    );
+
+    if (newPassword.length < 8 || newPassword.length > 256) {
+      throw validation('password must be between 8 and 256 characters');
+    }
+
+    const u = state.users.find((candidate) => candidate.id === caller.id);
+    if (!u || !u.active) {
+      throw unauthorized('invalid or expired bearer token');
+    }
+    if (u.password !== currentPassword) {
+      throw unauthorized('current password is incorrect');
+    }
+    if (newPassword === currentPassword) {
+      throw validation('new password must be different from current password');
+    }
+
+    const transport =
+      currentTransport === PQC_CREDENTIAL_ENVELOPE_ALGORITHM &&
+      newTransport === PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+        ? PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+        : 'plaintext-over-tls';
+
+    u.password = newPassword;
+    const revokedSessions = revokeUserTokens(u.id);
+    const token = `unbak_pqt_mock_${u.username}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    state.tokens.set(token, u.id);
+    const profile = toProfile(u, state);
+
+    await appendMockAuditEntry(state, {
+      actor_id: profile.id,
+      actor_role: primaryRoleOf(profile),
+      action: 'auth.password_changed',
+      resource_kind: 'user',
+      resource_id: profile.id,
+      metadata: {
+        username: profile.username,
+        revoked_sessions: revokedSessions,
+        transport_crypto: transport,
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+      },
+    });
+    emitMockEvent(profile, {
+      kind: 'user_sessions_revoked',
+      resourceKind: 'user',
+      resourceId: profile.id,
+      summary: `${profile.username} changed their password and revoked ${revokedSessions} active session(s)`,
+      severity: 'warning',
+      affectedUserIds: [profile.id],
+      revokedUserIds: [profile.id],
+      excludeOriginTabFromRevocation: true,
+      revocationReason: 'Your password was changed in another session. Sign in again.',
+    });
+
+    return {
+      access_token: token,
+      token_type: 'Bearer',
+      expires_at: new Date(Date.now() + 12 * 3600 * 1000).toISOString(),
+      pqc_transport: transport,
+      token_signature_algorithm: PQC_SIG_ALGORITHM,
+      revoked_sessions: revokedSessions,
+      user: profile,
+    };
+  }),
+  route('post', '/auth/logout', async ({ request, caller }) => {
+    const header = request.headers.get('Authorization');
+    if (header?.startsWith('Bearer ')) {
+      state.tokens.delete(header.slice('Bearer '.length));
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.logout',
+      resource_kind: 'user',
+      resource_id: caller.id,
+      metadata: {
+        username: caller.username,
+      },
+    });
+    return { logged_out: true };
   }),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------

@@ -19,9 +19,14 @@ describe('AccountScreen', () => {
     renderAppAs('riley.operator', 'connections');
     await screen.findByRole('heading', { name: /connections/i, level: 2 });
 
-    // Click top-bar user chip to open /account.
-    const accountLink = screen.getByRole('link', {
-      name: /riley\.operator — account & api tokens/i,
+    // Open desktop account menu and navigate to /account.
+    const signedInRegion = screen.getByRole('region', { name: /signed-in user/i });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^account menu for riley\.operator$/i }),
+    );
+    const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    const accountLink = within(accountMenu).getByRole('menuitem', {
+      name: /account & api tokens/i,
     });
     expect(accountLink).toHaveAttribute('href', '/account');
     await user.click(accountLink);

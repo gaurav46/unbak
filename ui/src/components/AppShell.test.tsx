@@ -105,6 +105,31 @@ describe('AppShell', () => {
     ).not.toBeInTheDocument();
   });
 
+  it('toggles the desktop account menu with Change password and Sign out and supports Escape dismissal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    const desktopMenuButton = within(signedInRegion).getByRole('button', {
+      name: /^account menu for casey\.admin$/i,
+    });
+    expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(desktopMenuButton);
+    expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'true');
+
+    const menu = screen.getByRole('menu', { name: /^account menu$/i });
+    expect(menu).toHaveFocus();
+    expect(within(menu).getByRole('menuitem', { name: /change password/i })).toBeInTheDocument();
+    expect(within(menu).getByRole('menuitem', { name: /sign out/i })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu', { name: /^account menu$/i })).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveAttribute('aria-expanded', 'false');
+    expect(desktopMenuButton).toHaveFocus();
+  });
+
   it('shows horizontal nav scroll cues when Primary navigation overflows and scrolls on chevron click', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'connections');

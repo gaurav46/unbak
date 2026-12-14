@@ -4,12 +4,25 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { apiCall, setBearerToken, setUnauthorizedListener } from '../api/client';
-import type { LoginResponse, Permission, Role, UserProfile } from '../api/types';
+import {
+  ApiClientError,
+  apiCall,
+  getBearerToken,
+  setBearerToken,
+  setUnauthorizedListener,
+} from '../api/client';
+import type {
+  ChangePasswordResponse,
+  LoginResponse,
+  Permission,
+  Role,
+  UserProfile,
+} from '../api/types';
 import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -37,6 +50,8 @@ export interface Session {
 
 interface SessionContextValue {
   user: UserProfile | null;
+  /** Monotonic counter incremented when the active bearer token is rotated (e.g. password change). */
+  tokenVersion: number;
   /** True when the signed-in user holds any of the given role slugs (the server still enforces it). */
   hasAnyRole: (...roles: string[]) => boolean;
   /** True when the signed-in user's server-resolved effective permissions include `permission`. */
@@ -44,6 +59,8 @@ interface SessionContextValue {
   /** True when the signed-in user holds at least one of `permissions`. */
   hasAnyPermission: (...permissions: Permission[]) => boolean;
   login: (username: string, password: string) => Promise<UserProfile>;
+  /** Rotate the signed-in user's own local password using ML-KEM-768 and keep this tab signed in. */
+  changePassword: (currentPassword: string, newPassword: string) => Promise<ChangePasswordResponse>;
   logout: () => void;
   /** Apply a live server-pushed profile update (new roles/permissions) without signing out. */
   applyLiveProfileUpdate: (updated: UserProfile) => void;
@@ -68,10 +85,24 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     setBearerToken(initialSession.accessToken);
     return initialSession.user;
   });
+  const [tokenVersion, setTokenVersion] = useState(0);
   const [sessionEndedReason, setSessionEndedReason] = useState<string | null>(null);
+  const suppressRevocationRef = useRef(false);
+  const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearSuppressTimer = useCallback(() => {
+    if (suppressTimerRef.current !== null) {
+      clearTimeout(suppressTimerRef.current);
+      suppressTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearSuppressTimer(), [clearSuppressTimer]);
 
   const endSession = useCallback(
     (reason: string | null) => {
+      clearSuppressTimer();
+      suppressRevocationRef.current = false;
       setBearerToken(null);
       setUser(null);
       setSessionEndedReason(reason);
@@ -79,7 +110,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       // Drop every cached response so nothing from this session is shown to the next one.
       queryClient.clear();
     },
-    [queryClient],
+    [clearSuppressTimer, queryClient],
   );
 
   useEffect(() => {
@@ -120,14 +151,105 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       setBearerToken(response.access_token);
       setSessionEndedReason(null);
       setUser(response.user);
+      setTokenVersion((v) => v + 1);
       return response.user;
     },
     [queryClient],
   );
 
-  const logout = useCallback(() => endSession(null), [endSession]);
+  const changePassword = useCallback(
+    async (currentPassword: string, newPassword: string): Promise<ChangePasswordResponse> => {
+      if (!user) {
+        throw new Error('You must be signed in to change your password.');
+      }
+      const [initialPqcKeys, { encapsulateChallengedPassword }] = await Promise.all([
+        apiCall('get', '/crypto/pqc-keys'),
+        import('../lib/pqcKem'),
+      ]);
+      let pqcKeys = initialPqcKeys;
+      let [currentChallenge, newChallenge] = await Promise.all([
+        apiCall('post', '/crypto/pqc-challenge'),
+        apiCall('post', '/crypto/pqc-challenge'),
+      ]);
+      if (
+        pqcKeys.credential_kem.key_id !== currentChallenge.key_id ||
+        pqcKeys.credential_kem.key_id !== newChallenge.key_id
+      ) {
+        pqcKeys = await apiCall('get', '/crypto/pqc-keys');
+        if (pqcKeys.credential_kem.key_id !== currentChallenge.key_id) {
+          currentChallenge = await apiCall('post', '/crypto/pqc-challenge');
+        }
+        if (pqcKeys.credential_kem.key_id !== newChallenge.key_id) {
+          newChallenge = await apiCall('post', '/crypto/pqc-challenge');
+        }
+      }
 
-  const revokeSession = useCallback((reason: string) => endSession(reason), [endSession]);
+      const [pqcEncryptedCurrentPassword, pqcEncryptedNewPassword] = await Promise.all([
+        encapsulateChallengedPassword(
+          pqcKeys.credential_kem,
+          `auth.change-password.current:${user.id}`,
+          currentChallenge.challenge,
+          currentPassword,
+        ),
+        encapsulateChallengedPassword(
+          pqcKeys.credential_kem,
+          `auth.change-password.new:${user.id}`,
+          newChallenge.challenge,
+          newPassword,
+        ),
+      ]);
+
+      clearSuppressTimer();
+      suppressRevocationRef.current = true;
+      try {
+        const response = await apiCall('post', '/auth/change-password', {
+          body: {
+            pqc_encrypted_current_password: pqcEncryptedCurrentPassword,
+            pqc_encrypted_new_password: pqcEncryptedNewPassword,
+          },
+          skipUnauthorizedHandler: true,
+        });
+        setBearerToken(response.access_token);
+        setUser(response.user);
+        setTokenVersion((v) => v + 1);
+        suppressTimerRef.current = setTimeout(() => {
+          suppressRevocationRef.current = false;
+          suppressTimerRef.current = null;
+        }, 500);
+        return response;
+      } catch (err) {
+        suppressRevocationRef.current = false;
+        if (
+          err instanceof ApiClientError &&
+          err.status === 401 &&
+          !err.message.toLowerCase().includes('current password')
+        ) {
+          endSession('Your session expired or was revoked. Sign in again.');
+        }
+        throw err;
+      }
+    },
+    [clearSuppressTimer, endSession, user],
+  );
+
+  const logout = useCallback(() => {
+    const token = getBearerToken();
+    if (token) {
+      void apiCall('post', '/auth/logout', {
+        bearerTokenOverride: token,
+        skipUnauthorizedHandler: true,
+      }).catch(() => {});
+    }
+    endSession(null);
+  }, [endSession]);
+
+  const revokeSession = useCallback(
+    (reason: string) => {
+      if (suppressRevocationRef.current) return;
+      endSession(reason);
+    },
+    [endSession],
+  );
 
   const applyLiveProfileUpdate = useCallback((updated: UserProfile) => {
     setUser((prev) => (prev && prev.id === updated.id ? updated : prev));
@@ -152,10 +274,12 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   const value = useMemo(
     () => ({
       user,
+      tokenVersion,
       hasAnyRole,
       hasPermission,
       hasAnyPermission,
       login,
+      changePassword,
       logout,
       applyLiveProfileUpdate,
       revokeSession,
@@ -163,10 +287,12 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     }),
     [
       user,
+      tokenVersion,
       hasAnyRole,
       hasPermission,
       hasAnyPermission,
       login,
+      changePassword,
       logout,
       applyLiveProfileUpdate,
       revokeSession,

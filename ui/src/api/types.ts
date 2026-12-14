@@ -11,6 +11,9 @@ export type ApiTokenSummary = Schemas['ApiTokenSummary'];
 export type CreateApiTokenRequest = Schemas['CreateApiTokenRequest'];
 export type CreateApiTokenResponse = Schemas['CreateApiTokenResponse'];
 export type RevokeApiTokenResponse = Schemas['RevokeApiTokenResponse'];
+export type ChangePasswordRequest = Schemas['ChangePasswordRequest'];
+export type ChangePasswordResponse = Schemas['ChangePasswordResponse'];
+export type LogoutResponse = Schemas['LogoutResponse'];
 
 export type Connection = Schemas['Connection'];
 export type ConnectionOverview = Schemas['ConnectionOverview'];

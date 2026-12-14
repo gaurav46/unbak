@@ -22,6 +22,10 @@ export interface MockRealtimePacket {
   readonly stateSync?: unknown;
   /** Users whose active sessions were revoked by this mutation (triggers immediate sign-out). */
   readonly revokedUserIds?: readonly string[];
+  /** When true, only sibling tabs (not the tab that initiated the mutation) are signed out. */
+  readonly excludeOriginTabFromRevocation?: boolean;
+  /** Optional custom revocation reason shown on the login screen. */
+  readonly revocationReason?: string;
   /** Fresh profiles for users whose roles/permissions changed without revoking their session. */
   readonly updatedProfiles?: readonly UserProfile[];
 }
@@ -81,10 +85,12 @@ function dispatchPacketLocally(packet: MockRealtimePacket, fromRemoteTab: boolea
     const current = sub.getUser();
     if (!current) continue;
 
-    if (revokedSet.has(current.id)) {
+    if (revokedSet.has(current.id) && (fromRemoteTab || !packet.excludeOriginTabFromRevocation)) {
       sub.onMessage({
         type: 'session_revoked',
-        reason: 'Your session expired or was revoked by an administrator. Sign in again.',
+        reason:
+          packet.revocationReason ??
+          'Your session expired or was revoked by an administrator. Sign in again.',
       });
       continue;
     }
