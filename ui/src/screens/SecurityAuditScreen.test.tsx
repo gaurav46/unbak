@@ -1,0 +1,549 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import { formatTimestamp } from '../lib/format';
+import * as pqcVerifyClient from '../lib/pqcVerifyClient';
+import { server } from '../mocks/server';
+import { renderAppAs } from '../test/renderApp';
+
+describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
+  it('blocks non-admin Viewer without audit:read or keys:manage while displaying posture banner and own permissions', async () => {
+    renderAppAs('pat.viewer', 'security');
+
+    expect(
+      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/security & audit permissions required/i)).toBeInTheDocument();
+    const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
+    expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
+    expect(
+      screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /post-quantum signed audit log/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('gives Approver read-only access to the Security & Audit screen without key rotation', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'security');
+
+    expect(
+      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
+    ).not.toBeInTheDocument();
+
+    // Wait for seeded ML-DSA-65 audit entries to load, then verify locally in browser.
+    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
+    ).toBeInTheDocument();
+
+    const clientStatus = screen.getByTestId('client-verify-status');
+    expect(clientStatus).toHaveAttribute('role', 'status');
+    expect(clientStatus).toHaveAttribute('aria-live', 'polite');
+    expect(clientStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(clientStatus).toBeEmptyDOMElement();
+
+    const serverStatus = screen.getByTestId('server-verify-status');
+    expect(serverStatus).toHaveAttribute('role', 'status');
+    expect(serverStatus).toHaveAttribute('aria-live', 'polite');
+    expect(serverStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(serverStatus).toBeEmptyDOMElement();
+
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    await waitFor(() => {
+      expect(clientStatus).toHaveTextContent(/audit signatures verified locally in browser/i);
+    });
+    expect(screen.getByTestId('client-verify-status')).toBe(clientStatus);
+
+    await user.click(screen.getByRole('button', { name: /server verify/i }));
+    await waitFor(() => {
+      expect(serverStatus).toHaveTextContent(/server cryptographic audit verification/i);
+    });
+    expect(screen.getByTestId('server-verify-status')).toBe(serverStatus);
+  });
+
+  it('lets Admin rotate ML-KEM-768 & ML-DSA-65 keys and verify all pre- and post-rotation audit signatures locally', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    expect(
+      await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
+    ).toBeInTheDocument();
+
+    const activeKeysRegion = await screen.findByRole('region', {
+      name: /active post-quantum keys/i,
+    });
+    expect(within(activeKeysRegion).getByText('pqc-kem-v1')).toBeInTheDocument();
+    expect(within(activeKeysRegion).getByText('pqc-audit-v1')).toBeInTheDocument();
+
+    const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+    expect(
+      screen.getByRole('heading', { level: 2, name: /rotate post-quantum keys/i }),
+    ).toBeInTheDocument();
+    await user.type(
+      within(rotateForm).getByLabelText(/rotation justification/i),
+      'Scheduled Q4 NIST PQC rotation',
+    );
+    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+    expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+    expect(within(activeKeysRegion).getByText('pqc-kem-v2')).toBeInTheDocument();
+    expect(within(activeKeysRegion).getByText('pqc-audit-v2')).toBeInTheDocument();
+    expect(screen.getByText(/retired ml-dsa-65 verifying keys/i)).toBeInTheDocument();
+
+    // Verify all entries (both v1-signed and v2-signed) client-side via @noble/post-quantum.
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    expect(
+      await screen.findByText(/audit signatures verified locally in browser/i),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('ML-DSA-65 valid').length).toBeGreaterThanOrEqual(3);
+
+    // Format timestamp fallback edge case coverage.
+    expect(formatTimestamp('not-a-date')).toBe('not-a-date');
+    expect(formatTimestamp('2026-12-07T09:00:00Z')).toBe('2026-12-07 09:00:00 UTC');
+  });
+
+  it('paginates the audit log and warns when client-side verification checks only a partial page', async () => {
+    const user = userEvent.setup();
+    const seenQueries: { limit: string | null; offset: string | null }[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        seenQueries.push({
+          limit: url.searchParams.get('limit'),
+          offset: url.searchParams.get('offset'),
+        });
+        const total = 150;
+        const pageEntries =
+          offset === 0
+            ? [
+                {
+                  id: 'audit-page-1-entry',
+                  seq: 1,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.page1.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.page1_doc',
+                  metadata: {},
+                  prev_hash: '0'.repeat(64),
+                  entry_hash: 'a'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T09:00:00Z',
+                },
+              ]
+            : [
+                {
+                  id: 'audit-page-2-entry',
+                  seq: 101,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.page2.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.page2_doc',
+                  metadata: {},
+                  prev_hash: 'a'.repeat(64),
+                  entry_hash: 'b'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T10:00:00Z',
+                },
+              ];
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: pageEntries,
+          total,
+          limit,
+          offset,
+          has_more: offset + limit < total,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    expect(
+      screen.getByText(/client-side verification checks only the currently loaded page/i),
+    ).toBeInTheDocument();
+
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(paginationNav).getByRole('button', { name: /^previous$/i })).toBeDisabled();
+    expect(within(paginationNav).getByRole('button', { name: /^next$/i })).toBeEnabled();
+
+    await user.click(
+      screen.getByRole('button', { name: /verify ml-dsa-65 signatures \(client-side\)/i }),
+    );
+    expect(
+      await screen.findByText(
+        /audit signatures on this page verified locally in browser \(150 total entries/i,
+      ),
+    ).toBeInTheDocument();
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+    expect(await screen.findByText('audit.page2.event')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/audit signatures on this page verified locally in browser/i),
+    ).not.toBeInTheDocument();
+    const page2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(page2Nav).getByRole('button', { name: /^previous$/i })).toBeEnabled();
+    expect(within(page2Nav).getByRole('button', { name: /^next$/i })).toBeDisabled();
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '0' });
+    expect(seenQueries).toContainEqual({ limit: '100', offset: '100' });
+  });
+
+  it('hides partial-page range and banner while page 2 is loading or fails with 429', async () => {
+    const user = userEvent.setup();
+    let resolvePage2: (() => void) | null = null;
+    const page2Pending = new Promise<void>((resolve) => {
+      resolvePage2 = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (offset === 0) {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-page-1-entry',
+                seq: 1,
+                actor_id: null,
+                actor_role: 'admin',
+                action: 'audit.page1.event',
+                resource_kind: 'doc',
+                resource_id: 'dbo.page1_doc',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'a'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T09:00:00Z',
+              },
+            ],
+            total: 150,
+            limit,
+            offset: 0,
+            has_more: true,
+          });
+        }
+
+        await page2Pending;
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'too_many_requests',
+              message: 'Audit verification busy; please retry shortly.',
+            },
+          },
+          { status: 429 },
+        );
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+
+    expect(await screen.findByText('audit.page1.event')).toBeInTheDocument();
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+
+    await user.click(within(paginationNav).getByRole('button', { name: /^next$/i }));
+
+    expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
+
+    resolvePage2!();
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/audit verification busy/i);
+    expect(screen.queryByText(/showing 0–100 of 0 entries/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/viewing page 2 of 1/i)).not.toBeInTheDocument();
+  });
+
+  it('disables client verify while in flight and aborts pending verification on key rotation or unmount', async () => {
+    const user = userEvent.setup();
+    const signals: Array<AbortSignal | undefined> = [];
+    let resolvePending: ((value: pqcVerifyClient.ClientAuditVerifyResult) => void) | null = null;
+
+    const spy = vi
+      .spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker')
+      .mockImplementation((_entries, _keysById, signal) => {
+        signals.push(signal);
+        return new Promise((resolve, reject) => {
+          resolvePending = resolve;
+          signal?.addEventListener(
+            'abort',
+            () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            },
+            { once: true },
+          );
+        });
+      });
+
+    try {
+      const rendered = renderAppAs('casey.admin', 'security');
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+      const verifyBtn = screen.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+      await user.click(verifyBtn);
+
+      expect(verifyBtn).toBeDisabled();
+      expect(verifyBtn).toHaveAttribute('aria-busy', 'true');
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+
+      // Rotate PQC keys while verification is in flight -> aborts first run and keeps banner absent.
+      const rotateForm = screen.getByRole('form', { name: /rotate post-quantum keys/i });
+      await user.type(
+        within(rotateForm).getByLabelText(/rotation justification/i),
+        'Rotate mid-verify',
+      );
+      await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+      expect(await screen.findByText(/rotated pqc keys cleanly/i)).toBeInTheDocument();
+      expect(signals[0]?.aborted).toBe(true);
+      expect(verifyBtn).toBeEnabled();
+      expect(
+        screen.queryByText(/audit signatures verified locally in browser/i),
+      ).not.toBeInTheDocument();
+
+      // Start a second verification and resolve it cleanly.
+      await user.click(verifyBtn);
+      expect(verifyBtn).toBeDisabled();
+      expect(signals).toHaveLength(2);
+      resolvePending!({
+        checked: 2,
+        validCount: 2,
+        allValid: true,
+        bySeq: new Map([
+          [1, true],
+          [2, true],
+        ]),
+      });
+
+      expect(
+        await screen.findByText(/audit signatures verified locally in browser/i),
+      ).toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+
+      // Start a third verification and unmount -> aborts cleanly.
+      await user.click(verifyBtn);
+      expect(signals).toHaveLength(3);
+      expect(signals[2]?.aborted).toBe(false);
+      rendered.unmount();
+      expect(signals[2]?.aborted).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('clears stale verified banner and surfaces an accessible alert on non-abort verification failure', async () => {
+    const user = userEvent.setup();
+    let shouldFail = false;
+
+    const spy = vi.spyOn(pqcVerifyClient, 'verifyAuditEntriesInWorker').mockImplementation(() => {
+      if (shouldFail) {
+        return Promise.reject(new Error('Worker verification crashed'));
+      }
+      return Promise.resolve({
+        checked: 2,
+        validCount: 2,
+        allValid: true,
+        bySeq: new Map([
+          [1, true],
+          [2, true],
+        ]),
+      });
+    });
+
+    try {
+      renderAppAs('morgan.approver', 'security');
+      expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+      const verifyBtn = screen.getByRole('button', {
+        name: /verify ml-dsa-65 signatures \(client-side\)/i,
+      });
+
+      await user.click(verifyBtn);
+      expect(
+        await screen.findByText(/audit signatures verified locally in browser/i),
+      ).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      shouldFail = true;
+      await user.click(verifyBtn);
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(/worker verification crashed/i);
+      expect(
+        screen.queryByText(/audit signatures verified locally in browser/i),
+      ).not.toBeInTheDocument();
+      expect(verifyBtn).toBeEnabled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('filters audit entries, shows filtered verification scope banner, resets filters, and exports CSV/JSON', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-audit-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const anchorClickSpy = vi
+      .spyOn(HTMLAnchorElement.prototype, 'click')
+      .mockImplementation(() => {});
+
+    try {
+      server.use(
+        http.get(`${API_BASE}/roles`, () =>
+          HttpResponse.json([
+            {
+              id: '00000000-0000-4000-8002-000000000099',
+              name: 'compliance_auditor',
+              display_name: 'Compliance Auditor',
+              description: 'Custom read-only compliance auditor role',
+              is_builtin: false,
+              permissions: ['audit:read'],
+              user_count: 1,
+              created_at: '2026-12-06T00:00:00Z',
+              updated_at: '2026-12-06T00:00:00Z',
+            },
+          ]),
+        ),
+      );
+      renderAppAs('casey.admin', 'security');
+
+      const auditSection = await screen.findByRole('region', {
+        name: /post-quantum signed audit log/i,
+      });
+
+      await within(auditSection).findByText(/intact & pqc-signed/i);
+
+      // Custom roles from useRoles() are populated dynamically in the Actor role filter.
+      const actorRoleSelect = within(auditSection).getByLabelText(/^actor role$/i);
+      expect(
+        await within(actorRoleSelect).findByRole('option', { name: /compliance auditor/i }),
+      ).toBeInTheDocument();
+
+      // Filter by action = policy.version.approve and actor role = approver.
+      await user.selectOptions(
+        within(auditSection).getByLabelText(/^action$/i),
+        'policy.version.approve',
+      );
+      await user.selectOptions(actorRoleSelect, 'approver');
+
+      // Filtered verification scope banner must warn that client-side verification covers only visible filtered entries.
+      expect(
+        await within(auditSection).findByText(
+          /client-side ml-dsa-65 verification covers only the visible filtered entries/i,
+        ),
+      ).toBeInTheDocument();
+      // Must match >= 1 real audit entry (not 0 matching entries).
+      expect(await within(auditSection).findByText(/1 matching entry/i)).toBeInTheDocument();
+      expect(
+        within(auditSection).getAllByText('policy.version.approve', { selector: 'span' }).length,
+      ).toBeGreaterThanOrEqual(1);
+
+      // Export CSV and JSON trigger blob downloads.
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      await waitFor(() => {
+        expect(createObjectUrlSpy).toHaveBeenCalledTimes(1);
+      });
+      await user.click(within(auditSection).getByRole('button', { name: /export json/i }));
+      await waitFor(() => {
+        expect(createObjectUrlSpy).toHaveBeenCalledTimes(2);
+      });
+
+      // Surface X-Audit-Export-Truncated warning notice when an export is capped.
+      server.use(
+        http.get(`${API_BASE}/audit/export`, () => {
+          return new HttpResponse('seq,action\r\n1,policy.version.approve\r\n', {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/csv; charset=utf-8',
+              'Content-Disposition': 'attachment; filename="unbak-audit-log.csv"',
+              'X-Audit-Export-Truncated': 'true',
+            },
+          });
+        }),
+      );
+      await user.click(within(auditSection).getByRole('button', { name: /export csv/i }));
+      expect(
+        await within(auditSection).findByText(
+          /audit export was capped at the server export limit/i,
+        ),
+      ).toBeInTheDocument();
+
+      // Invalid date range shows clear alert.
+      await user.type(within(auditSection).getByLabelText(/start date/i), '2026-12-20');
+      await user.type(within(auditSection).getByLabelText(/end date/i), '2026-12-01');
+      expect(await within(auditSection).findByRole('alert')).toHaveTextContent(
+        /start date must be on or before end date/i,
+      );
+
+      // Reset filters clears all filter controls and restores the unfiltered audit log including audit.export entries.
+      await user.click(within(auditSection).getByRole('button', { name: /reset filters/i }));
+      expect(within(auditSection).getByLabelText(/^action$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^resource$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/^actor role$/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/start date/i)).toHaveValue('');
+      expect(within(auditSection).getByLabelText(/end date/i)).toHaveValue('');
+      expect(
+        await within(auditSection).findAllByText('audit.export', { selector: 'span' }),
+      ).toHaveLength(2);
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+      anchorClickSpy.mockRestore();
+    }
+  });
+
+  it('exposes LoadingStatus with role="status" while audit log loads', async () => {
+    server.use(
+      http.get(`${API_BASE}/audit`, async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return HttpResponse.json({
+          entries: [],
+          total: 0,
+          limit: 50,
+          offset: 0,
+          chain_valid: true,
+          pqc_verified: true,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditLoading = await screen.findByText(/loading audit log…/i);
+    expect(auditLoading).toHaveAttribute('role', 'status');
+    expect(auditLoading).toHaveAttribute('aria-live', 'polite');
+    expect(auditLoading).toHaveAttribute('aria-atomic', 'true');
+  });
+});

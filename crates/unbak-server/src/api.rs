@@ -64,6 +64,9 @@ const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 /// bounding unauthenticated request memory.
 pub const LOGIN_MAX_BODY_BYTES: usize = 16 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/policies/{id}/preview`.
+pub const PREVIEW_MAX_BODY_BYTES: usize = 128 * 1024;
+
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
 /// The endpoint takes no request body; this cap prevents unauthenticated callers from sending
@@ -330,6 +333,15 @@ pub fn build_router(mut state: AppState) -> Router {
             state.login_request_timeout,
         ));
 
+    let preview_route = Router::new()
+        .route("/api/policies/{id}/preview", post(preview_policy_columns))
+        .layer(DefaultBodyLimit::max(PREVIEW_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(PREVIEW_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -457,6 +469,7 @@ pub fn build_router(mut state: AppState) -> Router {
 
     Router::new()
         .merge(login_route)
+        .merge(preview_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -1449,6 +1462,36 @@ async fn export_policy(
     Ok(Json(
         state.store.export_policy(policy_id, query.version).await?,
     ))
+}
+
+async fn preview_policy_columns(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<crate::models::PolicyPreviewRequest>,
+) -> Result<Json<crate::models::PolicyPreviewResponse>> {
+    user.require_permission(Permission::SamplesViewMasked)?;
+    if !user.has_permission(Permission::PoliciesAuthor)
+        && !user.has_permission(Permission::PoliciesApprove)
+    {
+        return Err(ServerError::Forbidden(
+            "endpoint requires permission `policies:author` or `policies:approve`".to_owned(),
+        ));
+    }
+    if req.use_unmasked {
+        user.require_permission(Permission::SamplesUnmask)?;
+    }
+
+    // Stateless preview: never mutates policy versions and never broadcasts sample values over WS.
+    let ctx = state
+        .store
+        .load_policy_preview_context(&user, policy_id, &req)
+        .await?;
+    let resp =
+        tokio::task::spawn_blocking(move || crate::preview::execute_policy_preview(&req, &ctx))
+            .await
+            .map_err(|err| ServerError::Internal(format!("preview task failed: {err}")))??;
+    Ok(Json(resp))
 }
 
 async fn list_pipelines(

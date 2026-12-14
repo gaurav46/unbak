@@ -1,0 +1,177 @@
+import { useEffect, useRef, type ReactNode, type RefObject } from 'react';
+
+const FOCUSABLE_SELECTOR =
+  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
+
+function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
+  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
+    return false;
+  }
+  if (el.hidden || el.closest('[hidden], [inert]')) {
+    return false;
+  }
+
+  let current: HTMLElement | null = el;
+  while (current && current !== boundary) {
+    const style = window.getComputedStyle(current);
+    if (style.display === 'none' || style.visibility === 'hidden') {
+      return false;
+    }
+    current = current.parentElement;
+  }
+
+  return true;
+}
+
+function getFocusableElements(container: HTMLElement): HTMLElement[] {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
+    isElementFocusable(el, container),
+  );
+}
+
+export interface ModalDialogProps {
+  open: boolean;
+  onClose: () => void;
+  labelledBy: string;
+  describedBy?: string;
+  initialFocusRef?: RefObject<HTMLElement | null>;
+  preventClose?: boolean;
+  restoreFocusRef?: RefObject<boolean>;
+  className?: string;
+  children: ReactNode;
+}
+
+const DEFAULT_DIALOG_CLASS =
+  'w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl';
+
+/**
+ * Shared accessible modal dialog primitive with managed focus trap, Escape/backdrop dismissal,
+ * and trigger focus restoration (WCAG 2.2 SC 2.4.3, SC 2.4.11, SC 2.1.2).
+ */
+export function ModalDialog({
+  open,
+  onClose,
+  labelledBy,
+  describedBy,
+  initialFocusRef,
+  preventClose = false,
+  restoreFocusRef,
+  className = DEFAULT_DIALOG_CLASS,
+  children,
+}: ModalDialogProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const preventCloseRef = useRef(preventClose);
+  const initialFocusRefRef = useRef(initialFocusRef);
+  const restoreFocusRefRef = useRef(restoreFocusRef);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    preventCloseRef.current = preventClose;
+    initialFocusRefRef.current = initialFocusRef;
+    restoreFocusRefRef.current = restoreFocusRef;
+  }, [onClose, preventClose, initialFocusRef, restoreFocusRef]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (restoreFocusRefRef.current) {
+      restoreFocusRefRef.current.current = true;
+    }
+
+    const dialog = dialogRef.current;
+    if (dialog) {
+      const requestedInitial = initialFocusRefRef.current?.current ?? null;
+      if (requestedInitial && isElementFocusable(requestedInitial, dialog)) {
+        requestedInitial.focus();
+      } else {
+        const focusable = getFocusableElements(dialog);
+        (focusable[0] ?? dialog).focus();
+      }
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        if (!preventCloseRef.current) {
+          event.preventDefault();
+          if (restoreFocusRefRef.current) {
+            restoreFocusRefRef.current.current = true;
+          }
+          onCloseRef.current();
+        }
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const currentDialog = dialogRef.current;
+        if (!currentDialog) return;
+
+        const focusable = getFocusableElements(currentDialog);
+        if (focusable.length === 0) {
+          event.preventDefault();
+          currentDialog.focus();
+          return;
+        }
+
+        const first = focusable[0]!;
+        const last = focusable[focusable.length - 1]!;
+        const active = document.activeElement;
+
+        if (event.shiftKey) {
+          if (active === first || active === currentDialog || !currentDialog.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !currentDialog.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      const shouldRestore = restoreFocusRefRef.current ? restoreFocusRefRef.current.current : true;
+      if (shouldRestore) {
+        const prev = previousFocusRef.current;
+        if (prev && prev.isConnected) {
+          prev.focus();
+        }
+      }
+      previousFocusRef.current = null;
+    };
+  }, [open]);
+
+  if (!open) return null;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4"
+      role="presentation"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget && !preventClose) {
+          if (restoreFocusRef) {
+            restoreFocusRef.current = true;
+          }
+          onClose();
+        }
+      }}
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={labelledBy}
+        aria-describedby={describedBy}
+        className={`${className} focus:outline-none`}
+      >
+        {children}
+      </div>
+    </div>
+  );
+}

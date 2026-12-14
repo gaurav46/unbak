@@ -431,6 +431,22 @@ pub trait MetadataStore: Send + Sync {
     /// Export a policy and its latest approved (or requested) version.
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport>;
 
+    /// Load catalog column metadata, reviewed classifications, and cached samples (masked by
+    /// default; audited unmasked only when `req.use_unmasked` is `true`) for a stateless column
+    /// preview request.
+    ///
+    /// Enforces defense-in-depth RBAC (`samples:view_masked`, `policies:author | policies:approve`,
+    /// and `samples:unmask` when `req.use_unmasked` is `true`), validates request structure/bounds
+    /// and snapshot connection ownership prior to any sample access or audit write, and records a
+    /// `sample.preview_unmasked` hash-chained audit entry (metadata only — never sample values)
+    /// when `req.use_unmasked` is `true`.
+    async fn load_policy_preview_context(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: &crate::models::PolicyPreviewRequest,
+    ) -> Result<crate::preview::PolicyPreviewContext>;
+
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 

@@ -2857,6 +2857,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "axum",
  "base64 0.23.1",
@@ -2881,7 +2883,10 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "unbak-core",
+ "unbak-deid",
  "unbak-keys",
+ "unbak-policy",
+ "unbak-types",
  "uuid",
 ]
 

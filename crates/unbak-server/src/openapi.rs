@@ -25,7 +25,8 @@ pub fn build_openapi_spec() -> Value {
                 "bearerAuth": {
                     "type": "http",
                     "scheme": "bearer",
-                    "bearerFormat": "OpaqueToken"
+                    "bearerFormat": "ML-DSA-65",
+                    "description": "ML-DSA-65 signed bearer token prefixed with `unbak_pqt_` (issued by POST /api/auth/login)"
                 }
             },
             "schemas": build_schemas()
@@ -63,6 +64,7 @@ fn error_responses() -> Value {
         "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
         "403": { "description": "Forbidden / RBAC or four-eyes violation", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
         "404": { "description": "Resource not found", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+        "408": { "description": "Request Timeout (default 30 s HTTP timeout; empty body)" },
         "409": { "description": "State or uniqueness conflict", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
         "422": { "description": "Validation error", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
     })
@@ -184,15 +186,16 @@ fn build_paths() -> Value {
                 "summary": "Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL)",
                 "responses": {
                     "101": {
-                        "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth)",
+                        "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401)",
                         "content": {
                             "application/json": {
                                 "schema": ref_schema("RealtimeEvent")
                             }
                         }
                     },
-                    "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
-                    "429": { "description": "WebSocket concurrent connection limit exceeded (includes Retry-After)", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                    "403": { "description": "Forbidden (disallowed WebSocket Origin header)", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "429": { "description": "WebSocket concurrent connection limit exceeded (includes Retry-After)", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "503": { "description": "Service Unavailable (server is shutting down)", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
                 }
             }
         }),
@@ -201,9 +204,53 @@ fn build_paths() -> Value {
         "/api/crypto/pqc-keys",
         json!({ "get": op("getPqcKeys", "crypto", "Fetch active and retired NIST PQC public keys (ML-KEM-768 and ML-DSA-65)", false, json!([]), None, "200", ref_schema("PqcPublicKeysResponse")) }),
     );
+    let mut pqc_challenge_op = op(
+        "issuePqcChallenge",
+        "crypto",
+        "Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key",
+        false,
+        json!([]),
+        None,
+        "200",
+        ref_schema("PqcChallengeResponse"),
+    );
+    if let Some(responses) = pqc_challenge_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "408".to_owned(),
+            json!({
+                "description": "Request Timeout (default 10 s challenge timeout; empty body)"
+            }),
+        );
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (challenge request body exceeds 1 KiB limit; empty body)"
+            }),
+        );
+        responses.insert(
+            "429".to_owned(),
+            json!({
+                "description": "Too many concurrent PQC challenge requests (load shed); retry after the indicated delay",
+                "headers": {
+                    "Retry-After": {
+                        "description": "Suggested delay in seconds before retrying the challenge request",
+                        "schema": { "type": "integer", "minimum": 1 }
+                    }
+                },
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
     add(
         "/api/crypto/pqc-challenge",
-        json!({ "post": op("issuePqcChallenge", "crypto", "Issue a short-lived single-use challenge token scoped to the active ML-KEM-768 credential key", false, json!([]), None, "200", ref_schema("PqcChallengeResponse")) }),
+        json!({ "post": pqc_challenge_op }),
     );
     add(
         "/api/crypto/pqc-keys/rotate",
@@ -220,6 +267,18 @@ fn build_paths() -> Value {
         ref_schema("LoginResponse"),
     );
     if let Some(responses) = login_op.get_mut("responses").and_then(Value::as_object_mut) {
+        responses.insert(
+            "408".to_owned(),
+            json!({
+                "description": "Request Timeout (default 10 s login timeout; empty body)"
+            }),
+        );
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (login request body exceeds 16 KiB limit; empty body)"
+            }),
+        );
         responses.insert(
             "429".to_owned(),
             json!({
@@ -287,7 +346,7 @@ fn build_paths() -> Value {
         "/api/connections",
         json!({
             "get": op("listConnections", "connections", "List configured source connections", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Connection") })),
-            "post": op("createConnection", "connections", "Create a source connection (Operator/Admin)", true, json!([]), Some(req_body("CreateConnectionRequest")), "201", ref_schema("Connection"))
+            "post": op("createConnection", "connections", "Create a source connection (connections:manage)", true, json!([]), Some(req_body("CreateConnectionRequest")), "201", ref_schema("Connection"))
         }),
     );
     add(
@@ -319,7 +378,7 @@ fn build_paths() -> Value {
         "/api/sinks",
         json!({
             "get": op("listSinks", "sinks", "List configured target sinks", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("SinkRecord") })),
-            "post": op("createSink", "sinks", "Create a target sink (Operator/Admin)", true, json!([]), Some(req_body("CreateSinkRequest")), "201", ref_schema("SinkRecord"))
+            "post": op("createSink", "sinks", "Create a target sink (connections:manage)", true, json!([]), Some(req_body("CreateSinkRequest")), "201", ref_schema("SinkRecord"))
         }),
     );
     add(
@@ -379,25 +438,25 @@ fn build_paths() -> Value {
     );
     add(
         "/api/catalog/docs",
-        json!({ "put": op("upsertCatalogDoc", "catalog", "Create or update data dictionary documentation (DataSteward/Admin)", true, json!([]), Some(req_body("UpsertDocRequest")), "200", ref_schema("DocEntry")) }),
+        json!({ "put": op("upsertCatalogDoc", "catalog", "Create or update data dictionary documentation (docs:write)", true, json!([]), Some(req_body("UpsertDocRequest")), "200", ref_schema("DocEntry")) }),
     );
     add(
         "/api/snapshots/{id}/classifications",
-        json!({ "get": op("listClassifications", "classification", "List classification suggestions (masked samples omitted for Viewer)", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("ClassificationSuggestion") })) }),
+        json!({ "get": op("listClassifications", "classification", "List classification suggestions (catalog:read; masked samples require samples:view_masked)", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("ClassificationSuggestion") })) }),
     );
     add(
         "/api/classifications/{id}/review",
-        json!({ "post": op("reviewClassification", "classification", "Accept, reject, or override a classification suggestion (DataSteward/Approver/Admin)", true, json!([id_param.clone()]), Some(req_body("ReviewClassificationRequest")), "200", ref_schema("ClassificationRecord")) }),
+        json!({ "post": op("reviewClassification", "classification", "Accept, reject, or override a classification suggestion (classifications:review)", true, json!([id_param.clone()]), Some(req_body("ReviewClassificationRequest")), "200", ref_schema("ClassificationRecord")) }),
     );
     add(
         "/api/samples/{id}/unmask",
-        json!({ "post": op("unmaskSample", "classification", "Unmask sample values (Approver-only, mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
+        json!({ "post": op("unmaskSample", "classification", "Unmask sample values (samples:unmask; mandatory reason, audited)", true, json!([id_param.clone()]), Some(req_body("UnmaskSampleRequest")), "200", ref_schema("UnmaskSampleResponse")) }),
     );
     add(
         "/api/policies",
         json!({
             "get": op("listPolicies", "policies", "List governance policies", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Policy") })),
-            "post": op("createPolicy", "policies", "Create a governance policy (DataSteward/Admin)", true, json!([]), Some(req_body("CreatePolicyRequest")), "201", ref_schema("Policy"))
+            "post": op("createPolicy", "policies", "Create a governance policy (policies:author)", true, json!([]), Some(req_body("CreatePolicyRequest")), "201", ref_schema("Policy"))
         }),
     );
     add(
@@ -422,20 +481,20 @@ fn build_paths() -> Value {
                 "200",
                 json!({ "type": "array", "items": ref_schema("PolicyVersion") })
             ),
-            "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (DataSteward/Admin)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion"))
+            "post": op("createPolicyVersion", "policies", "Draft a new immutable policy version (policies:author)", true, json!([id_param.clone()]), Some(req_body("CreatePolicyVersionRequest")), "201", ref_schema("PolicyVersion"))
         }),
     );
     add(
         "/api/policies/{id}/versions/{v}/submit",
-        json!({ "post": op("submitPolicyVersion", "policies", "Submit a draft policy version for four-eyes review (DataSteward/Admin)", true, json!([id_param.clone(), ver_param.clone()]), None, "200", ref_schema("PolicyVersion")) }),
+        json!({ "post": op("submitPolicyVersion", "policies", "Submit a draft policy version for four-eyes review (policies:author)", true, json!([id_param.clone(), ver_param.clone()]), None, "200", ref_schema("PolicyVersion")) }),
     );
     add(
         "/api/policies/{id}/versions/{v}/approve",
-        json!({ "post": op("approvePolicyVersion", "policies", "Approve a submitted policy version (Approver-only, enforces four-eyes)", true, json!([id_param.clone(), ver_param.clone()]), Some(req_body("ApprovalDecisionRequest")), "200", ref_schema("PolicyDecisionResponse")) }),
+        json!({ "post": op("approvePolicyVersion", "policies", "Approve a submitted policy version (policies:approve; enforces four-eyes)", true, json!([id_param.clone(), ver_param.clone()]), Some(req_body("ApprovalDecisionRequest")), "200", ref_schema("PolicyDecisionResponse")) }),
     );
     add(
         "/api/policies/{id}/versions/{v}/reject",
-        json!({ "post": op("rejectPolicyVersion", "policies", "Reject a submitted policy version (Approver-only)", true, json!([id_param.clone(), ver_param]), Some(req_body("ApprovalDecisionRequest")), "200", ref_schema("PolicyDecisionResponse")) }),
+        json!({ "post": op("rejectPolicyVersion", "policies", "Reject a submitted policy version (policies:approve)", true, json!([id_param.clone(), ver_param]), Some(req_body("ApprovalDecisionRequest")), "200", ref_schema("PolicyDecisionResponse")) }),
     );
     add(
         "/api/policies/{id}/export",
@@ -461,20 +520,42 @@ fn build_paths() -> Value {
             )
         }),
     );
+    let mut preview_op = op(
+        "previewPolicyColumns",
+        "policies",
+        "Statelessly preview column de-identification transforms and PolicyCompiler warnings on cached masked or audited unmasked samples (samples:view_masked + policies:author|policies:approve; samples:unmask when use_unmasked)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("PolicyPreviewRequest")),
+        "200",
+        ref_schema("PolicyPreviewResponse"),
+    );
+    if let Some(responses) = preview_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (preview request body exceeds 128 KiB limit; empty body)"
+            }),
+        );
+    }
+    add("/api/policies/{id}/preview", json!({ "post": preview_op }));
     add(
         "/api/pipelines",
         json!({
             "get": op("listPipelines", "pipelines", "List configured pipelines", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Pipeline") })),
-            "post": op("createPipeline", "pipelines", "Create a pipeline referencing an approved policy version (Operator/Admin)", true, json!([]), Some(req_body("CreatePipelineRequest")), "201", ref_schema("Pipeline"))
+            "post": op("createPipeline", "pipelines", "Create a pipeline referencing an approved policy version (pipelines:manage)", true, json!([]), Some(req_body("CreatePipelineRequest")), "201", ref_schema("Pipeline"))
         }),
     );
     add(
         "/api/pipelines/{id}/dry-run",
-        json!({ "post": op("dryRunPipeline", "pipelines", "Compute deterministic read plan and cost estimates (DataSteward/Operator/Admin)", true, json!([id_param.clone()]), None, "200", ref_schema("DryRunResponse")) }),
+        json!({ "post": op("dryRunPipeline", "pipelines", "Compute deterministic read plan and cost estimates (pipelines:dry_run)", true, json!([id_param.clone()]), None, "200", ref_schema("DryRunResponse")) }),
     );
     add(
         "/api/pipelines/{id}/runs",
-        json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
+        json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
     add(
         "/api/runs",
@@ -526,11 +607,11 @@ fn build_paths() -> Value {
     );
     add(
         "/api/runs/{id}/commit",
-        json!({ "post": op("commitRun", "runs", "Commit a completed run and generate immutable compliance report (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("CommitRunRequest")), "200", ref_schema("Run")) }),
+        json!({ "post": op("commitRun", "runs", "Commit a completed run and generate immutable compliance report (runs:execute)", true, json!([id_param.clone()]), Some(req_body("CommitRunRequest")), "200", ref_schema("Run")) }),
     );
     add(
         "/api/runs/{id}/abort",
-        json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
+        json!({ "post": op("abortRun", "runs", "Abort an uncommitted run (runs:execute)", true, json!([id_param.clone()]), Some(req_body("AbortRunRequest")), "200", ref_schema("Run")) }),
     );
     add(
         "/api/runs/{id}/compliance-report",
@@ -542,19 +623,19 @@ fn build_paths() -> Value {
     );
     add(
         "/api/worker/lease",
-        json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (Operator/Admin)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
+        json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (runs:execute)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/heartbeat",
-        json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
+        json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (runs:execute)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
     );
     add(
         "/api/worker/partitions/{id}/complete",
-        json!({ "post": op("completePartition", "worker", "Idempotently complete a leased partition with write manifest and lineage (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("CompletePartitionRequest")), "200", ref_schema("RunPartition")) }),
+        json!({ "post": op("completePartition", "worker", "Idempotently complete a leased partition with write manifest and lineage (runs:execute)", true, json!([id_param.clone()]), Some(req_body("CompletePartitionRequest")), "200", ref_schema("RunPartition")) }),
     );
     add(
         "/api/worker/partitions/{id}/fail",
-        json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (Operator/Admin)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
+        json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (runs:execute)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
     );
     add(
         "/api/worker/discovery/lease",
@@ -575,13 +656,13 @@ fn build_paths() -> Value {
     add(
         "/api/keys",
         json!({
-            "get": op("listKeys", "keys", "List envelope-encrypted secret references (Admin/Approver; never plaintext)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("SecretRef") })),
-            "post": op("createKey", "keys", "Create or register an envelope-encrypted secret (Admin)", true, json!([]), Some(req_body("CreateSecretRequest")), "201", ref_schema("SecretRef"))
+            "get": op("listKeys", "keys", "List envelope-encrypted secret references (keys:read; never plaintext)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("SecretRef") })),
+            "post": op("createKey", "keys", "Create or register an envelope-encrypted secret (keys:manage)", true, json!([]), Some(req_body("CreateSecretRequest")), "201", ref_schema("SecretRef"))
         }),
     );
     add(
         "/api/keys/{id}/rotate",
-        json!({ "post": op("rotateKey", "keys", "Rotate an envelope-encrypted secret version/KEK (Admin)", true, json!([id_param]), Some(req_body("RotateSecretRequest")), "200", ref_schema("SecretRef")) }),
+        json!({ "post": op("rotateKey", "keys", "Rotate an envelope-encrypted secret version/KEK (keys:manage)", true, json!([id_param]), Some(req_body("RotateSecretRequest")), "200", ref_schema("SecretRef")) }),
     );
     add(
         "/api/lake/{sink}/duckdb.sql",
@@ -598,7 +679,8 @@ fn build_paths() -> Value {
                         "content": { "text/plain": { "schema": { "type": "string" } } }
                     },
                     "401": { "description": "Unauthorized", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
-                    "404": { "description": "Sink not found", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } }
+                    "404": { "description": "Sink not found", "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } } },
+                    "408": { "description": "Request Timeout (default 30 s HTTP timeout; empty body)" }
                 }
             }
         }),
@@ -1688,6 +1770,88 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PreviewSampleSource",
+        json!({
+            "type": "string",
+            "enum": ["catalog_masked", "catalog_unmasked", "synthetic"]
+        }),
+    );
+    add(
+        "PolicyPreviewRequest",
+        json!({
+            "type": "object",
+            "required": ["table_rule"],
+            "properties": {
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "table_rule": ref_schema("PolicyTableRule"),
+                "column": { "type": ["string", "null"] },
+                "use_unmasked": { "type": "boolean" },
+                "reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PreviewSamplePair",
+        json!({
+            "type": "object",
+            "required": ["input", "output"],
+            "properties": {
+                "input": { "type": "string" },
+                "output": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ColumnPreviewResult",
+        json!({
+            "type": "object",
+            "required": [
+                "column",
+                "action",
+                "classification",
+                "logical_type",
+                "key_name",
+                "sample_source",
+                "samples",
+                "dropped",
+                "warnings"
+            ],
+            "properties": {
+                "column": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "logical_type": { "type": "string" },
+                "key_name": { "type": ["string", "null"] },
+                "sample_source": ref_schema("PreviewSampleSource"),
+                "samples": { "type": "array", "items": ref_schema("PreviewSamplePair") },
+                "dropped": { "type": "boolean" },
+                "warnings": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "PolicyPreviewResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "snapshot_id",
+                "schema_name",
+                "table_name",
+                "columns",
+                "audit_entry_id"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
+                "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -1995,7 +2159,7 @@ fn build_schemas() -> Value {
         "AuditListResponse",
         json!({
             "type": "object",
-            "required": ["chain_valid", "pqc_verified", "entries"],
+            "required": ["chain_valid", "pqc_verified", "entries", "total", "limit", "offset", "has_more"],
             "properties": {
                 "chain_valid": { "type": "boolean" },
                 "pqc_verified": { "type": "boolean" },
@@ -2296,11 +2460,165 @@ mod tests {
             "/api/audit/verify must document 429 Too Many Requests"
         );
 
-        let login_429 = &paths["/api/auth/login"]["post"]["responses"]["429"];
+        let login_responses = &paths["/api/auth/login"]["post"]["responses"];
+        let login_408 = &login_responses["408"];
+        assert!(login_408.is_object(), "login must document 408 response");
+        assert!(
+            login_408.get("content").is_none(),
+            "login 408 must not declare an ErrorEnvelope JSON body"
+        );
+        assert!(
+            login_408["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("10 s")),
+            "login 408 must note the 10 s timeout"
+        );
+        let login_413 = &login_responses["413"];
+        assert!(login_413.is_object(), "login must document 413 response");
+        assert!(
+            login_413.get("content").is_none(),
+            "login 413 must not declare an ErrorEnvelope JSON body"
+        );
+        assert!(
+            login_413["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("16 KiB")),
+            "login 413 must note the 16 KiB body limit"
+        );
+        let login_429 = &login_responses["429"];
         assert!(login_429.is_object(), "login must document 429 response");
         assert!(
             login_429["headers"]["Retry-After"].is_object(),
             "login 429 must document Retry-After header"
+        );
+
+        let challenge_responses = &paths["/api/crypto/pqc-challenge"]["post"]["responses"];
+        let challenge_408 = &challenge_responses["408"];
+        assert!(
+            challenge_408.is_object() && challenge_408.get("content").is_none(),
+            "pqc-challenge must document empty-body 408 response"
+        );
+        assert!(
+            challenge_408["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("10 s")),
+            "pqc-challenge 408 must note the 10 s timeout"
+        );
+        let challenge_413 = &challenge_responses["413"];
+        assert!(
+            challenge_413.is_object() && challenge_413.get("content").is_none(),
+            "pqc-challenge must document empty-body 413 response"
+        );
+        assert!(
+            challenge_413["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("1 KiB")),
+            "pqc-challenge 413 must note the 1 KiB body limit"
+        );
+        let challenge_429 = &challenge_responses["429"];
+        assert!(
+            challenge_429.is_object()
+                && challenge_429["headers"]["Retry-After"].is_object()
+                && challenge_429["content"]["application/json"]["schema"]["$ref"]
+                    == "#/components/schemas/ErrorEnvelope",
+            "pqc-challenge must document 429 with Retry-After and ErrorEnvelope"
+        );
+
+        let ws_responses = &paths["/api/events/ws"]["get"]["responses"];
+        assert!(
+            ws_responses.get("401").is_none(),
+            "GET /api/events/ws must not document HTTP 401"
+        );
+        assert!(
+            ws_responses["101"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("4401")),
+            "GET /api/events/ws 101 description must document close code 4401"
+        );
+        assert!(
+            ws_responses["403"]["content"]["application/json"]["schema"]["$ref"]
+                == "#/components/schemas/ErrorEnvelope",
+            "GET /api/events/ws must document HTTP 403 with ErrorEnvelope"
+        );
+        assert!(
+            ws_responses["503"]["content"]["application/json"]["schema"]["$ref"]
+                == "#/components/schemas/ErrorEnvelope",
+            "GET /api/events/ws must document HTTP 503 with ErrorEnvelope"
+        );
+
+        let duckdb_408 = &paths["/api/lake/{sink}/duckdb.sql"]["get"]["responses"]["408"];
+        assert!(
+            duckdb_408.is_object() && duckdb_408.get("content").is_none(),
+            "GET /api/lake/{{sink}}/duckdb.sql must document empty-body 408 timeout"
+        );
+        let healthz_408 = &paths["/healthz"]["get"]["responses"]["408"];
+        assert!(
+            healthz_408.is_object() && healthz_408.get("content").is_none(),
+            "standard HTTP routes must document empty-body 408 timeout"
+        );
+
+        let bearer_auth = &spec["components"]["securitySchemes"]["bearerAuth"];
+        assert_eq!(bearer_auth["bearerFormat"], "ML-DSA-65");
+        assert!(
+            bearer_auth["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("unbak_pqt_")),
+            "bearerAuth description must reference the unbak_pqt_ prefix"
+        );
+
+        let audit_required: Vec<&str> = schemas["AuditListResponse"]["required"]
+            .as_array()
+            .expect("AuditListResponse.required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for field in [
+            "chain_valid",
+            "pqc_verified",
+            "entries",
+            "total",
+            "limit",
+            "offset",
+            "has_more",
+        ] {
+            assert!(
+                audit_required.contains(&field),
+                "AuditListResponse.required missing {field}"
+            );
+        }
+
+        let legacy_roles = ["Operator", "Admin", "DataSteward", "Approver", "Viewer"];
+        for (path, methods) in paths {
+            for (method, operation) in methods.as_object().expect("path item object") {
+                if let Some(summary) = operation["summary"].as_str() {
+                    for role in legacy_roles {
+                        assert!(
+                            !summary.contains(role),
+                            "{method} {path} summary still references legacy role {role}: {summary}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            paths["/api/snapshots/{id}/classifications"]["get"]["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("samples:view_masked")),
+            "listClassifications summary must reference samples:view_masked"
+        );
+        let preview_op = &paths["/api/policies/{id}/preview"]["post"];
+        assert!(
+            preview_op["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("samples:view_masked")
+                    && s.contains("policies:author")
+                    && s.contains("samples:unmask")),
+            "previewPolicyColumns summary must reference canonical permissions"
+        );
+        let preview_413 = &preview_op["responses"]["413"];
+        assert!(
+            preview_413.is_object() && preview_413.get("content").is_none(),
+            "POST /api/policies/{{id}}/preview must document empty-body 413 Payload Too Large"
         );
 
         // Recursively verify every $ref resolves to a defined component schema.

@@ -48,6 +48,9 @@ const PipelinesRunsScreen = lazy(() =>
 const PolicyEditorScreen = lazy(() =>
   import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
 );
+const SecurityAuditScreen = lazy(() =>
+  import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
+);
 const UserManagementScreen = lazy(() =>
   import('./screens/UserManagementScreen').then((m) => ({ default: m.UserManagementScreen })),
 );
@@ -387,7 +390,10 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
       >
         <Suspense fallback={<ScreenLoadingFallback />}>
           {activeScreen === 'connections' && (
-            <ConnectionsSnapshotsScreen onInspectSnapshot={handleInspectSnapshot} />
+            <ConnectionsSnapshotsScreen
+              onInspectSnapshot={handleInspectSnapshot}
+              onSelectScreen={handleSelectScreen}
+            />
           )}
           {activeScreen === 'catalog' && (
             <CatalogExplorerScreen
@@ -399,6 +405,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             <ClassificationQueueScreen
               selection={snapshotSelection}
               onChangeSelection={handleChangeSnapshot}
+              onSelectScreen={handleSelectScreen}
             />
           )}
           {activeScreen === 'policies' && (
@@ -422,6 +429,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
             <PipelinesRunsScreen
               selectedRunId={route.params.runId ?? null}
               onSelectRun={handleSelectRun}
+              onSelectScreen={handleSelectScreen}
             />
           )}
           {activeScreen === 'keys' && <KeysSecretsScreen />}
@@ -431,6 +439,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen: ScreenId }) {
               onSelectTab={handleSelectAccessTab}
             />
           )}
+          {activeScreen === 'security' && <SecurityAuditScreen />}
         </Suspense>
       </ErrorBoundary>
 

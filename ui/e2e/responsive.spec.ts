@@ -73,6 +73,7 @@ const SCREENS: readonly { navLabel: RegExp; heading: string }[] = [
   { navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
   { navLabel: /keys & secrets/i, heading: 'Keys & Secrets' },
   { navLabel: /users & access/i, heading: 'Users & Access' },
+  { navLabel: /security & audit/i, heading: 'Security & Audit' },
 ];
 
 async function assertNoHorizontalOverflow(page: Page, context: string) {
@@ -88,7 +89,7 @@ async function assertNoHorizontalOverflow(page: Page, context: string) {
 
 test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', () => {
   for (const device of DEVICES) {
-    test(`${device.name}: zero overflow across login and all 8 screens`, async ({ page }) => {
+    test(`${device.name}: zero overflow across login and all 9 screens`, async ({ page }) => {
       await page.setViewportSize({ width: device.width, height: device.height });
       await page.goto('/');
 
@@ -133,6 +134,15 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
         expect(mainWidth).toBeGreaterThan(1500);
       }
 
+      const isCompactMobile = !device.expectVerticalRail && device.width < 640;
+      if (isCompactMobile) {
+        await expect(page.getByTestId('primary-nav-scroll-wrapper')).toHaveAttribute(
+          'data-can-scroll-right',
+          'true',
+        );
+        await expect(page.getByRole('button', { name: /scroll navigation right/i })).toBeVisible();
+      }
+
       // Traverse every screen and verify zero horizontal page overflow.
       for (const screen of SCREENS) {
         await page.getByRole('link', { name: screen.navLabel }).click();
@@ -140,6 +150,20 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
         // Wait for initial screen content to settle.
         await page.waitForLoadState('networkidle');
         await assertNoHorizontalOverflow(page, `${device.name} -> ${screen.heading}`);
+      }
+
+      // On compact mobile viewports where the left chevron overlay is visible after scrolling right,
+      // traverse back to earlier links to verify neither chevron overlay intercepts nav clicks.
+      if (isCompactMobile) {
+        await expect(page.getByTestId('primary-nav-scroll-wrapper')).toHaveAttribute(
+          'data-can-scroll-left',
+          'true',
+        );
+        await expect(page.getByRole('button', { name: /scroll navigation left/i })).toBeVisible();
+        for (const screen of [...SCREENS].reverse().slice(1)) {
+          await page.getByRole('link', { name: screen.navLabel }).click();
+          await expect(page.getByRole('heading', { name: screen.heading, level: 1 })).toBeVisible();
+        }
       }
     });
   }

@@ -1,7 +1,15 @@
 import { createRef } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
+import { Play } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
-import { Checkbox, OutlinedButton, Select, TextArea, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  Select,
+  TextArea,
+  TextInput,
+} from './FormControls';
 
 describe('FormControls', () => {
   it('renders TextInput as a native input with border-outline and forwarded attributes', () => {
@@ -127,5 +135,67 @@ describe('FormControls', () => {
     expect(textareaRef.current).toBe(screen.getByLabelText('Ref textarea'));
     expect(checkboxRef.current).toBe(screen.getByRole('checkbox', { name: 'Ref checkbox' }));
     expect(buttonRef.current).toBe(screen.getByRole('button', { name: 'Ref button' }));
+  });
+
+  it('renders ActionButton tones, pending spinner + pendingLabel, aria-busy, and ref forwarding', () => {
+    const actionRef = createRef<HTMLButtonElement>();
+    const onClick = vi.fn();
+
+    const { rerender } = render(
+      <ActionButton
+        ref={actionRef}
+        tone="primary"
+        icon={<Play className="h-3.5 w-3.5" data-testid="play-icon" />}
+        onClick={onClick}
+        className="rounded-lg px-3 py-1.5 text-xs"
+      >
+        Start Run
+      </ActionButton>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Start Run' });
+    expect(actionRef.current).toBe(btn);
+    expect(btn).toHaveAttribute('type', 'button');
+    expect(btn).toBeEnabled();
+    expect(btn).not.toHaveAttribute('aria-busy');
+    expect(btn).toHaveClass('bg-indigo-600', 'text-white');
+    expect(screen.getByTestId('play-icon')).toBeInTheDocument();
+    fireEvent.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <ActionButton
+        tone="primary"
+        pending
+        pendingLabel="Starting…"
+        icon={<Play className="h-3.5 w-3.5" data-testid="play-icon" />}
+        onClick={onClick}
+        className="rounded-lg px-3 py-1.5 text-xs"
+      >
+        Start Run
+      </ActionButton>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Starting…' });
+    expect(pendingBtn).toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(screen.queryByTestId('play-icon')).not.toBeInTheDocument();
+    expect(pendingBtn.querySelector('.animate-spin')).toBeInTheDocument();
+
+    rerender(
+      <ActionButton tone="danger" type="submit" className="rounded-lg px-3 py-1.5 text-xs">
+        Abort Run
+      </ActionButton>,
+    );
+    const dangerBtn = screen.getByRole('button', { name: 'Abort Run' });
+    expect(dangerBtn).toHaveAttribute('type', 'submit');
+    expect(dangerBtn).toHaveClass('bg-rose-600', 'text-white');
+
+    rerender(
+      <ActionButton tone="outlined" className="rounded-lg px-3 py-1.5 text-xs">
+        Dry Run
+      </ActionButton>,
+    );
+    expect(screen.getByRole('button', { name: 'Dry Run' })).toHaveClass('border', 'border-outline');
   });
 });
