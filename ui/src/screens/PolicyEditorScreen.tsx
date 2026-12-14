@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   AlertTriangle,
+  Download,
   GitCompare,
   KeyRound,
   Plus,
@@ -13,6 +22,7 @@ import {
   Send,
   ShieldCheck,
   Trash2,
+  Upload,
   Users,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -58,6 +68,7 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
+import { triggerBlobDownload } from '../lib/export';
 import { formatNumber } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
@@ -66,31 +77,20 @@ import {
   savePolicyDraft,
   type PolicyDraftState,
 } from '../lib/policyDraftStorage';
+import {
+  formatPolicyExportJson,
+  MAX_POLICY_IMPORT_BYTES,
+  parsePolicyImportJson,
+  POLICY_CLASSIFICATION_LABELS,
+  POLICY_COLUMN_ACTIONS,
+  POLICY_ROW_OVERRIDE_ACTIONS,
+  policyExportFilename,
+} from '../lib/policyJson';
 import { formatClassificationLabel } from '../lib/presentation';
 
-const COLUMN_ACTIONS: readonly ColumnAction[] = [
-  'keep',
-  'drop',
-  'null',
-  'redact',
-  'tokenize',
-  'fake',
-  'date_shift',
-  'generalize',
-  'cast',
-];
-
-const ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = COLUMN_ACTIONS.filter((a) => a !== 'drop');
-
-const LABELS: readonly ClassificationLabel[] = [
-  'phi.direct',
-  'phi.quasi',
-  'pii',
-  'secret',
-  'confidential',
-  'public',
-  'free_text_possible_phi',
-];
+const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
+const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
+const LABELS = POLICY_CLASSIFICATION_LABELS;
 
 type AllowStateFilter = 'all' | 'allowed' | 'denied';
 type ClassificationFilterValue = '' | '__unclassified__' | ClassificationLabel;
@@ -603,6 +603,78 @@ function PolicyVersionEditor({
     });
   };
 
+  const importInputRef = useRef<HTMLInputElement | null>(null);
+
+  const exportPolicyJson = () => {
+    const exported = versionQuery.data;
+    if (!exported) return;
+    const filename = policyExportFilename(policy.name, exported.version.version, dirty);
+    const content = formatPolicyExportJson(exported, dirty ? draft : undefined);
+    triggerBlobDownload(content, filename, 'application/json; charset=utf-8');
+    setMessage({
+      tone: 'ok',
+      text: dirty
+        ? `Exported ${filename} (including unsaved draft changes).`
+        : `Exported ${filename}.`,
+    });
+  };
+
+  const handleImportFile = async (event: ChangeEvent<HTMLInputElement>) => {
+    const input = event.target;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !editable) return;
+
+    if (file.size > MAX_POLICY_IMPORT_BYTES) {
+      setMessage({
+        tone: 'error',
+        text: 'Policy JSON file exceeds the 1 MiB maximum size limit.',
+      });
+      return;
+    }
+
+    let raw: string;
+    try {
+      raw = await file.text();
+    } catch (err) {
+      setMessage({
+        tone: 'error',
+        text: `Unable to read policy JSON file: ${errorMessage(err)}`,
+      });
+      return;
+    }
+
+    const parsed = parsePolicyImportJson(raw);
+    if (!parsed.ok) {
+      setMessage({ tone: 'error', text: parsed.error });
+      return;
+    }
+
+    setEditState((prev) => {
+      const hasActiveDraft = prev !== null && prev.policyId === policy.id;
+      return {
+        policyId: policy.id,
+        baseVersionId: hasActiveDraft ? prev.baseVersionId : (latest?.id ?? null),
+        baseVersionNumber: hasActiveDraft
+          ? prev.baseVersionNumber
+          : (latest?.version ?? policy.latest_version),
+        draft: parsed.definition,
+        updatedAt: new Date().toISOString(),
+      };
+    });
+
+    const firstImportedTable = parsed.definition.tables[0];
+    if (firstImportedTable) {
+      handleSelectTable(tableKey(firstImportedTable));
+    }
+
+    const tableCount = parsed.definition.tables.length;
+    setMessage({
+      tone: 'ok',
+      text: `Imported ${tableCount} ${tableCount === 1 ? 'table' : 'tables'} from ${file.name} as an unsaved draft.`,
+    });
+  };
+
   const activeRule = draft.tables.find((t) => tableKey(t) === activeKey);
   const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
   const activePreviewColumn =
@@ -676,45 +748,78 @@ function PolicyVersionEditor({
           read. The server validates every version when it is saved.
         </p>
         <div>
-          <div className="flex flex-wrap items-center gap-2">
-            <ActionButton
-              disabled={!editable || !dirty}
-              pending={createVersion.isPending}
-              pendingLabel="Saving…"
-              onClick={saveVersion}
-              icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-3 py-1.5 text-xs font-semibold"
-            >
-              Save as v{policy.latest_version + 1} (draft)
-            </ActionButton>
-            {dirty && (
-              <OutlinedButton
-                disabled={!editable || createVersion.isPending}
-                onClick={discardDraft}
-                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
-                <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                Discard draft
-              </OutlinedButton>
-            )}
-            {latest && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <ActionButton
-                tone="outlined"
-                disabled={!editable || dirty || latest?.state !== 'draft'}
-                pending={submitVersion.isPending}
-                pendingLabel="Submitting…"
-                onClick={submitForApproval}
-                icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                disabled={!editable || !dirty}
+                pending={createVersion.isPending}
+                pendingLabel="Saving…"
+                onClick={saveVersion}
+                icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3 py-1.5 text-xs font-semibold"
               >
-                Submit v{policy.latest_version} for Approval
+                Save as v{policy.latest_version + 1} (draft)
               </ActionButton>
-            )}
-            {!canAuthor && (
-              <span className="text-xs text-slate-500">
-                Editing requires the Data Steward or Admin role.
-              </span>
-            )}
+              {dirty && (
+                <OutlinedButton
+                  disabled={!editable || createVersion.isPending}
+                  onClick={discardDraft}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                  Discard draft
+                </OutlinedButton>
+              )}
+              {latest && (
+                <ActionButton
+                  tone="outlined"
+                  disabled={!editable || dirty || latest?.state !== 'draft'}
+                  pending={submitVersion.isPending}
+                  pendingLabel="Submitting…"
+                  onClick={submitForApproval}
+                  icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                >
+                  Submit v{policy.latest_version} for Approval
+                </ActionButton>
+              )}
+              {!canAuthor && (
+                <span className="text-xs text-slate-500">
+                  Editing requires the Data Steward or Admin role.
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <OutlinedButton
+                disabled={!versionQuery.data}
+                onClick={exportPolicyJson}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export JSON
+              </OutlinedButton>
+              <OutlinedButton
+                disabled={!canAuthor || createVersion.isPending}
+                onClick={() => importInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                Import JSON
+              </OutlinedButton>
+              <input
+                ref={importInputRef}
+                type="file"
+                accept=".json,application/json"
+                tabIndex={-1}
+                aria-hidden="true"
+                aria-label="Import policy JSON file"
+                data-testid="policy-import-input"
+                className="hidden"
+                onChange={(e) => {
+                  void handleImportFile(e);
+                }}
+              />
+            </div>
           </div>
           <LiveStatusRegion
             message={message?.text ?? null}
