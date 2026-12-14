@@ -39,9 +39,9 @@ Shared agent guidelines and full pre-PR command list: `AGENTS.md`.
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
 (`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
-`docs/deck/build.py` freshness, `deploy/dev` Python unit tests, and required offline `lychee` for Markdown
-commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static checks on `pre-push`
-(`cargo clippy`, `cargo deny check`, and
+`docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
+`lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
+checks on `pre-push` (`cargo clippy`, `cargo deny check`, and
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `clippy`
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; `cd ui && npm run typecheck`;
 `.github/scripts/` workflow/container/release policy checks and unit tests; and
@@ -53,7 +53,7 @@ checks in [AGENTS.md](AGENTS.md#checks-before-every-pr) and
 (Rust fmt/clippy/test/doc, fuzz fmt/clippy, `cargo deny`, UI checks including `npm run gen:api:check`,
 `npm run format:check`, lint, typecheck, tests, build, and Playwright E2E, Helm render verification,
 workflow/container pin and manifest version checks (`check_container_pins.py`, `check_release_version.py`),
-`deploy/dev` Python unit tests, deck build, and offline `lychee` link checks).
+`deploy/dev` Python unit tests, deck build, `check_doc_sync.py`, and offline `lychee` link checks).
 
 Docker-backed tests are `#[ignore]` and named `smoke_*` when quick: `cargo test --workspace --all-features --locked -- --ignored smoke_`.
 Tagged `v*` releases (and manual `workflow_dispatch` dry-runs) run `.github/workflows/release.yml`: `prepare` validates `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, and `ui/package.json` via `check_release_version.py`; `build-binaries`, `sbom`, and read-only `build-containers` build cross-platform archives, Rust CycloneDX SBOMs, and multi-arch (`linux/amd64`, `linux/arm64`) OCI archives + container SPDX SBOMs in parallel; gated `publish-containers` pushes, signs, and attests GHCR images (`ghcr.io/gaurav46/unbak-server`, `unbak-worker`) only after all builds succeed; and `publish-release` stages all binary archives and all five SBOMs flat in `dist/` with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA build provenance (`sha256sum -c SHA256SUMS`, `cosign verify-blob`, and `gh attestation verify` cover every archive and SBOM).

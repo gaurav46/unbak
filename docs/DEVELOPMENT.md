@@ -397,6 +397,12 @@ If you edited `docs/deck/source/`, rebuild the deck and commit the result (CI ch
 python3 docs/deck/build.py
 ```
 
+Check doc-sync contracts (`.github/CODEOWNERS` paths, `ui/README.md` screen inventory, and documented `unbak-server` / `unbak-worker` CLI flags) the way CI does:
+
+```bash
+python3 .github/scripts/check_doc_sync.py
+```
+
 Check relative Markdown links the way CI does:
 
 ```bash
@@ -422,13 +428,14 @@ git config core.hooksPath .githooks
 ```
 
 The hooks run automatically during normal Git workflows:
-- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
+- `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs path-scoped static checks before pushing — workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); `(cd ui && npm run typecheck)`; `.github/scripts/` workflow policy checks and unit tests (requires `python3` and PyYAML); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
+- `pre-push`: runs path-scoped static checks before pushing — workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); `(cd ui && npm run typecheck)`; `.github/scripts/` workflow, container-pin, and release-version policy checks and unit tests (requires `python3` and PyYAML); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,
-`cargo deny`, UI `format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`, `docs/deck/build.py`,
+`cargo deny`, UI `gen:api:check`/`format:check`/`lint`/`typecheck`/`test`/`build`/`test:e2e`,
+`docs/deck/build.py`, `python3 .github/scripts/check_doc_sync.py`,
 `lychee --offline --no-progress './**/*.md'`, `python3 deploy/helm/verify_render.py`, and
 `python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`), sign off
 every commit with `git commit -s`, and use a Conventional Commits PR title. The full process, review

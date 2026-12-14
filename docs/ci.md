@@ -10,7 +10,7 @@
 | `ci.yml` · **deny** | same | `cargo-deny` (root and `fuzz/`): licence allow-list (no GPL/AGPL), RustSec advisories, banned crates (`openssl`), crates.io only | Yes |
 | `ci.yml` · **fuzz-smoke-target** & **fuzz-smoke** | same | Runs each discovered `cargo-fuzz` target in a parallel `fail-fast: false` matrix for 60 s (`--target x86_64-unknown-linux-gnu`), uploading crash inputs per target as `fuzz-artifacts-<target>` (14-day retention), aggregated by the stable `Fuzz smoke (60 s per target)` summary check | Yes |
 | `ci.yml` · **ui** | same | `npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
-| `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
+| `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, and release manifest versions (`Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`) stay consistent | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
@@ -117,6 +117,7 @@ python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 ```bash
 python3 docs/deck/build.py
 git diff --exit-code -- docs/deck/unbak-plan.html
+python3 .github/scripts/check_doc_sync.py
 lychee --offline --no-progress './**/*.md'
 ```
 

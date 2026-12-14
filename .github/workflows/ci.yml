@@ -257,6 +257,8 @@ jobs:
           python3 docs/deck/build.py
           git diff --exit-code -- docs/deck/unbak-plan.html \
             || { echo "::error::docs/deck/unbak-plan.html is stale. Run: python3 docs/deck/build.py"; exit 1; }
+      - name: Check doc-sync contracts
+        run: python3 .github/scripts/check_doc_sync.py
       - name: Check relative links in Markdown
         uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
         with:
