@@ -4,7 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
-import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL } from '../mocks/data';
+import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -12,7 +12,7 @@ describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
   afterEach(() => setRunPollIntervalMs(2000));
 
-  it('creates a new pipeline and surfaces validation error for unapproved policy versions', async () => {
+  it('preselects the highest approved policy version and blocks submission when no approved version exists', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
 
@@ -24,14 +24,23 @@ describe('PipelinesRunsScreen', () => {
 
     await user.type(within(form).getByLabelText(/pipeline name/i), 'nightly-clinical-lake');
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    // Default version is latest_version (3, which is in_review -> rejected by server).
-    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
-    expect(await within(form).findByRole('alert')).toHaveTextContent(
-      /must reference an approved policy version/i,
-    );
 
-    // Pick approved version 2, override target mode and schedule cron.
-    await user.type(within(form).getByLabelText(/policy version/i), '2');
+    // Lower-Env Clinical De-ID has v3 in_review and v2 approved -> dropdown preselects v2.
+    const versionSelect = within(form).getByLabelText(/policy version/i);
+    await waitFor(() => expect(versionSelect).toHaveValue('2'));
+    expect(within(form).getByRole('option', { name: /v2 \(approved\)/i })).toBeInTheDocument();
+    expect(within(form).queryByRole('option', { name: /v3/i })).not.toBeInTheDocument();
+
+    // Switching to Analytics Prod Export (draft v1 only, 0 approved) disables submit with inline text.
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_PROD);
+    expect(
+      await within(form).findByText(/an approved policy version is required/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
+
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and submit succeeds without typing version.
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(versionSelect).toHaveValue('2'));
     await user.selectOptions(within(form).getByLabelText(/target mode/i), 'lake');
     await user.type(within(form).getByLabelText(/schedule/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
@@ -40,6 +49,51 @@ describe('PipelinesRunsScreen', () => {
       await screen.findByRole('heading', { name: 'nightly-clinical-lake' }),
     ).toBeInTheDocument();
     expect(screen.getByText('schedule 0 3 * * *')).toBeInTheDocument();
+  });
+
+  it('surfaces server-side errors from POST /pipelines in CreatePipelineForm', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'pipeline name already exists' } },
+          { status: 409 },
+        ),
+      ),
+    );
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'duplicate-pipeline');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /pipeline name already exists/i,
+    );
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'validation',
+              message: 'pipeline must reference an approved policy version',
+            },
+          },
+          { status: 422 },
+        ),
+      ),
+    );
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /must reference an approved policy version/i,
+    );
   });
 
   it('displays dry-run warnings, dry-run errors, start-run errors, and pipelines load errors', async () => {

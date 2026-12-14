@@ -23,11 +23,12 @@ use crate::models::{
     FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, Permission,
     PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ReviewClassificationRequest, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SecretRef, SinkRecord,
-    SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest,
-    UpdateUserRequest, UpsertDocRequest, UserProfile,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ReviewClassificationRequest,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateRoleRequest, UpdateUserRequest,
+    UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -282,6 +283,13 @@ pub trait MetadataStore: Send + Sync {
 
     /// Create a policy header and append an audit entry.
     async fn create_policy(&self, actor: &AuthUser, req: CreatePolicyRequest) -> Result<Policy>;
+
+    /// List versions of a policy sorted by version descending, optionally filtered by lifecycle state.
+    async fn list_policy_versions(
+        &self,
+        policy_id: Uuid,
+        state: Option<PolicyVersionState>,
+    ) -> Result<Vec<PolicyVersion>>;
 
     /// Create a new draft policy version and append an audit entry.
     async fn create_policy_version(

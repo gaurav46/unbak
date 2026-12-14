@@ -3102,6 +3102,28 @@ impl MetadataStore for InMemoryStore {
         Ok(result)
     }
 
+    async fn list_policy_versions(
+        &self,
+        policy_id: Uuid,
+        state: Option<PolicyVersionState>,
+    ) -> Result<Vec<PolicyVersion>> {
+        let guard = self.read()?;
+        if !guard.policies.contains_key(&policy_id) {
+            return Err(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            });
+        }
+        let versions = guard
+            .policy_versions
+            .range((policy_id, 0)..=(policy_id, u32::MAX))
+            .rev()
+            .filter(|(_, pv)| state.is_none_or(|s| pv.state == s))
+            .map(|(_, pv)| pv.clone())
+            .collect();
+        Ok(versions)
+    }
+
     async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport> {
         let guard = self.read()?;
         let policy = guard

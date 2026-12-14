@@ -247,6 +247,20 @@ RETURNING id, run_id, policy_version_id,
           source_table, source_column, rule, dest_table, dest_column, created_at;
 "#;
 
+/// List policy versions for a policy sorted by version descending, optionally filtered by state.
+///
+/// Parameters:
+/// - `$1`: `policy_id` (`UUID`)
+/// - `$2`: optional `state` (`TEXT`, nullable)
+pub const LIST_POLICY_VERSIONS_SQL: &str = r#"
+SELECT id, policy_id, version, state, author_id, definition, definition_hash,
+       created_at, submitted_at, finalized_at
+FROM policy_versions
+WHERE policy_id = $1
+  AND ($2::text IS NULL OR state = $2)
+ORDER BY version DESC;
+"#;
+
 /// Atomically lease the next pending or expired-lease snapshot discovery job using
 /// `FOR UPDATE SKIP LOCKED`.
 ///
@@ -445,10 +459,13 @@ mod tests {
             "ON CONFLICT (run_id, source_table, source_column, rule, dest_table, dest_column)"
         ));
         assert!(INSERT_LINEAGE_EDGE_SQL.contains("DO NOTHING"));
+        // Global run history & policy versions listing queries.
         assert!(LIST_RUNS_SQL.contains("FROM runs"));
         assert!(LIST_RUNS_SQL.contains("ORDER BY started_at DESC, id DESC"));
         assert!(LIST_RUNS_SQL.contains("LIMIT $3"));
         assert!(LIST_RUNS_SQL.contains("OFFSET $4"));
+        assert!(LIST_POLICY_VERSIONS_SQL.contains("FROM policy_versions"));
+        assert!(LIST_POLICY_VERSIONS_SQL.contains("ORDER BY version DESC"));
 
         // Migration 0005: asynchronous snapshot discovery job queue and SKIP LOCKED lease SQL.
         assert!(MIGRATION_0005_UP.contains("CREATE TABLE discovery_jobs "));
