@@ -17,6 +17,6 @@ each in its own schema.
 
 ## Implementation status
 `unbak-server` uses Axum (`axum`), but does **not** depend on `sqlx` or `utoipa`. Reversible
-PostgreSQL migrations (`0001`–`0006`) and canonical SQL queries are embedded directly via
+PostgreSQL migrations (`0001`–`0007`) and canonical SQL queries are embedded directly via
 `include_str!` in `crates/unbak-server/src/sql.rs`, and the OpenAPI 3.1.0 specification is
 generated programmatically with `serde_json` in `crates/unbak-server/src/openapi.rs`.

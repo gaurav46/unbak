@@ -51,6 +51,14 @@ pub const MIGRATION_0006_UP: &str =
 pub const MIGRATION_0006_DOWN: &str =
     include_str!("../../../migrations/0006_audit_log_filter_indexes.down.sql");
 
+/// Embedded SQL for `migrations/0007_runs_list_indexes.up.sql`.
+pub const MIGRATION_0007_UP: &str =
+    include_str!("../../../migrations/0007_runs_list_indexes.up.sql");
+
+/// Embedded SQL for `migrations/0007_runs_list_indexes.down.sql`.
+pub const MIGRATION_0007_DOWN: &str =
+    include_str!("../../../migrations/0007_runs_list_indexes.down.sql");
+
 /// List pipeline runs sorted by `started_at DESC, id DESC` with optional `pipeline_id` and
 /// `status` filters and `LIMIT`/`OFFSET` pagination against the existing `runs` table.
 ///
@@ -550,6 +558,21 @@ mod tests {
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
+
+        // Migration 0007: composite runs listing indexes and clean rollback.
+        assert!(MIGRATION_0007_UP.contains("CREATE INDEX idx_runs_started_at_id"));
+        assert!(MIGRATION_0007_UP.contains("ON runs (started_at DESC, id DESC)"));
+        assert!(MIGRATION_0007_UP.contains("CREATE INDEX idx_runs_pipeline_started_at_id"));
+        assert!(MIGRATION_0007_UP.contains("ON runs (pipeline_id, started_at DESC, id DESC)"));
+        assert!(MIGRATION_0007_UP.contains("CREATE INDEX idx_runs_status_started_at_id"));
+        assert!(MIGRATION_0007_UP.contains("ON runs (status, started_at DESC, id DESC)"));
+        assert!(MIGRATION_0007_DOWN.contains("DROP INDEX IF EXISTS idx_runs_started_at_id;"));
+        assert!(
+            MIGRATION_0007_DOWN.contains("DROP INDEX IF EXISTS idx_runs_pipeline_started_at_id;")
+        );
+        assert!(
+            MIGRATION_0007_DOWN.contains("DROP INDEX IF EXISTS idx_runs_status_started_at_id;")
+        );
     }
 
     #[test]
