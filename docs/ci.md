@@ -12,6 +12,7 @@
 | `ci.yml` · **ui** | same | `npm ci`, `npm run format:check`, `npm run lint`, `npm run typecheck`, `npm test`, `npm run build`, `npm run test:e2e` (Playwright) | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `helm lint` and `deploy/helm/verify_render.py` render/CLI contract checks | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes` | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing | Yes |
 | `ci.yml` · **pr-title** | PR | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -26,6 +27,16 @@
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
 IDs. Keep it in any new workflow, or checkout fails with "couldn't find remote ref".
+
+**Job timeouts.** Every job across `.github/workflows/*.yml` must declare an explicit positive
+integer `timeout-minutes` so hung steps cannot stall runners for GitHub's 360-minute default
+(PR jobs are capped at 5–30 minutes; `ui/playwright.config.ts` also sets a 10-minute CI
+`globalTimeout` inside the 20-minute `ui` job so `playwright-report/` still uploads on hangs).
+Verify locally before pushing:
+
+```bash
+python3 .github/scripts/check_workflow_timeouts.py
+```
 
 All workflows default to top-level `permissions: contents: read` (granting narrower job-level
 permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
@@ -65,6 +76,13 @@ npm run test:e2e
 
 ```bash
 python3 deploy/helm/verify_render.py
+```
+
+### Workflows (`workflows` job)
+
+```bash
+python3 .github/scripts/check_workflow_timeouts.py
+python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
 ### Docs and deck (`docs` job)

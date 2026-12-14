@@ -38,10 +38,14 @@ streams without restoring the backup to a running SQL Server instance:
   keys, row counts, boot checkpoint LSN, and allocation units directly from SQL Server's internal
   system base tables (`sys.sysowners`, `sys.sysschobjs`, `sys.sysrowsets`, `sys.sysallocunits`,
   `sys.syscolpars`, `sys.sysrscols`, and boot page `(1:9)`).
-- **`Source` contract** (`source`): `MssqlBakSource` implementing `unbak_core::Source` with
-  mandatory projection pushdown (ADR 0006), deterministic `PartitionId` planning (ADR 0010),
-  bounded `tokio::sync::mpsc` streaming with per-batch `ByteBudget` backpressure, and
-  `CancellationToken` cooperation.
+- **Random-access byte-range reader** (`reader`): `BakReadAt`, `BakReader`, and `SliceReader`
+  providing safe positioned byte-range reads over local files, in-memory `Arc<[u8]>` buffers, and
+  custom storage backends without `unsafe` code or `mmap`.
+- **`Source` contract** (`source`): `MssqlBakSource` (including `MssqlBakSource::from_reader`
+  accepting `Arc<dyn BakReadAt>` for positioned range reads without `unsafe` code or `mmap`)
+  implementing `unbak_core::Source` with mandatory projection pushdown (ADR 0006), deterministic
+  `PartitionId` planning (ADR 0010), bounded `tokio::sync::mpsc` streaming with per-batch
+  `ByteBudget` backpressure, and `CancellationToken` cooperation.
 
 ## Safety and Security Invariants
 
