@@ -216,6 +216,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   sink_updated: 'connections',
   sink_deleted: 'connections',
   snapshot_discovered: 'connections',
+  discovery_job_updated: 'connections',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
   sample_unmasked: 'classifications',
@@ -2094,6 +2095,16 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'catalog:read');
     return state.connections;
   }),
+  route('get', '/connections/overview', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return state.connections.map((connection) => ({
+      connection,
+      snapshots: state.snapshots.filter((s) => s.connection_id === connection.id),
+      discovery_jobs: state.discoveryJobs
+        .filter((j) => j.connection_id === connection.id)
+        .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)),
+    }));
+  }),
   route(
     'post',
     '/connections',
@@ -2603,6 +2614,14 @@ export const handlers: HttpHandler[] = [
         resource_id: job.id,
         metadata: { connection_id: id },
       });
+      emitMockEvent(caller, {
+        kind: 'discovery_job_updated',
+        resourceKind: 'discovery_job',
+        resourceId: job.id,
+        parentId: id,
+        summary: `${caller.username} queued a snapshot discovery scan for "${conn.name}"`,
+        severity: 'info',
+      });
 
       // Simulate asynchronous worker lease -> complete progression without mutating inside GET.
       const enqueuedState = state;
@@ -2612,6 +2631,14 @@ export const handlers: HttpHandler[] = [
         job.lease_owner = 'worker-local-1';
         job.lease_expires_at = new Date(Date.now() + 60_000).toISOString();
         job.started_at = new Date().toISOString();
+        emitMockEvent(caller, {
+          kind: 'discovery_job_updated',
+          resourceKind: 'discovery_job',
+          resourceId: job.id,
+          parentId: id,
+          summary: `Worker "worker-local-1" started snapshot discovery for "${conn.name}"`,
+          severity: 'info',
+        });
 
         scheduleMockTask(() => {
           void (async () => {

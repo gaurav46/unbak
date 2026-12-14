@@ -8,6 +8,7 @@ export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];
 
 export type Connection = Schemas['Connection'];
+export type ConnectionOverview = Schemas['ConnectionOverview'];
 export type CreateConnectionRequest = Schemas['CreateConnectionRequest'];
 export type UpdateConnectionRequest = Schemas['UpdateConnectionRequest'];
 export type DeleteConnectionResponse = Schemas['DeleteConnectionResponse'];
