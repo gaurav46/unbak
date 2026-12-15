@@ -26,7 +26,7 @@ pub fn build_openapi_spec() -> Value {
                     "type": "http",
                     "scheme": "bearer",
                     "bearerFormat": "ML-DSA-65",
-                    "description": "ML-DSA-65 signed bearer token prefixed with `unbak_pqt_` (issued by POST /api/auth/login)"
+                    "description": "ML-DSA-65 signed bearer token prefixed with `unbak_pqt_` (issued by POST /api/auth/login or POST /api/auth/tokens)"
                 }
             },
             "schemas": build_schemas()
@@ -113,6 +113,26 @@ fn op(
     }
     obj.insert("responses".to_owned(), responses);
     Value::Object(obj)
+}
+
+fn with_400_response(mut operation: Value, description: &str) -> Value {
+    if let Some(responses) = operation
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": description,
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
+    operation
 }
 
 fn with_429_response(mut operation: Value, description: &str) -> Value {
@@ -302,6 +322,71 @@ fn build_paths() -> Value {
         "/api/auth/me",
         json!({ "get": op("getMe", "auth", "Return current authenticated user profile, assigned roles, and effective permissions", true, json!([]), None, "200", ref_schema("UserProfile")) }),
     );
+    let mut change_password_op = op(
+        "changePassword",
+        "auth",
+        "Change the authenticated user's own local password (ML-KEM-768 or TLS plaintext), revoke sibling sessions, and rotate the active ML-DSA-65 bearer token",
+        true,
+        json!([]),
+        Some(req_body("ChangePasswordRequest")),
+        "200",
+        ref_schema("ChangePasswordResponse"),
+    );
+    if let Some(responses) = change_password_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "408".to_owned(),
+            json!({
+                "description": "Request Timeout (default 10 s credential timeout; empty body)"
+            }),
+        );
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (request body exceeds 16 KiB limit; empty body)"
+            }),
+        );
+        responses.insert(
+            "429".to_owned(),
+            json!({
+                "description": "Too many concurrent password verification requests (load shed); retry after the indicated delay",
+                "headers": {
+                    "Retry-After": {
+                        "description": "Suggested delay in seconds before retrying",
+                        "schema": { "type": "integer", "minimum": 1 }
+                    }
+                },
+                "content": {
+                    "application/json": {
+                        "schema": ref_schema("ErrorEnvelope")
+                    }
+                }
+            }),
+        );
+    }
+    add(
+        "/api/auth/change-password",
+        json!({ "post": change_password_op }),
+    );
+    add(
+        "/api/auth/logout",
+        json!({ "post": op("logout", "auth", "Revoke the caller's current bearer token hash and record an auth.logout audit event", true, json!([]), None, "200", ref_schema("LogoutResponse")) }),
+    );
+    add(
+        "/api/auth/tokens",
+        json!({
+            "get": op("listApiTokens", "auth", "List the authenticated user's personal API token metadata ordered newest first (secrets and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ApiTokenSummary") })),
+            "post": op("createApiToken", "auth", "Create a named personal ML-DSA-65 API token (returns cleartext access_token once; up to 25 active tokens per user)", true, json!([]), Some(req_body("CreateApiTokenRequest")), "201", ref_schema("CreateApiTokenResponse"))
+        }),
+    );
+    add(
+        "/api/auth/tokens/{id}",
+        json!({
+            "delete": op("revokeApiToken", "auth", "Revoke a single personal API token owned by the authenticated user without invalidating other tokens or interactive sessions", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeApiTokenResponse"))
+        }),
+    );
     add(
         "/api/permissions",
         json!({ "get": op("listPermissions", "rbac", "List all granular control-plane permissions with metadata and risk classification", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("PermissionInfo") })) }),
@@ -347,6 +432,21 @@ fn build_paths() -> Value {
         json!({
             "get": op("listConnections", "connections", "List configured source connections", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Connection") })),
             "post": op("createConnection", "connections", "Create a source connection (connections:manage)", true, json!([]), Some(req_body("CreateConnectionRequest")), "201", ref_schema("Connection"))
+        }),
+    );
+    add(
+        "/api/connections/overview",
+        json!({
+            "get": op(
+                "listConnectionsOverview",
+                "connections",
+                "List configured source connections paired with their discovered snapshots and discovery jobs",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ConnectionOverview") })
+            )
         }),
     );
     add(
@@ -437,6 +537,41 @@ fn build_paths() -> Value {
         json!({ "get": op("getCatalog", "catalog", "Get tables, columns, FKs, docs, and approved classifications for a snapshot", true, json!([id_param.clone()]), None, "200", ref_schema("CatalogResponse")) }),
     );
     add(
+        "/api/schema-changes",
+        json!({
+            "get": op(
+                "listSchemaChanges",
+                "catalog",
+                "List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read)",
+                true,
+                json!([
+                    { "name": "connection_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "snapshot_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
+                    { "name": "status", "in": "query", "required": false, "schema": ref_schema("SchemaChangeStatus") },
+                    { "name": "severity", "in": "query", "required": false, "schema": ref_schema("SchemaChangeSeverity") }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("SchemaChange") })
+            )
+        }),
+    );
+    add(
+        "/api/schema-changes/{id}/resolve",
+        json!({
+            "post": op(
+                "resolveSchemaChange",
+                "catalog",
+                "Acknowledge or resolve a schema drift record with hash-chained audit logging (policies:author)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("ResolveSchemaChangeRequest")),
+                "200",
+                ref_schema("SchemaChange")
+            )
+        }),
+    );
+    add(
         "/api/catalog/docs",
         json!({ "put": op("upsertCatalogDoc", "catalog", "Create or update data dictionary documentation (docs:write)", true, json!([]), Some(req_body("UpsertDocRequest")), "200", ref_schema("DocEntry")) }),
     );
@@ -447,6 +582,62 @@ fn build_paths() -> Value {
     add(
         "/api/classifications/{id}/review",
         json!({ "post": op("reviewClassification", "classification", "Accept, reject, or override a classification suggestion (classifications:review)", true, json!([id_param.clone()]), Some(req_body("ReviewClassificationRequest")), "200", ref_schema("ClassificationRecord")) }),
+    );
+    add(
+        "/api/classification-rules",
+        json!({
+            "get": op(
+                "listClassificationRulePacks",
+                "classification",
+                "List read-only built-in and custom sensitivity classification rule packs (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("ClassificationRulePackRecord") })
+            ),
+            "post": with_400_response(
+                op(
+                    "createClassificationRulePack",
+                    "classification",
+                    "Validate and create a custom sensitivity classification rule pack (classifications:rules_manage)",
+                    true,
+                    json!([]),
+                    Some(req_body("CreateClassificationRulePackRequest")),
+                    "201",
+                    ref_schema("ClassificationRulePackRecord")
+                ),
+                "Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern"
+            )
+        }),
+    );
+    add(
+        "/api/classification-rules/{id}",
+        json!({
+            "patch": with_400_response(
+                op(
+                    "updateClassificationRulePack",
+                    "classification",
+                    "Validate and update or toggle a custom sensitivity classification rule pack (classifications:rules_manage)",
+                    true,
+                    json!([id_param.clone()]),
+                    Some(req_body("UpdateClassificationRulePackRequest")),
+                    "200",
+                    ref_schema("ClassificationRulePackRecord")
+                ),
+                "Invalid rule pack definition, out-of-range score, or malformed/oversized regex pattern"
+            ),
+            "delete": op(
+                "deleteClassificationRulePack",
+                "classification",
+                "Delete a custom sensitivity classification rule pack (classifications:rules_manage)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("DeleteClassificationRulePackResponse")
+            )
+        }),
     );
     add(
         "/api/samples/{id}/unmask",
@@ -542,11 +733,66 @@ fn build_paths() -> Value {
         );
     }
     add("/api/policies/{id}/preview", json!({ "post": preview_op }));
+    let mut create_pipeline_op = op(
+        "createPipeline",
+        "pipelines",
+        "Create a pipeline referencing an approved policy version (pipelines:manage)",
+        true,
+        json!([]),
+        Some(req_body("CreatePipelineRequest")),
+        "201",
+        ref_schema("Pipeline"),
+    );
+    if let Some(responses) = create_pipeline_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid 5-field UTC cron schedule expression",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
     add(
         "/api/pipelines",
         json!({
             "get": op("listPipelines", "pipelines", "List configured pipelines", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("Pipeline") })),
-            "post": op("createPipeline", "pipelines", "Create a pipeline referencing an approved policy version (pipelines:manage)", true, json!([]), Some(req_body("CreatePipelineRequest")), "201", ref_schema("Pipeline"))
+            "post": create_pipeline_op
+        }),
+    );
+    let mut update_schedule_op = op(
+        "updatePipelineSchedule",
+        "pipelines",
+        "Update a pipeline's 5-field UTC cron schedule and active/paused state (pipelines:manage)",
+        true,
+        json!([id_param.clone()]),
+        Some(req_body("UpdatePipelineScheduleRequest")),
+        "200",
+        ref_schema("Pipeline"),
+    );
+    if let Some(responses) = update_schedule_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Invalid 5-field UTC cron schedule expression or enabling schedule without cron",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/pipelines/{id}/schedule",
+        json!({ "patch": update_schedule_op }),
+    );
+    add(
+        "/api/pipelines/{id}",
+        json!({
+            "patch": op("updatePipeline", "pipelines", "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), Some(req_body("UpdatePipelineRequest")), "200", ref_schema("Pipeline")),
+            "delete": op("deletePipeline", "pipelines", "Delete an idle pipeline while preserving historical runs, compliance reports, and lineage (pipelines:manage; 409 Conflict if an active run exists)", true, json!([id_param.clone()]), None, "200", ref_schema("DeletePipelineResponse"))
         }),
     );
     add(
@@ -889,6 +1135,7 @@ fn build_schemas() -> Value {
                 "connections:manage",
                 "docs:write",
                 "classifications:review",
+                "classifications:rules_manage",
                 "samples:view_masked",
                 "samples:unmask",
                 "policies:author",
@@ -1181,6 +1428,104 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ApiTokenStatus",
+        json!({
+            "type": "string",
+            "enum": ["active", "revoked", "expired"]
+        }),
+    );
+    add(
+        "CreateApiTokenRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "expires_in_days"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "expires_in_days": { "type": "integer", "enum": [7, 30, 90, 180, 365] }
+            }
+        }),
+    );
+    add(
+        "ApiTokenSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "created_at", "expires_at", "status"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "pqc_key_id": { "type": ["string", "null"] },
+                "created_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "revoked_at": { "type": ["string", "null"], "format": "date-time" },
+                "status": ref_schema("ApiTokenStatus")
+            }
+        }),
+    );
+    add(
+        "CreateApiTokenResponse",
+        json!({
+            "type": "object",
+            "required": ["token", "access_token", "token_type", "token_signature_algorithm"],
+            "properties": {
+                "token": ref_schema("ApiTokenSummary"),
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "token_signature_algorithm": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RevokeApiTokenResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "revoked_at", "status"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "revoked_at": { "type": "string", "format": "date-time" },
+                "status": ref_schema("ApiTokenStatus")
+            }
+        }),
+    );
+    add(
+        "ChangePasswordRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "current_password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_current_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
+                "new_password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_new_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ChangePasswordResponse",
+        json!({
+            "type": "object",
+            "required": ["access_token", "token_type", "expires_at", "pqc_transport", "token_signature_algorithm", "revoked_sessions", "user"],
+            "properties": {
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "pqc_transport": { "type": "string" },
+                "token_signature_algorithm": { "type": "string" },
+                "revoked_sessions": { "type": "integer", "minimum": 0 },
+                "user": ref_schema("UserProfile")
+            }
+        }),
+    );
+    add(
+        "LogoutResponse",
+        json!({
+            "type": "object",
+            "required": ["logged_out"],
+            "properties": {
+                "logged_out": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "SecretRef",
         json!({
             "type": "object",
@@ -1237,6 +1582,18 @@ fn build_schemas() -> Value {
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_by": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "ConnectionOverview",
+        json!({
+            "type": "object",
+            "required": ["connection", "snapshots", "discovery_jobs"],
+            "properties": {
+                "connection": ref_schema("Connection"),
+                "snapshots": { "type": "array", "items": ref_schema("SourceSnapshot") },
+                "discovery_jobs": { "type": "array", "items": ref_schema("DiscoveryJob") }
             }
         }),
     );
@@ -1573,6 +1930,111 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ColumnTypeClass",
+        json!({
+            "type": "string",
+            "enum": ["any", "string", "date_or_timestamp", "integer", "binary", "uuid"]
+        }),
+    );
+    add(
+        "ColumnRule",
+        json!({
+            "type": "object",
+            "required": ["id", "description", "label", "name_pattern", "base_score"],
+            "properties": {
+                "id": { "type": "string" },
+                "description": { "type": "string" },
+                "label": ref_schema("ClassificationLabel"),
+                "name_pattern": { "type": "string" },
+                "preferred_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
+                "required_types": { "type": "array", "items": ref_schema("ColumnTypeClass") },
+                "base_score": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                "type_match_bonus": { "type": "number", "minimum": 0.0, "maximum": 0.5 }
+            }
+        }),
+    );
+    add(
+        "RulePack",
+        json!({
+            "type": "object",
+            "required": ["name", "version", "description", "rules"],
+            "properties": {
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "rules": { "type": "array", "items": ref_schema("ColumnRule") }
+            }
+        }),
+    );
+    add(
+        "ClassificationRulePackRecord",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "name",
+                "version",
+                "description",
+                "rules",
+                "enabled",
+                "built_in",
+                "created_at",
+                "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "rules": { "type": "array", "items": ref_schema("ColumnRule") },
+                "enabled": { "type": "boolean" },
+                "built_in": { "type": "boolean" },
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "updated_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateClassificationRulePackRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "version", "rules"],
+            "properties": {
+                "name": { "type": "string" },
+                "version": { "type": "string" },
+                "description": { "type": "string" },
+                "rules": { "type": "array", "items": ref_schema("ColumnRule") },
+                "enabled": { "type": ["boolean", "null"] }
+            }
+        }),
+    );
+    add(
+        "UpdateClassificationRulePackRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "version": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "rules": { "anyOf": [{ "type": "array", "items": ref_schema("ColumnRule") }, { "type": "null" }] },
+                "enabled": { "type": ["boolean", "null"] }
+            }
+        }),
+    );
+    add(
+        "DeleteClassificationRulePackResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "deleted"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "UnmaskSampleRequest",
         json!({
             "type": "object",
@@ -1706,6 +2168,8 @@ fn build_schemas() -> Value {
                 "version": { "type": "integer", "minimum": 1 },
                 "state": ref_schema("PolicyVersionState"),
                 "author_id": { "type": "string", "format": "uuid" },
+                "author_display_name": { "type": ["string", "null"] },
+                "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" },
@@ -1739,6 +2203,8 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "approver_id": { "type": "string", "format": "uuid" },
+                "approver_display_name": { "type": ["string", "null"] },
+                "approver_username": { "type": ["string", "null"] },
                 "decision": ref_schema("ApprovalDecision"),
                 "comment": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" }
@@ -1852,10 +2318,108 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SchemaChangeKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "table_added",
+                "table_removed",
+                "column_added",
+                "column_removed",
+                "type_changed",
+                "nullability_changed",
+                "primary_key_changed"
+            ]
+        }),
+    );
+    add(
+        "SchemaChangeSeverity",
+        json!({ "type": "string", "enum": ["breaking", "non_breaking"] }),
+    );
+    add(
+        "SchemaChangeStatus",
+        json!({ "type": "string", "enum": ["unresolved", "acknowledged", "resolved"] }),
+    );
+    add(
+        "AffectedPolicyRef",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "policy_version"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "policy_version": { "type": "integer", "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "SchemaChange",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "connection_id",
+                "previous_snapshot_id",
+                "snapshot_id",
+                "schema_name",
+                "table_name",
+                "change_kind",
+                "severity",
+                "status",
+                "details",
+                "affected_policy_ids",
+                "affected_policies",
+                "detected_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "previous_snapshot_id": { "type": "string", "format": "uuid" },
+                "snapshot_id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column_name": { "type": ["string", "null"] },
+                "change_kind": ref_schema("SchemaChangeKind"),
+                "severity": ref_schema("SchemaChangeSeverity"),
+                "status": ref_schema("SchemaChangeStatus"),
+                "previous_native_type": { "type": ["string", "null"] },
+                "new_native_type": { "type": ["string", "null"] },
+                "previous_logical_type": { "type": ["string", "null"] },
+                "new_logical_type": { "type": ["string", "null"] },
+                "previous_nullable": { "type": ["boolean", "null"] },
+                "new_nullable": { "type": ["boolean", "null"] },
+                "previous_is_primary_key": { "type": ["boolean", "null"] },
+                "new_is_primary_key": { "type": ["boolean", "null"] },
+                "details": { "type": "string" },
+                "affected_policy_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
+                "affected_policies": { "type": "array", "items": ref_schema("AffectedPolicyRef") },
+                "detected_at": { "type": "string", "format": "date-time" },
+                "resolved_by": { "type": ["string", "null"], "format": "uuid" },
+                "resolved_at": { "type": ["string", "null"], "format": "date-time" },
+                "resolution_note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ResolveSchemaChangeRequest",
+        json!({
+            "type": "object",
+            "required": ["status"],
+            "properties": {
+                "status": ref_schema("SchemaChangeStatus"),
+                "note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "DriftPolicy",
+        json!({ "type": "string", "enum": ["warn", "block_breaking", "block_all"] }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
-            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "created_by", "created_at"],
+            "required": ["id", "name", "connection_id", "sink_id", "policy_id", "policy_version", "target_mode", "drift_policy", "schedule_enabled", "created_by", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "name": { "type": "string" },
@@ -1864,7 +2428,11 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] },
+                "schedule_enabled": { "type": "boolean" },
+                "next_run_at": { "type": ["string", "null"], "format": "date-time" },
+                "last_scheduled_at": { "type": ["string", "null"], "format": "date-time" },
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
@@ -1882,7 +2450,44 @@ fn build_schemas() -> Value {
                 "policy_id": { "type": "string", "format": "uuid" },
                 "policy_version": { "type": "integer", "minimum": 1 },
                 "target_mode": ref_schema("TargetMode"),
+                "drift_policy": ref_schema("DriftPolicy"),
                 "schedule_cron": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "UpdatePipelineRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": "string" },
+                "connection_id": { "type": "string", "format": "uuid" },
+                "sink_id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "target_mode": ref_schema("TargetMode"),
+                "schedule_cron": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "DeletePipelineResponse",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "deleted"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "UpdatePipelineScheduleRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "schedule_cron": { "type": ["string", "null"] },
+                "schedule_enabled": { "type": "boolean" }
             }
         }),
     );
@@ -1956,10 +2561,11 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "pipeline_id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
-                "pipeline_id": { "type": "string", "format": "uuid" },
+                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+                "pipeline_name": { "type": ["string", "null"] },
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("RunStatus"),
@@ -2183,8 +2789,13 @@ fn build_schemas() -> Value {
                 "sink_updated",
                 "sink_deleted",
                 "snapshot_discovered",
+                "discovery_job_updated",
+                "schema_drift_detected",
                 "catalog_doc_updated",
                 "classification_reviewed",
+                "classification_rule_pack_created",
+                "classification_rule_pack_updated",
+                "classification_rule_pack_deleted",
                 "sample_unmasked",
                 "policy_created",
                 "policy_version_created",
@@ -2192,6 +2803,8 @@ fn build_schemas() -> Value {
                 "policy_version_approved",
                 "policy_version_rejected",
                 "pipeline_created",
+                "pipeline_updated",
+                "pipeline_deleted",
                 "run_started",
                 "run_updated",
                 "run_committed",
@@ -2319,10 +2932,11 @@ fn build_schemas() -> Value {
         "LeasedDiscoveryJob",
         json!({
             "type": "object",
-            "required": ["job", "connection"],
+            "required": ["job", "connection", "custom_rule_packs"],
             "properties": {
                 "job": ref_schema("DiscoveryJob"),
-                "connection": ref_schema("Connection")
+                "connection": ref_schema("Connection"),
+                "custom_rule_packs": { "type": "array", "items": ref_schema("RulePack") }
             }
         }),
     );
@@ -2376,10 +2990,12 @@ fn build_schemas() -> Value {
         "CompleteDiscoveryJobResponse",
         json!({
             "type": "object",
-            "required": ["job", "snapshot"],
+            "required": ["job", "snapshot", "schema_changes_detected", "breaking_changes_detected"],
             "properties": {
                 "job": ref_schema("DiscoveryJob"),
-                "snapshot": ref_schema("SourceSnapshot")
+                "snapshot": ref_schema("SourceSnapshot"),
+                "schema_changes_detected": { "type": "integer", "minimum": 0 },
+                "breaking_changes_detected": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -2423,6 +3039,9 @@ mod tests {
         assert!(paths.contains_key("/api/users/{id}/revoke-sessions"));
         assert!(paths.contains_key("/api/roles"));
         assert!(paths.contains_key("/api/roles/{id}"));
+        assert!(paths.contains_key("/api/pipelines/{id}"));
+        assert!(paths["/api/pipelines/{id}"]["patch"].is_object());
+        assert!(paths["/api/pipelines/{id}"]["delete"].is_object());
         assert!(paths.contains_key("/api/policies/{id}/versions/{v}/approve"));
         assert!(paths.contains_key("/api/samples/{id}/unmask"));
         assert!(paths.contains_key("/api/connections/{id}/discover"));

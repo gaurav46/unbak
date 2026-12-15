@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
@@ -22,37 +22,43 @@ use uuid::Uuid;
 
 use crate::audit::AuditEvent;
 use crate::auth::{
-    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, secret_string,
+    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
+    secret_string,
 };
 use crate::error::{ApiJson, ApiPath, ApiQuery, Result, ServerError};
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ApprovalDecisionRequest, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    CatalogResponse, ClassificationRecord, ClassificationSuggestion, CommitRunRequest,
+    AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    ComplianceReport, Connection, ConnectionTestResponse, CreateConnectionRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateUserRequest, DeleteConnectionResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry,
-    DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
+    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
+    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
-    LoginRequest, LoginResponse, Permission, PermissionInfo, Pipeline, Policy,
+    LoginRequest, LoginResponse, LogoutResponse, Permission, PermissionInfo, Pipeline, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ReviewClassificationRequest,
-    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunPartition, RunStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
 use crate::store::{
     AuditListParams, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MetadataStore, RunListParams,
-    validate_password_strength,
+    SchemaChangeListParams, validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -326,11 +332,25 @@ pub fn build_router(mut state: AppState) -> Router {
 
     let login_route = Router::new()
         .route("/api/auth/login", post(login))
+        .route("/api/auth/change-password", post(change_password))
         .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             state.login_request_timeout,
+        ));
+
+    let auth_tokens_route = Router::new()
+        .route(
+            "/api/auth/tokens",
+            get(list_api_tokens).post(create_api_token),
+        )
+        .route("/api/auth/tokens/{id}", delete(revoke_api_token))
+        .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
         ));
 
     let preview_route = Router::new()
@@ -359,6 +379,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/crypto/pqc-keys", get(get_pqc_keys))
         .route("/api/crypto/pqc-keys/rotate", post(rotate_pqc_keys))
         .route("/api/auth/me", get(get_me))
+        .route("/api/auth/logout", post(logout))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
@@ -373,6 +394,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/connections",
             get(list_connections).post(create_connection),
         )
+        .route("/api/connections/overview", get(list_connections_overview))
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
@@ -393,6 +415,11 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_discovery_jobs),
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
+        .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/{id}/resolve",
+            post(resolve_schema_change),
+        )
         .route("/api/catalog/docs", put(upsert_doc))
         .route(
             "/api/snapshots/{id}/classifications",
@@ -401,6 +428,14 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/classifications/{id}/review",
             post(review_classification),
+        )
+        .route(
+            "/api/classification-rules",
+            get(list_classification_rule_packs).post(create_classification_rule_pack),
+        )
+        .route(
+            "/api/classification-rules/{id}",
+            patch(update_classification_rule_pack).delete(delete_classification_rule_pack),
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
@@ -422,6 +457,14 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/policies/{id}/export", get(export_policy))
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/api/pipelines/{id}",
+            patch(update_pipeline).delete(delete_pipeline),
+        )
+        .route(
+            "/api/pipelines/{id}/schedule",
+            patch(update_pipeline_schedule),
+        )
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
@@ -469,6 +512,7 @@ pub fn build_router(mut state: AppState) -> Router {
 
     Router::new()
         .merge(login_route)
+        .merge(auth_tokens_route)
         .merge(preview_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
@@ -622,6 +666,154 @@ async fn login(
 
 async fn get_me(user: AuthUser) -> Json<UserProfile> {
     Json(user.profile)
+}
+
+async fn list_api_tokens(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ApiTokenSummary>>> {
+    Ok(Json(state.store.list_personal_api_tokens(user.id()).await?))
+}
+
+async fn create_api_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateApiTokenRequest>,
+) -> Result<(StatusCode, Json<CreateApiTokenResponse>)> {
+    let created = state.store.create_personal_api_token(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn revoke_api_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(token_id): ApiPath<Uuid>,
+) -> Result<Json<RevokeApiTokenResponse>> {
+    let revoked = state
+        .store
+        .revoke_personal_api_token(&user, token_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "api_token",
+        revoked.id.to_string(),
+        Some(user.id().to_string()),
+        format!(
+            "{} revoked personal API token {}",
+            user.profile.username, revoked.name
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+    Ok(Json(revoked))
+}
+
+async fn change_password(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<ChangePasswordRequest>,
+) -> Result<Json<ChangePasswordResponse>> {
+    let current_aad = format!("auth.change-password.current:{}", user.id());
+    let (current_password, current_transport) = resolve_credential_password(
+        &state,
+        &current_aad,
+        req.pqc_encrypted_current_password.as_ref(),
+        req.current_password.as_deref(),
+    )
+    .await?;
+
+    let new_aad = format!("auth.change-password.new:{}", user.id());
+    let (new_password, new_transport) = resolve_credential_password(
+        &state,
+        &new_aad,
+        req.pqc_encrypted_new_password.as_ref(),
+        req.new_password.as_deref(),
+    )
+    .await?;
+
+    let pqc_transport = if current_transport == PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+        && new_transport == PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+    {
+        PQC_CREDENTIAL_ENVELOPE_ALGORITHM
+    } else {
+        PLAINTEXT_TRANSPORT_LABEL
+    };
+
+    let revoked_sessions = state
+        .store
+        .change_own_password(
+            &user,
+            current_password,
+            new_password,
+            pqc_transport,
+            &state.argon2_limiter,
+        )
+        .await?;
+
+    let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let token = state
+        .store
+        .mint_pqc_session_token(user.id(), "session", expires_at)
+        .await?;
+    let refreshed_user = state.store.get_user(user.id()).await?;
+
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user.id().to_string(),
+        None,
+        format!(
+            "{} changed their password and revoked {} active session(s)",
+            user.profile.username, revoked_sessions
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Warning,
+    );
+
+    Ok(Json(ChangePasswordResponse {
+        access_token: token.expose_secret().as_str().to_owned(),
+        token_type: "Bearer".to_owned(),
+        expires_at,
+        pqc_transport: pqc_transport.to_owned(),
+        token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+        revoked_sessions,
+        user: refreshed_user,
+    }))
+}
+
+async fn logout(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<LogoutResponse>> {
+    let raw_token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| {
+            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
+        })?;
+    let token_hash = hash_bearer_token(&secret_string(raw_token));
+    let response = state.store.logout_session(&user, &token_hash).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserSessionsRevoked,
+        "user",
+        user.id().to_string(),
+        None,
+        format!(
+            "{} signed out of their current session",
+            user.profile.username
+        ),
+        Some(vec![user.id()]),
+        EventSeverity::Info,
+    );
+    Ok(Json(response))
 }
 
 async fn list_permissions(_user: AuthUser) -> Json<Vec<PermissionInfo>> {
@@ -903,6 +1095,14 @@ async fn list_connections(
     Ok(Json(state.store.list_connections().await?))
 }
 
+async fn list_connections_overview(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ConnectionOverview>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_connections_overview().await?))
+}
+
 async fn create_connection(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1168,6 +1368,17 @@ async fn enqueue_discovery_job(
         .store
         .enqueue_discovery_job(&user, connection_id)
         .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::DiscoveryJobUpdated,
+        "discovery_job",
+        job.id.to_string(),
+        Some(job.connection_id.to_string()),
+        format!("{} queued a snapshot discovery scan", user.profile.username),
+        None,
+        EventSeverity::Info,
+    );
     Ok((StatusCode::ACCEPTED, Json(job)))
 }
 
@@ -1187,6 +1398,47 @@ async fn get_catalog(
 ) -> Result<Json<CatalogResponse>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_catalog(snapshot_id).await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SchemaChangesQuery {
+    connection_id: Option<Uuid>,
+    snapshot_id: Option<Uuid>,
+    status: Option<SchemaChangeStatus>,
+    severity: Option<SchemaChangeSeverity>,
+}
+
+async fn list_schema_changes(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<SchemaChangesQuery>,
+) -> Result<Json<Vec<SchemaChange>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .list_schema_changes(SchemaChangeListParams {
+                connection_id: query.connection_id,
+                snapshot_id: query.snapshot_id,
+                status: query.status,
+                severity: query.severity,
+            })
+            .await?,
+    ))
+}
+
+async fn resolve_schema_change(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(change_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<ResolveSchemaChangeRequest>,
+) -> Result<Json<SchemaChange>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let updated = state
+        .store
+        .resolve_schema_change(&user, change_id, req)
+        .await?;
+    Ok(Json(updated))
 }
 
 async fn upsert_doc(
@@ -1258,6 +1510,99 @@ async fn review_classification(
         EventSeverity::Info,
     );
     Ok(Json(reviewed))
+}
+
+async fn list_classification_rule_packs(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ClassificationRulePackRecord>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_classification_rule_packs().await?))
+}
+
+async fn create_classification_rule_pack(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateClassificationRulePackRequest>,
+) -> Result<(StatusCode, Json<ClassificationRulePackRecord>)> {
+    user.require_permission(Permission::ClassificationsRulesManage)?;
+    let created = state
+        .store
+        .create_classification_rule_pack(&user, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationRulePackCreated,
+        "classification_rule_pack",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created custom rule pack `{}` (v{}, {} rules)",
+            user.profile.username,
+            created.name,
+            created.version,
+            created.rules.len()
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_classification_rule_pack(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pack_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateClassificationRulePackRequest>,
+) -> Result<Json<ClassificationRulePackRecord>> {
+    user.require_permission(Permission::ClassificationsRulesManage)?;
+    let updated = state
+        .store
+        .update_classification_rule_pack(&user, pack_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationRulePackUpdated,
+        "classification_rule_pack",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated custom rule pack `{}` (enabled={})",
+            user.profile.username, updated.name, updated.enabled
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_classification_rule_pack(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pack_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteClassificationRulePackResponse>> {
+    user.require_permission(Permission::ClassificationsRulesManage)?;
+    let deleted = state
+        .store
+        .delete_classification_rule_pack(&user, pack_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationRulePackDeleted,
+        "classification_rule_pack",
+        deleted.id.to_string(),
+        None,
+        format!(
+            "{} deleted custom rule pack {}",
+            user.profile.username, deleted.id
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
 }
 
 async fn unmask_sample(
@@ -1526,6 +1871,91 @@ async fn create_pipeline(
     Ok((StatusCode::CREATED, Json(created)))
 }
 
+async fn update_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineRequest>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state.store.update_pipeline(&user, pipeline_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<DeletePipelineResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let deleted = state.store.delete_pipeline(&user, pipeline_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineDeleted,
+        "pipeline",
+        pipeline_id.to_string(),
+        None,
+        format!("{} deleted a pipeline", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
+async fn update_pipeline_schedule(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineScheduleRequest>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state
+        .store
+        .update_pipeline_schedule(&user, pipeline_id, req)
+        .await?;
+    let summary = match (&updated.schedule_cron, updated.schedule_enabled) {
+        (Some(cron), true) => format!(
+            "{} enabled schedule ({cron} UTC) on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        (Some(cron), false) => format!(
+            "{} paused schedule ({cron} UTC) on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+        (None, _) => format!(
+            "{} cleared schedule on pipeline \"{}\"",
+            user.profile.username, updated.name
+        ),
+    };
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline",
+        updated.id.to_string(),
+        None,
+        summary,
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
 async fn dry_run_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
@@ -1612,7 +2042,7 @@ async fn commit_run(
         RealtimeEventKind::RunCommitted,
         "run",
         run.id.to_string(),
-        Some(run.pipeline_id.to_string()),
+        run.pipeline_id.map(|id| id.to_string()),
         format!(
             "{} committed run {} ({} rows)",
             user.profile.username,
@@ -1639,7 +2069,7 @@ async fn abort_run(
         RealtimeEventKind::RunAborted,
         "run",
         run.id.to_string(),
-        Some(run.pipeline_id.to_string()),
+        run.pipeline_id.map(|id| id.to_string()),
         format!(
             "{} aborted run {}",
             user.profile.username,
@@ -1779,6 +2209,23 @@ async fn lease_discovery_job(
         .store
         .lease_next_discovery_job(req, Timestamp::now())
         .await?;
+    if let Some(ref leased) = lease {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::DiscoveryJobUpdated,
+            "discovery_job",
+            leased.job.id.to_string(),
+            Some(leased.job.connection_id.to_string()),
+            format!(
+                "Worker \"{}\" started snapshot discovery for \"{}\"",
+                leased.job.lease_owner.as_deref().unwrap_or("worker"),
+                leased.connection.name
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
     Ok(Json(LeaseDiscoveryJobResponse { lease }))
 }
 
@@ -1808,22 +2255,47 @@ async fn complete_discovery_job(
         .store
         .complete_discovery_job(&user, job_id, req)
         .await?;
-    emit_event(
-        &state,
-        &user,
-        RealtimeEventKind::SnapshotDiscovered,
-        "snapshot",
-        completed.snapshot.id.to_string(),
-        Some(completed.snapshot.connection_id.to_string()),
-        format!(
-            "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
-            completed.snapshot.snapshot_key,
-            completed.job.tables_discovered,
-            completed.job.suggestions_registered,
-        ),
-        None,
-        EventSeverity::Success,
-    );
+    if !completed.idempotent_retry {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::SnapshotDiscovered,
+            "snapshot",
+            completed.snapshot.id.to_string(),
+            Some(completed.snapshot.connection_id.to_string()),
+            format!(
+                "Discovered snapshot \"{}\" ({} tables, {} classification suggestions)",
+                completed.snapshot.snapshot_key,
+                completed.job.tables_discovered,
+                completed.job.suggestions_registered,
+            ),
+            None,
+            EventSeverity::Success,
+        );
+        if completed.schema_changes_detected > 0 {
+            let severity = if completed.breaking_changes_detected > 0 {
+                EventSeverity::Warning
+            } else {
+                EventSeverity::Info
+            };
+            emit_event(
+                &state,
+                &user,
+                RealtimeEventKind::SchemaDriftDetected,
+                "snapshot",
+                completed.snapshot.id.to_string(),
+                Some(completed.snapshot.connection_id.to_string()),
+                format!(
+                    "Detected {} schema change(s) ({} breaking) in snapshot \"{}\"",
+                    completed.schema_changes_detected,
+                    completed.breaking_changes_detected,
+                    completed.snapshot.snapshot_key,
+                ),
+                None,
+                severity,
+            );
+        }
+    }
     Ok(Json(completed))
 }
 
@@ -1835,6 +2307,20 @@ async fn fail_discovery_job(
 ) -> Result<Json<DiscoveryJob>> {
     user.require_permission(Permission::RunsExecute)?;
     let job = state.store.fail_discovery_job(&user, job_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::DiscoveryJobUpdated,
+        "discovery_job",
+        job.id.to_string(),
+        Some(job.connection_id.to_string()),
+        format!(
+            "Snapshot discovery scan failed (worker: {})",
+            job.lease_owner.as_deref().unwrap_or("worker")
+        ),
+        None,
+        EventSeverity::Warning,
+    );
     Ok(Json(job))
 }
 

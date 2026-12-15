@@ -3619,3 +3619,755 @@ async fn list_policy_versions_filters_by_state_and_sorts_descending() {
     assert_eq!(approved_arr[0]["version"], 2);
     assert_eq!(approved_arr[0]["state"], "approved");
 }
+
+#[tokio::test]
+async fn policy_versions_and_approvals_resolve_actor_names_for_non_admin_approvers() {
+    let h = setup_harness().await;
+
+    // Non-admin Approver remains blocked from enumerating GET /api/users.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/users",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "actor-resolve-conn", "kind": "postgres" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({ "name": "actor-resolve-sink", "kind": "clickhouse" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "actor-resolve-policy",
+            "description": "Policy for actor name resolution",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    let valid_def = json!({
+        "definition": {
+            "tables": [{
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "columns": [{
+                    "column": "patient_id",
+                    "classification": "public",
+                    "action": "keep"
+                }]
+            }]
+        }
+    });
+
+    // Create draft -> author_display_name & author_username populated.
+    let (st, created) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(valid_def),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(created["author_username"], "steward");
+    assert_eq!(created["author_display_name"], "Synthetic steward");
+
+    // Submit -> author fields still populated.
+    let (st, submitted) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(submitted["author_username"], "steward");
+    assert_eq!(submitted["author_display_name"], "Synthetic steward");
+
+    // Approve as non-admin Approver -> both author and approver fields populated.
+    let (st, decision) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Looks clean." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(decision["policy_version"]["author_username"], "steward");
+    assert_eq!(
+        decision["policy_version"]["author_display_name"],
+        "Synthetic steward"
+    );
+    assert_eq!(decision["approval"]["approver_username"], "approver");
+    assert_eq!(
+        decision["approval"]["approver_display_name"],
+        "Synthetic approver"
+    );
+
+    // Export as non-admin Approver -> resolved names appear without needing /api/users.
+    let (st, exported) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/export?version=1"),
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exported["version"]["author_username"], "steward");
+    assert_eq!(
+        exported["version"]["author_display_name"],
+        "Synthetic steward"
+    );
+    let approvals = exported["approvals"].as_array().expect("approvals array");
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0]["approver_username"], "approver");
+    assert_eq!(approvals[0]["approver_display_name"], "Synthetic approver");
+
+    // List versions as non-admin Approver -> resolved author name appears.
+    let (st, listed) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let versions = listed.as_array().expect("versions array");
+    assert_eq!(versions[0]["author_username"], "steward");
+    assert_eq!(versions[0]["author_display_name"], "Synthetic steward");
+}
+
+#[tokio::test]
+async fn pipeline_patch_rbac_validation_and_upgrade() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "patch-pipe-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "backups-test", "prefix": "nightly/" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "patch-pipe-sink",
+            "kind": "clickhouse",
+            "config": { "database": "analytics_lower" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "patch-pipe-policy",
+            "environment": "lower-env",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let def = json!({
+        "definition": {
+            "tables": [{
+                "schema_name": "dbo",
+                "table_name": "patients",
+                "columns": [
+                    { "column": "patient_id", "action": "keep", "classification": "public" },
+                    { "column": "mrn", "action": "tokenize", "key_name": "key-mrn", "classification": "phi.direct" }
+                ]
+            }]
+        }
+    });
+
+    // v1 approved, v2 approved, v3 draft.
+    for v in [1, 2] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions"),
+            Some(&h.steward_tok),
+            Some(def.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions/{v}/submit"),
+            Some(&h.steward_tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions/{v}/approve"),
+            Some(&h.approver_tok),
+            Some(json!({ "comment": format!("Approved v{v}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(def),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, pipe_a) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-alpha",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 2,
+            "target_mode": "raw",
+            "schedule_cron": "0 2 * * *"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_a_id = pipe_a["id"].as_str().expect("pipe_a id");
+
+    let (st, _pipe_b) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-beta",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 2,
+            "target_mode": "raw",
+            "schedule_cron": null
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Viewer lacks pipelines:manage -> 403 on PATCH and DELETE.
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.viewer_tok),
+        Some(json!({ "name": "forbidden-rename" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Validation errors: empty name (422), duplicate name (409), unapproved v3 (422), mismatched target_mode (422).
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "name": "   " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "name": "pipe-beta" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "policy_version": 3 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "target_mode": "lake" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Happy-path PATCH: rename + schedule update, then clear schedule with explicit null.
+    let (st, updated) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "pipe-alpha-v2",
+            "policy_version": 2,
+            "schedule_cron": "0 3 * * *"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(updated["name"], "pipe-alpha-v2");
+    assert_eq!(updated["policy_version"], 2);
+    assert_eq!(updated["schedule_cron"], "0 3 * * *");
+
+    let (st, cleared) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_a_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "schedule_cron": null })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cleared["schedule_cron"].is_null());
+
+    // Audit log contains `pipeline.update`.
+    let (st, audit) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit?action=pipeline.update",
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        audit["entries"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .any(|e| e["action"] == "pipeline.update" && e["resource_id"] == pipe_a_id)
+    );
+}
+
+#[tokio::test]
+async fn pipeline_active_run_guards_and_delete_preserves_history() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "guard-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "backups-test", "prefix": "guard/" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "guard-sink",
+            "kind": "clickhouse",
+            "config": { "database": "analytics_guard" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "guard-policy",
+            "environment": "lower-env",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "claims",
+                    "columns": [
+                        { "column": "claim_id", "action": "keep", "classification": "public" },
+                        { "column": "member_ssn", "action": "redact", "classification": "phi.direct" }
+                    ]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved v1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "guard-claims-pipeline",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "raw",
+            "schedule_cron": null
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id = pipe["id"].as_str().expect("pipe id");
+
+    // Start 1-partition run -> status = planned.
+    let (st, run) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_id = run["id"].as_str().expect("run id");
+    assert_eq!(run["pipeline_name"], "guard-claims-pipeline");
+
+    // Active run in `planned` blocks PATCH and DELETE with 409 Conflict.
+    let (st, err) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "name": "blocked-planned" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("planned"))
+    );
+
+    let (st, err) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/pipelines/{pipe_id}"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("planned"))
+    );
+
+    // Lease partition -> status = running.
+    let (st, lease) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-guard", "run_id": run_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part_row_id = lease["partition"]["id"].as_str().expect("part row id");
+    let part_id = lease["partition"]["partition_id"]
+        .as_str()
+        .expect("part id");
+
+    let (st, err) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/pipelines/{pipe_id}"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("running"))
+    );
+
+    // Complete partition -> status = committing.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_row_id}/complete"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "worker_id": "worker-guard",
+            "write_manifest": {
+                "partition_id": part_id,
+                "rows_in": 100,
+                "rows_out": 100,
+                "bytes_written": 4096,
+                "artifact_ids": ["block-1"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Completed partition before commit_run is still active (`running`) and blocks PATCH.
+    let (st, err) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_id}"),
+        Some(&h.operator_tok),
+        Some(json!({ "name": "blocked-before-commit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("running"))
+    );
+
+    // Commit run -> status = committed (idle).
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "commit_id": "commit-guard-1",
+            "leak_scan_passed": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Before deleting pipeline, connection deletion fails specifically citing pipeline(s).
+    let (st, conn_del_before) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/connections/{conn_id}"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        conn_del_before["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("pipeline(s)"))
+    );
+
+    // Now DELETE /api/pipelines/{id} succeeds.
+    let (st, deleted) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/pipelines/{pipe_id}"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted["pipeline_id"], pipe_id);
+    assert_eq!(deleted["deleted"], true);
+
+    // Pipeline is removed from GET /api/pipelines.
+    let (st, pipes) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/pipelines",
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !pipes
+            .as_array()
+            .expect("pipelines array")
+            .iter()
+            .any(|p| p["id"] == pipe_id)
+    );
+
+    // Connection deletion is no longer blocked by pipeline(s).
+    let (st, conn_del_after) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/connections/{conn_id}"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert!(
+        conn_del_after["error"]["message"]
+            .as_str()
+            .is_some_and(|m| !m.contains("pipeline(s)") && m.contains("policy(ies)"))
+    );
+
+    // Historical run, compliance report, and column lineage remain intact with saved pipeline_name.
+    let (st, hist_run) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(hist_run["pipeline_id"].is_null());
+    assert_eq!(hist_run["pipeline_name"], "guard-claims-pipeline");
+
+    let (st, report) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/compliance-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(report["run_id"], run_id);
+
+    let (st, lineage) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/lineage"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!lineage.as_array().expect("lineage array").is_empty());
+
+    // Audit log records `pipeline.delete`.
+    let (st, audit) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit?action=pipeline.delete",
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        audit["entries"]
+            .as_array()
+            .expect("audit entries")
+            .iter()
+            .any(|e| e["action"] == "pipeline.delete" && e["resource_id"] == pipe_id)
+    );
+}

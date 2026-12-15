@@ -14,11 +14,14 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `FORMAT Native` wire blocks, including LEB128 varints, exact ClickHouse `Decimal32/64/128` byte
   widths, and ClickHouse two-half little-endian `UUID` layout.
 - **Stage-and-Swap Sink (`sink.rs`):** `ClickHouseSink` stages writes into
-  `<db>.__unbak_stage_<run_id>_<table>`, coalesces multiple encoded `FORMAT Native` blocks into
-  each HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes)` (default
-  `target_insert_bytes = 16 MiB`), tags each flushed payload with a deterministic
-  `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run with atomic
-  `EXCHANGE TABLES` followed by staging cleanup.
+  `<db>.__unbak_stage_<run_id>_<table>`, offloads Native block preparation and encoding onto
+  `tokio::task::spawn_blocking` while caching validated per-schema column metadata across batches
+  with matching `SchemaRef` pointers, coalesces multiple encoded `FORMAT Native` blocks into each
+  HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes)` (default
+  `target_insert_bytes = 16 MiB`), pipelines up to `max_in_flight_flushes` (minimum `1`, default
+  `2`) bounded HTTP `INSERT` requests in a `tokio::task::JoinSet`, tags each flushed payload with a
+  deterministic `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run
+  with atomic `EXCHANGE TABLES` followed by staging cleanup.
 
 ## Invariants
 
