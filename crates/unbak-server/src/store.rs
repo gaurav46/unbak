@@ -267,6 +267,14 @@ pub struct NewClassificationSuggestion {
 /// `migrations/0001_initial_schema.up.sql`.
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
+    /// Return the server's configured allowed local backup directory prefix, if any.
+    ///
+    /// Used strictly for lexical validation of absolute `mssql-bak` paths; the control plane
+    /// never performs filesystem I/O against backup locations.
+    fn allowed_backup_dir(&self) -> Option<&Path> {
+        None
+    }
+
     /// Create a local user with Argon2id password hash and RBAC roles.
     async fn create_user(&self, user: NewUser) -> Result<UserProfile>;
 

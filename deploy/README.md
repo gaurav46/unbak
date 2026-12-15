@@ -52,7 +52,17 @@ fi
 chmod 0600 .dev-secrets/approver-password
 ```
 
-**2. Start the full dev stack:**
+**2. Create the dev-only local backup folder** in `.dev-backups/` (git-ignored, overridable via `UNBAK_BACKUPS_DIR`) and place a factory-generated synthetic `.bak` file in it for local snapshot discovery:
+
+```bash
+mkdir -p .dev-backups
+# Example: copy a factory-generated synthetic .bak file (never a real backup)
+# cp testdata/factory/out/sample.bak .dev-backups/sample.bak
+```
+
+Both `unbak-server` and `unbak-worker` receive `--allowed-backup-dir /var/lib/unbak/backups`, while only `unbak-worker` mounts `.dev-backups/` read-only at `/var/lib/unbak/backups` (`unbak-server` never mounts or reads backup files). In the UI (`Connections & Snapshots → Add Source`), enter either a relative path (`sample.bak`) or a confined `file:///var/lib/unbak/backups/sample.bak` URI.
+
+**3. Start the full dev stack:**
 
 ```bash
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up
@@ -66,7 +76,7 @@ The first start takes a few minutes while the server and worker compile. The ser
 4. `unbak-worker` runs the built binary in a sandbox: non-root (`65532`), read-only root filesystem, every capability dropped, `no-new-privileges`, a 64 MiB `/tmp`, a 512 MiB memory limit and no inbound ports. It reads `--token-file /run/unbak-worker/token` and has `UNBAK_KEK_FILE=/run/unbak-worker/kek.json` staged for forward compatibility (ignored by `unbak-worker` today). Like `unbak-server`, it uses `stop_signal: SIGINT` because it handles only `SIGINT` and ignores `SIGTERM`. Today `unbak-worker` executes a no-op lease handler returning `rows_in: 0`, `rows_out: 0`, `bytes_written: 0`, and `artifact_ids: ["noop-<id>"]`. It has no source tree and no writable toolchain, so it never builds anything itself.
 5. `ui` serves the console on <http://localhost:5173> with the MSW mocks off (`VITE_USE_MOCKS=false`) and proxies `/api` to the server (`VITE_API_PROXY_TARGET=http://unbak-server:8080`). Its `node_modules` lives in a volume, so it never replaces a native `ui/node_modules`.
 
-**3. Verify control-plane health:**
+**4. Verify control-plane health:**
 
 ```bash
 curl -fsS http://127.0.0.1:8080/healthz

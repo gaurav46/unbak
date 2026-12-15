@@ -16,8 +16,19 @@ export const SINK_KINDS = [
 export const PG_SSL_MODES = ['require', 'verify-full', 'verify-ca', 'prefer', 'disable'] as const;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const STORAGE_SCHEME_RE = /^(s3|gs|az|abfss|file):\/\//;
+const STORAGE_SCHEME_RE = /^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i;
 const HTTP_SCHEME_RE = /^https?:\/\//;
+
+function hasParentDirTraversal(input: string): boolean {
+  if (input.includes('\\')) return true;
+  if (/(^|\/)\.\.(\/|$)/.test(input)) return true;
+  try {
+    const decoded = decodeURIComponent(input);
+    return decoded.includes('\\') || /(^|\/)\.\.(\/|$)/.test(decoded);
+  } catch {
+    return true;
+  }
+}
 
 export interface ConnectionFormState {
   name: string;
@@ -184,9 +195,20 @@ export function validateAndBuildConnectionPayload(
         secret_id: secretId,
       };
     }
-    if (!STORAGE_SCHEME_RE.test(uri)) {
+    const hasScheme = uri.includes('://') || /^file:/i.test(uri);
+    if (hasScheme && !STORAGE_SCHEME_RE.test(uri)) {
       return {
-        error: 'Backup URI must start with s3://, gs://, az://, abfss://, or file://.',
+        error:
+          'Backup URI must start with s3://, gs://, az://, abfss://, or file://, or be a relative local .bak path.',
+        name,
+        kind: form.kind,
+        config: {},
+        secret_id: secretId,
+      };
+    }
+    if (hasParentDirTraversal(uri)) {
+      return {
+        error: 'Backup URI must not contain ".." parent-directory traversal or backslashes.',
         name,
         kind: form.kind,
         config: {},
@@ -565,7 +587,7 @@ export function ConnectionStructuredFields({
             required
             value={value.name}
             onChange={(e) => onChange({ ...value, name: e.target.value })}
-            placeholder="e.g. clinical-gcs-archive"
+            placeholder="e.g. local-clinical-bak"
             className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
           />
         </div>
@@ -600,9 +622,14 @@ export function ConnectionStructuredFields({
               required
               value={value.uri}
               onChange={(e) => onChange({ ...value, uri: e.target.value })}
-              placeholder="s3://synthetic-backups/mssql/clinical/"
+              placeholder="sample.bak or file:///var/lib/unbak/backups/sample.bak"
+              aria-describedby={`${idPrefix}-uri-help`}
               className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
             />
+            <p id={`${idPrefix}-uri-help`} className="mt-1 text-[11px] text-slate-500">
+              Enter a relative path (e.g. sample.bak) or a file:/// URI inside the configured backup
+              directory. Cloud URIs and PostgreSQL discovery are not yet enabled on workers.
+            </p>
           </div>
           <div className="sm:col-span-2">
             <label
@@ -726,6 +753,11 @@ export function ConnectionStructuredFields({
               ))}
             </Select>
           </div>
+          <p className="sm:col-span-2 text-[11px] text-slate-500">
+            Note: unbak-worker currently discovers local .bak files only. PostgreSQL sources can be
+            registered and tested, but live PostgreSQL snapshot discovery is not yet enabled on
+            workers.
+          </p>
         </div>
       )}
 

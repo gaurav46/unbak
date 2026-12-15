@@ -646,10 +646,70 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
         .await
         .expect("jobs json");
     assert_eq!(no_root_jobs[0].status, DiscoveryJobStatus::Failed);
-    assert_eq!(
-        no_root_jobs[0].error_detail.as_deref(),
-        Some(UNIFORM_LOCAL_SOURCE_ERROR)
+    let no_root_detail = no_root_jobs[0].error_detail.as_deref().unwrap_or("");
+    assert!(
+        no_root_detail.contains("--allowed-backup-dir"),
+        "expected actionable --allowed-backup-dir diagnostic, got: {no_root_detail}"
     );
+    assert_ne!(no_root_detail, UNIFORM_LOCAL_SOURCE_ERROR);
+
+    // 4. Verify cloud s3:// URI returns an actionable InvalidConfig diagnostic instead of the
+    //    opaque local read/decode error.
+    let s3_conn: Connection = http
+        .post(format!("{base_url}/api/connections"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "worker-s3-uri",
+            "kind": "mssql-bak",
+            "config": { "uri": "s3://synthetic-bucket/sample.bak" },
+            "secret_id": null
+        }))
+        .send()
+        .await
+        .expect("create s3 conn")
+        .json()
+        .await
+        .expect("s3 conn json");
+    let enq_s3 = http
+        .post(format!(
+            "{base_url}/api/connections/{}/discover",
+            s3_conn.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("enqueue s3");
+    assert_eq!(enq_s3.status(), reqwest::StatusCode::ACCEPTED);
+    let handled_s3 = poll_discovery_once(
+        &lease_client,
+        "worker-s3-1",
+        60,
+        Arc::clone(&budget),
+        CancellationToken::new(),
+        Some(&backups_dir),
+    )
+    .await
+    .expect("poll_discovery_once for s3");
+    assert!(handled_s3);
+    let s3_jobs: Vec<DiscoveryJob> = http
+        .get(format!(
+            "{base_url}/api/connections/{}/discovery-jobs",
+            s3_conn.id
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("list s3 jobs")
+        .json()
+        .await
+        .expect("s3 jobs json");
+    assert_eq!(s3_jobs[0].status, DiscoveryJobStatus::Failed);
+    let s3_detail = s3_jobs[0].error_detail.as_deref().unwrap_or("");
+    assert!(
+        s3_detail.contains("s3://") && s3_detail.contains("local .bak"),
+        "expected actionable cloud URI diagnostic, got: {s3_detail}"
+    );
+    assert_ne!(s3_detail, UNIFORM_LOCAL_SOURCE_ERROR);
 
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&run_dir);

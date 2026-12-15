@@ -38,7 +38,14 @@ async fn setup() -> Harness {
 }
 
 async fn setup_with(configure: impl FnOnce(AppState) -> AppState) -> Harness {
-    let store = Arc::new(InMemoryStore::new());
+    setup_with_store(InMemoryStore::new(), configure).await
+}
+
+async fn setup_with_store(
+    store: InMemoryStore,
+    configure: impl FnOnce(AppState) -> AppState,
+) -> Harness {
+    let store = Arc::new(store);
     let users = [
         ("crud-admin", "Synthetic Admin", vec![Role::Admin]),
         ("crud-operator", "Synthetic Operator", vec![Role::Operator]),
@@ -629,7 +636,7 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     .await;
     let secret: SecretRef = serde_json::from_value(key_val).expect("secret");
 
-    // 1. Draft Postgres probe against live TCP listener -> all 3 steps pass!
+    // 1. Draft Postgres probe against live TCP listener -> config/secret/TCP pass, Worker discovery warns.
     let started = Instant::now();
     let (status, resp_val) = send_json(
         &h.app,
@@ -647,9 +654,19 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     assert!(started.elapsed().as_secs() < 5);
     let resp: ConnectionTestResponse = serde_json::from_value(resp_val).expect("parse probe");
     assert!(resp.ok);
-    assert_eq!(resp.status, ProbeStepStatus::Pass);
-    assert_eq!(resp.steps.len(), 3);
-    assert!(resp.steps.iter().all(|s| s.status == ProbeStepStatus::Pass));
+    assert_eq!(resp.status, ProbeStepStatus::Warning);
+    assert_eq!(resp.steps.len(), 4);
+    assert!(resp.steps.iter().any(|s| {
+        s.name == "Worker discovery"
+            && s.status == ProbeStepStatus::Warning
+            && s.message.contains("local .bak")
+    }));
+    assert!(
+        resp.steps
+            .iter()
+            .filter(|s| s.name != "Worker discovery")
+            .all(|s| s.status == ProbeStepStatus::Pass)
+    );
 
     // 2. Saved connection probe (`POST /api/connections/{id}/test`) with no secret -> warning, ok=true.
     let (_, conn_val) = send_json(
@@ -762,7 +779,8 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
     assert!(ice_probe.ok);
     assert_eq!(ice_probe.status, ProbeStepStatus::Warning);
 
-    // 6. mssql-bak custom `endpoint_url` is honored during reachability probe.
+    // 6. mssql-bak custom `endpoint_url` is honored during reachability probe, while cloud URI
+    //    emits a Worker discovery warning.
     let (status, bak_val) = send_json(
         &h.app,
         Method::POST,
@@ -784,7 +802,13 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
         bak.ok,
         "expected mssql-bak custom endpoint_url probe to pass: {bak:?}"
     );
-    assert_eq!(bak.status, ProbeStepStatus::Pass);
+    assert_eq!(bak.status, ProbeStepStatus::Warning);
+    assert!(bak.steps.iter().any(|s| {
+        s.name == "Worker discovery"
+            && s.status == ProbeStepStatus::Warning
+            && s.message.contains("local .bak")
+    }));
+    assert_eq!(bak.steps.last().unwrap().status, ProbeStepStatus::Pass);
 
     accept_task.abort();
 }
@@ -907,7 +931,8 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         );
     }
 
-    // Verify file:// URIs never probe the control-plane filesystem (no existence oracle).
+    // Verify file:// URIs without --allowed-backup-dir fail with the exact same validation
+    // message as POST /api/connections (no pass-then-fail contradiction and no existence oracle).
     let (_, existing_file_val) = send_json(
         &h.app,
         Method::POST,
@@ -930,21 +955,125 @@ async fn probes_reject_ssrf_targets_and_do_not_leak_local_filesystem_existence()
         })),
     )
     .await;
+    let (create_status, create_err_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "unconfined-abs-bak",
+            "kind": "mssql-bak",
+            "config": {"uri": "file:///etc/hosts"}
+        })),
+    )
+    .await;
+    assert_eq!(create_status, StatusCode::UNPROCESSABLE_ENTITY);
+    let create_err_msg = create_err_val["error"]["message"]
+        .as_str()
+        .expect("422 error message");
+
     let existing_probe: ConnectionTestResponse =
         serde_json::from_value(existing_file_val).expect("existing file probe");
     let missing_probe: ConnectionTestResponse =
         serde_json::from_value(missing_file_val).expect("missing file probe");
-    assert_eq!(existing_probe.status, ProbeStepStatus::Warning);
-    assert_eq!(missing_probe.status, ProbeStepStatus::Warning);
+    assert!(!existing_probe.ok);
+    assert_eq!(existing_probe.status, ProbeStepStatus::Fatal);
+    assert_eq!(missing_probe.status, ProbeStepStatus::Fatal);
+    assert_eq!(existing_probe.steps[0].name, "Configuration valid");
+    assert_eq!(existing_probe.steps[0].status, ProbeStepStatus::Fatal);
+    assert_eq!(existing_probe.steps[0].message, create_err_msg);
     assert_eq!(
-        existing_probe.steps.last().unwrap().status,
-        ProbeStepStatus::Warning
+        existing_probe.steps[0].message, missing_probe.steps[0].message,
+        "unconfined file:// probe must not expose an existence oracle"
+    );
+
+    // With --allowed-backup-dir configured (or for relative paths), existing vs missing files
+    // return identical non-fatal probe results because the control plane never calls std::fs.
+    let h_confined = setup_with_store(
+        InMemoryStore::new().with_allowed_backup_dir(std::path::PathBuf::from("/etc")),
+        |state| state,
+    )
+    .await;
+    let (_, confined_existing_val) = send_json(
+        &h_confined.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h_confined.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file:///etc/hosts"}
+        })),
+    )
+    .await;
+    let (_, confined_missing_val) = send_json(
+        &h_confined.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h_confined.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "file:///etc/nonexistent-unbak-control-plane-path-12345"}
+        })),
+    )
+    .await;
+    let confined_existing: ConnectionTestResponse =
+        serde_json::from_value(confined_existing_val).expect("confined existing probe");
+    let confined_missing: ConnectionTestResponse =
+        serde_json::from_value(confined_missing_val).expect("confined missing probe");
+    assert!(confined_existing.ok);
+    assert_eq!(confined_existing.status, ProbeStepStatus::Warning);
+    assert_eq!(confined_missing.status, ProbeStepStatus::Warning);
+    assert_eq!(confined_existing.steps[0].status, ProbeStepStatus::Pass);
+    assert!(
+        confined_existing
+            .steps
+            .iter()
+            .any(|s| { s.name == "Worker discovery" && s.status == ProbeStepStatus::Pass })
     );
     assert_eq!(
-        existing_probe.steps.last().unwrap().message,
-        missing_probe.steps.last().unwrap().message,
-        "file:// probe must not expose an existence oracle"
+        confined_existing.steps.last().unwrap().message,
+        confined_missing.steps.last().unwrap().message,
+        "confined file:// probe must not expose an existence oracle"
     );
+
+    // Relative local .bak paths pass both probe and save even without --allowed-backup-dir.
+    let (_, rel_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "mssql-bak",
+            "config": {"uri": "sample.bak"}
+        })),
+    )
+    .await;
+    let rel_probe: ConnectionTestResponse =
+        serde_json::from_value(rel_probe_val).expect("relative probe");
+    assert!(
+        rel_probe.ok,
+        "relative .bak path should pass probe: {rel_probe:?}"
+    );
+    assert_eq!(rel_probe.steps[0].status, ProbeStepStatus::Pass);
+    assert!(
+        rel_probe
+            .steps
+            .iter()
+            .any(|s| { s.name == "Worker discovery" && s.status == ProbeStepStatus::Pass })
+    );
+    let (rel_create_status, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_token),
+        Some(json!({
+            "name": "relative-local-bak",
+            "kind": "mssql-bak",
+            "config": {"uri": "sample.bak"}
+        })),
+    )
+    .await;
+    assert_eq!(rel_create_status, StatusCode::CREATED);
 }
 
 #[tokio::test]
