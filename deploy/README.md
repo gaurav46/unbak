@@ -86,7 +86,23 @@ Stop the stack (add `-v` to also delete its volumes: databases, build cache and 
 docker compose -f deploy/docker-compose.yml --profile app --profile ui down
 ```
 
-> **Postgres migrations on existing volumes:** `postgres:16-alpine` runs `/docker-entrypoint-initdb.d/*.sql` scripts only when initializing an empty volume and skips them on existing volumes. If you already have an older `postgres_data` volume and need newly added migrations applied, recreate the volume with `docker compose -f deploy/docker-compose.yml down -v` before starting the stack again.
+> **Postgres migrations on existing volumes:** `postgres:19-alpine` runs `/docker-entrypoint-initdb.d/*.sql` scripts only when initializing an empty volume and skips them on existing volumes. If you already have an older `postgres_data` volume and need newly added migrations applied, recreate the volume with `docker compose -f deploy/docker-compose.yml down -v` before starting the stack again.
+
+> **Upgrading from Postgres 16 (existing `postgres_data` volume):** the compose stack moved from `postgres:16-alpine` to `postgres:19-alpine`. Postgres can't open a data directory from an older major version, and Postgres 18+ images also keep their data in a versioned subdirectory (`/var/lib/postgresql/19/docker`), so the volume now mounts at `/var/lib/postgresql` instead of `/var/lib/postgresql/data`. A `postgres_data` volume created by Postgres 16 therefore won't start: the `postgres` container exits with `Error: in 18+, these Docker images are configured to store database data in a format which is compatible with "pg_ctlcluster"` and leaves your data untouched. Either:
+>
+> - **Recreate the volume (loses local dev data):** `docker compose -f deploy/docker-compose.yml down -v`, then start the stack again. All `migrations/*.up.sql` files are reapplied on the fresh volume. `down -v` also deletes the ClickHouse, object store, build cache and worker-secret volumes.
+> - **Keep the data (dump and restore):** stop the stack without `-v`, dump the old volume with a throwaway Postgres 16 container, remove only the Postgres volume, then restore the dump into Postgres 19. Skip `ON_ERROR_STOP`: the restore reports `role "unbak_dev" already exists` and `current user cannot be dropped`, and both are harmless. The volume is `deploy_postgres_data` unless you set a different Compose project name:
+>
+>   ```bash
+>   docker compose -f deploy/docker-compose.yml down
+>   docker run -d --name unbak-pg16 -v deploy_postgres_data:/var/lib/postgresql/data postgres:16-alpine
+>   docker exec unbak-pg16 pg_dumpall -U unbak_dev --clean --if-exists > unbak-pg16.sql
+>   docker rm -f unbak-pg16 && docker volume rm deploy_postgres_data
+>   docker compose -f deploy/docker-compose.yml up -d --wait postgres
+>   docker compose -f deploy/docker-compose.yml exec -T postgres psql -U unbak_dev -d postgres -q < unbak-pg16.sql
+>   ```
+>
+>   Wait until `docker exec unbak-pg16 pg_isready` succeeds before you run `pg_dumpall`. Use your own `UNBAK_PG_USER` if you overrode it. `pg_upgrade` with both major versions installed also works. The dump file holds your dev data, so delete it when you're done.
 
 Object store endpoints (the `minio` service runs the pinned `rustfs/rustfs` image; the upstream MinIO images are no longer published on Docker Hub):
 

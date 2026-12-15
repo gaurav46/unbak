@@ -1,8 +1,8 @@
 # Local development stack for unbak (NEVER use these defaults in production!).
 #
 # Services:
-#   - postgres      : Postgres 16 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
-#   - clickhouse    : ClickHouse 24.8-alpine analytics sink
+#   - postgres      : Postgres 19 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
+#   - clickhouse    : ClickHouse 26.7-alpine analytics sink
 #   - minio         : S3-compatible object store (RustFS) for synthetic backups and Iceberg lake files
 #                     S3 API on 127.0.0.1:9002, web console on 127.0.0.1:9001
 #   - unbak-build   : One-shot cargo build of the server and worker binaries (profile: app)
@@ -30,7 +30,9 @@ services:
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Postgres 18+ images keep PGDATA in a major-versioned subdirectory
+      # (/var/lib/postgresql/<major>/docker), so the volume mounts at the parent.
+      - postgres_data:/var/lib/postgresql
       - ../migrations/0001_initial_schema.up.sql:/docker-entrypoint-initdb.d/0001_initial_schema.up.sql:ro
       - ../migrations/0002_rbac_permissions_pqc.up.sql:/docker-entrypoint-initdb.d/0002_rbac_permissions_pqc.up.sql:ro
       - ../migrations/0003_pipeline_policy_bindings.up.sql:/docker-entrypoint-initdb.d/0003_pipeline_policy_bindings.up.sql:ro
