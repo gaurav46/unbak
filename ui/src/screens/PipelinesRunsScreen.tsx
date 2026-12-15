@@ -113,8 +113,10 @@ function progressToneForRun(status: RunStatus): ProgressBarTone {
 
 export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
+  selectedPipelineId?: string | null;
   selectedPolicyId?: string | null;
   onSelectRun?: (runId: string | null) => void;
+  onSelectPipeline?: (pipelineId: string | null) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
 }
@@ -175,8 +177,10 @@ function pipelineAccessNotice({
 
 export function PipelinesRunsScreen({
   selectedRunId: routeRunId = null,
+  selectedPipelineId: routePipelineId = null,
   selectedPolicyId = null,
   onSelectRun,
+  onSelectPipeline,
   onSelectScreen,
   onNavigate,
 }: PipelinesRunsScreenProps = {}) {
@@ -224,7 +228,15 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [editingScheduleId, setEditingScheduleId] = useState<string | null>(null);
-  const [pipelineFilter, setPipelineFilter] = useState('');
+  const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
+  const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
+  const updatePipelineFilter = (next: string) => {
+    if (onSelectPipeline) {
+      onSelectPipeline(next || null);
+    } else {
+      setLocalPipelineFilter(next);
+    }
+  };
   const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
   const [lookupId, setLookupId] = useState('');
   const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
@@ -271,7 +283,9 @@ export function PipelinesRunsScreen({
         setDeleteTarget(null);
         setDeleteError(null);
         setEditingPipelineId((current) => (current === targetId ? null : current));
-        setPipelineFilter((current) => (current === targetId ? '' : current));
+        if (pipelineFilter === targetId) {
+          updatePipelineFilter('');
+        }
         setPlan((current) => (current?.pipeline_id === targetId ? null : current));
       },
       onError: (err) => setDeleteError(errorMessage(err)),
@@ -734,7 +748,7 @@ export function PipelinesRunsScreen({
               value={pipelineFilter}
               onChange={(e) => {
                 setPinnedRunId(null);
-                setPipelineFilter(e.target.value);
+                updatePipelineFilter(e.target.value);
               }}
               className="h-8 rounded-lg px-2.5 text-xs min-w-[150px]"
             >

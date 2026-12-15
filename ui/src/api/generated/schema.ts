@@ -2022,6 +2022,7 @@ export interface components {
             parent_id?: string | null;
             resource_id: string;
             resource_kind: string;
+            route_context?: components["schemas"]["RealtimeEventRouteContext"] | null;
             screen: string;
             seq: number;
             severity: components["schemas"]["EventSeverity"];
@@ -2029,6 +2030,14 @@ export interface components {
         };
         /** @enum {string} */
         RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "sample_unmasked" | "policy_created" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "run_started" | "run_updated" | "run_committed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_rotated" | "pqc_keys_rotated";
+        RealtimeEventRouteContext: {
+            column?: string | null;
+            /** Format: uuid */
+            connection_id?: string | null;
+            /** Format: uuid */
+            snapshot_id?: string | null;
+            table?: string | null;
+        };
         ReportedClassificationSuggestion: {
             column_name: string;
             detector: string;

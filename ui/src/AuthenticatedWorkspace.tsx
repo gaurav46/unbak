@@ -4,7 +4,7 @@ import type { UserProfile } from './api/types';
 import { AppShell } from './components/AppShell';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
-import type { SnapshotSelection } from './components/SnapshotPicker';
+import type { SnapshotChangeOptions, SnapshotSelection } from './components/SnapshotPicker';
 import { RealtimeProvider } from './context/RealtimeContext';
 import {
   parseRoute,
@@ -269,13 +269,15 @@ function AuthenticatedWorkspaceContent({
   );
 
   const handleChangeSnapshot = useCallback(
-    (next: SnapshotSelection) => {
+    (next: SnapshotSelection, options?: SnapshotChangeOptions) => {
       const current = routeRef.current;
       const hadFullSelection = Boolean(current.params.connectionId && current.params.snapshotId);
       setSavedSnapshot(next);
       if (current.screen === 'catalog' || current.screen === 'classifications') {
         const preserveDeepLinkFilters =
-          !hadFullSelection || next.snapshotId === current.params.snapshotId;
+          !hadFullSelection ||
+          Boolean(options?.replace) ||
+          next.snapshotId === current.params.snapshotId;
         commitRoute(
           {
             screen: current.screen,
@@ -296,7 +298,7 @@ function AuthenticatedWorkspaceContent({
                 : {}),
             },
           },
-          { replace: !hadFullSelection },
+          { replace: options?.replace ?? !hadFullSelection },
         );
       }
     },
@@ -370,10 +372,32 @@ function AuthenticatedWorkspaceContent({
           params: {
             ...(connectionId ? { connectionId } : {}),
             ...(snapshotId ? { snapshotId } : {}),
+            ...(current.params.table ? { table: current.params.table } : {}),
             ...(view === 'changes' ? { view: 'changes' } : {}),
           },
         },
         { replace: current.screen === 'catalog' },
+      );
+    },
+    [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
+  );
+
+  const handleSelectCatalogTable = useCallback(
+    (table: string | null) => {
+      const current = routeRef.current;
+      const connectionId = current.params.connectionId ?? snapshotSelection.connectionId;
+      const snapshotId = current.params.snapshotId ?? snapshotSelection.snapshotId;
+      commitRoute(
+        {
+          screen: 'catalog',
+          params: {
+            ...(connectionId ? { connectionId } : {}),
+            ...(snapshotId ? { snapshotId } : {}),
+            ...(table ? { table } : {}),
+            ...(current.params.view ? { view: current.params.view } : {}),
+          },
+        },
+        { replace: true },
       );
     },
     [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
@@ -414,10 +438,31 @@ function AuthenticatedWorkspaceContent({
 
   const handleSelectRun = useCallback(
     (runId: string | null) => {
+      const current = routeRef.current;
       commitRoute({
         screen: 'pipelines',
-        params: { ...(runId ? { runId } : {}) },
+        params: {
+          ...(runId ? { runId } : {}),
+          ...(current.params.pipelineId ? { pipelineId: current.params.pipelineId } : {}),
+        },
       });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectPipeline = useCallback(
+    (pipelineId: string | null) => {
+      const current = routeRef.current;
+      commitRoute(
+        {
+          screen: 'pipelines',
+          params: {
+            ...(current.params.runId ? { runId: current.params.runId } : {}),
+            ...(pipelineId ? { pipelineId } : {}),
+          },
+        },
+        { replace: true },
+      );
     },
     [commitRoute],
   );
@@ -425,6 +470,19 @@ function AuthenticatedWorkspaceContent({
   const handleSelectAccessTab = useCallback(
     (tab: AccessTab) => {
       commitRoute({ screen: 'users', params: { tab } }, { replace: true });
+    },
+    [commitRoute],
+  );
+
+  const handleSelectRole = useCallback(
+    (roleId: string | null) => {
+      commitRoute(
+        {
+          screen: 'users',
+          params: { tab: 'roles', ...(roleId ? { roleId } : {}) },
+        },
+        { replace: true },
+      );
     },
     [commitRoute],
   );
@@ -466,6 +524,7 @@ function AuthenticatedWorkspaceContent({
         <Suspense fallback={<ScreenLoadingFallback />}>
           {activeScreen === 'connections' && (
             <ConnectionsSnapshotsScreen
+              selectedConnectionId={route.params.connectionId ?? null}
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
@@ -475,6 +534,7 @@ function AuthenticatedWorkspaceContent({
             <CatalogExplorerScreen
               selection={snapshotSelection}
               selectedTable={route.params.table ?? null}
+              onSelectTable={handleSelectCatalogTable}
               onChangeSelection={handleChangeSnapshot}
               onInspectClassification={handleInspectClassification}
               view={route.params.view ?? 'tree'}
@@ -524,8 +584,10 @@ function AuthenticatedWorkspaceContent({
           {activeScreen === 'pipelines' && (
             <PipelinesRunsScreen
               selectedRunId={route.params.runId ?? null}
+              selectedPipelineId={route.params.pipelineId ?? null}
               selectedPolicyId={route.params.policyId ?? null}
               onSelectRun={handleSelectRun}
+              onSelectPipeline={handleSelectPipeline}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />
@@ -538,7 +600,10 @@ function AuthenticatedWorkspaceContent({
                   ? route.params.tab
                   : null
               }
+              selectedUserId={route.params.userId ?? null}
+              selectedRoleId={route.params.roleId ?? null}
               onSelectTab={handleSelectAccessTab}
+              onSelectRole={handleSelectRole}
             />
           )}
           {activeScreen === 'security' && <SecurityAuditScreen />}

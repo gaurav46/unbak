@@ -21,16 +21,27 @@ import {
 
 export interface RolesTabProps {
   permissions: readonly PermissionInfo[];
+  selectedRoleId?: string | null;
+  onSelectRole?: (roleId: string | null) => void;
 }
 
-export function RolesTab({ permissions }: RolesTabProps) {
+export function RolesTab({
+  permissions,
+  selectedRoleId: routeRoleId = null,
+  onSelectRole,
+}: RolesTabProps) {
   const rolesQuery = useRoles(true);
   const createRole = useCreateRole();
   const updateRole = useUpdateRole();
   const deleteRole = useDeleteRole();
 
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
-  const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
+  const [localSelectedRoleId, setLocalSelectedRoleId] = useState<string | null>(routeRoleId);
+  const selectedRoleId = onSelectRole ? routeRoleId : localSelectedRoleId;
+  const selectRole = (roleId: string | null) => {
+    setLocalSelectedRoleId(roleId);
+    onSelectRole?.(roleId);
+  };
   const [showCreate, setShowCreate] = useState(false);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
@@ -102,7 +113,7 @@ export function RolesTab({ permissions }: RolesTabProps) {
                     pending={createRole.isPending}
                     onSubmit={async (body) => {
                       const created = await createRole.mutateAsync(body);
-                      setSelectedRoleId(created.id);
+                      selectRole(created.id);
                       setShowCreate(false);
                       setFeedback({
                         kind: 'ok',
@@ -141,7 +152,7 @@ export function RolesTab({ permissions }: RolesTabProps) {
                     type="button"
                     aria-pressed={active}
                     onClick={() => {
-                      setSelectedRoleId(role.id);
+                      selectRole(role.id);
                       setFeedback(null);
                     }}
                     className={`w-full text-left rounded-xl border p-3.5 transition-colors ${
@@ -193,7 +204,7 @@ export function RolesTab({ permissions }: RolesTabProps) {
                   }}
                   onDelete={async () => {
                     await deleteRole.mutateAsync(selectedRole.id);
-                    setSelectedRoleId(null);
+                    selectRole(null);
                     shouldFocusFeedbackRef.current = true;
                     setFeedback({
                       kind: 'ok',
