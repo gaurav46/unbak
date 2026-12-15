@@ -100,10 +100,25 @@ function hasControlCharacters(value: string): boolean {
   return false;
 }
 
+/**
+ * Loopback hosts never leave this machine, so a token sent to them over plain HTTP is not exposed
+ * on the network. `hostname` comes from a parsed URL, which already lowercases names and normalises
+ * IPv4 shorthand (`127.1`) and IPv6 (`[::1]`).
+ */
+function isLoopbackHostname(hostname: string): boolean {
+  if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+  if (hostname === '[::1]') return true;
+  return /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(hostname);
+}
+
+const PLAIN_HTTP_REMOTE_ERROR =
+  'Use https:// for remote servers: plain http:// would send your API token unencrypted. ' +
+  'http:// is only allowed for localhost and 127.0.0.1.';
+
 export function validateServerUrl(raw: string): ServerUrlValidation {
   const trimmed = raw.trim();
   if (!trimmed) {
-    return { ok: false, error: 'Enter a server URL starting with http:// or https://.' };
+    return { ok: false, error: 'Enter a server URL starting with https://.' };
   }
   if (hasControlCharacters(trimmed) || /[\s'"`\\]/.test(trimmed)) {
     return {
@@ -131,6 +146,9 @@ export function validateServerUrl(raw: string): ServerUrlValidation {
       ok: false,
       error: 'Enter a valid http:// or https:// origin (for example https://unbak.example.com).',
     };
+  }
+  if (parsed.protocol === 'http:' && !isLoopbackHostname(parsed.hostname)) {
+    return { ok: false, error: PLAIN_HTTP_REMOTE_ERROR };
   }
   if (parsed.username || parsed.password) {
     return {

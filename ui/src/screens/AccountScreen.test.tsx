@@ -314,4 +314,34 @@ describe('AccountScreen', () => {
     expect(validateServerUrl('https://unbak.example.com/api')).toMatchObject({ ok: false });
     expect(validateServerUrl('javascript:alert(1)')).toMatchObject({ ok: false });
   });
+
+  it('allows plain http:// only for loopback servers so tokens never cross the network unencrypted', () => {
+    for (const loopback of [
+      'http://localhost:8080',
+      'http://LOCALHOST',
+      'http://console.localhost:5173',
+      'http://127.0.0.1:8080',
+      'http://127.1.2.3',
+      'http://[::1]:8080',
+    ]) {
+      expect(validateServerUrl(loopback)).toMatchObject({ ok: true });
+    }
+    for (const remote of [
+      'http://unbak.example.com',
+      'http://10.0.0.5:8080',
+      'http://192.168.1.20',
+      'http://localhost.example.com',
+      'http://127.0.0.1.example.com',
+      'http://[::ffff:7f00:1]',
+      'http://0.0.0.0:8080',
+    ]) {
+      const result = validateServerUrl(remote);
+      expect(result).toMatchObject({ ok: false });
+      expect(result.ok ? '' : result.error).toMatch(/https:\/\//);
+    }
+    expect(validateServerUrl('https://10.0.0.5:8443')).toEqual({
+      ok: true,
+      url: 'https://10.0.0.5:8443',
+    });
+  });
 });

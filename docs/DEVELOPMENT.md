@@ -192,7 +192,8 @@ permission (`Operator` or `Admin` role); accounts without `runs:execute` (such a
 but worker lease routes return HTTP 403.
 
 You can mint a long-lived named personal API token from **Account Settings** (`/account`) in the
-console UI (which provides a copyable `--server-url` and `--token-file` command for eligible users),
+console UI (which provides a copyable `--server-url` and `--token-file` command for eligible users;
+the server URL must use `https://` unless it is a loopback address such as `127.0.0.1` or `localhost`),
 or locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
 
 ```bash
