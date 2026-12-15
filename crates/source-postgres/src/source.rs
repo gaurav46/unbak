@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::BooleanBuilder;
 use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array, RecordBatch};
@@ -23,7 +24,7 @@ use arrow_schema::DataType;
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
 use futures::{Stream, StreamExt, stream};
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     BudgetPermit, ByteBudget, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec,
@@ -50,6 +51,10 @@ pub const DEFAULT_COPY_CHUNK_BYTES: usize = 64 * 1024;
 /// consumer `SendableBatchStream`.
 pub const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;
 
+/// Default time-to-live (`300` seconds) for the in-memory PostgreSQL [`Catalog`] cache held by
+/// [`PostgresSource`].
+pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+
 /// Boxed, `Send` stream of raw `PGCOPY` binary wire chunks returned by
 /// [`PostgresBackend::copy_to_stdout_stream`].
 pub type PgCopyByteStream = Pin<Box<dyn Stream<Item = PgResult<Vec<u8>>> + Send>>;
@@ -69,6 +74,15 @@ pub struct PostgresConfig {
     /// Optional override for the integer partition key column name (defaults to single-column
     /// integer primary key when present).
     pub partition_key_override: Option<String>,
+    /// Optional time-to-live for cached PostgreSQL [`Catalog`] metadata (defaults to
+    /// `Some(DEFAULT_CATALOG_CACHE_TTL)` = 300 s).
+    ///
+    /// - `Some(ttl)` with `ttl > Duration::ZERO` reuses cached metadata until `ttl` elapses.
+    /// - `None` disables TTL expiry (the cache remains valid until an explicit [`Source::discover`]
+    ///   or [`PostgresSource::invalidate_catalog_cache`] call).
+    /// - `Some(Duration::ZERO)` disables cache reuse so every `sample`, `plan`, and `read` queries
+    ///   the backend directly.
+    pub catalog_cache_ttl: Option<Duration>,
 }
 
 impl Default for PostgresConfig {
@@ -79,6 +93,7 @@ impl Default for PostgresConfig {
             target_partitions: DEFAULT_TARGET_PARTITIONS,
             channel_capacity: DEFAULT_STREAM_CHANNEL_CAPACITY,
             partition_key_override: None,
+            catalog_cache_ttl: Some(DEFAULT_CATALOG_CACHE_TTL),
         }
     }
 }
@@ -159,10 +174,49 @@ pub trait PostgresBackend: Send + Sync {
     }
 }
 
+/// Immutable cached [`Catalog`] snapshot paired with an `O(log T)` [`TableId`] lookup index
+/// and monotonic fetch timestamp.
+#[derive(Debug)]
+struct CachedCatalog {
+    catalog: Catalog,
+    table_index: BTreeMap<TableId, usize>,
+    fetched_at: Instant,
+}
+
+impl CachedCatalog {
+    fn new(catalog: Catalog) -> Self {
+        let mut table_index = BTreeMap::new();
+        for (idx, table) in catalog.tables.iter().enumerate() {
+            // Preserve first-match semantics identical to `Catalog::table`.
+            table_index.entry(table.id.clone()).or_insert(idx);
+        }
+        Self {
+            catalog,
+            table_index,
+            fetched_at: Instant::now(),
+        }
+    }
+
+    fn is_fresh(&self, ttl: Option<Duration>, now: Instant) -> bool {
+        match ttl {
+            None => true,
+            Some(ttl) => now.saturating_duration_since(self.fetched_at) < ttl,
+        }
+    }
+
+    fn table(&self, id: &TableId) -> Option<&TableMeta> {
+        self.table_index
+            .get(id)
+            .and_then(|&idx| self.catalog.tables.get(idx))
+    }
+}
+
 /// PostgreSQL connector implementing [`unbak_core::Source`] (`kind() == "postgres"`).
 pub struct PostgresSource {
     backend: Arc<dyn PostgresBackend>,
     config: PostgresConfig,
+    catalog_cache: AsyncRwLock<Option<Arc<CachedCatalog>>>,
+    refresh_lock: AsyncMutex<()>,
 }
 
 impl std::fmt::Debug for PostgresSource {
@@ -180,6 +234,8 @@ impl PostgresSource {
         Self {
             backend,
             config: PostgresConfig::default(),
+            catalog_cache: AsyncRwLock::new(None),
+            refresh_lock: AsyncMutex::new(()),
         }
     }
 
@@ -194,6 +250,57 @@ impl PostgresSource {
     #[must_use]
     pub fn config(&self) -> &PostgresConfig {
         &self.config
+    }
+
+    /// Clear any cached PostgreSQL [`Catalog`] snapshot so the next operation fetches fresh
+    /// metadata from [`PostgresBackend::discover`].
+    pub async fn invalidate_catalog_cache(&self) {
+        let mut guard = self.catalog_cache.write().await;
+        *guard = None;
+    }
+
+    async fn read_fresh_cached_catalog(&self) -> Option<Arc<CachedCatalog>> {
+        let guard = self.catalog_cache.read().await;
+        guard
+            .as_ref()
+            .filter(|entry| entry.is_fresh(self.config.catalog_cache_ttl, Instant::now()))
+            .map(Arc::clone)
+    }
+
+    async fn cached_catalog(&self, ctx: &Ctx) -> CoreResult<Arc<CachedCatalog>> {
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        // Fast path: read lock only, released before any I/O.
+        if let Some(cached) = self.read_fresh_cached_catalog().await {
+            return Ok(cached);
+        }
+
+        // Slow path: single-flight refresh with cancellable wait on `refresh_lock`.
+        let _refresh_guard = tokio::select! {
+            biased;
+            () = ctx.cancel().cancelled() => return Err(CoreError::Cancelled),
+            guard = self.refresh_lock.lock() => guard,
+        };
+
+        if ctx.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        // Double-checked locking: another task may have populated the cache while we waited.
+        if let Some(cached) = self.read_fresh_cached_catalog().await {
+            return Ok(cached);
+        }
+
+        // Never hold `catalog_cache` read/write locks across backend I/O; never cache errors.
+        let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
+        let cached = Arc::new(CachedCatalog::new(catalog));
+        {
+            let mut guard = self.catalog_cache.write().await;
+            *guard = Some(Arc::clone(&cached));
+        }
+        Ok(cached)
     }
 
     fn resolve_partition_key<'a>(&self, table: &'a TableMeta) -> PgResult<Option<&'a str>> {
@@ -242,8 +349,8 @@ impl PostgresSource {
             return Err(CoreError::Cancelled);
         }
 
-        let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
-        let table_meta = catalog.table(&selection.table).ok_or_else(|| {
+        let cached_catalog = self.cached_catalog(ctx).await?;
+        let table_meta = cached_catalog.table(&selection.table).ok_or_else(|| {
             CoreError::from(PgSourceError::UnknownTable {
                 table: selection.table.to_string(),
             })
@@ -350,6 +457,11 @@ impl Source for PostgresSource {
             return Err(CoreError::Cancelled);
         }
         let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
+        let cached = Arc::new(CachedCatalog::new(catalog.clone()));
+        {
+            let mut guard = self.catalog_cache.write().await;
+            *guard = Some(cached);
+        }
         tracing::debug!(
             database = catalog.database_name.as_deref().unwrap_or("<unknown>"),
             tables = catalog.tables.len(),
@@ -368,8 +480,8 @@ impl Source for PostgresSource {
             return Err(CoreError::Cancelled);
         }
 
-        let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
-        let table_meta = catalog.table(&sel.table).ok_or_else(|| {
+        let cached_catalog = self.cached_catalog(ctx).await?;
+        let table_meta = cached_catalog.table(&sel.table).ok_or_else(|| {
             CoreError::from(PgSourceError::UnknownTable {
                 table: sel.table.to_string(),
             })

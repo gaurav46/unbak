@@ -23,9 +23,11 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   pushdown.
 - **Partition-aware `Source` connector** (`source`): `PostgresSource` implementing
   `unbak_core::Source` (`kind() == "postgres"`) with deterministic key-range partitioning
-  (`PartitionSpec::Range`), pluggable chunked `PostgresBackend` trait (`copy_to_stdout_stream`) for
-  live drivers, per-batch `BudgetPermit` handoff over a bounded channel, and a deterministic
-  streaming in-memory `PGCOPY` backend (`InMemoryPostgresBackend`) for offline testing.
+  (`PartitionSpec::Range`), a refreshable TTL catalog cache (`PostgresConfig::catalog_cache_ttl`,
+  single-flight refresh, `BTreeMap` table lookup, and `PostgresSource::invalidate_catalog_cache`),
+  pluggable chunked `PostgresBackend` trait (`copy_to_stdout_stream`) for live drivers, per-batch
+  `BudgetPermit` handoff over a bounded channel, and a deterministic streaming in-memory `PGCOPY`
+  backend (`InMemoryPostgresBackend`) for offline testing.
 
 ## Safety and Security Invariants
 
