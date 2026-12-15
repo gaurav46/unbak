@@ -4505,6 +4505,44 @@ mod tests {
         assert_eq!(budget.stats().in_use, 0);
     }
 
+    #[derive(Debug)]
+    struct GatedBakReader {
+        data: Arc<[u8]>,
+        entered: Arc<tokio::sync::Notify>,
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        gated_once: std::sync::atomic::AtomicBool,
+    }
+
+    impl BakReadAt for GatedBakReader {
+        fn len(&self) -> u64 {
+            u64::try_from(self.data.len()).expect("len fits u64")
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            if !self
+                .gated_once
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.entered.notify_one();
+                let (lock, cvar) = &*self.gate;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    released = cvar.wait(released).expect("gate wait");
+                }
+            }
+            let start = usize::try_from(offset).expect("offset fits usize");
+            let end = start.checked_add(buf.len()).expect("end overflow");
+            if end > self.data.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "gated test reader eof",
+                ));
+            }
+            buf.copy_from_slice(&self.data[start..end]);
+            Ok(())
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn ensure_metadata_offloads_xpress_and_zstd_and_cancels_cleanly() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4543,32 +4581,53 @@ mod tests {
             let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
             let cancel = CancellationToken::new();
             let ctx = Ctx::new(RunId::new("test-offload"), Arc::clone(&budget), cancel);
-            let source = MssqlBakSource::from_bytes(bak.clone());
 
-            let done = Arc::new(AtomicBool::new(false));
+            // Deterministically prove `ensure_metadata` offloads to `spawn_blocking`: pause the
+            // blocking read until a concurrent async heartbeat task ticks on the single-threaded
+            // Tokio runtime and releases the gate.
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+            let gated_reader: Arc<dyn BakReadAt> = Arc::new(GatedBakReader {
+                data: Arc::from(bak.as_slice()),
+                entered: Arc::clone(&entered),
+                gate: Arc::clone(&gate),
+                gated_once: AtomicBool::new(false),
+            });
+            let source = MssqlBakSource::from_reader(gated_reader);
+
             let ticks = Arc::new(AtomicUsize::new(0));
-            let done_hb = Arc::clone(&done);
             let ticks_hb = Arc::clone(&ticks);
+            let entered_hb = Arc::clone(&entered);
+            let gate_hb = Arc::clone(&gate);
             let hb = tokio::spawn(async move {
-                while !done_hb.load(Ordering::Relaxed) {
-                    ticks_hb.fetch_add(1, Ordering::Relaxed);
-                    tokio::task::yield_now().await;
-                }
+                entered_hb.notified().await;
+                ticks_hb.fetch_add(1, Ordering::SeqCst);
+                let (lock, cvar) = &*gate_hb;
+                *lock.lock().expect("gate lock") = true;
+                cvar.notify_all();
             });
 
             let meta = source.ensure_metadata(&ctx).await.expect("ensure_metadata");
-            done.store(true, Ordering::Relaxed);
             hb.await.expect("heartbeat task");
 
             assert!(
-                ticks.load(Ordering::Relaxed) > 0,
+                ticks.load(Ordering::SeqCst) > 0,
                 "heartbeat task must tick while ensure_metadata indexes and scans"
             );
             assert_ne!(meta.container.chunks.len(), 0);
             assert_eq!(meta.discovered.catalog.tables.len(), 1);
             assert_eq!(budget.stats().in_use, 0);
 
-            // Cancelled context stops cleanly with zero leaked budget.
+            // Also verify `from_bytes` path completes cleanly and cancelled context stops with
+            // zero leaked budget.
+            let bytes_source = MssqlBakSource::from_bytes(bak.clone());
+            let bytes_meta = bytes_source
+                .ensure_metadata(&ctx)
+                .await
+                .expect("from_bytes ensure_metadata");
+            assert_eq!(bytes_meta.discovered.catalog.tables.len(), 1);
+            assert_eq!(budget.stats().in_use, 0);
+
             let cancelled = CancellationToken::new();
             cancelled.cancel();
             let cancelled_ctx = Ctx::new(
