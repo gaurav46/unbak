@@ -300,7 +300,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     ],
   );
 
-  return <SessionContext.Provider value={value}>{children}</SessionContext.Provider>;
+  return <SessionContext value={value}>{children}</SessionContext>;
 }
 
 export function useSession(): SessionContextValue {

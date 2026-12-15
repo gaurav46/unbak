@@ -1,12 +1,15 @@
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import type { RealtimeEvent } from '../api/types';
 import {
-  RealtimeContext,
+  RealtimeActionsContext,
+  RealtimeConnectionContext,
+  RealtimeFeedContext,
   type LiveNotificationItem,
-  type RealtimeContextValue,
+  type RealtimeActionsContextValue,
+  type RealtimeFeedContextValue,
 } from '../context/RealtimeContext';
 import type { RealtimeConnectionState, RealtimeTransportKind } from '../lib/realtime/types';
 import { RealtimeHeaderControls } from './RealtimeNotifications';
@@ -26,26 +29,43 @@ const SAMPLE_EVENT: RealtimeEvent = {
   occurred_at: '2026-04-01T12:00:00Z',
 };
 
-function makeContextValue(
-  connectionState: RealtimeConnectionState,
-  transportKind: RealtimeTransportKind = 'shared-worker',
-  overrides: Partial<RealtimeContextValue> = {},
-): RealtimeContextValue {
-  return {
-    connectionState,
-    transportKind,
-    feed: [],
-    toasts: [],
-    unreadCount: 0,
-    persistToasts: false,
+interface RealtimeTestProvidersProps {
+  connectionState: RealtimeConnectionState;
+  transportKind?: RealtimeTransportKind;
+  feedOverrides?: Partial<RealtimeFeedContextValue>;
+  actionOverrides?: Partial<RealtimeActionsContextValue>;
+  children: ReactNode;
+}
+
+function RealtimeTestProviders({
+  connectionState,
+  transportKind = 'shared-worker',
+  feedOverrides,
+  actionOverrides,
+  children,
+}: RealtimeTestProvidersProps) {
+  const actionsValue: RealtimeActionsContextValue = {
     markAllRead: vi.fn(),
     dismissToast: vi.fn(),
     pauseToast: vi.fn(),
     resumeToast: vi.fn(),
     setPersistToasts: vi.fn(),
     clearFeed: vi.fn(),
-    ...overrides,
+    ...actionOverrides,
   };
+  const feedValue: RealtimeFeedContextValue = {
+    feed: [],
+    unreadCount: 0,
+    persistToasts: false,
+    ...feedOverrides,
+  };
+  return (
+    <RealtimeActionsContext.Provider value={actionsValue}>
+      <RealtimeConnectionContext.Provider value={{ connectionState, transportKind }}>
+        <RealtimeFeedContext.Provider value={feedValue}>{children}</RealtimeFeedContext.Provider>
+      </RealtimeConnectionContext.Provider>
+    </RealtimeActionsContext.Provider>
+  );
 }
 
 function renderHeaderControls(
@@ -53,9 +73,9 @@ function renderHeaderControls(
   transportKind: RealtimeTransportKind = 'shared-worker',
 ) {
   return render(
-    <RealtimeContext.Provider value={makeContextValue(connectionState, transportKind)}>
+    <RealtimeTestProviders connectionState={connectionState} transportKind={transportKind}>
       <RealtimeHeaderControls onNavigate={vi.fn()} />
-    </RealtimeContext.Provider>,
+    </RealtimeTestProviders>,
   );
 }
 
@@ -160,13 +180,13 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
   it('closes the popover when tabbing past the last control and leaves focus on the next header control', async () => {
     const user = userEvent.setup();
     render(
-      <RealtimeContext.Provider value={makeContextValue('connected')}>
+      <RealtimeTestProviders connectionState="connected">
         <header>
           <button type="button">Before notifications</button>
           <RealtimeHeaderControls onNavigate={vi.fn()} />
           <button type="button">Light</button>
         </header>
-      </RealtimeContext.Provider>,
+      </RealtimeTestProviders>,
     );
 
     const bell = screen.getByRole('button', { name: /^live notifications$/i });
@@ -200,17 +220,16 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     const user = userEvent.setup();
     const markAllReadSpy = vi.fn();
     render(
-      <RealtimeContext.Provider
-        value={makeContextValue('connected', 'shared-worker', {
-          feed: [{ event: SAMPLE_EVENT, read: false }],
-          markAllRead: markAllReadSpy,
-        })}
+      <RealtimeTestProviders
+        connectionState="connected"
+        feedOverrides={{ feed: [{ event: SAMPLE_EVENT, read: false }] }}
+        actionOverrides={{ markAllRead: markAllReadSpy }}
       >
         <div>
           <RealtimeHeaderControls onNavigate={vi.fn()} />
           <p>Outside non-focusable content</p>
         </div>
-      </RealtimeContext.Provider>,
+      </RealtimeTestProviders>,
     );
 
     const bell = screen.getByRole('button', { name: /^live notifications$/i });
@@ -241,13 +260,13 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
   it('keeps the popover open on Shift+Tab onto the bell button and closes on the next Shift+Tab outside', async () => {
     const user = userEvent.setup();
     render(
-      <RealtimeContext.Provider value={makeContextValue('connected')}>
+      <RealtimeTestProviders connectionState="connected">
         <header>
           <button type="button">Before notifications</button>
           <RealtimeHeaderControls onNavigate={vi.fn()} />
           <button type="button">Light</button>
         </header>
-      </RealtimeContext.Provider>,
+      </RealtimeTestProviders>,
     );
 
     const beforeControl = screen.getByRole('button', { name: 'Before notifications' });
@@ -285,11 +304,13 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
         setFeed([]);
       };
       return (
-        <RealtimeContext.Provider
-          value={makeContextValue('connected', 'shared-worker', { feed, clearFeed })}
+        <RealtimeTestProviders
+          connectionState="connected"
+          feedOverrides={{ feed }}
+          actionOverrides={{ clearFeed }}
         >
           <RealtimeHeaderControls onNavigate={vi.fn()} />
-        </RealtimeContext.Provider>
+        </RealtimeTestProviders>
       );
     }
 

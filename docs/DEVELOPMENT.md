@@ -15,7 +15,7 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Git | 2.42 or newer (any version with SHA-256 repository support) | Cloning. This repository uses **SHA-256 object IDs** |
 | [rustup](https://rustup.rs) | any | Installs the pinned Rust toolchain from `rust-toolchain.toml` (Rust `1.100.0`, edition 2024, with `rustfmt` and `clippy`) |
 | `cargo-deny` | 0.22.x | Licence and advisory checks (`cargo deny check`) |
-| Node.js | 22 or newer (with npm) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
+| Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
 | Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, and `.github/scripts/` |
@@ -238,7 +238,7 @@ cargo run -p unbak-cli -- openapi --output docs/api/openapi.json && cp docs/api/
 
 ### 5.5 Local infrastructure (Docker Compose)
 
-Postgres 16, ClickHouse 24.8 and an S3-compatible object store (RustFS), bound to `127.0.0.1` with **dev-only** credentials:
+Postgres 19, ClickHouse 26.7 and an S3-compatible object store (RustFS), bound to `127.0.0.1` with **dev-only** credentials:
 
 ```bash
 docker compose -f deploy/docker-compose.yml up -d
@@ -246,7 +246,7 @@ docker compose -f deploy/docker-compose.yml up -d
 
 | Service | Address | Default user / password (override in a `.env`) |
 |---|---|---|
-| Postgres | `127.0.0.1:5432`, db `unbak` (mounted `migrations/*.up.sql` files applied on first start; recreate `postgres_data` with `down -v` after new migrations) | `unbak_dev` / `dev_only_change_me` |
+| Postgres | `127.0.0.1:5432`, db `unbak` (mounted `migrations/*.up.sql` files applied on first start; recreate `postgres_data` with `down -v` after new migrations or a Postgres major upgrade, see [deploy/README.md](../deploy/README.md)) | `unbak_dev` / `dev_only_change_me` |
 | ClickHouse | HTTP `127.0.0.1:8123`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
 | Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
 
