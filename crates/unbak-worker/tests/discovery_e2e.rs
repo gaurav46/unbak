@@ -174,10 +174,15 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         Arc::clone(&budget),
         CancellationToken::new(),
     );
-    let complete_req =
-        discover_and_classify_source(&ctx, "worker-local-1", &leased.connection, &pg_source)
-            .await
-            .expect("discover and classify");
+    let complete_req = discover_and_classify_source(
+        &ctx,
+        "worker-local-1",
+        &leased.connection,
+        &pg_source,
+        &leased.custom_rule_packs,
+    )
+    .await
+    .expect("discover and classify");
     assert_eq!(complete_req.tables.len(), 1);
     assert!(
         !complete_req.suggestions.is_empty(),
@@ -343,7 +348,7 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         60,
         Arc::clone(&budget),
         cancel_tok.clone(),
-        |_wid, _conn, _b, c| async move {
+        |_wid, _conn, _packs, _b, c| async move {
             c.cancel();
             Err(unbak_worker::WorkerError::Core(
                 unbak_core::Error::Cancelled,
@@ -390,9 +395,14 @@ async fn worker_leases_and_completes_discovery_and_sanitizes_failures_against_li
         tiny_budget,
         CancellationToken::new(),
     );
-    let budget_err =
-        discover_and_classify_source(&tiny_ctx, "worker-local-1", &leased.connection, &pg_source)
-            .await;
+    let budget_err = discover_and_classify_source(
+        &tiny_ctx,
+        "worker-local-1",
+        &leased.connection,
+        &pg_source,
+        &[],
+    )
+    .await;
     assert!(
         matches!(
             budget_err,
@@ -643,4 +653,237 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
 
     server_handle.abort();
     let _ = std::fs::remove_dir_all(&run_dir);
+}
+
+#[tokio::test]
+async fn discovery_dispatches_enabled_custom_rule_packs_alongside_builtins() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_hash = hash_password_async(secret_string("AdminCustomRules#1234"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "admin-custom-rules".to_owned(),
+            display_name: "Admin Custom Rules".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    let app = build_router(AppState::new(store));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}");
+    let server_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let http = reqwest::Client::new();
+    let login: LoginResponse = http
+        .post(format!("{base_url}/api/auth/login"))
+        .json(&json!({
+            "username": "admin-custom-rules",
+            "password": "AdminCustomRules#1234"
+        }))
+        .send()
+        .await
+        .expect("login")
+        .json()
+        .await
+        .expect("login json");
+    let token = login.access_token;
+
+    // Create one enabled custom rule pack and one disabled custom rule pack.
+    let create_enabled = http
+        .post(format!("{base_url}/api/classification-rules"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "clinical-custom-ids",
+            "version": "1.0.0",
+            "description": "Custom clinic member chart identifiers",
+            "enabled": true,
+            "rules": [{
+                "id": "custom.member_mrn_ext",
+                "description": "External member MRN or clinic chart code",
+                "label": "phi.direct",
+                "name_pattern": "(?:^|_)(?:member_mrn_ext|clinic_chart_code)(?:$|_)",
+                "preferred_types": ["string"],
+                "required_types": [],
+                "base_score": 0.90,
+                "type_match_bonus": 0.04
+            }]
+        }))
+        .send()
+        .await
+        .expect("create enabled pack");
+    assert_eq!(create_enabled.status(), reqwest::StatusCode::CREATED);
+
+    let create_disabled = http
+        .post(format!("{base_url}/api/classification-rules"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "disabled-billing-pack",
+            "version": "1.0.0",
+            "description": "Disabled pack must not be dispatched",
+            "enabled": false,
+            "rules": [{
+                "id": "custom.ignored_billing_code",
+                "description": "Should not fire while disabled",
+                "label": "pii",
+                "name_pattern": "(?:^|_)ignored_billing_code(?:$|_)",
+                "preferred_types": ["string"],
+                "required_types": [],
+                "base_score": 0.92,
+                "type_match_bonus": 0.02
+            }]
+        }))
+        .send()
+        .await
+        .expect("create disabled pack");
+    assert_eq!(create_disabled.status(), reqwest::StatusCode::CREATED);
+
+    // Register connection and enqueue discovery job.
+    let conn: Connection = http
+        .post(format!("{base_url}/api/connections"))
+        .bearer_auth(&token)
+        .json(&json!({
+            "name": "pg-custom-rules-src",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "clinic" }
+        }))
+        .send()
+        .await
+        .expect("create conn")
+        .json()
+        .await
+        .expect("conn json");
+
+    let enq = http
+        .post(format!("{base_url}/api/connections/{}/discover", conn.id))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("enqueue");
+    assert_eq!(enq.status(), reqwest::StatusCode::ACCEPTED);
+
+    let lease_client =
+        HttpLeaseClient::new(base_url.clone(), secret_string(&token)).expect("client");
+    let leased = lease_client
+        .lease_next_discovery("worker-custom-rules-1", 60)
+        .await
+        .expect("lease")
+        .expect("leased job");
+    assert_eq!(leased.custom_rule_packs.len(), 1);
+    assert_eq!(leased.custom_rule_packs[0].name, "clinical-custom-ids");
+
+    // Populate a synthetic PostgresSource containing a custom column, a built-in HIPAA column,
+    // and a column matching only the disabled pack.
+    let mut backend = InMemoryPostgresBackend::new();
+    let table_meta = TableMeta {
+        id: TableId::new("public", "member_charts"),
+        columns: vec![
+            ColumnMeta {
+                ordinal: 0,
+                name: "clinic_chart_code".to_owned(),
+                native_type: NativeType::new("text"),
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+                is_primary_key: false,
+            },
+            ColumnMeta {
+                ordinal: 1,
+                name: "ssn".to_owned(),
+                native_type: NativeType::new("text"),
+                logical_type: LogicalType::Utf8,
+                nullable: true,
+                is_primary_key: false,
+            },
+            ColumnMeta {
+                ordinal: 2,
+                name: "ignored_billing_code".to_owned(),
+                native_type: NativeType::new("text"),
+                logical_type: LogicalType::Utf8,
+                nullable: true,
+                is_primary_key: false,
+            },
+        ],
+        primary_key: Vec::new(),
+        estimated_rows: Some(2),
+        estimated_bytes: Some(128),
+        foreign_keys: Vec::new(),
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("clinic_chart_code", DataType::Utf8, false),
+        Field::new("ssn", DataType::Utf8, true),
+        Field::new("ignored_billing_code", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(vec!["MRN-SYN-1001", "MRN-SYN-1002"])),
+            Arc::new(StringArray::from(vec![
+                Some("900-12-3456"),
+                Some("900-98-7654"),
+            ])),
+            Arc::new(StringArray::from(vec![
+                Some("BILL-SYN-01"),
+                Some("BILL-SYN-02"),
+            ])),
+        ],
+    )
+    .expect("batch");
+    backend
+        .add_table_batches(table_meta, &[batch])
+        .expect("add batches");
+
+    let pg_source = PostgresSource::new(Arc::new(backend));
+    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("discovery-custom-rules"),
+        budget,
+        CancellationToken::new(),
+    );
+    let complete_req = discover_and_classify_source(
+        &ctx,
+        "worker-custom-rules-1",
+        &leased.connection,
+        &pg_source,
+        &leased.custom_rule_packs,
+    )
+    .await
+    .expect("discover and classify");
+
+    let custom_sug = complete_req
+        .suggestions
+        .iter()
+        .find(|s| s.column_name == "clinic_chart_code")
+        .expect("custom rule must emit suggestion for clinic_chart_code");
+    assert_eq!(custom_sug.detector, "custom.member_mrn_ext");
+    assert_eq!(
+        custom_sug.suggested_label,
+        unbak_server::models::ClassificationLabel::PhiDirect
+    );
+
+    let builtin_sug = complete_req
+        .suggestions
+        .iter()
+        .find(|s| s.column_name == "ssn")
+        .expect("built-in hipaa-18 pack must still emit suggestion for ssn");
+    assert_eq!(
+        builtin_sug.suggested_label,
+        unbak_server::models::ClassificationLabel::PhiDirect
+    );
+
+    assert!(
+        complete_req
+            .suggestions
+            .iter()
+            .all(|s| s.column_name != "ignored_billing_code"),
+        "disabled custom rule pack must not fire during discovery"
+    );
+
+    server_handle.abort();
 }

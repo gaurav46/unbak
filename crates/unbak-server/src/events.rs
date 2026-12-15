@@ -109,6 +109,12 @@ pub enum RealtimeEventKind {
     CatalogDocUpdated,
     /// A classification suggestion was accepted, rejected, or overridden.
     ClassificationReviewed,
+    /// A custom sensitivity classification rule pack was created.
+    ClassificationRulePackCreated,
+    /// A custom sensitivity classification rule pack was updated or toggled.
+    ClassificationRulePackUpdated,
+    /// A custom sensitivity classification rule pack was deleted.
+    ClassificationRulePackDeleted,
     /// An audited sample unmask occurred (metadata only; never contains sample values).
     SampleUnmasked,
     /// A new governance policy was created.
@@ -172,7 +178,11 @@ impl RealtimeEventKind {
             | Self::SnapshotDiscovered
             | Self::DiscoveryJobUpdated => "connections",
             Self::CatalogDocUpdated | Self::SchemaDriftDetected => "catalog",
-            Self::ClassificationReviewed | Self::SampleUnmasked => "classifications",
+            Self::ClassificationReviewed
+            | Self::ClassificationRulePackCreated
+            | Self::ClassificationRulePackUpdated
+            | Self::ClassificationRulePackDeleted
+            | Self::SampleUnmasked => "classifications",
             Self::PolicyCreated | Self::PolicyVersionCreated => "policies",
             Self::PolicyVersionSubmitted
             | Self::PolicyVersionApproved
@@ -734,6 +744,9 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::SchemaDriftDetected
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
+        | RealtimeEventKind::ClassificationRulePackCreated
+        | RealtimeEventKind::ClassificationRulePackUpdated
+        | RealtimeEventKind::ClassificationRulePackDeleted
         | RealtimeEventKind::PolicyCreated
         | RealtimeEventKind::PolicyVersionCreated
         | RealtimeEventKind::PolicyVersionSubmitted

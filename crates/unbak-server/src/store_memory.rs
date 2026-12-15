@@ -42,39 +42,42 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
     ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationSuggestion,
-    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse, CreateConnectionRequest,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceColumnSummary,
+    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse, DeletePipelineResponse,
-    DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
-    DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    CreateSecretRequest, CreateSinkRequest, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse,
+    DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry, DocObjectKind, DriftPolicy,
+    DryRunResponse, EntityType, FailDiscoveryJobRequest, FailPartitionRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, PartitionStatus,
     Permission, PermissionEffect, PermissionOverride, Pipeline, PlannedReadMode, Policy,
     PolicyDecisionResponse, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
     PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
     PqcPublicKeysResponse, ReportedLineageEdge, ResolveSchemaChangeRequest,
     ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionsResponse,
-    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus, TargetMode,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest,
-    UpsertDocRequest, UserProfile,
+    Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition,
+    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, SuggestionStatus,
+    TargetMode, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::store::{
     ActivePolicyContext, AuditExportResult, AuditListParams, DEFAULT_AUDIT_PAGE_LIMIT,
     DEFAULT_RUNS_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUNS_PAGE_LIMIT,
-    MetadataStore, NewClassificationSuggestion, NewUser, RunListParams, SchemaChangeListParams,
-    compute_schema_drift, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, policy_definition_references_change, reject_credential_keys_in_config,
+    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
+    MAX_RUNS_PAGE_LIMIT, MetadataStore, NewClassificationSuggestion, NewUser, RunListParams,
+    SchemaChangeListParams, builtin_classification_rule_packs, compute_schema_drift,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_builtin_rule_pack_id, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_error_detail, validate_api_token_request,
-    validate_connection_config, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_username,
+    validate_connection_config, validate_custom_rule_pack, validate_object_store_url,
+    validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup,
+    validate_role_slug, validate_username,
 };
 
 const DEFAULT_LEASE_TTL_SECS: i64 = 60;
@@ -910,6 +913,7 @@ struct StoreInner {
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
+    custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     sample_accesses: Vec<StoredSampleAccess>,
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
@@ -990,6 +994,7 @@ impl StoreInner {
             suggestions: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
+            custom_rule_packs: BTreeMap::new(),
             sample_accesses: Vec::new(),
             entity_types,
             policies: BTreeMap::new(),
@@ -3229,7 +3234,26 @@ impl MetadataStore for InMemoryStore {
         };
         guard.mark_discovery_job_leased(job_id, old_status, old_exp, created_at, new_exp);
 
-        Ok(Some(LeasedDiscoveryJob { job, connection }))
+        let mut enabled_packs: Vec<&ClassificationRulePackRecord> = guard
+            .custom_rule_packs
+            .values()
+            .filter(|pack| pack.enabled)
+            .collect();
+        enabled_packs.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let custom_rule_packs: Vec<RulePack> = enabled_packs
+            .into_iter()
+            .map(ClassificationRulePackRecord::to_rule_pack)
+            .collect();
+
+        Ok(Some(LeasedDiscoveryJob {
+            job,
+            connection,
+            custom_rule_packs,
+        }))
     }
 
     async fn heartbeat_discovery_job(
@@ -4020,6 +4044,234 @@ impl MetadataStore for InMemoryStore {
             audit_entry_id: audit_entry.id,
             unmasked_samples: samples,
             accessed_at,
+        })
+    }
+
+    async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>> {
+        let mut packs = builtin_classification_rule_packs();
+        let mut custom: Vec<ClassificationRulePackRecord> = {
+            let guard = self.read()?;
+            guard.custom_rule_packs.values().cloned().collect()
+        };
+        custom.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        packs.extend(custom);
+        Ok(packs)
+    }
+
+    async fn create_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        req: CreateClassificationRulePackRequest,
+    ) -> Result<ClassificationRulePackRecord> {
+        let name = req.name.trim().to_owned();
+        let version = req.version.trim().to_owned();
+        let description = req.description.trim().to_owned();
+        let candidate = RulePack {
+            name: name.clone(),
+            version: version.clone(),
+            description: description.clone(),
+            rules: req.rules,
+        };
+        validate_custom_rule_pack(&candidate)?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (record, audit_rx) = {
+            let mut guard = self.write()?;
+            if guard.custom_rule_packs.len() >= MAX_CUSTOM_RULE_PACKS {
+                return Err(ServerError::Conflict(format!(
+                    "maximum of {MAX_CUSTOM_RULE_PACKS} custom rule packs reached"
+                )));
+            }
+            if guard
+                .custom_rule_packs
+                .values()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "custom rule pack `{name}` already exists"
+                )));
+            }
+            let now = Timestamp::now();
+            let id = Uuid::new_v4();
+            let record = ClassificationRulePackRecord {
+                id,
+                name: candidate.name,
+                version: candidate.version,
+                description: candidate.description,
+                rules: candidate.rules,
+                enabled: req.enabled.unwrap_or(true),
+                built_in: false,
+                created_by: Some(actor.id()),
+                updated_by: Some(actor.id()),
+                created_at: now,
+                updated_at: now,
+            };
+            guard.custom_rule_packs.insert(id, record.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "classification_rule_pack.create".to_owned(),
+                resource_kind: "classification_rule_pack".to_owned(),
+                resource_id: id.to_string(),
+                metadata: json!({
+                    "name": record.name,
+                    "version": record.version,
+                    "rule_count": record.rules.len(),
+                    "enabled": record.enabled,
+                }),
+            };
+            let audit_rx = audit_permit.enqueue(audit_event);
+            (record, audit_rx)
+        };
+        await_audit_entry(audit_rx).await?;
+        Ok(record)
+    }
+
+    async fn update_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        pack_id: Uuid,
+        req: UpdateClassificationRulePackRequest,
+    ) -> Result<ClassificationRulePackRecord> {
+        if is_builtin_rule_pack_id(pack_id) {
+            return Err(ServerError::Forbidden(
+                "built-in classification rule packs are read-only".to_owned(),
+            ));
+        }
+
+        // Snapshot current pack under read lock, merge requested fields, and run bounded regex
+        // compilation outside the write lock.
+        let existing = {
+            let guard = self.read()?;
+            guard
+                .custom_rule_packs
+                .get(&pack_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "classification_rule_pack",
+                    id: pack_id.to_string(),
+                })?
+        };
+
+        let next_name = req
+            .name
+            .map(|v| v.trim().to_owned())
+            .unwrap_or(existing.name);
+        let next_version = req
+            .version
+            .map(|v| v.trim().to_owned())
+            .unwrap_or(existing.version);
+        let next_description = req
+            .description
+            .map(|v| v.trim().to_owned())
+            .unwrap_or(existing.description);
+        let next_rules = req.rules.unwrap_or(existing.rules);
+        let next_enabled = req.enabled.unwrap_or(existing.enabled);
+
+        let candidate = RulePack {
+            name: next_name.clone(),
+            version: next_version.clone(),
+            description: next_description.clone(),
+            rules: next_rules,
+        };
+        validate_custom_rule_pack(&candidate)?;
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let (updated, audit_rx) =
+            {
+                let mut guard = self.write()?;
+                if !guard.custom_rule_packs.contains_key(&pack_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "classification_rule_pack",
+                        id: pack_id.to_string(),
+                    });
+                }
+                if guard
+                    .custom_rule_packs
+                    .values()
+                    .any(|other| other.id != pack_id && other.name.eq_ignore_ascii_case(&next_name))
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "custom rule pack `{next_name}` already exists"
+                    )));
+                }
+                let entry = guard.custom_rule_packs.get_mut(&pack_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "classification_rule_pack",
+                        id: pack_id.to_string(),
+                    }
+                })?;
+                entry.name = candidate.name;
+                entry.version = candidate.version;
+                entry.description = candidate.description;
+                entry.rules = candidate.rules;
+                entry.enabled = next_enabled;
+                entry.updated_by = Some(actor.id());
+                entry.updated_at = Timestamp::now();
+                let updated = entry.clone();
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "classification_rule_pack.update".to_owned(),
+                    resource_kind: "classification_rule_pack".to_owned(),
+                    resource_id: pack_id.to_string(),
+                    metadata: json!({
+                        "name": updated.name,
+                        "version": updated.version,
+                        "rule_count": updated.rules.len(),
+                        "enabled": updated.enabled,
+                    }),
+                };
+                let audit_rx = audit_permit.enqueue(audit_event);
+                (updated, audit_rx)
+            };
+        await_audit_entry(audit_rx).await?;
+        Ok(updated)
+    }
+
+    async fn delete_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        pack_id: Uuid,
+    ) -> Result<DeleteClassificationRulePackResponse> {
+        if is_builtin_rule_pack_id(pack_id) {
+            return Err(ServerError::Forbidden(
+                "built-in classification rule packs are read-only and cannot be deleted".to_owned(),
+            ));
+        }
+
+        let audit_permit = self.reserve_audit_slot().await?;
+        let audit_rx =
+            {
+                let mut guard = self.write()?;
+                let removed = guard.custom_rule_packs.remove(&pack_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "classification_rule_pack",
+                        id: pack_id.to_string(),
+                    }
+                })?;
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "classification_rule_pack.delete".to_owned(),
+                    resource_kind: "classification_rule_pack".to_owned(),
+                    resource_id: pack_id.to_string(),
+                    metadata: json!({
+                        "name": removed.name,
+                        "version": removed.version,
+                    }),
+                };
+                audit_permit.enqueue(audit_event)
+            };
+        await_audit_entry(audit_rx).await?;
+        Ok(DeleteClassificationRulePackResponse {
+            id: pack_id,
+            deleted: true,
         })
     }
 

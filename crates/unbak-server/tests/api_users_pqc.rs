@@ -261,7 +261,7 @@ async fn admin_user_role_permission_overrides_session_revocation_and_guardrails(
     .await;
     assert_eq!(st, StatusCode::OK);
     let perms = perms_val.as_array().expect("permissions array");
-    assert_eq!(perms.len(), 16);
+    assert_eq!(perms.len(), Permission::ALL.len());
 
     // GET /api/roles returns the 5 seeded built-in roles.
     let (st, roles_val) = send_json(&app, Method::GET, "/api/roles", Some(&admin_tok), None).await;

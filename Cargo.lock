@@ -2882,6 +2882,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "unbak-classify",
  "unbak-core",
  "unbak-deid",
  "unbak-keys",

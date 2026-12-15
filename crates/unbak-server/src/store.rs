@@ -16,24 +16,27 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     AbortRunRequest, AffectedPolicyRef, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry,
     AuditListResponse, AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto,
-    ClassificationLabel, ClassificationRecord, ClassificationSuggestion, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, ComplianceReport, Connection, ConnectionOverview,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateConnectionRequest, CreatePipelineRequest,
+    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreatePipelineRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
-    FailDiscoveryJobRequest, FailPartitionRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge,
-    LogoutResponse, Permission, PermissionOverride, Pipeline, Policy, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
+    CreateSinkRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeasedDiscoveryJob, LineageEdge, LogoutResponse, Permission,
+    PermissionOverride, Pipeline, Policy, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResolveSchemaChangeRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SinkRecord, SourceSnapshot, StartRunRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 
 /// Maximum length for validated SQL schema/table identifiers in generated DuckDB views.
@@ -462,6 +465,32 @@ pub trait MetadataStore: Send + Sync {
         suggestion_id: Uuid,
         req: UnmaskSampleRequest,
     ) -> Result<UnmaskSampleResponse>;
+
+    /// List read-only built-in classification rule packs (`hipaa-18`, `secrets`) alongside
+    /// persisted custom rule packs.
+    async fn list_classification_rule_packs(&self) -> Result<Vec<ClassificationRulePackRecord>>;
+
+    /// Validate and persist a new custom classification rule pack and append an audit entry.
+    async fn create_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        req: CreateClassificationRulePackRequest,
+    ) -> Result<ClassificationRulePackRecord>;
+
+    /// Validate and update an existing custom classification rule pack and append an audit entry.
+    async fn update_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        pack_id: Uuid,
+        req: UpdateClassificationRulePackRequest,
+    ) -> Result<ClassificationRulePackRecord>;
+
+    /// Delete an existing custom classification rule pack and append an audit entry.
+    async fn delete_classification_rule_pack(
+        &self,
+        actor: &AuthUser,
+        pack_id: Uuid,
+    ) -> Result<DeleteClassificationRulePackResponse>;
 
     /// List all policies.
     async fn list_policies(&self) -> Result<Vec<Policy>>;
@@ -2417,6 +2446,194 @@ pub fn compute_schema_drift(
     }
 
     changes
+}
+
+/// Deterministic UUID for the read-only built-in `hipaa-18` rule pack.
+pub const BUILTIN_RULE_PACK_HIPAA18_ID: Uuid = Uuid::from_u128(0x201);
+
+/// Deterministic UUID for the read-only built-in `secrets` rule pack.
+pub const BUILTIN_RULE_PACK_SECRETS_ID: Uuid = Uuid::from_u128(0x202);
+
+/// Maximum number of persisted custom classification rule packs allowed per server instance.
+pub const MAX_CUSTOM_RULE_PACKS: usize = 64;
+
+/// Maximum allowed byte length for a custom classification rule pack name.
+const MAX_RULE_PACK_NAME_LEN: usize = 128;
+
+/// Maximum allowed byte length for a custom classification rule pack version.
+const MAX_RULE_PACK_VERSION_LEN: usize = 64;
+
+/// Maximum allowed byte length for a custom classification rule pack description.
+const MAX_RULE_PACK_DESCRIPTION_LEN: usize = 2048;
+
+/// Maximum allowed rules per custom classification rule pack.
+const MAX_RULES_PER_PACK: usize = 256;
+
+/// Maximum allowed byte length for a rule identifier within a custom rule pack.
+const MAX_RULE_ID_LEN: usize = 128;
+
+/// Maximum allowed byte length for a rule description within a custom rule pack.
+const MAX_RULE_DESCRIPTION_LEN: usize = 1024;
+
+/// Maximum allowed byte length for a user-supplied regex pattern before bounded compilation.
+const MAX_RULE_PATTERN_LEN: usize = 2048;
+
+/// Maximum allowed type class entries in `preferred_types` or `required_types` per rule.
+const MAX_RULE_TYPE_CLASSES: usize = 16;
+
+/// Returns `true` if `name` collides with a reserved read-only built-in rule pack (`hipaa-18` or
+/// `secrets`, compared case-insensitively).
+#[must_use]
+pub fn is_builtin_rule_pack_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("hipaa-18") || trimmed.eq_ignore_ascii_case("secrets")
+}
+
+/// Returns `true` if `pack_id` refers to one of the read-only built-in rule packs.
+#[must_use]
+pub const fn is_builtin_rule_pack_id(pack_id: Uuid) -> bool {
+    pack_id.as_u128() == BUILTIN_RULE_PACK_HIPAA18_ID.as_u128()
+        || pack_id.as_u128() == BUILTIN_RULE_PACK_SECRETS_ID.as_u128()
+}
+
+/// Build the read-only built-in [`ClassificationRulePackRecord`] entries (`hipaa-18` and
+/// `secrets`) returned alongside custom packs by `GET /api/classification-rules`.
+#[must_use]
+pub fn builtin_classification_rule_packs() -> Vec<ClassificationRulePackRecord> {
+    let epoch = Timestamp::UNIX_EPOCH;
+    let hipaa = RulePack::hipaa_18();
+    let secrets = RulePack::secrets();
+    vec![
+        ClassificationRulePackRecord {
+            id: BUILTIN_RULE_PACK_HIPAA18_ID,
+            name: hipaa.name,
+            version: hipaa.version,
+            description: hipaa.description,
+            rules: hipaa.rules,
+            enabled: true,
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        ClassificationRulePackRecord {
+            id: BUILTIN_RULE_PACK_SECRETS_ID,
+            name: secrets.name,
+            version: secrets.version,
+            description: secrets.description,
+            rules: secrets.rules,
+            enabled: true,
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+    ]
+}
+
+/// Validate a custom [`RulePack`] using `unbak-classify`'s bounded regex compiler
+/// ([`RulePack::compile`]) and score/length/naming invariants.
+///
+/// Returns `ServerError::Conflict` if `pack.name` collides with a built-in pack (`hipaa-18` or
+/// `secrets`), or `ServerError::BadRequest` with the failing rule ID when any field length, rule
+/// count, regex pattern, regex size bound (64 KiB NFA/DFA), or score bound (`base_score` in
+/// `0.0..=1.0`, `type_match_bonus` in `0.0..=0.5`) is violated.
+pub fn validate_custom_rule_pack(pack: &RulePack) -> Result<()> {
+    let name = pack.name.trim();
+    if name.is_empty() || pack.name.len() > MAX_RULE_PACK_NAME_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack name must be between 1 and {MAX_RULE_PACK_NAME_LEN} bytes"
+        )));
+    }
+    if is_builtin_rule_pack_name(name) {
+        return Err(ServerError::Conflict(format!(
+            "rule pack name `{name}` is reserved for a read-only built-in pack"
+        )));
+    }
+    let version = pack.version.trim();
+    if version.is_empty() || pack.version.len() > MAX_RULE_PACK_VERSION_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack version must be between 1 and {MAX_RULE_PACK_VERSION_LEN} bytes"
+        )));
+    }
+    if pack.description.len() > MAX_RULE_PACK_DESCRIPTION_LEN {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack description exceeds maximum of {MAX_RULE_PACK_DESCRIPTION_LEN} bytes"
+        )));
+    }
+    if pack.rules.is_empty() {
+        return Err(ServerError::BadRequest(
+            "rule pack must contain at least one rule".to_owned(),
+        ));
+    }
+    if pack.rules.len() > MAX_RULES_PER_PACK {
+        return Err(ServerError::BadRequest(format!(
+            "rule pack exceeds maximum of {MAX_RULES_PER_PACK} rules"
+        )));
+    }
+
+    let mut seen_ids = BTreeSet::new();
+    for (idx, rule) in pack.rules.iter().enumerate() {
+        let rule_id = rule.id.trim();
+        if rule_id.is_empty() || rule.id.len() > MAX_RULE_ID_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "rule at index {idx} must have a rule id between 1 and {MAX_RULE_ID_LEN} bytes"
+            )));
+        }
+        if !seen_ids.insert(rule_id.to_ascii_lowercase()) {
+            return Err(ServerError::BadRequest(format!(
+                "duplicate rule id `{rule_id}` in rule pack"
+            )));
+        }
+        if rule.description.len() > MAX_RULE_DESCRIPTION_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` description exceeds maximum of {MAX_RULE_DESCRIPTION_LEN} bytes"
+            )));
+        }
+        let pattern = rule.name_pattern.trim();
+        if pattern.is_empty() {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` must specify a non-empty name_pattern"
+            )));
+        }
+        if rule.name_pattern.len() > MAX_RULE_PATTERN_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` name_pattern exceeds maximum of {MAX_RULE_PATTERN_LEN} bytes"
+            )));
+        }
+        if rule.preferred_types.len() > MAX_RULE_TYPE_CLASSES
+            || rule.required_types.len() > MAX_RULE_TYPE_CLASSES
+        {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` exceeds maximum of {MAX_RULE_TYPE_CLASSES} type class entries"
+            )));
+        }
+        if !rule.base_score.is_finite() || !(0.0..=1.0).contains(&rule.base_score) {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` has invalid base_score: must be finite and within 0.0..=1.0"
+            )));
+        }
+        if !rule.type_match_bonus.is_finite() || !(0.0..=0.5).contains(&rule.type_match_bonus) {
+            return Err(ServerError::BadRequest(format!(
+                "rule `{rule_id}` has invalid type_match_bonus: must be finite and within 0.0..=0.5"
+            )));
+        }
+    }
+
+    pack.compile().map_err(|err| match err {
+        unbak_classify::ClassifyError::InvalidRulePattern { rule_id, reason } => {
+            ServerError::BadRequest(format!(
+                "invalid regex pattern for rule `{rule_id}`: {reason}"
+            ))
+        }
+        unbak_classify::ClassifyError::InvalidConfig { reason } => {
+            ServerError::BadRequest(format!("invalid rule pack configuration: {reason}"))
+        }
+    })?;
+
+    Ok(())
 }
 
 #[cfg(test)]

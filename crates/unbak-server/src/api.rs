@@ -32,25 +32,27 @@ use crate::events::{
 use crate::models::{
     AbortRunRequest, ApiTokenSummary, ApprovalDecisionRequest, AuditEntry, AuditListResponse,
     AuditVerifyResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationSuggestion, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, ComplianceReport, Connection,
-    ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
+    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
     CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateUserRequest, DeleteConnectionResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSinkResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
-    FailDiscoveryJobRequest, FailPartitionRequest, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LineageEdge, LoginRequest, LoginResponse, LogoutResponse, Permission,
-    PermissionInfo, Pipeline, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ResetPasswordRequest, ResolveSchemaChangeRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot, StartRunRequest,
-    TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdateRoleRequest, UpdateSinkRequest, UpdateUserRequest, UpsertDocRequest, UserProfile,
+    CreateUserRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeletePipelineResponse, DeleteRoleResponse, DeleteSinkResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LineageEdge,
+    LoginRequest, LoginResponse, LogoutResponse, Permission, PermissionInfo, Pipeline, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunPartition, RunStatus, SchemaChange,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SinkRecord, SourceSnapshot,
+    StartRunRequest, TestConnectionRequest, TestSinkRequest, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdateRoleRequest, UpdateSinkRequest,
+    UpdateUserRequest, UpsertDocRequest, UserProfile,
 };
 use crate::openapi::build_openapi_spec;
 use crate::probes::{ProbePolicy, probe_connection_with_policy, probe_sink_with_policy};
@@ -426,6 +428,14 @@ pub fn build_router(mut state: AppState) -> Router {
         .route(
             "/api/classifications/{id}/review",
             post(review_classification),
+        )
+        .route(
+            "/api/classification-rules",
+            get(list_classification_rule_packs).post(create_classification_rule_pack),
+        )
+        .route(
+            "/api/classification-rules/{id}",
+            patch(update_classification_rule_pack).delete(delete_classification_rule_pack),
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
@@ -1500,6 +1510,99 @@ async fn review_classification(
         EventSeverity::Info,
     );
     Ok(Json(reviewed))
+}
+
+async fn list_classification_rule_packs(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ClassificationRulePackRecord>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_classification_rule_packs().await?))
+}
+
+async fn create_classification_rule_pack(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateClassificationRulePackRequest>,
+) -> Result<(StatusCode, Json<ClassificationRulePackRecord>)> {
+    user.require_permission(Permission::ClassificationsRulesManage)?;
+    let created = state
+        .store
+        .create_classification_rule_pack(&user, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationRulePackCreated,
+        "classification_rule_pack",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created custom rule pack `{}` (v{}, {} rules)",
+            user.profile.username,
+            created.name,
+            created.version,
+            created.rules.len()
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_classification_rule_pack(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pack_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateClassificationRulePackRequest>,
+) -> Result<Json<ClassificationRulePackRecord>> {
+    user.require_permission(Permission::ClassificationsRulesManage)?;
+    let updated = state
+        .store
+        .update_classification_rule_pack(&user, pack_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationRulePackUpdated,
+        "classification_rule_pack",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated custom rule pack `{}` (enabled={})",
+            user.profile.username, updated.name, updated.enabled
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_classification_rule_pack(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pack_id): ApiPath<Uuid>,
+) -> Result<Json<DeleteClassificationRulePackResponse>> {
+    user.require_permission(Permission::ClassificationsRulesManage)?;
+    let deleted = state
+        .store
+        .delete_classification_rule_pack(&user, pack_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::ClassificationRulePackDeleted,
+        "classification_rule_pack",
+        deleted.id.to_string(),
+        None,
+        format!(
+            "{} deleted custom rule pack {}",
+            user.profile.username, deleted.id
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
 }
 
 async fn unmask_sample(
