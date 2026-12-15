@@ -113,6 +113,60 @@ export interface PipelinesRunsScreenProps {
   onSelectScreen?: (screen: ScreenId) => void;
 }
 
+const OPERATOR_ROLES = 'Operator or Admin';
+const DRY_RUN_ROLES = 'Data Steward, Operator, or Admin';
+const DRY_RUN_DISABLED_REASON = `Running a dry-run plan requires the ${DRY_RUN_ROLES} role.`;
+
+interface PipelineAccess {
+  canCreate: boolean;
+  canDryRun: boolean;
+  canStart: boolean;
+}
+
+interface PipelineAccessNotice {
+  title: string;
+  badge?: string;
+  body: string;
+}
+
+function capitalize(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+function joinActions(actions: readonly string[]): string {
+  if (actions.length <= 1) return actions.join('');
+  return `${actions.slice(0, -1).join(', ')} and ${actions[actions.length - 1]}`;
+}
+
+/**
+ * Banner copy naming only the pipeline actions the signed-in user is missing, so a role that holds
+ * some pipeline permissions (e.g. Data Steward with dry-run) is not told the whole page is
+ * read-only. Returns `null` when nothing is blocked.
+ */
+function pipelineAccessNotice({
+  canCreate,
+  canDryRun,
+  canStart,
+}: PipelineAccess): PipelineAccessNotice | null {
+  const operatorOnly = [
+    ...(canCreate ? [] : ['creating, editing, and deleting pipelines']),
+    ...(canStart ? [] : ['starting runs']),
+  ];
+  const sentences = [
+    ...(operatorOnly.length > 0
+      ? [
+          `${capitalize(joinActions(operatorOnly))} ${operatorOnly.length > 1 ? 'require' : 'requires'} the ${OPERATOR_ROLES} role.`,
+        ]
+      : []),
+    ...(canDryRun ? [] : [DRY_RUN_DISABLED_REASON]),
+  ];
+  if (sentences.length === 0) return null;
+  const nothingAllowed = !canCreate && !canDryRun && !canStart;
+  return nothingAllowed
+    ? { title: 'Read-only pipeline view', badge: 'View only', body: sentences.join(' ') }
+    : { title: 'Limited pipeline access', body: sentences.join(' ') };
+}
+
 export function PipelinesRunsScreen({
   selectedRunId: routeRunId = null,
   onSelectRun,
@@ -123,6 +177,7 @@ export function PipelinesRunsScreen({
   const canCreate = hasPermission('pipelines:manage');
   const canDryRun = hasPermission('pipelines:dry_run');
   const canStart = hasPermission('runs:execute');
+  const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
 
   const pipelinesQuery = usePipelines();
   const pipelines = pipelinesQuery.data ?? [];
@@ -285,14 +340,13 @@ export function PipelinesRunsScreen({
 
   return (
     <div className="space-y-6">
-      {(!canCreate || !canDryRun || !canStart) && (
+      {accessNotice && (
         <PermissionNotice
-          title="Read-only pipeline view"
-          badge="View only"
+          title={accessNotice.title}
+          badge={accessNotice.badge}
           className="print:hidden"
         >
-          Creating pipelines, running dry-run plans, and starting runs require the Operator or Admin
-          role.
+          {accessNotice.body}
         </PermissionNotice>
       )}
       <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
@@ -501,7 +555,7 @@ export function PipelinesRunsScreen({
                     <ActionButton
                       tone="outlined"
                       disabled={!canDryRun}
-                      disabledReason="Running a dry-run plan requires the Operator or Admin role."
+                      disabledReason={DRY_RUN_DISABLED_REASON}
                       pending={isPlanning}
                       pendingLabel="Planning…"
                       onClick={() => handleDryRun(pipe)}

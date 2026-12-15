@@ -1275,6 +1275,9 @@ describe('PipelinesRunsScreen', () => {
     const notice = screen.getByRole('note');
     expect(notice).toHaveTextContent(/read-only pipeline view/i);
     expect(notice).toHaveTextContent(/operator or admin role/i);
+    expect(notice).toHaveTextContent(
+      /running a dry-run plan requires the data steward, operator, or admin role/i,
+    );
     expect(notice).toHaveTextContent(/view only/i);
 
     const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
@@ -1307,10 +1310,10 @@ describe('PipelinesRunsScreen', () => {
     expect(dryRunBtn).toBeDisabled();
     expect(dryRunBtn).toHaveAttribute(
       'title',
-      'Running a dry-run plan requires the Operator or Admin role.',
+      'Running a dry-run plan requires the Data Steward, Operator, or Admin role.',
     );
     expect(dryRunBtn).toHaveAccessibleDescription(
-      'Running a dry-run plan requires the Operator or Admin role.',
+      'Running a dry-run plan requires the Data Steward, Operator, or Admin role.',
     );
 
     const startRunBtn = screen.getByRole('button', {
@@ -1344,5 +1347,36 @@ describe('PipelinesRunsScreen', () => {
     expect(rerunBtn).toHaveAccessibleDescription(
       'Re-running a pipeline requires the Operator or Admin role.',
     );
+  });
+
+  it('names only the missing pipeline permissions when a role lacks some but not all of them', async () => {
+    renderAppAs('alex.steward', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const notice = screen.getByRole('note');
+    expect(notice).not.toHaveTextContent(/read-only/i);
+    expect(notice).not.toHaveTextContent(/view only/i);
+    expect(notice).not.toHaveTextContent(/dry-run/i);
+    expect(notice).toHaveTextContent(/limited pipeline access/i);
+    expect(notice).toHaveTextContent(
+      /creating, editing, and deleting pipelines and starting runs require the operator or admin role\./i,
+    );
+
+    const dryRunBtn = screen.getByRole('button', {
+      name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(dryRunBtn).toBeEnabled();
+    expect(screen.getByRole('button', { name: /new pipeline/i })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
+    ).toBeDisabled();
+  });
+
+  it('shows no permission notice when every pipeline action is allowed', async () => {
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    expect(screen.queryByRole('note')).not.toBeInTheDocument();
   });
 });
