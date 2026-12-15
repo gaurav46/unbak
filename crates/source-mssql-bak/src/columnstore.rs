@@ -842,6 +842,80 @@ fn add_base_checked(base: i64, offset: u64) -> BakResult<i64> {
     })
 }
 
+fn narrow_i64_to_i32(value: i64, detail: &'static str) -> BakResult<i32> {
+    i32::try_from(value).map_err(|_| BakError::InvalidColumnstore { detail })
+}
+
+fn for_each_value_row<F>(
+    seg: &ColumnstoreSegment<'_>,
+    start_row: usize,
+    codes: &[u64],
+    base_value: i64,
+    mut on_row: F,
+) -> BakResult<()>
+where
+    F: FnMut(Option<i64>) -> BakResult<()>,
+{
+    for (i, &c) in codes.iter().enumerate() {
+        let value = if seg.is_valid(start_row + i) {
+            Some(add_base_checked(base_value, c)?)
+        } else {
+            None
+        };
+        on_row(value)?;
+    }
+    Ok(())
+}
+
+fn lookup_dict_entry<T>(entries: &[T], code: u64) -> BakResult<&T> {
+    let idx = usize::try_from(code).map_err(|_| BakError::InvalidColumnstore {
+        detail: "dictionary index exceeds usize",
+    })?;
+    entries.get(idx).ok_or(BakError::InvalidColumnstore {
+        detail: "dictionary index out of bounds",
+    })
+}
+
+fn check_arrow_byte_offset(
+    total_bytes: &mut usize,
+    len: usize,
+    overflow_context: &'static str,
+) -> BakResult<()> {
+    let next_total = total_bytes.checked_add(len).ok_or(BakError::Overflow {
+        context: overflow_context,
+    })?;
+    if next_total > MAX_ARROW_BYTE_OFFSET {
+        return Err(BakError::DecompressionBomb {
+            context: "columnstore_arrow_i32_offset_limit",
+            actual: next_total,
+            limit: MAX_ARROW_BYTE_OFFSET,
+        });
+    }
+    *total_bytes = next_total;
+    Ok(())
+}
+
+fn for_each_dict_row<T, F>(
+    seg: &ColumnstoreSegment<'_>,
+    start_row: usize,
+    codes: &[u64],
+    entries: &[T],
+    mut on_row: F,
+) -> BakResult<()>
+where
+    F: FnMut(Option<&T>) -> BakResult<()>,
+{
+    for (i, &c) in codes.iter().enumerate() {
+        let entry = if seg.is_valid(start_row + i) {
+            Some(lookup_dict_entry(entries, c)?)
+        } else {
+            None
+        };
+        on_row(entry)?;
+    }
+    Ok(())
+}
+
 fn build_value_arrow_array(
     logical_type: &LogicalType,
     seg: &ColumnstoreSegment<'_>,
@@ -852,65 +926,50 @@ fn build_value_arrow_array(
     match *logical_type {
         LogicalType::Boolean => {
             let mut b = BooleanBuilder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    b.append_value(add_base_checked(base_value, c)? != 0);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_value_row(seg, start_row, codes, base_value, |value| {
+                b.append_option(value.map(|v| v != 0));
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         LogicalType::Int32 => {
             let mut b = Int32Builder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let v64 = add_base_checked(base_value, c)?;
-                    let v32 = i32::try_from(v64).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "value-encoded Int32 out of range",
-                    })?;
-                    b.append_value(v32);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_value_row(seg, start_row, codes, base_value, |value| {
+                b.append_option(
+                    value
+                        .map(|v| narrow_i64_to_i32(v, "value-encoded Int32 out of range"))
+                        .transpose()?,
+                );
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         LogicalType::Int64 => {
             let mut b = Int64Builder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    b.append_value(add_base_checked(base_value, c)?);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_value_row(seg, start_row, codes, base_value, |value| {
+                b.append_option(value);
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         LogicalType::Date32 => {
             let mut b = Date32Builder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let v64 = add_base_checked(base_value, c)?;
-                    let v32 = i32::try_from(v64).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "value-encoded Date32 out of range",
-                    })?;
-                    b.append_value(v32);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_value_row(seg, start_row, codes, base_value, |value| {
+                b.append_option(
+                    value
+                        .map(|v| narrow_i64_to_i32(v, "value-encoded Date32 out of range"))
+                        .transpose()?,
+                );
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         LogicalType::TimestampMicrosecond => {
             let mut b = TimestampMicrosecondBuilder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    b.append_value(add_base_checked(base_value, c)?);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_value_row(seg, start_row, codes, base_value, |value| {
+                b.append_option(value);
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         _ => Err(BakError::UnsupportedFeature {
@@ -919,7 +978,6 @@ fn build_value_arrow_array(
     }
 }
 
-#[allow(clippy::too_many_lines)]
 fn build_dict_arrow_array(
     logical_type: &LogicalType,
     seg: &ColumnstoreSegment<'_>,
@@ -930,112 +988,66 @@ fn build_dict_arrow_array(
     match (logical_type, dict) {
         (LogicalType::Int32, ColumnstoreDictionary::Int64(entries)) => {
             let mut b = Int32Builder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let idx = usize::try_from(c).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "dictionary index exceeds usize",
-                    })?;
-                    let &v = entries.get(idx).ok_or(BakError::InvalidColumnstore {
-                        detail: "dictionary index out of bounds",
-                    })?;
-                    let v32 = i32::try_from(v).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "dictionary Int32 entry out of range",
-                    })?;
-                    b.append_value(v32);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_dict_row(seg, start_row, codes, entries, |entry| {
+                b.append_option(
+                    entry
+                        .map(|&v| narrow_i64_to_i32(v, "dictionary Int32 entry out of range"))
+                        .transpose()?,
+                );
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         (LogicalType::Int64, ColumnstoreDictionary::Int64(entries)) => {
             let mut b = Int64Builder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let idx = usize::try_from(c).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "dictionary index exceeds usize",
-                    })?;
-                    let &v = entries.get(idx).ok_or(BakError::InvalidColumnstore {
-                        detail: "dictionary index out of bounds",
-                    })?;
-                    b.append_value(v);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_dict_row(seg, start_row, codes, entries, |entry| {
+                b.append_option(entry.copied());
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         (LogicalType::Float64, ColumnstoreDictionary::Float64(entries)) => {
             let mut b = Float64Builder::with_capacity(codes.len());
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let idx = usize::try_from(c).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "dictionary index exceeds usize",
-                    })?;
-                    let &v = entries.get(idx).ok_or(BakError::InvalidColumnstore {
-                        detail: "dictionary index out of bounds",
-                    })?;
-                    b.append_value(v);
-                } else {
-                    b.append_null();
-                }
-            }
+            for_each_dict_row(seg, start_row, codes, entries, |entry| {
+                b.append_option(entry.copied());
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         (LogicalType::Utf8, ColumnstoreDictionary::Utf8(entries)) => {
             let mut b = StringBuilder::new();
             let mut total_bytes = 0usize;
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let idx = usize::try_from(c).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "dictionary index exceeds usize",
-                    })?;
-                    let v = entries.get(idx).ok_or(BakError::InvalidColumnstore {
-                        detail: "dictionary index out of bounds",
-                    })?;
-                    total_bytes = total_bytes.checked_add(v.len()).ok_or(BakError::Overflow {
-                        context: "columnstore_utf8_offset_bytes",
-                    })?;
-                    if total_bytes > MAX_ARROW_BYTE_OFFSET {
-                        return Err(BakError::DecompressionBomb {
-                            context: "columnstore_arrow_i32_offset_limit",
-                            actual: total_bytes,
-                            limit: MAX_ARROW_BYTE_OFFSET,
-                        });
-                    }
+            for_each_dict_row(seg, start_row, codes, entries, |entry| {
+                if let Some(v) = entry {
+                    check_arrow_byte_offset(
+                        &mut total_bytes,
+                        v.len(),
+                        "columnstore_utf8_offset_bytes",
+                    )?;
                     b.append_value(v);
                 } else {
                     b.append_null();
                 }
-            }
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         (LogicalType::Binary, ColumnstoreDictionary::Binary(entries)) => {
             let mut b = BinaryBuilder::new();
             let mut total_bytes = 0usize;
-            for (i, &c) in codes.iter().enumerate() {
-                if seg.is_valid(start_row + i) {
-                    let idx = usize::try_from(c).map_err(|_| BakError::InvalidColumnstore {
-                        detail: "dictionary index exceeds usize",
-                    })?;
-                    let v = entries.get(idx).ok_or(BakError::InvalidColumnstore {
-                        detail: "dictionary index out of bounds",
-                    })?;
-                    total_bytes = total_bytes.checked_add(v.len()).ok_or(BakError::Overflow {
-                        context: "columnstore_binary_offset_bytes",
-                    })?;
-                    if total_bytes > MAX_ARROW_BYTE_OFFSET {
-                        return Err(BakError::DecompressionBomb {
-                            context: "columnstore_arrow_i32_offset_limit",
-                            actual: total_bytes,
-                            limit: MAX_ARROW_BYTE_OFFSET,
-                        });
-                    }
+            for_each_dict_row(seg, start_row, codes, entries, |entry| {
+                if let Some(v) = entry {
+                    check_arrow_byte_offset(
+                        &mut total_bytes,
+                        v.len(),
+                        "columnstore_binary_offset_bytes",
+                    )?;
                     b.append_value(v);
                 } else {
                     b.append_null();
                 }
-            }
+                Ok(())
+            })?;
             Ok(Arc::new(b.finish()))
         }
         _ => Err(BakError::InvalidColumnstore {
@@ -1505,7 +1517,10 @@ fn assemble_segment_bytes(
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array as _, Float64Array, Int32Array, Int64Array, StringArray};
+    use arrow_array::{
+        Array as _, BinaryArray, BooleanArray, Date32Array, Float64Array, Int32Array, Int64Array,
+        StringArray, TimestampMicrosecondArray,
+    };
     use arrow_schema::{DataType, Field, Schema};
     use unbak_core::TableId;
 
@@ -1813,5 +1828,231 @@ mod tests {
         assert_eq!(emitted, 5);
         assert_eq!(total_rows, 100);
         assert_eq!(tight_budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn decodes_value_boolean_date32_and_timestamp_microsecond_with_nulls() {
+        let budget = ByteBudget::new(16 * 1024).expect("budget");
+
+        // Boolean with null row carrying a code that would overflow i64 if not skipped.
+        let bool_bytes = encode_bitpacked_segment(
+            1,
+            1,
+            0,
+            false,
+            64,
+            i64::MAX - 1,
+            &[0, 1, 10, 0],
+            Some(&[true, true, false, true]),
+        )
+        .expect("bool seg");
+        let bool_seg = ColumnstoreSegment::parse(&bool_bytes).expect("parse bool");
+        let (arr, permit) = bool_seg
+            .decode_slice_to_arrow(&LogicalType::Boolean, None, 0, 4, &budget)
+            .expect("decode bool");
+        let bools = arr.as_any().downcast_ref::<BooleanArray>().expect("bools");
+        assert_eq!(
+            (0..bools.len())
+                .map(|i| (!bools.is_null(i)).then(|| bools.value(i)))
+                .collect::<Vec<_>>(),
+            vec![Some(true), Some(true), None, Some(true)]
+        );
+        drop(permit);
+
+        // Boolean distinguishing zero (false) vs non-zero (true).
+        let bool_zero_bytes =
+            encode_bitpacked_segment(1, 1, 0, false, 2, 0, &[0, 1, 2], None).expect("bool zero");
+        let bool_zero_seg = ColumnstoreSegment::parse(&bool_zero_bytes).expect("parse bool zero");
+        let (arr, permit) = bool_zero_seg
+            .decode_slice_to_arrow(&LogicalType::Boolean, None, 0, 3, &budget)
+            .expect("decode bool zero");
+        let bools = arr.as_any().downcast_ref::<BooleanArray>().expect("bools");
+        assert_eq!(
+            (0..bools.len()).map(|i| bools.value(i)).collect::<Vec<_>>(),
+            vec![false, true, true]
+        );
+        drop(permit);
+
+        // Date32 with null row.
+        let date_bytes = encode_bitpacked_segment(
+            2,
+            2,
+            0,
+            false,
+            8,
+            19_000,
+            &[0, 5, 10],
+            Some(&[true, false, true]),
+        )
+        .expect("date seg");
+        let date_seg = ColumnstoreSegment::parse(&date_bytes).expect("parse date");
+        let (arr, permit) = date_seg
+            .decode_slice_to_arrow(&LogicalType::Date32, None, 0, 3, &budget)
+            .expect("decode date");
+        let dates = arr.as_any().downcast_ref::<Date32Array>().expect("dates");
+        assert_eq!(
+            (0..dates.len())
+                .map(|i| (!dates.is_null(i)).then(|| dates.value(i)))
+                .collect::<Vec<_>>(),
+            vec![Some(19_000), None, Some(19_010)]
+        );
+        drop(permit);
+
+        // TimestampMicrosecond with negative base and null row.
+        let ts_bytes = encode_bitpacked_segment(
+            3,
+            3,
+            0,
+            false,
+            16,
+            -1_000_000,
+            &[0, 500, 1_000],
+            Some(&[true, false, true]),
+        )
+        .expect("ts seg");
+        let ts_seg = ColumnstoreSegment::parse(&ts_bytes).expect("parse ts");
+        let (arr, permit) = ts_seg
+            .decode_slice_to_arrow(&LogicalType::TimestampMicrosecond, None, 0, 3, &budget)
+            .expect("decode ts");
+        let timestamps = arr
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .expect("timestamps");
+        assert_eq!(
+            (0..timestamps.len())
+                .map(|i| (!timestamps.is_null(i)).then(|| timestamps.value(i)))
+                .collect::<Vec<_>>(),
+            vec![Some(-1_000_000), None, Some(-999_000)]
+        );
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn decodes_binary_and_int32_dictionaries_with_nulls() {
+        let budget = ByteBudget::new(16 * 1024).expect("budget");
+
+        // Binary dictionary: null row carries out-of-bounds code (99) to verify lookup is skipped.
+        let bin_dict = ColumnstoreDictionary::Binary(vec![vec![0xDE, 0xAD], vec![0xBE, 0xEF]]);
+        let bin_bytes =
+            encode_bitpacked_segment(1, 1, 0, true, 8, 0, &[0, 99, 1], Some(&[true, false, true]))
+                .expect("bin seg");
+        let bin_seg = ColumnstoreSegment::parse(&bin_bytes).expect("parse bin");
+        let (arr, permit) = bin_seg
+            .decode_slice_to_arrow(&LogicalType::Binary, Some(&bin_dict), 0, 3, &budget)
+            .expect("decode bin dict");
+        let bins = arr.as_any().downcast_ref::<BinaryArray>().expect("bins");
+        assert_eq!(
+            (0..bins.len())
+                .map(|i| (!bins.is_null(i)).then(|| bins.value(i)))
+                .collect::<Vec<_>>(),
+            vec![Some(&[0xDE, 0xAD][..]), None, Some(&[0xBE, 0xEF][..])]
+        );
+        drop(permit);
+
+        // Int32 dictionary with null row carrying out-of-bounds code.
+        let i32_dict = ColumnstoreDictionary::Int64(vec![-42, 7]);
+        let i32_bytes =
+            encode_bitpacked_segment(2, 2, 0, true, 8, 0, &[0, 99, 1], Some(&[true, false, true]))
+                .expect("i32 seg");
+        let i32_seg = ColumnstoreSegment::parse(&i32_bytes).expect("parse i32");
+        let (arr, permit) = i32_seg
+            .decode_slice_to_arrow(&LogicalType::Int32, Some(&i32_dict), 0, 3, &budget)
+            .expect("decode i32 dict");
+        let ints = arr.as_any().downcast_ref::<Int32Array>().expect("ints");
+        assert_eq!(
+            (0..ints.len())
+                .map(|i| (!ints.is_null(i)).then(|| ints.value(i)))
+                .collect::<Vec<_>>(),
+            vec![Some(-42), None, Some(7)]
+        );
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn rejects_out_of_range_i32_and_out_of_bounds_dictionary_indices() {
+        let budget = ByteBudget::new(16 * 1024).expect("budget");
+
+        // Value-encoded Int32 out of range.
+        let oob_i32_bytes =
+            encode_bitpacked_segment(1, 1, 0, false, 8, i64::from(i32::MAX), &[1], None)
+                .expect("oob i32");
+        let oob_i32_seg = ColumnstoreSegment::parse(&oob_i32_bytes).expect("parse oob i32");
+        assert!(matches!(
+            oob_i32_seg.decode_slice_to_arrow(&LogicalType::Int32, None, 0, 1, &budget),
+            Err(BakError::InvalidColumnstore {
+                detail: "value-encoded Int32 out of range",
+            })
+        ));
+
+        // Value-encoded Date32 out of range.
+        assert!(matches!(
+            oob_i32_seg.decode_slice_to_arrow(&LogicalType::Date32, None, 0, 1, &budget),
+            Err(BakError::InvalidColumnstore {
+                detail: "value-encoded Date32 out of range",
+            })
+        ));
+
+        // Dictionary-encoded Int32 entry out of range.
+        let oob_dict = ColumnstoreDictionary::Int64(vec![i64::from(i32::MAX) + 1]);
+        let dict_bytes =
+            encode_bitpacked_segment(2, 2, 0, true, 8, 0, &[0], None).expect("dict seg");
+        let dict_seg = ColumnstoreSegment::parse(&dict_bytes).expect("parse dict seg");
+        assert!(matches!(
+            dict_seg.decode_slice_to_arrow(&LogicalType::Int32, Some(&oob_dict), 0, 1, &budget),
+            Err(BakError::InvalidColumnstore {
+                detail: "dictionary Int32 entry out of range",
+            })
+        ));
+
+        // Out-of-bounds dictionary index.
+        let small_dict = ColumnstoreDictionary::Binary(vec![vec![1, 2, 3]]);
+        let oob_idx_bytes =
+            encode_bitpacked_segment(3, 3, 0, true, 8, 0, &[5], None).expect("oob idx seg");
+        let oob_idx_seg = ColumnstoreSegment::parse(&oob_idx_bytes).expect("parse oob idx");
+        assert!(matches!(
+            oob_idx_seg.decode_slice_to_arrow(
+                &LogicalType::Binary,
+                Some(&small_dict),
+                0,
+                1,
+                &budget
+            ),
+            Err(BakError::InvalidColumnstore {
+                detail: "dictionary index out of bounds",
+            })
+        ));
+    }
+
+    #[test]
+    fn check_arrow_byte_offset_enforces_overflow_and_i32_limit() {
+        let mut total = MAX_ARROW_BYTE_OFFSET - 4;
+        check_arrow_byte_offset(&mut total, 4, "columnstore_utf8_offset_bytes")
+            .expect("exact limit allowed");
+        assert_eq!(total, MAX_ARROW_BYTE_OFFSET);
+
+        assert!(matches!(
+            check_arrow_byte_offset(&mut total, 1, "columnstore_utf8_offset_bytes"),
+            Err(BakError::DecompressionBomb {
+                context: "columnstore_arrow_i32_offset_limit",
+                actual,
+                limit: MAX_ARROW_BYTE_OFFSET,
+            }) if actual == MAX_ARROW_BYTE_OFFSET + 1
+        ));
+
+        let mut max_total = usize::MAX;
+        assert!(matches!(
+            check_arrow_byte_offset(&mut max_total, 1, "columnstore_utf8_offset_bytes"),
+            Err(BakError::Overflow {
+                context: "columnstore_utf8_offset_bytes",
+            })
+        ));
+        assert!(matches!(
+            check_arrow_byte_offset(&mut max_total, 1, "columnstore_binary_offset_bytes"),
+            Err(BakError::Overflow {
+                context: "columnstore_binary_offset_bytes",
+            })
+        ));
     }
 }
