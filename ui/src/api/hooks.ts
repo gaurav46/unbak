@@ -503,8 +503,33 @@ export function previewPolicyColumns(
 export interface ApprovalQueueEntry {
   policy: Policy;
   current: PolicyExport;
-  /** The version before `current`, for the diff; absent for a policy's first version. */
+  /**
+   * Default baseline version for the diff: the policy's last approved version when one exists
+   * below `current`, otherwise the immediate prior version (`latest_version - 1`). Absent for a
+   * policy's first version.
+   */
   previous: PolicyExport | undefined;
+  /** True when `previous` corresponds to `policy.latest_approved_version`. */
+  baselineIsApproved: boolean;
+}
+
+/**
+ * Resolve the default baseline version for an approval queue diff.
+ * Prefers `policy.latest_approved_version` when it exists and is strictly less than
+ * `policy.latest_version`; otherwise falls back to `latest_version - 1` (or `null` for v1).
+ */
+export function resolveApprovalBaselineVersion(policy: Policy): {
+  version: number | null;
+  isApproved: boolean;
+} {
+  const approved = policy.latest_approved_version;
+  if (approved != null && approved > 0 && approved < policy.latest_version) {
+    return { version: approved, isApproved: true };
+  }
+  if (policy.latest_version > 1) {
+    return { version: policy.latest_version - 1, isApproved: false };
+  }
+  return { version: null, isApproved: false };
 }
 
 export interface UseApprovalQueueOptions {
@@ -515,8 +540,9 @@ export interface UseApprovalQueueOptions {
 /**
  * Policy versions for the approvals screen. The server has no approvals list, so the queue is
  * composed from `GET /policies` plus `GET /policies/{id}/export` for each relevant latest version
- * (and the version before it, for the diff). By default only `in_review` policies (plus any
- * explicitly retained `includePolicyIds` or policies whose server omitted or returned `null` for
+ * (and its diff baseline: `latest_approved_version` when `< latest_version`, falling back to
+ * `latest_version - 1`). By default only `in_review` policies (plus any explicitly retained
+ * `includePolicyIds` or policies whose server omitted or returned `null` for
  * `latest_version_state`) are fetched.
  */
 export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
@@ -534,7 +560,10 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
   const versionQueries = useQueries({
     queries: policies.flatMap((p) => {
       const queries = [policyExportQuery(p.id, p.latest_version)];
-      if (p.latest_version > 1) queries.push(policyExportQuery(p.id, p.latest_version - 1));
+      const baseline = resolveApprovalBaselineVersion(p);
+      if (baseline.version !== null) {
+        queries.push(policyExportQuery(p.id, baseline.version));
+      }
       return queries;
     }),
   });
@@ -548,10 +577,13 @@ export function useApprovalQueue(options: UseApprovalQueueOptions = {}) {
   for (const policy of policies) {
     const current = byKey.get(`${policy.id}:${policy.latest_version}`);
     if (!current) continue;
+    const baseline = resolveApprovalBaselineVersion(policy);
     entries.push({
       policy,
       current,
-      previous: byKey.get(`${policy.id}:${policy.latest_version - 1}`),
+      previous:
+        baseline.version !== null ? byKey.get(`${policy.id}:${baseline.version}`) : undefined,
+      baselineIsApproved: baseline.isApproved,
     });
   }
 

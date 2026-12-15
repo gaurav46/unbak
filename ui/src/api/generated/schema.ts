@@ -1849,6 +1849,7 @@ export interface components {
             environment: components["schemas"]["PolicyEnvironment"];
             /** Format: uuid */
             id: string;
+            latest_approved_version?: number | null;
             latest_version: number;
             latest_version_state?: components["schemas"]["PolicyVersionState"] | null;
             name: string;

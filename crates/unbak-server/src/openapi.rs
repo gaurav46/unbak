@@ -2138,7 +2138,8 @@ fn build_schemas() -> Value {
                 "created_by": { "type": "string", "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "latest_version": { "type": "integer", "minimum": 0 },
-                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] }
+                "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] },
+                "latest_approved_version": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] }
             }
         }),
     );

@@ -1256,6 +1256,9 @@ async function decide(
     (v) => v.policy_id === policyId && v.version === policy.latest_version,
   );
   policy.latest_version_state = latestPv?.state ?? null;
+  if (decision === 'approved') {
+    policy.latest_approved_version = pv.version;
+  }
   const approval = {
     id: nextMockId(MOCK_ID_KIND.approval),
     policy_version_id: pv.id,
@@ -3355,7 +3358,16 @@ export const handlers: HttpHandler[] = [
   // --- policies -------------------------------------------------------------------------------
   route('get', '/policies', ({ caller }) => {
     requirePermission(caller, 'catalog:read');
-    return state.policies;
+    return state.policies.map((policy) => {
+      const approvedVersions = state.policyVersions
+        .filter((v) => v.policy_id === policy.id && v.state === 'approved')
+        .map((v) => v.version);
+      const latestApproved = approvedVersions.length > 0 ? Math.max(...approvedVersions) : null;
+      return {
+        ...policy,
+        latest_approved_version: latestApproved,
+      };
+    });
   }),
   route(
     'post',
@@ -3381,6 +3393,7 @@ export const handlers: HttpHandler[] = [
         sink_id: body.sink_id,
         latest_version: 0,
         latest_version_state: null,
+        latest_approved_version: null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };

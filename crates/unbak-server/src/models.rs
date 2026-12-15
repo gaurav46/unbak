@@ -1891,6 +1891,9 @@ pub struct Policy {
     /// Lifecycle state of the latest policy version (`None` if `latest_version == 0`).
     #[serde(default)]
     pub latest_version_state: Option<PolicyVersionState>,
+    /// Highest approved policy version number (`None` if no version has been approved yet).
+    #[serde(default)]
+    pub latest_approved_version: Option<u32>,
 }
 
 /// Request body for `POST /api/policies`.
