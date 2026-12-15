@@ -2932,22 +2932,23 @@ async fn self_service_password_change_preserves_api_tokens_by_default_and_revoke
     use unbak_server::models::{
         ApiTokenStatus, ApiTokenSummary, ChangePasswordResponse, CreateApiTokenResponse,
     };
+    use uuid::Uuid;
 
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
-    bootstrap_admin(&store, "casey.admin", "synthetic-admin-pass-1").await;
+    let admin_pw = Uuid::new_v4().to_string();
+    bootstrap_admin(&store, "casey.admin", &admin_pw).await;
     let keys = fetch_pqc_keys(&app).await;
 
-    let (admin_st, admin_val) =
-        pqc_login(&app, &keys, "casey.admin", "synthetic-admin-pass-1").await;
+    let (admin_st, admin_val) = pqc_login(&app, &keys, "casey.admin", &admin_pw).await;
     assert_eq!(admin_st, StatusCode::OK);
     let admin_login: LoginResponse = serde_json::from_value(admin_val).expect("admin login");
 
-    // Create a non-admin operator user.
-    let initial_pw = "operator-initial-pass-1";
-    let rotated_pw_1 = "operator-rotated-pass-2";
-    let rotated_pw_2 = "operator-rotated-pass-3";
-    let hash = hash_password_async(secret_string(initial_pw))
+    // Create a non-admin operator user with ephemeral per-run passwords.
+    let initial_pw = Uuid::new_v4().to_string();
+    let rotated_pw_1 = Uuid::new_v4().to_string();
+    let rotated_pw_2 = Uuid::new_v4().to_string();
+    let hash = hash_password_async(secret_string(&initial_pw))
         .await
         .expect("hash");
     let operator = store
@@ -2961,11 +2962,11 @@ async fn self_service_password_change_preserves_api_tokens_by_default_and_revoke
         .expect("create operator");
 
     // Sign in from two browser sessions and create two personal API tokens.
-    let (st_a, login_a_val) = pqc_login(&app, &keys, "riley.operator", initial_pw).await;
+    let (st_a, login_a_val) = pqc_login(&app, &keys, "riley.operator", &initial_pw).await;
     assert_eq!(st_a, StatusCode::OK);
     let login_a: LoginResponse = serde_json::from_value(login_a_val).expect("login A");
 
-    let (st_b, login_b_val) = pqc_login(&app, &keys, "riley.operator", initial_pw).await;
+    let (st_b, login_b_val) = pqc_login(&app, &keys, "riley.operator", &initial_pw).await;
     assert_eq!(st_b, StatusCode::OK);
     let login_b: LoginResponse = serde_json::from_value(login_b_val).expect("login B");
 
