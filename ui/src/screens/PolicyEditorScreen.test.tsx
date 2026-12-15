@@ -818,7 +818,7 @@ describe('PolicyEditorScreen', () => {
 
     // Valid reason runs audited unmasked preview and displays audit entry ID.
     await user.type(
-      within(unmaskSection).getByLabelText(/unmasked preview reason/i),
+      within(unmaskSection).getByLabelText(/business reason/i),
       'Approver verification of MRN tokenization format',
     );
     await user.click(within(unmaskSection).getByRole('button', { name: /run audited preview/i }));
@@ -853,12 +853,10 @@ describe('PolicyEditorScreen', () => {
     // Open inline unmask form, press Escape -> form dismisses but drawer stays open.
     const unmaskSection = within(drawer).getByRole('region', { name: /audited unmasked preview/i });
     await user.click(within(unmaskSection).getByRole('button', { name: /preview unmasked/i }));
-    expect(within(unmaskSection).getByLabelText(/unmasked preview reason/i)).toBeInTheDocument();
+    expect(within(unmaskSection).getByLabelText(/business reason/i)).toBeInTheDocument();
 
     await user.keyboard('{Escape}');
-    expect(
-      within(unmaskSection).queryByLabelText(/unmasked preview reason/i),
-    ).not.toBeInTheDocument();
+    expect(within(unmaskSection).queryByLabelText(/business reason/i)).not.toBeInTheDocument();
     expect(screen.getByRole('complementary', { name: /column preview/i })).toBeInTheDocument();
 
     // Second Escape closes drawer and restores focus to the Preview mrn button.
@@ -886,7 +884,7 @@ describe('PolicyEditorScreen', () => {
     });
     await user.click(within(reopenedUnmask).getByRole('button', { name: /preview unmasked/i }));
     await user.type(
-      within(reopenedUnmask).getByLabelText(/unmasked preview reason/i),
+      within(reopenedUnmask).getByLabelText(/business reason/i),
       'Triggering error state check',
     );
     await user.click(within(reopenedUnmask).getByRole('button', { name: /run audited preview/i }));

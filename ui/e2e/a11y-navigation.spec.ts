@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { expect, test, type Page } from '@playwright/test';
 
 const PASSWORD = 'demo-password';
@@ -137,5 +138,115 @@ test.describe('Accessibility: skip link, document titles, landmarks, and live an
     });
     await page.waitForTimeout(450);
     expect(await announcer.textContent()).toBe(beforeScroll);
+  });
+
+  test('has zero label-content-name-mismatch violations across screens, themes, viewports, and ColumnPreviewDrawer', async ({
+    page,
+  }) => {
+    async function expectZeroLabelNameMismatch(context: string) {
+      const results = await new AxeBuilder({ page })
+        .withRules(['label-content-name-mismatch'])
+        .analyze();
+      const summary = results.violations.map((v) => ({
+        id: v.id,
+        nodes: v.nodes.map((n) => ({
+          target: n.target,
+          html: n.html,
+          failureSummary: n.failureSummary,
+        })),
+      }));
+      expect(summary, `Expected zero label-content-name-mismatch violations on ${context}`).toEqual(
+        [],
+      );
+    }
+
+    async function setDesktopTheme(theme: 'Light' | 'Dark') {
+      const themeGroup = page.getByRole('group', { name: 'Theme' });
+      await themeGroup.getByRole('button', { name: theme, exact: true }).click();
+      if (theme === 'Dark') {
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      } else {
+        await expect(page.locator('html')).not.toHaveAttribute('data-theme', 'dark');
+      }
+    }
+
+    // 1. Unauthenticated Sign-in screen at 1280x800.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await expect(page).toHaveTitle('Sign in - unbak');
+    await expectZeroLabelNameMismatch('Sign in (1280x800)');
+
+    // 2. All 10 authenticated screens in Light and Dark themes at 1280x800 (including ColumnPreviewDrawer unmask form).
+    await signIn(page, 'casey.admin');
+    await expect(page.getByTestId('catalog-drift-badge')).toBeVisible();
+
+    for (const theme of ['Light', 'Dark'] as const) {
+      await setDesktopTheme(theme);
+      for (const screenSpec of EXPECTED_SCREENS) {
+        await page
+          .getByRole('navigation', { name: 'Primary navigation' })
+          .getByRole('link', { name: screenSpec.button })
+          .click();
+        await expect(page).toHaveTitle(screenSpec.title);
+        await expectZeroLabelNameMismatch(`${screenSpec.title} (${theme} 1280x800)`);
+      }
+
+      // 10th authenticated screen: Account Settings via desktop account menu.
+      await page.getByRole('button', { name: /^casey\.admin account menu$/i }).click();
+      await page
+        .getByRole('menu', { name: /^account menu$/i })
+        .getByRole('menuitem', { name: /account & api tokens/i })
+        .click();
+      await expect(page).toHaveTitle('Account Settings - unbak');
+      await expectZeroLabelNameMismatch(`Account Settings (${theme} 1280x800)`);
+    }
+
+    // 3. Mobile viewports (375x812 and 320x568) in Light and Dark themes.
+    for (const viewport of [
+      { width: 375, height: 812 },
+      { width: 320, height: 568 },
+    ]) {
+      await page.setViewportSize(viewport);
+      for (const theme of ['Light', 'Dark'] as const) {
+        const mobileBtn = page.getByRole('button', {
+          name: /account and theme menu for casey\.admin/i,
+        });
+        await mobileBtn.click();
+        const mobileDialog = page.getByRole('dialog', { name: /account and theme menu/i });
+        await mobileDialog
+          .getByRole('group', { name: 'Theme' })
+          .getByRole('button', { name: theme, exact: true })
+          .click();
+        await page.keyboard.press('Escape');
+        await expectZeroLabelNameMismatch(`Mobile ${viewport.width}x${viewport.height} (${theme})`);
+      }
+    }
+  });
+
+  test('ColumnPreviewDrawer unmask form has Business reason accessible name, aria-describedby, and zero label-content-name-mismatch violations', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    await signIn(page, 'morgan.approver');
+
+    await page
+      .getByRole('navigation', { name: 'Primary navigation' })
+      .getByRole('link', { name: /policy editor/i })
+      .click();
+    await page.getByRole('button', { name: /^preview mrn$/i }).click();
+    const drawer = page.getByRole('complementary', { name: /column preview/i });
+    await expect(drawer).toBeVisible();
+    await drawer.getByRole('button', { name: /preview unmasked/i }).click();
+
+    const reasonInput = drawer.getByRole('textbox', { name: 'Business reason' });
+    await expect(reasonInput).toBeVisible();
+    const describedBy = await reasonInput.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+
+    const results = await new AxeBuilder({ page })
+      .withRules(['label-content-name-mismatch'])
+      .analyze();
+    expect(results.violations).toEqual([]);
   });
 });

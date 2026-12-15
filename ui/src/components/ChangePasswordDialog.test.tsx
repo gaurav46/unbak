@@ -27,7 +27,7 @@ describe('Self-service password change & server-side logout', () => {
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
     const desktopMenuButton = within(signedInRegion).getByRole('button', {
-      name: /^account menu for morgan\.approver$/i,
+      name: /^morgan\.approver account menu$/i,
     });
 
     // 1st click: open desktop account menu.

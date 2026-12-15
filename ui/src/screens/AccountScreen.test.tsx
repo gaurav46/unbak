@@ -22,7 +22,7 @@ describe('AccountScreen', () => {
     // Open desktop account menu and navigate to /account.
     const signedInRegion = screen.getByRole('region', { name: /signed-in user/i });
     await user.click(
-      within(signedInRegion).getByRole('button', { name: /^account menu for riley\.operator$/i }),
+      within(signedInRegion).getByRole('button', { name: /^riley\.operator account menu$/i }),
     );
     const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
     const accountLink = within(accountMenu).getByRole('menuitem', {
