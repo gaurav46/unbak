@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -174,17 +175,20 @@ pub trait PostgresBackend: Send + Sync {
     }
 }
 
-/// Immutable cached [`Catalog`] snapshot paired with an `O(log T)` [`TableId`] lookup index
-/// and monotonic fetch timestamp.
+/// Immutable cached [`Catalog`] snapshot paired with an `O(log T)` [`TableId`] lookup index,
+/// the ticket of the fetch that produced it, and the monotonic time that fetch began.
 #[derive(Debug)]
 struct CachedCatalog {
     catalog: Catalog,
     table_index: BTreeMap<TableId, usize>,
+    /// Ticket taken before the backend query; higher tickets began later.
+    ticket: u64,
+    /// When the backend query began, so TTL never outlives what the query could have seen.
     fetched_at: Instant,
 }
 
 impl CachedCatalog {
-    fn new(catalog: Catalog) -> Self {
+    fn new(catalog: Catalog, ticket: u64, fetched_at: Instant) -> Self {
         let mut table_index = BTreeMap::new();
         for (idx, table) in catalog.tables.iter().enumerate() {
             // Preserve first-match semantics identical to `Catalog::table`.
@@ -193,7 +197,8 @@ impl CachedCatalog {
         Self {
             catalog,
             table_index,
-            fetched_at: Instant::now(),
+            ticket,
+            fetched_at,
         }
     }
 
@@ -211,11 +216,20 @@ impl CachedCatalog {
     }
 }
 
+/// Cached catalog slot plus the oldest fetch ticket it may still accept.
+#[derive(Debug, Default)]
+struct CatalogCacheState {
+    entry: Option<Arc<CachedCatalog>>,
+    /// Fetches with a lower ticket began before the last invalidation and are never cached.
+    min_ticket: u64,
+}
+
 /// PostgreSQL connector implementing [`unbak_core::Source`] (`kind() == "postgres"`).
 pub struct PostgresSource {
     backend: Arc<dyn PostgresBackend>,
     config: PostgresConfig,
-    catalog_cache: AsyncRwLock<Option<Arc<CachedCatalog>>>,
+    catalog_cache: AsyncRwLock<CatalogCacheState>,
+    next_fetch_ticket: AtomicU64,
     refresh_lock: AsyncMutex<()>,
 }
 
@@ -234,7 +248,8 @@ impl PostgresSource {
         Self {
             backend,
             config: PostgresConfig::default(),
-            catalog_cache: AsyncRwLock::new(None),
+            catalog_cache: AsyncRwLock::new(CatalogCacheState::default()),
+            next_fetch_ticket: AtomicU64::new(0),
             refresh_lock: AsyncMutex::new(()),
         }
     }
@@ -254,17 +269,51 @@ impl PostgresSource {
 
     /// Clear any cached PostgreSQL [`Catalog`] snapshot so the next operation fetches fresh
     /// metadata from [`PostgresBackend::discover`].
+    ///
+    /// Catalog fetches already in flight when this is called still return their result to
+    /// their caller, but are never cached.
     pub async fn invalidate_catalog_cache(&self) {
         let mut guard = self.catalog_cache.write().await;
-        *guard = None;
+        guard.entry = None;
+        guard.min_ticket = self.next_fetch_ticket.load(Ordering::SeqCst);
     }
 
     async fn read_fresh_cached_catalog(&self) -> Option<Arc<CachedCatalog>> {
         let guard = self.catalog_cache.read().await;
         guard
+            .entry
             .as_ref()
             .filter(|entry| entry.is_fresh(self.config.catalog_cache_ttl, Instant::now()))
             .map(Arc::clone)
+    }
+
+    /// Query the backend and offer the result to the cache.
+    ///
+    /// The ticket and start time are taken before the query, so a slow fetch that began before a
+    /// newer fetch (or before an invalidation) can never replace the newer cached catalog.
+    /// Returns the fetched catalog and the newest catalog known after the offer.
+    async fn fetch_catalog(
+        &self,
+        ctx: &Ctx,
+    ) -> CoreResult<(Arc<CachedCatalog>, Arc<CachedCatalog>)> {
+        let ticket = self.next_fetch_ticket.fetch_add(1, Ordering::SeqCst);
+        let started_at = Instant::now();
+        let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
+        let fetched = Arc::new(CachedCatalog::new(catalog, ticket, started_at));
+
+        let mut guard = self.catalog_cache.write().await;
+        let newer_cached = guard
+            .entry
+            .as_ref()
+            .filter(|current| current.ticket > ticket)
+            .map(Arc::clone);
+        if let Some(newer) = newer_cached {
+            return Ok((fetched, newer));
+        }
+        if ticket >= guard.min_ticket {
+            guard.entry = Some(Arc::clone(&fetched));
+        }
+        Ok((Arc::clone(&fetched), fetched))
     }
 
     async fn cached_catalog(&self, ctx: &Ctx) -> CoreResult<Arc<CachedCatalog>> {
@@ -294,13 +343,8 @@ impl PostgresSource {
         }
 
         // Never hold `catalog_cache` read/write locks across backend I/O; never cache errors.
-        let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
-        let cached = Arc::new(CachedCatalog::new(catalog));
-        {
-            let mut guard = self.catalog_cache.write().await;
-            *guard = Some(Arc::clone(&cached));
-        }
-        Ok(cached)
+        let (_fetched, newest) = self.fetch_catalog(ctx).await?;
+        Ok(newest)
     }
 
     fn resolve_partition_key<'a>(&self, table: &'a TableMeta) -> PgResult<Option<&'a str>> {
@@ -456,12 +500,8 @@ impl Source for PostgresSource {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        let catalog = self.backend.discover(ctx).await.map_err(CoreError::from)?;
-        let cached = Arc::new(CachedCatalog::new(catalog.clone()));
-        {
-            let mut guard = self.catalog_cache.write().await;
-            *guard = Some(cached);
-        }
+        let (fetched, _newest) = self.fetch_catalog(ctx).await?;
+        let catalog = fetched.catalog.clone();
         tracing::debug!(
             database = catalog.database_name.as_deref().unwrap_or("<unknown>"),
             tables = catalog.tables.len(),

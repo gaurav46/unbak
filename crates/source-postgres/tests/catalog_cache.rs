@@ -131,6 +131,9 @@ impl PostgresBackend for ControllableBackend {
         if call_num == 0
             && let (Some(started), Some(release)) = (&self.gate_started, &self.gate_release)
         {
+            // Like a real catalog query, the gated call observes the schema as of when it began,
+            // even though its result is only delivered after the gate is released.
+            let snapshot = self.inner.read().await.discover(ctx).await;
             started.notify_one();
             tokio::select! {
                 biased;
@@ -139,6 +142,7 @@ impl PostgresBackend for ControllableBackend {
                 }
                 () = release.notified() => {}
             }
+            return snapshot;
         }
 
         if self.fail_next_discover.swap(false, Ordering::SeqCst) {
@@ -476,4 +480,106 @@ async fn transient_discover_error_does_not_poison_cache_or_clobber_valid_entry()
         .await
         .expect("plan still uses valid prior cache");
     assert_eq!(backend.discover_calls(), 3);
+}
+
+/// Starts a `plan` whose catalog fetch observes only `public.records`, then blocks it inside
+/// `backend.discover` until the returned gate is released.
+async fn start_gated_stale_plan(
+    backend: &Arc<ControllableBackend>,
+    source: &Arc<PostgresSource>,
+    gate_started: &Notify,
+) -> (
+    tokio::task::JoinHandle<Result<unbak_core::ReadPlan, CoreError>>,
+    TableId,
+) {
+    let (records_meta, records_batch) = synthetic_table("public", "records", 8);
+    let records_id = records_meta.id.clone();
+    backend.add_table(records_meta, &records_batch).await;
+
+    let stale_sel = Selection::new(
+        records_id,
+        Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("projection"),
+    );
+    let stale_source = Arc::clone(source);
+    let stale_task = tokio::spawn(async move {
+        let ctx = test_ctx(CancellationToken::new());
+        stale_source.plan(&ctx, &stale_sel).await
+    });
+    gate_started.notified().await;
+
+    // The schema changes while the stale fetch is still in flight.
+    let (events_meta, events_batch) = synthetic_table("public", "events", 8);
+    let events_id = events_meta.id.clone();
+    backend.add_table(events_meta, &events_batch).await;
+    (stale_task, events_id)
+}
+
+fn gated_source() -> (
+    Arc<ControllableBackend>,
+    Arc<PostgresSource>,
+    Arc<Notify>,
+    Arc<Notify>,
+) {
+    let gate_started = Arc::new(Notify::new());
+    let gate_release = Arc::new(Notify::new());
+    let mem = InMemoryPostgresBackend::new().with_database_name("synthetic_db");
+    let backend = Arc::new(
+        ControllableBackend::new(mem)
+            .with_discover_gate(Arc::clone(&gate_started), Arc::clone(&gate_release)),
+    );
+    let source = Arc::new(PostgresSource::new(
+        Arc::clone(&backend) as Arc<dyn PostgresBackend>
+    ));
+    (backend, source, gate_started, gate_release)
+}
+
+#[tokio::test]
+async fn slow_refresh_started_before_discover_does_not_overwrite_newer_catalog() {
+    let (backend, source, gate_started, gate_release) = gated_source();
+    let (stale_task, events_id) = start_gated_stale_plan(&backend, &source, &gate_started).await;
+
+    // An explicit discover starts after the stale fetch, sees both tables and caches them.
+    let ctx = test_ctx(CancellationToken::new());
+    let fresh = source.discover(&ctx).await.expect("discover");
+    assert!(fresh.table(&events_id).is_some());
+    assert_eq!(backend.discover_calls(), 2);
+
+    // The stale fetch now finishes; its older catalog must not replace the newer cached one.
+    gate_release.notify_one();
+    stale_task.await.expect("join").expect("stale plan ok");
+
+    let events_sel = Selection::new(
+        events_id,
+        Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("projection"),
+    );
+    source
+        .plan(&ctx, &events_sel)
+        .await
+        .expect("plan must see the table found by the newer discover");
+    assert_eq!(
+        backend.discover_calls(),
+        2,
+        "the newer catalog must still be cached, so no further backend.discover call is needed"
+    );
+}
+
+#[tokio::test]
+async fn slow_refresh_started_before_invalidation_is_not_cached() {
+    let (backend, source, gate_started, gate_release) = gated_source();
+    let (stale_task, events_id) = start_gated_stale_plan(&backend, &source, &gate_started).await;
+
+    source.invalidate_catalog_cache().await;
+    gate_release.notify_one();
+    stale_task.await.expect("join").expect("stale plan ok");
+
+    let ctx = test_ctx(CancellationToken::new());
+    let events_sel = Selection::new(
+        events_id,
+        Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("projection"),
+    );
+    source
+        .plan(&ctx, &events_sel)
+        .await
+        .expect("a fetch begun before invalidation must not be served afterwards");
+    assert_eq!(backend.discover_calls(), 2);
 }
