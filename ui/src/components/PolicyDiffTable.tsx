@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { MinusCircle, PlusCircle, RefreshCw } from 'lucide-react';
 import type { ChangeType, PolicyDiffEntry } from '../lib/policyDiff';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -30,23 +31,27 @@ export function DiffBadge({ changeType }: { changeType: ChangeType }) {
 export interface PolicyDiffTableProps {
   entries: readonly PolicyDiffEntry[];
   ariaLabel: string;
+  keyPrefix?: string;
   emptyMessage?: string;
   beforeLabel?: string;
   afterLabel?: string;
   compact?: boolean;
   className?: string;
   testId?: string;
+  renderPreviewAction?: (entry: PolicyDiffEntry) => ReactNode;
 }
 
 export function PolicyDiffTable({
   entries,
   ariaLabel,
+  keyPrefix,
   emptyMessage = 'No changes.',
   beforeLabel = 'Before',
   afterLabel = 'After',
   compact = false,
   className = 'rounded-lg border border-slate-200 bg-white',
   testId,
+  renderPreviewAction,
 }: PolicyDiffTableProps) {
   if (entries.length === 0) {
     return <p className="text-xs text-slate-600">{emptyMessage}</p>;
@@ -75,11 +80,22 @@ export function PolicyDiffTable({
             <th scope="col" className={headPad}>
               {afterLabel}
             </th>
+            {renderPreviewAction && (
+              <th scope="col" className={`${headPad} text-right`}>
+                Preview
+              </th>
+            )}
           </tr>
         </thead>
         <tbody className="divide-y divide-slate-100">
           {entries.map((d, idx) => (
-            <tr key={`${d.table}-${d.target}-${d.changeType}-${idx}`}>
+            <tr
+              key={
+                keyPrefix
+                  ? `${keyPrefix}-diff-${idx}`
+                  : `${d.table}-${d.target}-${d.changeType}-${idx}`
+              }
+            >
               <td className={cellPad}>
                 <DiffBadge changeType={d.changeType} />
               </td>
@@ -91,6 +107,9 @@ export function PolicyDiffTable({
               <td className={`${cellPad} font-mono text-emerald-900 bg-emerald-50/40`}>
                 {d.after ?? '—'}
               </td>
+              {renderPreviewAction && (
+                <td className={`${cellPad} text-right`}>{renderPreviewAction(d)}</td>
+              )}
             </tr>
           ))}
         </tbody>

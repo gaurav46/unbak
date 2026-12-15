@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   ExternalLink,
   GitCompare,
   Link2,
+  Search,
   ShieldAlert,
   ShieldCheck,
   XCircle,
@@ -18,19 +19,27 @@ import {
   usePolicyVersion,
   type ApprovalQueueEntry,
 } from '../api/hooks';
+import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
+import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
+import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
-import { PolicyStateBadge } from '../components/StatusBadge';
+import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
-import { diffPolicyDefinitions } from '../lib/policyDiff';
+import {
+  describeEntityBinding,
+  describeRowRule,
+  diffPolicyDefinitions,
+  type PolicyDiffEntry,
+} from '../lib/policyDiff';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
-import { formatActorName } from '../lib/presentation';
+import { formatActorName, formatColumnAction } from '../lib/presentation';
 import {
   buildAbsoluteRouteUrl,
   isModifiedClick,
@@ -39,6 +48,17 @@ import {
 } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+
+interface ApprovalPreviewTarget {
+  policyId: string;
+  versionId: string;
+  tableRule: PolicyTableRule;
+  columnRule: PolicyColumnRule;
+}
+
+function tableKey(t: { schema_name: string; table_name: string }): string {
+  return `${t.schema_name}.${t.table_name}`;
+}
 
 export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
@@ -56,12 +76,17 @@ export function ApprovalsScreen({
   const user = useCurrentUser();
   const { hasPermission } = useSession();
   const canManagePipelines = hasPermission('pipelines:manage');
+  const canPreview =
+    hasPermission('samples:view_masked') &&
+    (hasPermission('policies:approve') || hasPermission('policies:author'));
   const announce = useLiveAnnounce();
   const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback();
   const [showAll, setShowAll] = useState(false);
   // Versions decided during this visit stay on screen so the reviewer sees the outcome.
   const [decidedIds, setDecidedIds] = useState<ReadonlySet<string>>(new Set());
   const [decidedPolicyIds, setDecidedPolicyIds] = useState<ReadonlySet<string>>(new Set());
+  const [previewTarget, setPreviewTarget] = useState<ApprovalPreviewTarget | null>(null);
+  const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const includedPolicyIds = useMemo(() => {
     if (!selectedPolicyId) return decidedPolicyIds;
     const next = new Set(decidedPolicyIds);
@@ -115,6 +140,38 @@ export function ApprovalsScreen({
     lastFocusedTargetRef.current = focusToken;
     focusHandoff.requestFocus([matchedId]);
   }, [targetKey, matchedEntry, focusHandoff]);
+
+  const handlePreviewColumn = useCallback(
+    (next: ApprovalPreviewTarget, trigger: HTMLButtonElement | null) => {
+      setPreviewTarget((prev) => {
+        if (
+          prev &&
+          prev.policyId === next.policyId &&
+          prev.versionId === next.versionId &&
+          tableKey(prev.tableRule) === tableKey(next.tableRule) &&
+          prev.columnRule.column === next.columnRule.column
+        ) {
+          previewTriggerRef.current = null;
+          return null;
+        }
+        previewTriggerRef.current = trigger;
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleClosePreview = useCallback(() => {
+    const closingVersionId = previewTarget?.versionId ?? null;
+    setPreviewTarget(null);
+    const trigger = previewTriggerRef.current;
+    previewTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      trigger.focus();
+    } else if (closingVersionId) {
+      focusHandoff.requestFocus([closingVersionId, 'approvals-notice']);
+    }
+  }, [previewTarget?.versionId, focusHandoff]);
 
   const handoffPolicyId =
     (lastDecision?.kind === 'approve' ? lastDecision.policyId : null) ??
@@ -232,6 +289,13 @@ export function ApprovalsScreen({
                 announce(`Copied link to ${label}`);
               }}
               onOpenPolicy={onOpenPolicy}
+              canPreview={canPreview}
+              activePreview={
+                previewTarget && previewTarget.versionId === entry.current.version.id
+                  ? previewTarget
+                  : null
+              }
+              onPreviewColumn={handlePreviewColumn}
               headingRef={focusHandoff.register(entry.current.version.id)}
               onDecisionStart={() => {
                 setStatusMessage(null);
@@ -250,6 +314,18 @@ export function ApprovalsScreen({
           ))}
         </div>
       </AsyncSection>
+
+      {canPreview && previewTarget && (
+        <ColumnPreviewDrawer
+          key={`${previewTarget.policyId}:${previewTarget.versionId}:${tableKey(previewTarget.tableRule)}:${previewTarget.columnRule.column}`}
+          policyId={previewTarget.policyId}
+          snapshotId={null}
+          tableRule={previewTarget.tableRule}
+          columnRule={previewTarget.columnRule}
+          onClose={handleClosePreview}
+          footerNote="Previewing submitted policy version rules against cached samples."
+        />
+      )}
     </div>
   );
 }
@@ -261,6 +337,9 @@ interface ApprovalCardProps {
   copiedLinkUrl: string | null;
   onCopyLink: (url: string, label: string) => void;
   onOpenPolicy?: (policyId: string) => void;
+  canPreview: boolean;
+  activePreview: ApprovalPreviewTarget | null;
+  onPreviewColumn: (target: ApprovalPreviewTarget, trigger: HTMLButtonElement | null) => void;
   headingRef: (node: HTMLElement | null) => void;
   onDecisionStart: () => void;
   onDecided: (
@@ -278,12 +357,16 @@ function ApprovalCard({
   copiedLinkUrl,
   onCopyLink,
   onOpenPolicy,
+  canPreview,
+  activePreview,
+  onPreviewColumn,
   headingRef,
   onDecisionStart,
   onDecided,
 }: ApprovalCardProps) {
   const { hasPermission } = useSession();
   const decision = usePolicyDecision();
+  const [activeTab, setActiveTab] = useState<'changes' | 'full'>('changes');
   const [comment, setComment] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [auditOpen, setAuditOpen] = useState(false);
@@ -291,6 +374,8 @@ function ApprovalCard({
   const [pendingDecision, setPendingDecision] = useState<'approve' | 'reject' | null>(null);
   const [baselineMode, setBaselineMode] = useState<'approved' | 'previous'>('approved');
   const copyTimerRef = useRef<number | null>(null);
+  const changesTabRef = useRef<HTMLButtonElement | null>(null);
+  const fullTabRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     return () => {
@@ -302,6 +387,14 @@ function ApprovalCard({
 
   const { policy, current, previous, baselineIsApproved } = entry;
   const version = current.version;
+  const tables = version.definition.tables;
+  const tableByKey = useMemo(() => {
+    const map = new Map<string, PolicyTableRule>();
+    for (const t of tables) {
+      map.set(tableKey(t), t);
+    }
+    return map;
+  }, [tables]);
   const hasDistinctPriorVersion =
     baselineIsApproved && previous !== undefined && previous.version.version < version.version - 1;
   const immediatePriorVersion = hasDistinctPriorVersion ? version.version - 1 : null;
@@ -337,6 +430,10 @@ function ApprovalCard({
     ? `Submitted ${formatTimestamp(version.submitted_at)}`
     : `Created ${formatTimestamp(version.created_at)}`;
   const auditPanelId = `audit-details-panel-${version.id}`;
+  const changesTabId = `approval-tab-changes-${version.id}`;
+  const fullTabId = `approval-tab-full-${version.id}`;
+  const changesPanelId = `approval-panel-changes-${version.id}`;
+  const fullPanelId = `approval-panel-full-${version.id}`;
 
   const handleCopyHash = async () => {
     try {
@@ -350,7 +447,10 @@ function ApprovalCard({
       // Ignore clipboard permission errors in restricted contexts.
     }
   };
-  const diff = diffPolicyDefinitions(activeBaseline?.version.definition, version.definition);
+  const diff = useMemo(
+    () => diffPolicyDefinitions(activeBaseline?.version.definition, version.definition),
+    [activeBaseline?.version.definition, version.definition],
+  );
   const inReview = version.state === 'in_review';
   const isApprover = hasPermission('policies:approve');
   const selfAuthored = version.author_id === currentUserId;
@@ -363,6 +463,57 @@ function ApprovalCard({
         ? 'Four-eyes: you authored this version, so you cannot approve or reject it.'
         : null;
   const canDecide = inReview && blockReason === null;
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+      event.preventDefault();
+      const next = activeTab === 'changes' ? 'full' : 'changes';
+      setActiveTab(next);
+      (next === 'changes' ? changesTabRef : fullTabRef).current?.focus();
+    } else if (event.key === 'Home') {
+      event.preventDefault();
+      setActiveTab('changes');
+      changesTabRef.current?.focus();
+    } else if (event.key === 'End') {
+      event.preventDefault();
+      setActiveTab('full');
+      fullTabRef.current?.focus();
+    }
+  };
+
+  const renderDiffPreviewAction = useCallback(
+    (entryItem: PolicyDiffEntry) => {
+      if (entryItem.changeType === 'removed' || !entryItem.target.startsWith('column ')) {
+        return null;
+      }
+      const columnName = entryItem.target.slice('column '.length);
+      const tableRule = tableByKey.get(entryItem.table);
+      const columnRule = tableRule?.columns.find((c) => c.column === columnName);
+      if (!tableRule || !columnRule) return null;
+      const isSelected =
+        activePreview !== null &&
+        tableKey(activePreview.tableRule) === entryItem.table &&
+        activePreview.columnRule.column === columnName;
+      return (
+        <OutlinedButton
+          tone={isSelected ? 'primary' : 'neutral'}
+          aria-label={`Preview ${entryItem.table}.${columnName}`}
+          aria-pressed={isSelected}
+          onClick={(e) =>
+            onPreviewColumn(
+              { policyId: policy.id, versionId: version.id, tableRule, columnRule },
+              e.currentTarget,
+            )
+          }
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+        >
+          <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
+          Preview
+        </OutlinedButton>
+      );
+    },
+    [tableByKey, activePreview, onPreviewColumn, policy.id, version.id],
+  );
 
   const submit = (kind: 'approve' | 'reject') => {
     setFeedback(null);
@@ -524,20 +675,224 @@ function ApprovalCard({
             since v{previous.version.version} (Approved).
           </p>
         )}
-        {baselineMode === 'previous' && hasDistinctPriorVersion && immediatePriorQuery.isLoading ? (
-          <LoadingStatus as="p" className="text-xs text-slate-600">
-            Loading v{immediatePriorVersion} for comparison…
-          </LoadingStatus>
+        <div
+          role="tablist"
+          aria-label={`Policy review views for ${policy.name} v${version.version}`}
+          className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-outline bg-slate-100 p-1"
+        >
+          <button
+            ref={changesTabRef}
+            id={changesTabId}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'changes'}
+            aria-controls={changesPanelId}
+            tabIndex={activeTab === 'changes' ? 0 : -1}
+            onClick={() => setActiveTab('changes')}
+            onKeyDown={handleTabKeyDown}
+            className={`rounded-md px-3 py-1.5 text-xs transition-colors ${
+              activeTab === 'changes'
+                ? 'bg-white font-semibold text-slate-900 shadow-2xs'
+                : 'font-medium text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {activeBaseline
+              ? activeBaselineIsApproved
+                ? `Changes vs approved v${activeBaseline.version.version} (${diff.length})`
+                : `Changes vs v${activeBaseline.version.version} (${diff.length})`
+              : `Changes (${diff.length})`}
+          </button>
+          <button
+            ref={fullTabRef}
+            id={fullTabId}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'full'}
+            aria-controls={fullPanelId}
+            tabIndex={activeTab === 'full' ? 0 : -1}
+            onClick={() => setActiveTab('full')}
+            onKeyDown={handleTabKeyDown}
+            className={`rounded-md px-3 py-1.5 text-xs transition-colors ${
+              activeTab === 'full'
+                ? 'bg-white font-semibold text-slate-900 shadow-2xs'
+                : 'font-medium text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Full policy ({tables.length} {tables.length === 1 ? 'table' : 'tables'})
+          </button>
+        </div>
+
+        {activeTab === 'changes' ? (
+          <div id={changesPanelId} role="tabpanel" aria-labelledby={changesTabId}>
+            {baselineMode === 'previous' &&
+            hasDistinctPriorVersion &&
+            immediatePriorQuery.isLoading ? (
+              <LoadingStatus as="p" className="text-xs text-slate-600">
+                Loading v{immediatePriorVersion} for comparison…
+              </LoadingStatus>
+            ) : (
+              <PolicyDiffTable
+                entries={diff}
+                ariaLabel={
+                  activeBaseline
+                    ? `${policy.name} diff v${activeBaseline.version.version} to v${version.version}`
+                    : `${policy.name} policy diff v${version.version}`
+                }
+                keyPrefix={version.id}
+                emptyMessage="No changes."
+                renderPreviewAction={canPreview ? renderDiffPreviewAction : undefined}
+              />
+            )}
+          </div>
         ) : (
-          <PolicyDiffTable
-            entries={diff}
-            ariaLabel={
-              activeBaseline
-                ? `${policy.name} diff v${activeBaseline.version.version} to v${version.version}`
-                : `${policy.name} policy diff v${version.version}`
-            }
-            emptyMessage="No changes."
-          />
+          <div
+            id={fullPanelId}
+            role="tabpanel"
+            aria-labelledby={fullTabId}
+            className="space-y-3"
+          >
+            {tables.length === 0 ? (
+              <p className="text-xs text-slate-600">
+                No tables allowed in this policy version (deny-by-default).
+              </p>
+            ) : (
+              tables.map((t) => {
+                const name = tableKey(t);
+                const binding = describeEntityBinding(t);
+                const rowRules = t.rows ?? [];
+                return (
+                  <section
+                    key={name}
+                    aria-label={`Table rules for ${name}`}
+                    className="rounded-lg border border-slate-200 bg-white overflow-hidden"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono font-semibold text-slate-900">{name}</span>
+                        <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                          {t.columns.length} {t.columns.length === 1 ? 'column' : 'columns'}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-600">
+                        {binding ? (
+                          <>
+                            Entity binding:{' '}
+                            <span className="font-mono text-slate-800">{binding}</span>
+                          </>
+                        ) : (
+                          'No entity binding'
+                        )}
+                      </span>
+                    </div>
+
+                    {t.columns.length === 0 ? (
+                      <p className="px-3.5 py-2.5 text-xs text-slate-600">
+                        No columns allowed in this table.
+                      </p>
+                    ) : (
+                      <ScrollableRegion
+                        ariaLabel={`${name} allowed columns`}
+                        className="border-b border-slate-100"
+                      >
+                        <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                          <thead className="bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                            <tr>
+                              <th scope="col" className="px-3.5 py-2">
+                                Column
+                              </th>
+                              <th scope="col" className="px-3.5 py-2">
+                                Action
+                              </th>
+                              <th scope="col" className="px-3.5 py-2">
+                                Classification
+                              </th>
+                              <th scope="col" className="px-3.5 py-2">
+                                Key / Entity
+                              </th>
+                              {canPreview && (
+                                <th scope="col" className="px-3.5 py-2 text-right">
+                                  Preview
+                                </th>
+                              )}
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {t.columns.map((col) => {
+                              const metaParts = [
+                                col.key_name ? `key=${col.key_name}` : null,
+                                col.entity_type ? `entity=${col.entity_type}` : null,
+                              ].filter(Boolean);
+                              const isSelected =
+                                activePreview !== null &&
+                                tableKey(activePreview.tableRule) === name &&
+                                activePreview.columnRule.column === col.column;
+                              return (
+                                <tr key={col.column}>
+                                  <td className="px-3.5 py-2 font-mono font-medium text-slate-900">
+                                    {col.column}
+                                  </td>
+                                  <td className="px-3.5 py-2 font-mono text-slate-800">
+                                    {formatColumnAction(col.action)}
+                                  </td>
+                                  <td className="px-3.5 py-2">
+                                    {col.classification ? (
+                                      <ClassificationBadge label={col.classification} />
+                                    ) : (
+                                      <span className="text-slate-500">Unclassified</span>
+                                    )}
+                                  </td>
+                                  <td className="px-3.5 py-2 font-mono text-slate-700">
+                                    {metaParts.length > 0 ? metaParts.join(' · ') : '—'}
+                                  </td>
+                                  {canPreview && (
+                                    <td className="px-3.5 py-2 text-right">
+                                      <OutlinedButton
+                                        tone={isSelected ? 'primary' : 'neutral'}
+                                        aria-label={`Preview ${name}.${col.column}`}
+                                        aria-pressed={isSelected}
+                                        onClick={(e) =>
+                                          onPreviewColumn(
+                                            {
+                                              policyId: policy.id,
+                                              versionId: version.id,
+                                              tableRule: t,
+                                              columnRule: col,
+                                            },
+                                            e.currentTarget,
+                                          )
+                                        }
+                                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+                                      >
+                                        <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                        Preview
+                                      </OutlinedButton>
+                                    </td>
+                                  )}
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </ScrollableRegion>
+                    )}
+
+                    <div className="bg-slate-50/50 px-3.5 py-2 text-xs">
+                      <span className="font-semibold text-slate-700">Row rules: </span>
+                      {rowRules.length === 0 ? (
+                        <span className="text-slate-600">None (all rows included)</span>
+                      ) : (
+                        <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-800">
+                          {rowRules.map((rule, idx) => (
+                            <li key={`${name}-row-${idx}`}>{describeRowRule(rule)}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  </section>
+                );
+              })
+            )}
+          </div>
         )}
 
         <div className="pt-1">

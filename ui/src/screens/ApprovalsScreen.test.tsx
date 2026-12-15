@@ -608,4 +608,83 @@ describe('ApprovalsScreen', () => {
       isApproved: false,
     });
   });
+
+  it('switches to Full policy tab and opens ColumnPreviewDrawer from both tabs with focus restoration', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(peer).getByText('Diff v2 → v3')).toBeInTheDocument();
+    expect(within(peer).getByText('Approved baseline')).toBeInTheDocument();
+    expect(within(peer).getByRole('tab', { name: /changes vs approved v2/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+
+    // 1. Click Preview on a changed column in the Changes tab (dbo.Patients.zip_code).
+    const diffPreviewBtn = within(peer).getByRole('button', {
+      name: /preview dbo\.Patients\.zip_code/i,
+    });
+    await user.click(diffPreviewBtn);
+
+    const drawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(drawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.zip_code',
+    );
+    expect(await within(drawer).findByTestId('column-preview-table')).toBeInTheDocument();
+    expect(within(drawer).getByTestId('column-preview-info')).toHaveTextContent(
+      /masked catalog samples/i,
+    );
+
+    // Close drawer via Close button -> focus returns to triggering Preview button.
+    await user.click(within(drawer).getByRole('button', { name: /close column preview/i }));
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(diffPreviewBtn);
+
+    // 2. Switch to Full policy tab and verify all tables, columns, bindings, keys, and row rules.
+    const fullTab = within(peer).getByRole('tab', { name: /full policy \(2 tables\)/i });
+    await user.click(fullTab);
+    expect(fullTab).toHaveAttribute('aria-selected', 'true');
+
+    const fullPanel = within(peer).getByRole('tabpanel', { name: /full policy \(2 tables\)/i });
+    expect(within(fullPanel).getByText('dbo.Patients')).toBeInTheDocument();
+    expect(within(fullPanel).getByText('dbo.Encounters')).toBeInTheDocument();
+    expect(within(fullPanel).getAllByText(/patient via patient_id/i).length).toBeGreaterThan(0);
+    expect(within(fullPanel).getAllByText(/key=patient-token-key/i).length).toBeGreaterThan(0);
+    expect(within(fullPanel).getByText(/when diagnosis_code LIKE 'F%'/i)).toBeInTheDocument();
+
+    // 3. Open ColumnPreviewDrawer from Full policy tab and close with Escape -> focus returns.
+    const fullPreviewBtn = within(fullPanel).getByRole('button', {
+      name: /preview dbo\.Patients\.mrn/i,
+    });
+    await user.click(fullPreviewBtn);
+    const mrnDrawer = await screen.findByRole('complementary', { name: /column preview/i });
+    expect(within(mrnDrawer).getByTestId('column-preview-target')).toHaveTextContent(
+      'dbo.Patients.mrn',
+    );
+    expect(await within(mrnDrawer).findByText('MRN-****-4821')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('complementary', { name: /column preview/i }),
+    ).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(fullPreviewBtn);
+  });
+
+  it('hides column Preview actions on ApprovalsScreen for users without samples:view_masked', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+    expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
+
+    await user.click(within(peer).getByRole('tab', { name: /full policy/i }));
+    expect(within(peer).queryByRole('button', { name: /preview/i })).not.toBeInTheDocument();
+  });
 });

@@ -236,6 +236,11 @@ describe('Governance stage handoffs', () => {
     await waitFor(() => expect(submitBtn).toBeEnabled());
     await user.click(submitBtn);
 
+    const submitDialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v4/i,
+    });
+    await user.click(within(submitDialog).getByRole('button', { name: /confirm & submit v4/i }));
+
     const statusRegion = await screen.findByTestId('policy-status-region');
     await waitFor(() => expect(statusRegion).toHaveTextContent(/v4 submitted for approval/i));
     const bannerContainer = statusRegion.closest('div.rounded-xl') as HTMLElement;

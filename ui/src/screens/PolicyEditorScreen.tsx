@@ -11,6 +11,7 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   AlertTriangle,
+  CheckCircle2,
   Download,
   GitCompare,
   History,
@@ -25,6 +26,7 @@ import {
   Trash2,
   Upload,
   Users,
+  XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -36,6 +38,7 @@ import {
   useKeys,
   usePolicies,
   usePolicyVersion,
+  usePolicyVersions,
   useSchemaChanges,
   useSinks,
   useSnapshots,
@@ -73,6 +76,7 @@ import {
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
+import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
 import { PreSubmitDiffDialog } from '../components/PreSubmitDiffDialog';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -84,7 +88,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
-import { formatNumber } from '../lib/format';
+import { formatNumber, formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
   clearPolicyDraft,
@@ -101,7 +105,7 @@ import {
   POLICY_ROW_OVERRIDE_ACTIONS,
   policyExportFilename,
 } from '../lib/policyJson';
-import { formatClassificationLabel } from '../lib/presentation';
+import { formatActorName, formatClassificationLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
 
@@ -619,8 +623,21 @@ function PolicyVersionEditor({
     hasPermission('samples:view_masked') &&
     (hasPermission('policies:author') || hasPermission('policies:approve'));
 
-  const versionQuery = usePolicyVersion(policy.id, policy.latest_version);
-  const latest = versionQuery.data?.version;
+  const [selectedVersionNumber, setSelectedVersionNumber] = useState<number | null>(null);
+  const versionsQuery = usePolicyVersions(policy.id);
+  const versions = useMemo(
+    () => [...(versionsQuery.data ?? [])].sort((a, b) => b.version - a.version),
+    [versionsQuery.data],
+  );
+  const isViewingHistory =
+    selectedVersionNumber !== null && selectedVersionNumber !== policy.latest_version;
+  const viewedVersionNumber = isViewingHistory ? selectedVersionNumber : policy.latest_version;
+
+  const latestVersionQuery = usePolicyVersion(policy.id, policy.latest_version);
+  const versionQuery = usePolicyVersion(policy.id, viewedVersionNumber);
+  const latest = latestVersionQuery.data?.version;
+  const viewedVersion = versionQuery.data?.version;
+  const viewedApprovals = versionQuery.data?.approvals ?? [];
   const createVersion = useCreatePolicyVersion(policy.id);
   const submitVersion = useSubmitPolicyVersion(policy.id);
 
@@ -654,6 +671,7 @@ function PolicyVersionEditor({
   } | null>(null);
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
+  const [showBaselineDiff, setShowBaselineDiff] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [preSubmitOpen, setPreSubmitOpen] = useState(false);
   const [preSubmitError, setPreSubmitError] = useState<string | null>(null);
@@ -667,6 +685,10 @@ function PolicyVersionEditor({
     () => (dirty ? editState.draft : (latest?.definition ?? { tables: [] })),
     [dirty, editState, latest],
   );
+  const displayedDefinition: PolicyDefinition = useMemo(
+    () => (isViewingHistory ? (viewedVersion?.definition ?? { tables: [] }) : draft),
+    [isViewingHistory, viewedVersion, draft],
+  );
   const hasConflict =
     dirty &&
     latest !== undefined &&
@@ -677,6 +699,23 @@ function PolicyVersionEditor({
     () => (hasConflict && latest ? diffPolicyDefinitions(latest.definition, draft) : []),
     [hasConflict, latest, draft],
   );
+
+  const latestApprovedVersion = useMemo(() => {
+    let best: PolicyVersion | null = null;
+    for (const v of versions) {
+      if (v.state === 'approved' && (!best || v.version > best.version)) {
+        best = v;
+      }
+    }
+    return best;
+  }, [versions]);
+
+  const baselineDiff = useMemo(
+    () => diffPolicyDefinitions(latestApprovedVersion?.definition, displayedDefinition),
+    [latestApprovedVersion, displayedDefinition],
+  );
+
+  const baselineDiffPanelId = `policy-baseline-diff-${policy.id}`;
 
   // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id).
   useEffect(() => {
@@ -696,13 +735,13 @@ function PolicyVersionEditor({
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
   }, [dirty]);
 
-  const editable = canAuthor;
+  const editable = canAuthor && !isViewingHistory;
   const allTableKeys = useMemo(() => {
     const keys = new Set(catalogTables.map(tableKey));
-    for (const t of draft.tables) keys.add(tableKey(t));
+    for (const t of displayedDefinition.tables) keys.add(tableKey(t));
     return [...keys];
-  }, [catalogTables, draft.tables]);
-  const firstIncluded = draft.tables[0];
+  }, [catalogTables, displayedDefinition.tables]);
+  const firstIncluded = displayedDefinition.tables[0];
   const selectedTable = onSelectTable ? routeTable : localSelectedTable;
   const activeKey =
     selectedTable ?? (firstIncluded ? tableKey(firstIncluded) : (allTableKeys[0] ?? null));
@@ -834,7 +873,8 @@ function PolicyVersionEditor({
   };
 
   const handleRestoreVersion = (version: PolicyVersion) => {
-    if (!editable) return;
+    if (!canAuthor) return;
+    setSelectedVersionNumber(null);
     const restored = structuredClone(version.definition);
     setEditState((prev) => {
       const hasActiveDraft = prev !== null && prev.policyId === policy.id;
@@ -863,12 +903,13 @@ function PolicyVersionEditor({
   const exportPolicyJson = () => {
     const exported = versionQuery.data;
     if (!exported) return;
-    const filename = policyExportFilename(policy.name, exported.version.version, dirty);
-    const content = formatPolicyExportJson(exported, dirty ? draft : undefined);
+    const includeDirtyDraft = !isViewingHistory && dirty;
+    const filename = policyExportFilename(policy.name, exported.version.version, includeDirtyDraft);
+    const content = formatPolicyExportJson(exported, includeDirtyDraft ? draft : undefined);
     triggerBlobDownload(content, filename, 'application/json; charset=utf-8');
     setMessage({
       tone: 'ok',
-      text: dirty
+      text: includeDirtyDraft
         ? `Exported ${filename} (including unsaved draft changes).`
         : `Exported ${filename}.`,
     });
@@ -930,7 +971,7 @@ function PolicyVersionEditor({
     });
   };
 
-  const activeRule = draft.tables.find((t) => tableKey(t) === activeKey);
+  const activeRule = displayedDefinition.tables.find((t) => tableKey(t) === activeKey);
   const activeCatalog = catalogTables.find((t) => tableKey(t) === activeKey);
   const activePreviewColumn =
     canPreview && activeKey && activeRule && previewTarget?.tableKey === activeKey
@@ -1003,16 +1044,38 @@ function PolicyVersionEditor({
                 Unsaved changes
               </span>
             )}
+            {versions.length > 0 && (
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <History className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
+                <span className="sr-only">Policy version</span>
+                <Select
+                  aria-label="Policy version"
+                  value={String(isViewingHistory ? selectedVersionNumber : policy.latest_version)}
+                  onChange={(e) => {
+                    const next = Number(e.target.value);
+                    setSelectedVersionNumber(next === policy.latest_version ? null : next);
+                  }}
+                  className="rounded-md px-2 py-1 text-xs font-medium"
+                >
+                  {versions.map((v) => (
+                    <option key={v.id} value={String(v.version)}>
+                      v{v.version} · {v.state.replace('_', ' ')}
+                      {v.version === policy.latest_version ? ' (latest)' : ''}
+                    </option>
+                  ))}
+                </Select>
+              </label>
+            )}
             {versionQuery.isLoading ? (
               <LoadingStatus as="p" className="text-slate-500">
                 Loading version…
               </LoadingStatus>
             ) : versionQuery.error ? (
               <span className="font-medium text-rose-700">Version unavailable</span>
-            ) : latest ? (
+            ) : viewedVersion ? (
               <>
-                <span className="font-mono">v{latest.version}</span>
-                <PolicyStateBadge state={latest.state} />
+                <span className="font-mono">v{viewedVersion.version}</span>
+                <PolicyStateBadge state={viewedVersion.state} />
               </>
             ) : (
               <span className="text-slate-500">No versions yet</span>
@@ -1035,48 +1098,80 @@ function PolicyVersionEditor({
         <div>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-2">
-              <ActionButton
-                disabled={!editable || !dirty}
-                disabledReason={saveDisabledReason}
-                pending={createVersion.isPending}
-                pendingLabel="Saving…"
-                onClick={saveVersion}
-                icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
-                Save as v{policy.latest_version + 1} (draft)
-              </ActionButton>
-              {dirty && (
-                <OutlinedButton
-                  disabled={!editable || createVersion.isPending}
-                  onClick={discardDraft}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-                >
-                  <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
-                  Discard draft
-                </OutlinedButton>
-              )}
-              {latest && (
+              {isViewingHistory ? (
                 <ActionButton
-                  tone="outlined"
-                  disabled={!editable || dirty || latest?.state !== 'draft'}
-                  disabledReason={submitDisabledReason}
-                  pending={submitVersion.isPending}
-                  pendingLabel="Submitting…"
-                  onClick={openPreSubmitDialog}
-                  icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                  tone="outlined-primary"
+                  onClick={() => setSelectedVersionNumber(null)}
+                  icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                   className="rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
-                  Submit v{policy.latest_version} for Approval
+                  Return to latest (v{policy.latest_version})
                 </ActionButton>
-              )}
-              {workflowHelperText && (
-                <span data-testid="policy-workflow-helper" className="text-xs text-slate-600">
-                  {workflowHelperText}
-                </span>
+              ) : (
+                <>
+                  <ActionButton
+                    disabled={!editable || !dirty}
+                    disabledReason={saveDisabledReason}
+                    pending={createVersion.isPending}
+                    pendingLabel="Saving…"
+                    onClick={saveVersion}
+                    icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
+                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                  >
+                    Save as v{policy.latest_version + 1} (draft)
+                  </ActionButton>
+                  {dirty && (
+                    <OutlinedButton
+                      disabled={!editable || createVersion.isPending}
+                      onClick={discardDraft}
+                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                      Discard draft
+                    </OutlinedButton>
+                  )}
+                  {latest && (
+                    <ActionButton
+                      tone="outlined"
+                      disabled={!editable || dirty || latest?.state !== 'draft'}
+                      disabledReason={submitDisabledReason}
+                      pending={submitVersion.isPending}
+                      pendingLabel="Submitting…"
+                      onClick={openPreSubmitDialog}
+                      icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
+                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
+                    >
+                      Submit v{policy.latest_version} for Approval
+                    </ActionButton>
+                  )}
+                  {workflowHelperText && (
+                    <span data-testid="policy-workflow-helper" className="text-xs text-slate-600">
+                      {workflowHelperText}
+                    </span>
+                  )}
+                </>
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {(policy.latest_version > 0 || dirty) && (
+                <OutlinedButton
+                  tone={showBaselineDiff ? 'primary' : 'neutral'}
+                  aria-expanded={showBaselineDiff}
+                  aria-controls={baselineDiffPanelId}
+                  onClick={() => setShowBaselineDiff((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                >
+                  <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
+                  {latestApprovedVersion
+                    ? `Compare vs approved v${latestApprovedVersion.version}`
+                    : 'Compare vs Initial version'}
+                  {baselineDiff.length > 0 && (
+                    <span className="rounded-full bg-indigo-100 px-1.5 py-0.5 text-[10px] font-bold text-indigo-800">
+                      {baselineDiff.length}
+                    </span>
+                  )}
+                </OutlinedButton>
+              )}
               <OutlinedButton
                 disabled={!versionQuery.data}
                 onClick={exportPolicyJson}
@@ -1085,32 +1180,36 @@ function PolicyVersionEditor({
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 Export JSON
               </OutlinedButton>
-              <OutlinedButton
-                disabled={!canAuthor || createVersion.isPending}
-                disabledReason={
-                  !canAuthor
-                    ? 'Importing policy JSON requires the Data Steward or Admin role.'
-                    : undefined
-                }
-                onClick={() => importInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                Import JSON
-              </OutlinedButton>
-              <input
-                ref={importInputRef}
-                type="file"
-                accept=".json,application/json"
-                tabIndex={-1}
-                aria-hidden="true"
-                aria-label="Import policy JSON file"
-                data-testid="policy-import-input"
-                className="hidden"
-                onChange={(e) => {
-                  void handleImportFile(e);
-                }}
-              />
+              {!isViewingHistory && (
+                <>
+                  <OutlinedButton
+                    disabled={!canAuthor || createVersion.isPending}
+                    disabledReason={
+                      !canAuthor
+                        ? 'Importing policy JSON requires the Data Steward or Admin role.'
+                        : undefined
+                    }
+                    onClick={() => importInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Import JSON
+                  </OutlinedButton>
+                  <input
+                    ref={importInputRef}
+                    type="file"
+                    accept=".json,application/json"
+                    tabIndex={-1}
+                    aria-hidden="true"
+                    aria-label="Import policy JSON file"
+                    data-testid="policy-import-input"
+                    className="hidden"
+                    onChange={(e) => {
+                      void handleImportFile(e);
+                    }}
+                  />
+                </>
+              )}
             </div>
           </div>
           <LiveStatusRegion
@@ -1133,7 +1232,159 @@ function PolicyVersionEditor({
         )}
       </div>
 
-      {hasConflict && latest && editState && (
+      {isViewingHistory && selectedVersionNumber !== null && (
+        <section
+          aria-label="Historical version notice"
+          data-testid="historical-version-banner"
+          className="rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-3 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <History className="h-4 w-4 text-indigo-700 shrink-0" aria-hidden="true" />
+            <span>
+              Viewing historical version{' '}
+              <strong className="font-mono">v{selectedVersionNumber}</strong> in read-only mode.
+              {dirty && (
+                <>
+                  {' '}
+                  Your unsaved local edits on{' '}
+                  <strong className="font-mono">v{policy.latest_version}</strong> are preserved.
+                </>
+              )}
+            </span>
+          </div>
+          <OutlinedButton
+            tone="primary"
+            onClick={() => setSelectedVersionNumber(null)}
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+          >
+            <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+            Return to latest (v{policy.latest_version})
+          </OutlinedButton>
+        </section>
+      )}
+
+      {showBaselineDiff && (
+        <section
+          id={baselineDiffPanelId}
+          aria-label="Approved baseline comparison"
+          data-testid="policy-baseline-diff"
+          className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-slate-600">
+              <GitCompare className="h-4 w-4 text-indigo-600" aria-hidden="true" />
+              <span>
+                {latestApprovedVersion
+                  ? `Diff approved v${latestApprovedVersion.version} -> ${
+                      isViewingHistory
+                        ? `v${selectedVersionNumber}`
+                        : dirty
+                          ? 'current draft'
+                          : `v${policy.latest_version}`
+                    }`
+                  : 'Initial version'}
+              </span>
+            </div>
+            {!latestApprovedVersion && (
+              <span className="text-xs text-slate-600">
+                No approved version yet — all active rules appear as added.
+              </span>
+            )}
+          </div>
+          <PolicyDiffTable
+            entries={baselineDiff}
+            ariaLabel={
+              latestApprovedVersion
+                ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
+                : `${policy.name} initial version diff`
+            }
+            keyPrefix={`${policy.id}-baseline`}
+            beforeLabel={
+              latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
+            }
+            afterLabel={
+              isViewingHistory
+                ? `v${selectedVersionNumber}`
+                : dirty
+                  ? 'Current draft'
+                  : `v${policy.latest_version}`
+            }
+            emptyMessage={
+              latestApprovedVersion
+                ? `No differences from approved v${latestApprovedVersion.version}.`
+                : 'No tables or columns configured yet.'
+            }
+          />
+        </section>
+      )}
+
+      {viewedApprovals.length > 0 && (
+        <section
+          aria-label="Version review decisions"
+          data-testid="policy-decision-banner"
+          className="space-y-2"
+        >
+          {viewedApprovals.map((approval) => {
+            const isRejected = approval.decision === 'rejected';
+            const reviewerLabel =
+              approval.approver_display_name?.trim() || approval.approver_username?.trim()
+                ? formatActorName(
+                    {
+                      id: approval.approver_id,
+                      displayName: approval.approver_display_name,
+                      username: approval.approver_username,
+                    },
+                    user.id,
+                  )
+                : approval.approver_id === user.id
+                  ? 'you'
+                  : approval.approver_id;
+            return (
+              <div
+                key={approval.id}
+                className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-start justify-between gap-3 ${
+                  isRejected
+                    ? 'border-rose-200 bg-rose-50 text-rose-950'
+                    : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                }`}
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  {isRejected ? (
+                    <XCircle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  ) : (
+                    <CheckCircle2
+                      className="h-4 w-4 text-emerald-700 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                  )}
+                  <div className="space-y-0.5 min-w-0">
+                    <div>
+                      <span
+                        className={`font-semibold capitalize ${
+                          isRejected ? 'text-rose-800' : 'text-emerald-800'
+                        }`}
+                      >
+                        {approval.decision}
+                      </span>{' '}
+                      by <strong>{reviewerLabel}</strong>
+                    </div>
+                    {approval.comment ? (
+                      <p className="text-slate-800">“{approval.comment}”</p>
+                    ) : (
+                      <p className="text-slate-600">No review comment recorded.</p>
+                    )}
+                  </div>
+                </div>
+                <span className="font-mono text-[11px] text-slate-600 shrink-0">
+                  {formatTimestamp(approval.created_at)}
+                </span>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {!isViewingHistory && hasConflict && latest && editState && (
         <section
           aria-label="Policy version conflict"
           data-testid="policy-conflict-banner"
@@ -1289,7 +1540,7 @@ function PolicyVersionEditor({
           >
             <ul className="p-2 space-y-1">
               {allTableKeys.map((key) => {
-                const included = draft.tables.some((t) => tableKey(t) === key);
+                const included = displayedDefinition.tables.some((t) => tableKey(t) === key);
                 const tableDrift = unresolvedDriftByTable.get(key) ?? [];
                 const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
                 return (

@@ -1360,4 +1360,124 @@ describe('PolicyEditorScreen', () => {
       /v4 submitted for approval/i,
     );
   });
+
+  it('switches to a historical version in read-only mode while preserving unsaved local edits and returning to latest', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // Make an unsaved local edit on latest v3.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'KEEP_DRAFT'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByText(/exclude when facility_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Select historical approved v2 in the version selector.
+    const versionSelect = await screen.findByLabelText(/policy version/i);
+    await user.selectOptions(versionSelect, '2');
+
+    // Historical notice banner and recorded approval decision banner appear.
+    const historyBanner = await screen.findByTestId('historical-version-banner');
+    expect(historyBanner).toHaveTextContent(/viewing historical version v2 in read-only mode/i);
+    expect(historyBanner).toHaveTextContent(/your unsaved local edits on v3 are preserved/i);
+
+    const decisionBanner = await screen.findByTestId('policy-decision-banner');
+    expect(decisionBanner).toHaveTextContent(/approved/i);
+    expect(decisionBanner).toHaveTextContent(/Morgan Patel/i);
+    expect(decisionBanner).toHaveTextContent(
+      /Verified tokenization keys and date-shift entity binding\./i,
+    );
+    expect(decisionBanner).toHaveTextContent(/2026-11-19 08:00:00 UTC/i);
+
+    // Save/submit/import actions are hidden and editing controls are disabled in read-only mode.
+    expect(screen.queryByRole('button', { name: /save as v4/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /submit v3 for approval/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /import json/i })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toBeDisabled();
+
+    // Return to latest restores editing and the unsaved local draft.
+    await user.click(
+      within(historyBanner).getByRole('button', { name: /return to latest \(v3\)/i }),
+    );
+    expect(screen.queryByTestId('historical-version-banner')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /save as v4 \(draft\)/i })).toBeEnabled();
+    expect(screen.getByText(/exclude when facility_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+  });
+
+  it('displays an inline rejection banner with reviewer, comment, and timestamp above the table list', async () => {
+    const stewardSession = issueMockSession('alex.steward');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${stewardSession.accessToken}` },
+    });
+    const exportBody = (await exportRes.json()) as PolicyExport;
+    exportBody.version.state = 'rejected';
+    exportBody.approvals = [
+      {
+        id: '00000000-0000-4000-800a-000000000099',
+        policy_version_id: exportBody.version.id,
+        approver_id: '00000000-0000-4000-8001-000000000003',
+        approver_display_name: 'Morgan Patel',
+        approver_username: 'morgan.approver',
+        decision: 'rejected',
+        comment: 'Mask zip_code before resubmitting.',
+        created_at: '2026-12-04T15:30:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, ({ params }) => {
+        if (params.id === policyId) {
+          return HttpResponse.json(exportBody);
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+
+    const banner = await screen.findByTestId('policy-decision-banner');
+    expect(banner).toHaveTextContent(/rejected/i);
+    expect(banner).toHaveTextContent(/Morgan Patel/i);
+    expect(banner).toHaveTextContent(/Mask zip_code before resubmitting\./i);
+    expect(banner).toHaveTextContent(/2026-12-04 15:30:00 UTC/i);
+  });
+
+  it('expands the approved-baseline comparison panel and labels Initial version when no approved version exists', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // Open comparison panel against approved v2.
+    const compareBtn = await screen.findByRole('button', { name: /compare vs approved v2/i });
+    expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(compareBtn);
+    expect(compareBtn).toHaveAttribute('aria-expanded', 'true');
+
+    const diffPanel = screen.getByTestId('policy-baseline-diff');
+    expect(diffPanel).toHaveTextContent(/diff approved v2 -> v3/i);
+    expect(diffPanel).toHaveTextContent(/column zip_code/i);
+
+    // Switch to Analytics Prod Export (v1 draft, no approved version) -> Initial version baseline.
+    const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(policiesAside).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+
+    const initialCompareBtn = await screen.findByRole('button', {
+      name: /compare vs initial version/i,
+    });
+    await user.click(initialCompareBtn);
+    const initialDiffPanel = screen.getByTestId('policy-baseline-diff');
+    expect(initialDiffPanel).toHaveTextContent(/initial version/i);
+    expect(initialDiffPanel).toHaveTextContent(/Added/);
+  });
 });
