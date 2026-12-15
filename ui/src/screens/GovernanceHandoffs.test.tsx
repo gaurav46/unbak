@@ -10,6 +10,42 @@ import { renderAppAs } from '../test/renderApp';
 const CONN_CLINICAL = '00000000-0000-4000-8002-000000000001';
 const POLICY_CLAIMS = '00000000-0000-4000-8008-000000000002';
 
+function mockApprovedClaimsPolicyExport() {
+  server.use(
+    http.get(`${API_BASE}/policies/${POLICY_CLAIMS}/export`, () =>
+      HttpResponse.json({
+        export_version: '1',
+        exported_at: '2026-12-04T12:00:00Z',
+        policy: {
+          id: POLICY_CLAIMS,
+          name: 'Claims Sandbox Subset',
+          description: 'Member-tokenized claims for the analytics lake',
+          environment: 'lower-env',
+          target_mode: 'lake',
+          connection_id: '00000000-0000-4000-8002-000000000002',
+          sink_id: '00000000-0000-4000-8004-000000000002',
+          latest_version: 2,
+          latest_version_state: 'approved',
+          created_by: '00000000-0000-4000-8001-000000000002',
+          created_at: '2026-11-12T09:00:00Z',
+        },
+        version: {
+          id: '00000000-0000-4000-8009-000000000005',
+          policy_id: POLICY_CLAIMS,
+          version: 2,
+          state: 'approved',
+          definition: { tables: [] },
+          definition_hash: 'fnv1a:approved-v2',
+          created_by: '00000000-0000-4000-8001-000000000003',
+          created_at: '2026-12-04T10:00:00Z',
+          submitted_at: '2026-12-04T10:00:00Z',
+        },
+        approvals: [],
+      }),
+    ),
+  );
+}
+
 describe('Governance stage handoffs', () => {
   beforeEach(() => {
     window.history.replaceState(null, '', '/');
@@ -210,39 +246,7 @@ describe('Governance stage handoffs', () => {
 
   it('shows Create Pipeline in PolicyEditorScreen StageHandoffBar when latest version is approved', async () => {
     const user = userEvent.setup();
-    server.use(
-      http.get(`${API_BASE}/policies/${POLICY_CLAIMS}/export`, () =>
-        HttpResponse.json({
-          export_version: '1',
-          exported_at: '2026-12-04T12:00:00Z',
-          policy: {
-            id: POLICY_CLAIMS,
-            name: 'Claims Sandbox Subset',
-            description: 'Member-tokenized claims for the analytics lake',
-            environment: 'lower-env',
-            target_mode: 'lake',
-            connection_id: '00000000-0000-4000-8002-000000000002',
-            sink_id: '00000000-0000-4000-8004-000000000002',
-            latest_version: 2,
-            latest_version_state: 'approved',
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-12T09:00:00Z',
-          },
-          version: {
-            id: '00000000-0000-4000-8009-000000000005',
-            policy_id: POLICY_CLAIMS,
-            version: 2,
-            state: 'approved',
-            definition: { tables: [] },
-            definition_hash: 'fnv1a:approved-v2',
-            created_by: '00000000-0000-4000-8001-000000000003',
-            created_at: '2026-12-04T10:00:00Z',
-            submitted_at: '2026-12-04T10:00:00Z',
-          },
-          approvals: [],
-        }),
-      ),
-    );
+    mockApprovedClaimsPolicyExport();
     window.history.replaceState(null, '', `/policies?policyId=${POLICY_CLAIMS}`);
     renderAppAs('casey.admin', 'policies');
 
@@ -261,7 +265,7 @@ describe('Governance stage handoffs', () => {
     );
   });
 
-  it('offers Create Pipeline in ApprovalsScreen after approving and navigates to Pipelines with policyId preserved', async () => {
+  it('offers Create Pipeline after approving only to users who can manage pipelines', async () => {
     const user = userEvent.setup();
     renderAppAs('morgan.approver', 'approvals');
 
@@ -275,17 +279,62 @@ describe('Governance stage handoffs', () => {
       expect(statusRegion).toHaveTextContent(/approved lower-env clinical de-id v3/i),
     );
 
+    // Approvers cannot create pipelines (no pipelines:manage): offer navigation, not creation.
     const bannerContainer = statusRegion.closest('div.rounded-xl') as HTMLElement;
-    const createPipelineBtn = within(bannerContainer).getByRole('button', {
-      name: /create pipeline/i,
-    });
-    await user.click(createPipelineBtn);
+    expect(
+      within(bannerContainer).queryByRole('button', { name: /create pipeline/i }),
+    ).not.toBeInTheDocument();
+    const stageBar = screen.getByTestId('stage-handoff-bar');
+    expect(
+      within(stageBar).queryByRole('button', { name: /create pipeline/i }),
+    ).not.toBeInTheDocument();
 
+    await user.click(within(bannerContainer).getByRole('button', { name: /open pipelines/i }));
     expect(
       await screen.findByRole('heading', { level: 1, name: /pipelines & runs/i }),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/pipelines');
-    expect(new URLSearchParams(window.location.search).get('policyId')).toBe(POLICY_CLINICAL);
+    expect(screen.queryByRole('form', { name: /create pipeline/i })).not.toBeInTheDocument();
+  });
+
+  it('does not offer Create Pipeline in the Policy Editor bar to users who cannot manage pipelines', async () => {
+    mockApprovedClaimsPolicyExport();
+    window.history.replaceState(null, '', `/policies?policyId=${POLICY_CLAIMS}`);
+    renderAppAs('alex.steward', 'policies');
+    const stageBar = await screen.findByTestId('stage-handoff-bar');
+    expect(
+      await within(stageBar).findByRole('button', { name: /open pipelines/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(stageBar).queryByRole('button', { name: /create pipeline/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps a half-filled pipeline form when a run is opened after a policy handoff', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', `/pipelines?policyId=${POLICY_CLAIMS}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    const form = await screen.findByRole('form', { name: /create pipeline/i });
+    await waitFor(() =>
+      expect(within(form).getByLabelText(/^policy$/i)).toHaveValue(POLICY_CLAIMS),
+    );
+    await user.type(within(form).getByLabelText(/pipeline name/i), 'half-filled-pipeline');
+
+    await user.type(
+      screen.getByLabelText(/open run by id/i),
+      '00000000-0000-4000-800c-000000000999',
+    );
+    await user.click(screen.getByRole('button', { name: /^open$/i }));
+    await waitFor(() =>
+      expect(new URLSearchParams(window.location.search).get('runId')).toBe(
+        '00000000-0000-4000-800c-000000000999',
+      ),
+    );
+
+    const formAfter = screen.getByRole('form', { name: /create pipeline/i });
+    expect(within(formAfter).getByLabelText(/pipeline name/i)).toHaveValue('half-filled-pipeline');
+    expect(within(formAfter).getByLabelText(/^policy$/i)).toHaveValue(POLICY_CLAIMS);
   });
 
   it('renders Open Policy Editor and Open Approvals buttons inside CreatePipelineForm hasNoApprovedVersions warning', async () => {

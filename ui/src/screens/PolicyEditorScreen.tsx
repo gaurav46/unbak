@@ -77,6 +77,7 @@ import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
+import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import {
@@ -191,11 +192,15 @@ export function PolicyEditorScreen({
     }
   };
 
+  const approvedPipelineHandoff = pipelineHandoff(
+    hasPermission('pipelines:manage'),
+    policy?.id ?? null,
+  );
   const stageAction = onNavigate
     ? activeVersion?.state === 'approved' && policy
       ? {
-          label: 'Create Pipeline',
-          onClick: () => onNavigate({ screen: 'pipelines', params: { policyId: policy.id } }),
+          label: approvedPipelineHandoff.label,
+          onClick: () => onNavigate(approvedPipelineHandoff.route),
         }
       : {
           label: 'Open in Approvals',

@@ -27,6 +27,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions, type ChangeType } from '../lib/policyDiff';
+import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatActorName } from '../lib/presentation';
 import {
   buildAbsoluteRouteUrl,
@@ -76,6 +77,8 @@ export function ApprovalsScreen({
   onNavigate,
 }: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
+  const { hasPermission } = useSession();
+  const canManagePipelines = hasPermission('pipelines:manage');
   const announce = useLiveAnnounce();
   const { copiedValue: copiedLinkUrl, copy: copyLink } = useCopyFeedback();
   const [showAll, setShowAll] = useState(false);
@@ -143,16 +146,17 @@ export function ApprovalsScreen({
     visible[0]?.policy.id ??
     null;
 
+  const barPipelineHandoff = pipelineHandoff(canManagePipelines, handoffPolicyId);
+  const decisionPipelineHandoff = pipelineHandoff(
+    canManagePipelines,
+    lastDecision?.policyId ?? null,
+  );
   const statusAction =
     statusMessage && lastDecision && onNavigate
       ? lastDecision.kind === 'approve'
         ? {
-            label: 'Create Pipeline',
-            onClick: () =>
-              onNavigate({
-                screen: 'pipelines',
-                params: { policyId: lastDecision.policyId },
-              }),
+            label: decisionPipelineHandoff.label,
+            onClick: () => onNavigate(decisionPipelineHandoff.route),
           }
         : {
             label: 'Open in Policy Editor',
@@ -171,12 +175,8 @@ export function ApprovalsScreen({
         action={
           onNavigate
             ? {
-                label: 'Create Pipeline',
-                onClick: () =>
-                  onNavigate({
-                    screen: 'pipelines',
-                    params: handoffPolicyId ? { policyId: handoffPolicyId } : {},
-                  }),
+                label: barPipelineHandoff.label,
+                onClick: () => onNavigate(barPipelineHandoff.route),
               }
             : undefined
         }

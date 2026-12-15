@@ -331,7 +331,6 @@ export function PipelinesRunsScreen({
               {open && (
                 <div {...panelProps}>
                   <CreatePipelineForm
-                    key={selectedPolicyId ?? 'default'}
                     initialPolicyId={selectedPolicyId}
                     onNavigate={onNavigate}
                     onDone={() => setShowCreate(false)}
@@ -1165,6 +1164,16 @@ function CreatePipelineForm({
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
+  // Adopt a newly handed-off policy in place instead of remounting, so other route changes (such
+  // as opening a run, which drops `policyId` from the URL) never wipe a half-filled form.
+  const [handedOffPolicyId, setHandedOffPolicyId] = useState(initialPolicyId);
+  if (initialPolicyId !== handedOffPolicyId) {
+    setHandedOffPolicyId(initialPolicyId);
+    if (initialPolicyId && initialPolicyId !== policyId) {
+      setPolicyId(initialPolicyId);
+      setSelectedVersion(null);
+    }
+  }
   const [cron, setCron] = useState('');
   const [targetMode, setTargetMode] = useState<TargetMode | ''>('');
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
