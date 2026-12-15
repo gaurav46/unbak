@@ -256,6 +256,7 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   sink_deleted: 'connections',
   snapshot_discovered: 'connections',
   discovery_job_updated: 'connections',
+  probe_job_updated: 'connections',
   schema_drift_detected: 'catalog',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
@@ -953,12 +954,22 @@ function probeSecretStep(secretId: string | null, kind?: string): ProbeStepResul
   };
 }
 
-function finalizeMockProbe(steps: ProbeStepResult[]): ConnectionTestResponse {
+function finalizeMockProbe(
+  steps: ProbeStepResult[],
+  meta?: { job_id?: string | null; worker_id?: string | null },
+): ConnectionTestResponse {
   const hasFatal = steps.some((s) => s.status === 'fatal');
-  const hasWarning = steps.some((s) => s.status === 'warning');
-  const status = hasFatal ? 'fatal' : hasWarning ? 'warning' : 'pass';
+  const hasWarningOrSkipped = steps.some((s) => s.status === 'warning' || s.status === 'skipped');
+  const status = hasFatal ? 'fatal' : hasWarningOrSkipped ? 'warning' : 'pass';
   const total_latency_ms = steps.reduce((sum, s) => sum + (s.latency_ms ?? 0), 0);
-  return { ok: !hasFatal, status, total_latency_ms, steps };
+  return {
+    ok: status === 'pass',
+    status,
+    total_latency_ms,
+    steps,
+    job_id: meta?.job_id ?? null,
+    worker_id: meta?.worker_id ?? null,
+  };
 }
 
 function runMockConnectionProbe(
@@ -1074,7 +1085,9 @@ function runMockConnectionProbe(
 
   steps.push(probeSecretStep(secretId, kind));
 
-  if (steps[0]?.status === 'pass') {
+  let workerDispatched = false;
+  if (steps[0]?.status === 'pass' && steps[1]?.status !== 'fatal') {
+    workerDispatched = true;
     if (kind === 'postgres') {
       steps.push({
         name: 'Worker discovery',
@@ -1088,19 +1101,33 @@ function runMockConnectionProbe(
       const port = cfg.port === undefined || cfg.port === null ? 5432 : Number(cfg.port);
       if (host.includes('unreachable')) {
         steps.push({
-          name: 'Network reachability',
+          name: 'TLS & Credentials',
           status: 'fatal',
           message: `TCP handshake to ${host}:${port} timed out after 3000 ms`,
           hint: 'Verify firewall rules, security groups, and that the host is listening.',
           latency_ms: 3000,
         });
+        steps.push({
+          name: 'Read Access',
+          status: 'skipped',
+          message: 'Skipped until authentication succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
       } else {
         steps.push({
-          name: 'Network reachability',
+          name: 'TLS & Credentials',
           status: 'pass',
-          message: `TCP handshake to ${host}:${port} succeeded in 42 ms`,
+          message: `Pure-Rust TLS 1.3 handshake and SCRAM-SHA-256 auth verified for ${host}:${port}`,
           hint: null,
           latency_ms: 42,
+        });
+        steps.push({
+          name: 'Read Access',
+          status: 'pass',
+          message: 'Verified SELECT 1 and schema visibility on PostgreSQL',
+          hint: null,
+          latency_ms: 14,
         });
       }
     } else if (kind === 'mssql-bak') {
@@ -1113,14 +1140,6 @@ function runMockConnectionProbe(
           hint: null,
           latency_ms: 1,
         });
-        steps.push({
-          name: 'Storage reachable',
-          status: 'warning',
-          message:
-            'Local backup path parsed; local files are verified by workers at discovery time',
-          hint: 'Ensure worker nodes have read permissions inside --allowed-backup-dir; the control plane does not probe local filesystems.',
-          latency_ms: 11,
-        });
       } else {
         steps.push({
           name: 'Worker discovery',
@@ -1130,18 +1149,28 @@ function runMockConnectionProbe(
           hint: "Place a synthetic .bak file inside the worker's --allowed-backup-dir and use a relative path (e.g. sample.bak) or a confined file:/// URI for local discovery.",
           latency_ms: 1,
         });
-        steps.push({
-          name: 'Storage reachable',
-          status: 'warning',
-          message: `Object-store URI parsed (${uri}); bucket access is verified by workers at discovery time`,
-          hint: 'Ensure worker workload identity or the attached Secret Key has read/write permissions for this bucket.',
-          latency_ms: 18,
-        });
       }
+      steps.push({
+        name: 'TLS & Credentials',
+        status: 'pass',
+        message: `Verified authenticated storage access for ${uri}`,
+        hint: null,
+        latency_ms: 18,
+      });
+      steps.push({
+        name: 'Read Access',
+        status: 'pass',
+        message: 'Object-store LIST/HEAD readability verified by worker',
+        hint: null,
+        latency_ms: 12,
+      });
     }
   }
 
-  return finalizeMockProbe(steps);
+  return finalizeMockProbe(
+    steps,
+    workerDispatched ? { job_id: crypto.randomUUID(), worker_id: 'worker-local-1' } : undefined,
+  );
 }
 
 function runMockSinkProbe(
@@ -1233,38 +1262,65 @@ function runMockSinkProbe(
 
   steps.push(probeSecretStep(secretId, kind));
 
-  if (steps[0]?.status === 'pass') {
+  let workerDispatched = false;
+  if (steps[0]?.status === 'pass' && steps[1]?.status !== 'fatal') {
+    workerDispatched = true;
     if (kind === 'clickhouse') {
       const endpoint = typeof cfg.endpoint === 'string' ? cfg.endpoint.trim() : '';
+      const database = typeof cfg.database === 'string' ? cfg.database.trim() : 'default';
       if (endpoint.includes('unreachable')) {
         steps.push({
-          name: 'Network reachability',
+          name: 'TLS & Credentials',
           status: 'fatal',
-          message: `TCP handshake to ${endpoint} timed out after 3000 ms`,
+          message: `ClickHouse request to ${endpoint} timed out after 3000 ms`,
           hint: 'Check network reachability and ClickHouse HTTP port.',
           latency_ms: 3000,
         });
+        steps.push({
+          name: 'Target Database',
+          status: 'skipped',
+          message: 'Skipped until authentication succeeds',
+          hint: null,
+          latency_ms: 0,
+        });
       } else {
         steps.push({
-          name: 'Network reachability',
+          name: 'TLS & Credentials',
           status: 'pass',
-          message: `TCP handshake to ${endpoint} succeeded in 36 ms`,
+          message: `Authenticated to ClickHouse ${endpoint} and verified SELECT 1`,
           hint: null,
           latency_ms: 36,
+        });
+        steps.push({
+          name: 'Target Database',
+          status: 'pass',
+          message: `Target ClickHouse database \`${database}\` is visible`,
+          hint: null,
+          latency_ms: 11,
         });
       }
     } else if (kind === 'iceberg') {
       steps.push({
-        name: 'Storage reachability',
+        name: 'TLS & Credentials',
         status: 'pass',
-        message: `Verified warehouse location ${objectStoreUrl}`,
+        message: 'Verified Iceberg catalog and credentials on worker',
         hint: null,
         latency_ms: 21,
+      });
+      steps.push({
+        name: 'Warehouse Write Access',
+        status: 'pass',
+        message: `Verified non-destructive read/write probe in ${objectStoreUrl}`,
+        hint: null,
+        latency_ms: 28,
       });
     }
   }
 
-  return finalizeMockProbe(steps);
+  return finalizeMockProbe(
+    steps,
+    workerDispatched ? { job_id: crypto.randomUUID(), worker_id: 'worker-local-1' } : undefined,
+  );
 }
 
 function findPolicy(id: string) {
@@ -2893,6 +2949,11 @@ export const handlers: HttpHandler[] = [
       sink.object_store_url ?? null,
       sink.secret_id ?? null,
     );
+  }),
+  route('get', '/probe-jobs/{job_id}', ({ params, caller }) => {
+    requirePermission(caller, 'connections:manage');
+    const jobId = params.job_id ?? '';
+    throw notFound('probe_job', jobId);
   }),
   route('get', '/connections/{id}/snapshots', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

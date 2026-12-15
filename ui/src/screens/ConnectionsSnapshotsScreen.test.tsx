@@ -171,17 +171,24 @@ describe('ConnectionsSnapshotsScreen', () => {
     const connectionsSection = screen.getByRole('region', { name: /source connections/i });
     await within(connectionsSection).findByText('claims-postgres');
 
-    // Row Test action on claims-postgres renders 3-step probe result.
+    // Row Test action on claims-postgres (ambient/no secret attached) renders worker probe card with Partial check.
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^test claims-postgres$/i }),
     );
-    const probeStatus = await within(connectionsSection).findByRole('status');
-    expect(probeStatus).toHaveTextContent(/configuration valid/i);
-    expect(probeStatus).toHaveTextContent(/secret reference/i);
-    expect(probeStatus).toHaveTextContent(/network reachability/i);
+    const probeAlert = await within(connectionsSection).findByRole('alert');
+    expect(probeAlert).toHaveTextContent(/partial check/i);
+    expect(probeAlert).toHaveTextContent(/worker-local-1/i);
+    expect(probeAlert).toHaveTextContent(/configuration valid/i);
+    expect(probeAlert).toHaveTextContent(/secret reference/i);
+    expect(probeAlert).toHaveTextContent(/tls & credentials/i);
+    expect(probeAlert).toHaveTextContent(/read access/i);
+    expect(probeAlert).toHaveTextContent(/credentials unwrapped on worker only \(adr 0008\)/i);
+    expect(
+      within(probeAlert).getByRole('button', { name: /retry on worker/i }),
+    ).toBeInTheDocument();
 
-    await user.click(within(probeStatus).getByRole('button', { name: /dismiss test result/i }));
-    expect(within(connectionsSection).queryByRole('status')).not.toBeInTheDocument();
+    await user.click(within(probeAlert).getByRole('button', { name: /dismiss test result/i }));
+    expect(within(connectionsSection).queryByRole('alert')).not.toBeInTheDocument();
 
     // Expand inline Edit on claims-postgres -> exposes Cancel, Test Connection, and Save Changes.
     await user.click(
@@ -1363,7 +1370,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.clear(backupUri);
     await user.type(backupUri, 'sample.bak');
     await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
-    expect(await within(connForm).findByText(/probe passed/i)).toBeInTheDocument();
+    expect(
+      await within(connForm).findByText(/verification passed|partial check/i),
+    ).toBeInTheDocument();
     expect(
       within(connForm).getByText(/ready for local \.bak snapshot discovery/i),
     ).toBeInTheDocument();
