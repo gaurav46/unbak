@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
+import type { Run } from '../api/types';
 import { PIPELINE_CLAIMS, PIPELINE_CLINICAL, POLICY_CLINICAL, POLICY_PROD } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -558,6 +559,229 @@ describe('PipelinesRunsScreen', () => {
     expect(within(detail).getByText('failed (data)')).toBeInTheDocument();
     expect(within(detail).getByText('unsupported column type on dbo.Patients')).toBeInTheDocument();
     expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toBeDisabled();
+    expect(within(detail).getByRole('button', { name: /retry failed partitions/i })).toBeDisabled();
+    expect(within(detail).getByRole('button', { name: /retry partition part-04/i })).toBeDisabled();
+  });
+
+  it('lets an operator retry all failed partitions or a single failed partition in place', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003e9';
+    const makeFailedRun = (): Run => ({
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000301',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 249400,
+            rows_out: 249400,
+            bytes_written: 48000000,
+            artifact_ids: ['blk-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000302',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'sink write timeout after 30s on batch 412',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 249400,
+      rows_out: 249400,
+      bytes_written: 48000000,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: '2026-12-13T14:05:00Z',
+      commit_id: null,
+      stage_id: 'stage_retry_ui',
+    });
+
+    let currentRun = makeFailedRun();
+    const receivedBodies: unknown[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
+        const body = (await request.json()) as { partition_ids?: string[] };
+        receivedBodies.push(body);
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) =>
+            p.status === 'failed' &&
+            (!body.partition_ids || body.partition_ids.includes(p.partition_id))
+              ? {
+                  ...p,
+                  status: 'pending',
+                  error_kind: null,
+                  error_detail: null,
+                  max_attempts: p.max_attempts + 3,
+                }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Single-partition inline Retry sends partition_ids: ['dbo.Encounters#1'].
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    expect(
+      within(detail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+    ).toBeEnabled();
+    const inlineRetry = within(detail).getByRole('button', {
+      name: /retry partition dbo\.Encounters#1/i,
+    });
+    await user.click(inlineRetry);
+
+    await waitFor(() => {
+      expect(receivedBodies).toEqual([{ partition_ids: ['dbo.Encounters#1'] }]);
+    });
+    await waitFor(() => {
+      expect(within(detail).getByText('3/6')).toBeInTheDocument();
+    });
+    expect(within(detail).getByText('249,400')).toBeInTheDocument();
+  });
+
+  it('lets an operator bulk-retry all failed partitions from the run header', async () => {
+    const failedRunId = '9f4a21c8-0000-4000-800c-0000000003ea';
+    let currentRun: Run = {
+      id: failedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000311',
+          run_id: failedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 249400,
+            rows_out: 249400,
+            bytes_written: 48000000,
+            artifact_ids: ['blk-0'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000312',
+          run_id: failedRunId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'failed',
+          attempts: 3,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'sink write timeout after 30s on batch 412',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 249400,
+      rows_out: 249400,
+      bytes_written: 48000000,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-13T14:02:00Z',
+      finished_at: '2026-12-13T14:05:00Z',
+      commit_id: null,
+      stage_id: 'stage_retry_bulk',
+    };
+
+    const receivedBodies: unknown[] = [];
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json([currentRun])),
+      http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+      http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, async ({ request }) => {
+        const body = (await request.json()) as { partition_ids?: string[] };
+        receivedBodies.push(body);
+        currentRun = {
+          ...currentRun,
+          status: 'running',
+          finished_at: null,
+          partitions: currentRun.partitions.map((p) =>
+            p.status === 'failed'
+              ? {
+                  ...p,
+                  status: 'pending',
+                  error_kind: null,
+                  error_detail: null,
+                  max_attempts: p.max_attempts + 3,
+                }
+              : p,
+          ),
+        };
+        return HttpResponse.json(currentRun);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+    await user.click(
+      within(detail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
+    );
+    await waitFor(() => {
+      expect(receivedBodies).toEqual([{}]);
+    });
+    await waitFor(() => {
+      expect(within(detail).getByText('3/6')).toBeInTheDocument();
+    });
+    expect(within(detail).getByText('249,400')).toBeInTheDocument();
   });
 
   it('resets local RunDetail form and alert state when switching selected runs', async () => {

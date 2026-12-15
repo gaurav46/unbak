@@ -15,6 +15,7 @@ import {
   PlayCircle,
   Plus,
   Printer,
+  RefreshCw,
   RotateCcw,
   ScanSearch,
   ShieldCheck,
@@ -32,6 +33,7 @@ import {
   usePipelines,
   usePolicies,
   usePolicyVersions,
+  useRetryFailedPartitions,
   useRun,
   useRunLineage,
   useRuns,
@@ -1551,10 +1553,13 @@ function RunDetail({
   const lineageQuery = useRunLineage(runId, committed);
   const abort = useAbortRun();
   const rerun = useStartRun();
+  const retryFailed = useRetryFailedPartitions();
   const [abortReason, setAbortReason] = useState('');
   const [abortConfirming, setAbortConfirming] = useState(false);
   const [abortError, setAbortError] = useState<string | null>(null);
   const [rerunError, setRerunError] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
+  const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
 
   if (runQuery.isLoading) {
     return (
@@ -1584,6 +1589,8 @@ function RunDetail({
     0,
   );
   const writtenRows = partitionRowsWritten > 0 ? partitionRowsWritten : run.rows_out;
+  const failedPartitions = run.partitions.filter((p) => p.status === 'failed');
+  const canRetryFailed = run.status === 'failed' && failedPartitions.length > 0;
   const total = run.partitions.length;
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const report = reportQuery.data;
@@ -1607,6 +1614,38 @@ function RunDetail({
           onRunStarted(created.id);
         },
         onError: (err) => setRerunError(errorMessage(err)),
+      },
+    );
+  };
+
+  const handleRetryAllFailed = () => {
+    setRetryError(null);
+    setRetryingPartitionId(null);
+    retryFailed.mutate(
+      { runId: run.id, body: {} },
+      {
+        onSuccess: () => {
+          announce(`Retried failed partitions on run ${run.id}`);
+        },
+        onError: (err) => setRetryError(errorMessage(err)),
+      },
+    );
+  };
+
+  const handleRetryPartition = (partitionId: string) => {
+    setRetryError(null);
+    setRetryingPartitionId(partitionId);
+    retryFailed.mutate(
+      { runId: run.id, body: { partition_ids: [partitionId] } },
+      {
+        onSuccess: () => {
+          setRetryingPartitionId(null);
+          announce(`Retried partition ${partitionId} on run ${run.id}`);
+        },
+        onError: (err) => {
+          setRetryingPartitionId(null);
+          setRetryError(errorMessage(err));
+        },
       },
     );
   };
@@ -1675,6 +1714,7 @@ function RunDetail({
             </span>
             {canRerunStatus && (
               <ActionButton
+                tone={canRetryFailed ? 'outlined' : 'primary'}
                 disabled={!canExecute || !run.pipeline_id}
                 disabledReason={
                   !run.pipeline_id
@@ -1692,15 +1732,32 @@ function RunDetail({
                 Re-run Pipeline
               </ActionButton>
             )}
+            {canRetryFailed && (
+              <ActionButton
+                tone="primary"
+                disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                pending={retryFailed.isPending && retryingPartitionId === null}
+                pendingLabel="Retrying…"
+                onClick={handleRetryAllFailed}
+                aria-label={`Retry Failed Partitions (${failedPartitions.length})`}
+                title={
+                  !run.stage_id ? 'Cannot retry because this run has no active stage.' : undefined
+                }
+                icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+              >
+                Retry Failed ({failedPartitions.length})
+              </ActionButton>
+            )}
           </div>
         </div>
 
-        {rerunError && (
+        {(rerunError || retryError) && (
           <div
             role="alert"
             className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
           >
-            {rerunError}
+            {retryError ?? rerunError}
           </div>
         )}
 
@@ -1746,11 +1803,15 @@ function RunDetail({
                 <th scope="col" className="px-3 py-2 text-right">
                   Rows out
                 </th>
+                <th scope="col" className="px-3 py-2 text-right">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {run.partitions.map((p) => {
                 const isFailed = p.status === 'failed';
+                const canRetryRow = isFailed && run.status === 'failed';
                 return (
                   <tr key={p.id} className={isFailed ? 'bg-rose-50/70' : undefined}>
                     <td className="px-3 py-2 font-mono">{p.partition_id}</td>
@@ -1783,6 +1844,28 @@ function RunDetail({
                     </td>
                     <td className="px-3 py-2 text-right tabular-nums">
                       {p.write_manifest ? formatNumber(p.write_manifest.rows_out) : '—'}
+                    </td>
+                    <td className="px-3 py-2 text-right whitespace-nowrap">
+                      {canRetryRow ? (
+                        <ActionButton
+                          tone="outlined-primary"
+                          disabled={!canExecute || !run.stage_id || retryFailed.isPending}
+                          pending={retryFailed.isPending && retryingPartitionId === p.partition_id}
+                          pendingLabel="Retrying…"
+                          onClick={() => handleRetryPartition(p.partition_id)}
+                          aria-label={`Retry partition ${p.partition_id}`}
+                          title={
+                            !run.stage_id
+                              ? 'Cannot retry because this run has no active stage.'
+                              : undefined
+                          }
+                          className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                        >
+                          Retry
+                        </ActionButton>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
                     </td>
                   </tr>
                 );
