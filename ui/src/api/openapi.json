@@ -10317,6 +10317,27 @@
             "schema": {
               "$ref": "#/components/schemas/SchemaChangeSeverity"
             }
+          },
+          {
+            "description": "Maximum number of schema changes to return (default 100, max 500)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "maximum": 500,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Zero-based starting offset into the canonical schema-change ordering (default 0)",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -10392,7 +10413,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read)",
+        "summary": "List persisted schema drift records with optional connection, snapshot, status, severity, and pagination filters (catalog:read)",
         "tags": [
           "catalog"
         ]

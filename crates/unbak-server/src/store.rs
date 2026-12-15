@@ -1,7 +1,7 @@
 //! Control-plane metadata store contract ([`MetadataStore`]), governance validation helpers,
 //! DuckDB SQL view rendering, and configuration credential-leak guards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 
 use async_trait::async_trait;
@@ -209,7 +209,13 @@ pub struct RunListParams {
     pub offset: Option<usize>,
 }
 
-/// Filter parameters for [`MetadataStore::list_schema_changes`].
+/// Default number of schema changes returned by `GET /api/schema-changes` when `limit` is omitted.
+pub const DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT: usize = 100;
+
+/// Maximum number of schema changes returned by a single `GET /api/schema-changes` page request.
+pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
+
+/// Filter and pagination parameters for [`MetadataStore::list_schema_changes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchemaChangeListParams {
     /// Optional source connection UUID filter.
@@ -220,6 +226,10 @@ pub struct SchemaChangeListParams {
     pub status: Option<SchemaChangeStatus>,
     /// Optional severity filter (`breaking` or `non_breaking`).
     pub severity: Option<SchemaChangeSeverity>,
+    /// Maximum number of schema changes to return (clamped to `1..=MAX_SCHEMA_CHANGES_PAGE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based starting offset into the canonical schema-change ordering.
+    pub offset: Option<usize>,
 }
 
 /// Parameters for creating a local user account in [`MetadataStore`].
@@ -2009,24 +2019,51 @@ pub struct ActivePolicyContext<'a> {
     pub version: &'a PolicyVersion,
 }
 
-fn find_affected_policies(
-    active_policies: &[ActivePolicyContext<'_>],
-    schema_name: &str,
-    table_name: &str,
-    column_name: Option<&str>,
-) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
-    let mut ids = Vec::new();
-    let mut refs = Vec::new();
-    for ctx in active_policies {
-        let matches = ctx.version.definition.tables.iter().any(|t| {
-            t.schema_name == schema_name
-                && t.table_name == table_name
-                && match column_name {
-                    Some(col) => t.columns.iter().any(|c| c.column == col),
-                    None => true,
+struct PolicyLookupIndex<'a> {
+    active_policies: &'a [ActivePolicyContext<'a>],
+    by_table: HashMap<(&'a str, &'a str), Vec<usize>>,
+    by_column: HashMap<(&'a str, &'a str, &'a str), Vec<usize>>,
+}
+
+impl<'a> PolicyLookupIndex<'a> {
+    fn new(active_policies: &'a [ActivePolicyContext<'a>]) -> Self {
+        let mut by_table: HashMap<(&'a str, &'a str), Vec<usize>> = HashMap::new();
+        let mut by_column: HashMap<(&'a str, &'a str, &'a str), Vec<usize>> = HashMap::new();
+        for (idx, ctx) in active_policies.iter().enumerate() {
+            for table in &ctx.version.definition.tables {
+                let table_key = (table.schema_name.as_str(), table.table_name.as_str());
+                let table_entry = by_table.entry(table_key).or_default();
+                if table_entry.last() != Some(&idx) {
+                    table_entry.push(idx);
                 }
-        });
-        if matches {
+                for col in &table.columns {
+                    let col_key = (
+                        table.schema_name.as_str(),
+                        table.table_name.as_str(),
+                        col.column.as_str(),
+                    );
+                    let col_entry = by_column.entry(col_key).or_default();
+                    if col_entry.last() != Some(&idx) {
+                        col_entry.push(idx);
+                    }
+                }
+            }
+        }
+        Self {
+            active_policies,
+            by_table,
+            by_column,
+        }
+    }
+
+    fn materialize(&self, indices: Option<&Vec<usize>>) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+        let Some(indices) = indices else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut ids = Vec::with_capacity(indices.len());
+        let mut refs = Vec::with_capacity(indices.len());
+        for &idx in indices {
+            let ctx = &self.active_policies[idx];
             ids.push(ctx.policy.id);
             refs.push(AffectedPolicyRef {
                 policy_id: ctx.policy.id,
@@ -2034,8 +2071,25 @@ fn find_affected_policies(
                 policy_version: ctx.version.version,
             });
         }
+        (ids, refs)
     }
-    (ids, refs)
+
+    fn affected_for_table(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+    ) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+        self.materialize(self.by_table.get(&(schema_name, table_name)))
+    }
+
+    fn affected_for_column(
+        &self,
+        schema_name: &str,
+        table_name: &str,
+        column_name: &str,
+    ) -> (Vec<Uuid>, Vec<AffectedPolicyRef>) {
+        self.materialize(self.by_column.get(&(schema_name, table_name, column_name)))
+    }
 }
 
 fn nullable_label(nullable: bool) -> &'static str {
@@ -2096,13 +2150,14 @@ pub fn compute_schema_drift(
         .map(|t| ((t.schema_name.as_str(), t.table_name.as_str()), t))
         .collect();
 
+    let policy_index = PolicyLookupIndex::new(active_policies);
     let mut changes = Vec::new();
 
     // 1. Removed tables.
     for (&(schema, table), prev_tbl) in &prev_map {
         if !new_map.contains_key(&(schema, table)) {
             let (affected_policy_ids, affected_policies) =
-                find_affected_policies(active_policies, schema, table, None);
+                policy_index.affected_for_table(schema, table);
             changes.push(SchemaChange {
                 id: Uuid::new_v4(),
                 connection_id,
@@ -2194,7 +2249,7 @@ pub fn compute_schema_drift(
         for (&col_name, prev_col) in &prev_cols {
             if !new_cols.contains_key(col_name) {
                 let (affected_policy_ids, affected_policies) =
-                    find_affected_policies(active_policies, schema, table, Some(col_name));
+                    policy_index.affected_for_column(schema, table, col_name);
                 changes.push(SchemaChange {
                     id: Uuid::new_v4(),
                     connection_id,
@@ -2273,12 +2328,17 @@ pub fn compute_schema_drift(
             let Some(prev_col) = prev_cols.get(col_name) else {
                 continue;
             };
+            let type_changed = prev_col.native_type != new_col.native_type
+                || prev_col.logical_type != new_col.logical_type;
+            let nullability_changed = prev_col.nullable != new_col.nullable;
+            let pk_changed = prev_col.is_primary_key != new_col.is_primary_key;
+            if !type_changed && !nullability_changed && !pk_changed {
+                continue;
+            }
             let (affected_policy_ids, affected_policies) =
-                find_affected_policies(active_policies, schema, table, Some(col_name));
+                policy_index.affected_for_column(schema, table, col_name);
 
-            if prev_col.native_type != new_col.native_type
-                || prev_col.logical_type != new_col.logical_type
-            {
+            if type_changed {
                 let details = if prev_col.native_type != new_col.native_type {
                     format!(
                         "{} -> {}, {}",
@@ -2323,7 +2383,7 @@ pub fn compute_schema_drift(
                 });
             }
 
-            if prev_col.nullable != new_col.nullable {
+            if nullability_changed {
                 // Tightening NULL -> NOT NULL on an allow-listed column is breaking.
                 let tightening = prev_col.nullable && !new_col.nullable;
                 let severity = if tightening && !affected_policy_ids.is_empty() {
@@ -2365,7 +2425,7 @@ pub fn compute_schema_drift(
                 });
             }
 
-            if prev_col.is_primary_key != new_col.is_primary_key {
+            if pk_changed {
                 emitted_column_pk_change = true;
                 changes.push(SchemaChange {
                     id: Uuid::new_v4(),
@@ -2404,7 +2464,7 @@ pub fn compute_schema_drift(
         // 3d. Table-level primary key list change if not already captured at column level.
         if !emitted_column_pk_change && prev_tbl.primary_key != new_tbl.primary_key {
             let (affected_policy_ids, affected_policies) =
-                find_affected_policies(active_policies, schema, table, None);
+                policy_index.affected_for_table(schema, table);
             let prev_pk = if prev_tbl.primary_key.is_empty() {
                 "none".to_owned()
             } else {

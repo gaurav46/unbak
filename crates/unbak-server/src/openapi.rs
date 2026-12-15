@@ -542,13 +542,27 @@ fn build_paths() -> Value {
             "get": op(
                 "listSchemaChanges",
                 "catalog",
-                "List persisted schema drift records with optional connection, snapshot, status, and severity filters (catalog:read)",
+                "List persisted schema drift records with optional connection, snapshot, status, severity, and pagination filters (catalog:read)",
                 true,
                 json!([
                     { "name": "connection_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
                     { "name": "snapshot_id", "in": "query", "required": false, "schema": { "type": "string", "format": "uuid" } },
                     { "name": "status", "in": "query", "required": false, "schema": ref_schema("SchemaChangeStatus") },
-                    { "name": "severity", "in": "query", "required": false, "schema": ref_schema("SchemaChangeSeverity") }
+                    { "name": "severity", "in": "query", "required": false, "schema": ref_schema("SchemaChangeSeverity") },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of schema changes to return (default 100, max 500)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based starting offset into the canonical schema-change ordering (default 0)",
+                        "schema": { "type": "integer", "minimum": 0 }
+                    }
                 ]),
                 None,
                 "200",

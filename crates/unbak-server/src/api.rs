@@ -1406,6 +1406,8 @@ struct SchemaChangesQuery {
     snapshot_id: Option<Uuid>,
     status: Option<SchemaChangeStatus>,
     severity: Option<SchemaChangeSeverity>,
+    limit: Option<usize>,
+    offset: Option<usize>,
 }
 
 async fn list_schema_changes(
@@ -1422,6 +1424,8 @@ async fn list_schema_changes(
                 snapshot_id: query.snapshot_id,
                 status: query.status,
                 severity: query.severity,
+                limit: query.limit,
+                offset: query.offset,
             })
             .await?,
     ))
