@@ -30,7 +30,7 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
 - **Bounded memory:** every encoded Native block pre-computes its exact byte length and reserves
   permits from `unbak_core::ByteBudget` covering the full allocated `Vec` capacity before appending
   to the coalesced payload buffer (`payload.capacity() <= permit.bytes() <= budget.capacity()`).
-  When `flush_threshold <= budget.capacity()`, `ClickHouseSink::write` acquires the full flush
+  When `flush_threshold < budget.capacity()`, `ClickHouseSink::write` acquires the full flush
   reservation atomically while holding zero permits (eliminating hold-and-wait deadlocks across
   concurrent partitions and bounded worker channels), releases any unused headroom above
   `body.capacity()` before the HTTP POST, and drops the remaining permit before starting the next
@@ -38,7 +38,10 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   producer (such as `WorkerRunner`), size
   `target_insert_bytes + (channel_capacity + 1) * max_batch_bytes <= worker_byte_budget` (the
   default `16 MiB + (8 + 1) * 4 MiB = 52 MiB <= 64 MiB` fits with 12 MiB headroom; set
-  `target_insert_bytes = 1` for uncoalesced single-block inserts).
+  `target_insert_bytes = 1` for uncoalesced single-block inserts). `write` fails fast with a
+  non-retryable `Error::InvalidInput` when `flush_threshold == budget.capacity()`, because reserving
+  the whole budget up front waits forever on an upstream producer that still holds permits; a
+  threshold above capacity uses incremental reservation instead.
 - **Data safety:** passwords are stored in `Sensitive<Zeroizing<String>>` (redacted and zeroized on
   drop), validated for HTTP header syntax at sink construction without caching plaintext in
   unzeroized buffers, attached via transient sensitive `X-ClickHouse-User` / `X-ClickHouse-Key`
